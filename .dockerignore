@@ -12,7 +12,8 @@ test_*.py
 *.sqlite3-wal
 *.sqlite3-shm
 llm_providers.json
-scripts
+scripts/*
+!scripts/migrate_sqlite_to_pg.py
 deploy
 PRODUCT.md
 DESIGN.md
