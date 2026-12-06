@@ -1,6 +1,7 @@
 """观市 2.0 全 A 股准实时行情、复权 K 线、板块冷热与拼音搜索网关（东方财富主源 + 腾讯财经双源容灾）。"""
 from __future__ import annotations
 
+import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as day_time
@@ -8,14 +9,15 @@ import gzip
 from http.client import BadStatusLine, HTTPConnection, HTTPException, HTTPSConnection, RemoteDisconnected
 import json
 import math
-import queue
+import os
 import re
 import socket
 import ssl
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.request import getproxies, proxy_bypass
 import zlib
 from zoneinfo import ZoneInfo
 
@@ -413,7 +415,59 @@ class _TTLCache:
         return loaded
 
 
-_SSL_CONTEXT = ssl.create_default_context()
+_SSL_LOCK = threading.Lock()
+_SSL_CONTEXTS: dict[tuple[str | None, str | None], ssl.SSLContext] = {}
+
+
+def _shared_ssl_context() -> ssl.SSLContext:
+    # 按当前证书环境变量缓存 SSLContext，既避免每次建连重载根证书，又感知运行时 SSL_CERT_FILE 变更
+    env_key = (os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+    with _SSL_LOCK:
+        ctx = _SSL_CONTEXTS.get(env_key)
+        if ctx is None:
+            ctx = ssl.create_default_context()
+            _SSL_CONTEXTS[env_key] = ctx
+        return ctx
+
+
+def _resolve_proxy(scheme: str, host: str) -> tuple[str, str, int, dict[str, str], str] | None:
+    if proxy_bypass(host):
+        return None
+    proxies = getproxies()
+    raw_proxy = proxies.get(scheme)
+    from_scheme = True
+    if raw_proxy is None or not raw_proxy.strip():
+        raw_proxy = proxies.get("all")
+        from_scheme = False
+    if raw_proxy is None or not raw_proxy.strip():
+        return None
+
+    candidate = raw_proxy.strip()
+    if "://" not in candidate:
+        candidate = f"http://{candidate}"
+    p_parts = urlsplit(candidate)
+    p_scheme = p_parts.scheme.lower()
+    p_host = p_parts.hostname
+    if p_scheme not in ("http", "https") or p_host is None or not p_host:
+        if from_scheme:
+            raise MarketDataError(f"无效的代理配置：{raw_proxy}")
+        return None
+    try:
+        raw_p_port = p_parts.port
+    except ValueError as exc:
+        raise MarketDataError(f"代理端口无效：{exc}") from exc
+    p_port = raw_p_port if raw_p_port is not None else (443 if p_scheme == "https" else 80)
+
+    auth_headers: dict[str, str] = {}
+    auth_tag = ""
+    if p_parts.username is not None:
+        user = unquote(p_parts.username)
+        pwd = unquote(p_parts.password) if p_parts.password is not None else ""
+        token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+        auth_headers["Proxy-Authorization"] = f"Basic {token}"
+        auth_tag = f"{user}@"
+    proxy_key = f"{p_scheme}://{auth_tag}{p_host}:{p_port}"
+    return p_scheme, p_host, p_port, auth_headers, proxy_key
 
 
 class _FastHTTPConnection(HTTPConnection):
@@ -424,38 +478,88 @@ class _FastHTTPConnection(HTTPConnection):
 
 
 class _FastHTTPSConnection(HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        timeout: float = 6.5,
+        context: ssl.SSLContext,
+        proxy_tls_host: str | None = None,
+    ):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._proxy_tls_host = proxy_tls_host
+
     def connect(self) -> None:
-        # 在 TLS 握手前启用 TCP_NODELAY，消除 ClientHello/Finished 往返上的 Nagle 延迟
-        HTTPConnection.connect(self)
-        raw_sock = self.sock
-        if raw_sock is None:
-            raise MarketDataError("行情上游 TCP 连接未就绪")
+        # 在代理 CONNECT 隧道及 TLS 握手前启用 TCP_NODELAY，异常时立即关闭底层套接字防泄漏
         try:
-            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.sock = self._create_connection((self.host, self.port), self.timeout, self.source_address)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self._proxy_tls_host is not None:
+                self.sock = self._context.wrap_socket(self.sock, server_hostname=self._proxy_tls_host)
+            if self._tunnel_host:
+                self._tunnel()
             server_hostname = self._tunnel_host if self._tunnel_host else self.host
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
-        except (OSError, TimeoutError):
-            self.sock = None
-            raw_sock.close()
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        except (OSError, TimeoutError, HTTPException):
+            if self.sock is not None:
+                self.sock.close()
+                self.sock = None
             raise
 
 
+_PoolKey = tuple[str, str, int, str]
+
+
 class _KeepAliveHTTPPool:
-    """按 (scheme, host, port) 维护线程安全的 HTTP/1.1 Keep-Alive + Gzip 连接池。"""
+    """按 (scheme, host, port, proxy) 维护线程安全的 HTTP/1.1 Keep-Alive + Gzip 连接池（兼容代理隧道与 NO_PROXY）。"""
 
     def __init__(self, *, max_per_host: int = 16, ssl_context: ssl.SSLContext | None = None):
         self._lock = threading.Lock()
         self._max_per_host = max_per_host
-        self._ssl_context = ssl_context if ssl_context is not None else _SSL_CONTEXT
-        self._idle: dict[tuple[str, str, int], deque[HTTPConnection]] = {}
+        self._ssl_context = ssl_context
+        self._idle: dict[_PoolKey, deque[HTTPConnection]] = {}
 
-    def _make_conn(self, scheme: str, host: str, port: int, timeout: float) -> HTTPConnection:
+    def _active_ssl_context(self) -> ssl.SSLContext:
+        return self._ssl_context if self._ssl_context is not None else _shared_ssl_context()
+
+    def _make_conn(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout: float,
+        proxy_info: tuple[str, str, int, dict[str, str], str] | None,
+    ) -> HTTPConnection:
+        ctx = self._active_ssl_context()
+        if proxy_info is None:
+            if scheme == "https":
+                return _FastHTTPSConnection(host, port, timeout=timeout, context=ctx)
+            return _FastHTTPConnection(host, port, timeout=timeout)
+
+        p_scheme, p_host, p_port, auth_headers, _ = proxy_info
         if scheme == "https":
-            return _FastHTTPSConnection(host, port, timeout=timeout, context=self._ssl_context)
-        return _FastHTTPConnection(host, port, timeout=timeout)
+            conn = _FastHTTPSConnection(
+                p_host,
+                p_port,
+                timeout=timeout,
+                context=ctx,
+                proxy_tls_host=p_host if p_scheme == "https" else None,
+            )
+            conn.set_tunnel(host, port, headers=auth_headers if auth_headers else None)
+            return conn
 
-    def _borrow(self, scheme: str, host: str, port: int, timeout: float) -> tuple[HTTPConnection, bool]:
-        key = (scheme, host, port)
+        if p_scheme == "https":
+            return _FastHTTPSConnection(p_host, p_port, timeout=timeout, context=ctx)
+        return _FastHTTPConnection(p_host, p_port, timeout=timeout)
+
+    def _borrow(
+        self,
+        key: _PoolKey,
+        timeout: float,
+        proxy_info: tuple[str, str, int, dict[str, str], str] | None,
+    ) -> tuple[HTTPConnection, bool]:
+        scheme, host, port, _ = key
         with self._lock:
             bucket = self._idle.get(key)
             while bucket:
@@ -471,9 +575,9 @@ class _KeepAliveHTTPPool:
                     conn.close()
                     continue
                 return conn, True
-        return self._make_conn(scheme, host, port, timeout), False
+        return self._make_conn(scheme, host, port, timeout, proxy_info), False
 
-    def _release(self, key: tuple[str, str, int], conn: HTTPConnection) -> None:
+    def _release(self, key: _PoolKey, conn: HTTPConnection) -> None:
         if conn.sock is None:
             conn.close()
             return
@@ -513,20 +617,34 @@ class _KeepAliveHTTPPool:
             port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
             path = parts.path if parts.path else "/"
             target = f"{path}?{parts.query}" if parts.query else path
-            pool_key = (scheme, host, port)
 
-            conn, reused = self._borrow(scheme, host, port, timeout)
+            proxy_info = _resolve_proxy(scheme, host)
+            proxy_key = proxy_info[4] if proxy_info is not None else ""
+            pool_key: _PoolKey = (scheme, host, port, proxy_key)
+
+            if proxy_info is not None and scheme == "http":
+                host_hdr = f"[{host}]" if ":" in host else host
+                if port != 80:
+                    host_hdr = f"{host_hdr}:{port}"
+                req_target = f"http://{host_hdr}{target}"
+                auth_hdrs = proxy_info[3]
+                req_headers = {**_POOL_HEADERS, **auth_hdrs} if auth_hdrs else _POOL_HEADERS
+            else:
+                req_target = target
+                req_headers = _POOL_HEADERS
+
+            conn, reused = self._borrow(pool_key, timeout, proxy_info)
             while True:
                 try:
-                    conn.request("GET", target, headers=_POOL_HEADERS)
+                    conn.request("GET", req_target, headers=req_headers)
                     resp = conn.getresponse()
                     raw = resp.read()
                     break
                 except (RemoteDisconnected, BadStatusLine, ConnectionError, TimeoutError, OSError, HTTPException) as exc:
                     conn.close()
                     if reused:
-                        # 长连接空闲期间被对端回收时，透明新建连接重试一次
-                        conn = self._make_conn(scheme, host, port, timeout)
+                        # 长连接空闲期间被对端或代理回收时，透明新建连接重试一次
+                        conn = self._make_conn(scheme, host, port, timeout, proxy_info)
                         reused = False
                         continue
                     raise MarketDataError(f"行情接口请求失败：{exc}") from exc

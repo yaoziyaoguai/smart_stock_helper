@@ -7,11 +7,18 @@ import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
+from pathlib import Path
 import random
+import select
 import socket
+import ssl
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import market_feed
 import quant_v2
@@ -216,7 +223,7 @@ class FeedPerfTests(unittest.TestCase):
             self.assertEqual(srv.request_count, 6)
 
             # 检验空闲池中的套接字已开启 TCP_NODELAY
-            bucket = pool._idle[("http", "127.0.0.1", port)]
+            bucket = pool._idle[("http", "127.0.0.1", port, "")]
             self.assertEqual(len(bucket), 1)
             sock = bucket[0].sock
             self.assertIsNotNone(sock)
@@ -240,6 +247,155 @@ class FeedPerfTests(unittest.TestCase):
             pool.close_all()
             srv.shutdown()
             srv.server_close()
+
+    def test_keepalive_pool_proxy_tunnel_and_no_proxy_bypass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path = Path(tmp) / "cert.pem"
+            key_path = Path(tmp) / "key.pem"
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-keyout",
+                    str(key_path),
+                    "-out",
+                    str(cert_path),
+                    "-days",
+                    "1",
+                    "-nodes",
+                    "-subj",
+                    "/CN=external.quote.test",
+                    "-addext",
+                    "subjectAltName=DNS:external.quote.test",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            http_origin = _CountingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+            http_origin_port = http_origin.server_address[1]
+            threading.Thread(target=http_origin.serve_forever, daemon=True).start()
+
+            tls_origin = _CountingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+            tls_origin_port = tls_origin.server_address[1]
+            srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            srv_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            tls_origin.socket = srv_ctx.wrap_socket(tls_origin.socket, server_side=True)
+            threading.Thread(target=tls_origin.serve_forever, daemon=True).start()
+
+            proxy_stats = {"connects": 0, "http_forwards": 0, "targets": [], "auths": []}
+            proxy_lock = threading.Lock()
+
+            class _TunnelProxyHandler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format: str, *args) -> None:
+                    return
+
+                def do_CONNECT(self) -> None:
+                    with proxy_lock:
+                        proxy_stats["connects"] += 1
+                        proxy_stats["targets"].append(self.path)
+                        proxy_stats["auths"].append(self.headers.get("Proxy-Authorization", ""))
+                    upstream = socket.create_connection(("127.0.0.1", tls_origin_port), timeout=3.0)
+                    self.send_response(200, "Connection Established")
+                    self.end_headers()
+                    self.close_connection = True
+                    socks = [self.connection, upstream]
+                    try:
+                        while socks:
+                            readable, _, _ = select.select(socks, [], [], 3.0)
+                            if not readable:
+                                break
+                            closed = False
+                            for r_sock in readable:
+                                data = r_sock.recv(16384)
+                                if not data:
+                                    closed = True
+                                    break
+                                dst = upstream if r_sock is self.connection else self.connection
+                                dst.sendall(data)
+                            if closed:
+                                break
+                    finally:
+                        upstream.close()
+
+                def do_GET(self) -> None:
+                    with proxy_lock:
+                        proxy_stats["http_forwards"] += 1
+                        proxy_stats["targets"].append(self.path)
+                        proxy_stats["auths"].append(self.headers.get("Proxy-Authorization", ""))
+                    payload = json.dumps(
+                        {
+                            "proxied_http": True,
+                            "target": self.path,
+                            "host_hdr": self.headers.get("Host", ""),
+                        }
+                    ).encode("utf-8")
+                    body = gzip.compress(payload)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            proxy_srv = _CountingHTTPServer(("127.0.0.1", 0), _TunnelProxyHandler)
+            proxy_port = proxy_srv.server_address[1]
+            threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+            client_ctx = ssl.create_default_context(cafile=str(cert_path))
+            pool = market_feed._KeepAliveHTTPPool(max_per_host=8, ssl_context=client_ctx)
+            proxy_url = f"http://u1:p1@127.0.0.1:{proxy_port}"
+            env_patch = {
+                "HTTP_PROXY": proxy_url,
+                "HTTPS_PROXY": proxy_url,
+                "http_proxy": proxy_url,
+                "https_proxy": proxy_url,
+                "NO_PROXY": "127.0.0.1,localhost",
+                "no_proxy": "127.0.0.1,localhost",
+            }
+            try:
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    # 1. 127.0.0.1 命中 NO_PROXY 直连，完全不经过代理
+                    for i in range(3):
+                        direct_doc = json.loads(pool.get(f"http://127.0.0.1:{http_origin_port}/quote?i={i}", timeout=2.0).decode("utf-8"))
+                        self.assertTrue(direct_doc["ok"])
+                    self.assertEqual(http_origin.accepted_connections, 1)
+                    self.assertEqual(proxy_stats["connects"], 0)
+                    self.assertEqual(proxy_stats["http_forwards"], 0)
+
+                    # 2. 外部域名 HTTPS 走 CONNECT 隧道 + TLS SNI 校验，且 4 次请求复用同一条隧道长连接
+                    for i in range(4):
+                        tls_doc = json.loads(pool.get(f"https://external.quote.test:8443/quote?i={i}", timeout=3.0).decode("utf-8"))
+                        self.assertTrue(tls_doc["ok"])
+                    self.assertEqual(proxy_stats["connects"], 1)
+                    self.assertEqual(tls_origin.accepted_connections, 1)
+                    self.assertEqual(tls_origin.request_count, 4)
+                    self.assertIn("external.quote.test:8443", proxy_stats["targets"])
+                    self.assertTrue(all(a.startswith("Basic ") for a in proxy_stats["auths"]))
+
+                    # 3. 外部域名 HTTP 走绝对路径代理转发并复用代理长连接
+                    for i in range(3):
+                        p_doc = json.loads(pool.get(f"http://external.quote.test:8080/api?x={i}", timeout=3.0).decode("utf-8"))
+                        self.assertTrue(p_doc["proxied_http"])
+                        self.assertEqual(p_doc["host_hdr"], "external.quote.test:8080")
+                        self.assertTrue(p_doc["target"].startswith("http://external.quote.test:8080/api"))
+                    self.assertEqual(proxy_stats["http_forwards"], 3)
+                    # 1 条 HTTPS CONNECT 隧道连接 + 1 条 HTTP 转发长连接 = 代理总共仅受理 2 条 TCP 连接
+                    self.assertEqual(proxy_srv.accepted_connections, 2)
+            finally:
+                pool.close_all()
+                proxy_srv.shutdown()
+                proxy_srv.server_close()
+                tls_origin.shutdown()
+                tls_origin.server_close()
+                http_origin.shutdown()
+                http_origin.server_close()
 
     def test_ttl_cache_swr_zero_block_and_singleflight_coalescing(self):
         clock_val = [100.0]
