@@ -528,6 +528,9 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                 rstatus = live_research.status(live_research.research_path(u1))
                 self.assertEqual(rstatus["status"], "ready")
                 self.assertEqual(rstatus["rows"], 4)
+            with closing(research_history.open_research(self.dsn)) as pg_res:
+                sessions = list(research_history.iter_sessions(pg_res))
+                self.assertEqual(len(sessions), 2)
 
 
 if __name__ == "__main__":

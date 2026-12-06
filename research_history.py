@@ -751,7 +751,7 @@ def iter_sessions(db, start=None, end=None, *, bars_by_date=None):
     memberships = {}
     for stamp, code, name in db.execute("SELECT stamp,code,name FROM members"):
         memberships.setdefault(stamp, {})[code] = name
-    has_sec = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='securities'").fetchone() is not None
+    has_sec = db_backend.has_table(db, "securities")
     sec_rows = db.execute("SELECT code,ipo_date,out_date FROM securities").fetchall() if has_sec else []
     out_dates = {code: out_date for code, _, out_date in sec_rows if out_date}
     ipo_free = (
