@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+.project-workflow/
+.guanshi/
+*.pyc

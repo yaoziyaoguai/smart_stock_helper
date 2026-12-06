@@ -1,0 +1,748 @@
+"""可扩展的模型 Provider 适配与安全配置存储（支持 Gemini、OpenAI 兼容接口与本机 Ollama）。"""
+from dataclasses import dataclass
+from http.client import HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
+
+
+class ProviderError(RuntimeError):
+    """模型 Provider 配置、鉴权、协议或连通性异常。"""
+
+
+PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+PROVIDER_TYPES = ("gemini", "openai_compat", "ollama")
+
+DEFAULT_BASE_URLS = {
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "openai_compat": "https://api.openai.com/v1",
+    "ollama": "http://127.0.0.1:11434",
+}
+
+PRESETS = (
+    {
+        "preset": "gemini",
+        "id": "gemini-ultra",
+        "label": "Google Gemini (AI Studio / Ultra 赠金)",
+        "type": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "model": "gemini-3.5-flash-lite",
+        "api_key_env": "GEMINI_API_KEY",
+    },
+    {
+        "preset": "deepseek",
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "type": "openai_compat",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "api_key_env": "DEEPSEEK_API_KEY",
+    },
+    {
+        "preset": "openai",
+        "id": "openai",
+        "label": "OpenAI",
+        "type": "openai_compat",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4.1-mini",
+        "api_key_env": "OPENAI_API_KEY",
+    },
+    {
+        "preset": "qwen",
+        "id": "qwen-dashscope",
+        "label": "通义千问 (DashScope)",
+        "type": "openai_compat",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen-plus",
+        "api_key_env": "DASHSCOPE_API_KEY",
+    },
+    {
+        "preset": "openrouter",
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "type": "openai_compat",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "google/gemini-2.5-flash",
+        "api_key_env": "OPENROUTER_API_KEY",
+    },
+    {
+        "preset": "ollama",
+        "id": "ollama-local",
+        "label": "本机 Ollama",
+        "type": "ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "model": "qwen2.5:7b",
+        "api_key_env": "",
+    },
+    {
+        "preset": "custom",
+        "id": "custom-llm",
+        "label": "自定义 OpenAI 兼容接口",
+        "type": "openai_compat",
+        "base_url": "",
+        "model": "",
+        "api_key_env": "",
+    },
+)
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    call_id: str
+    name: str
+    arguments: dict
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    id: str
+    label: str
+    type: str
+    model: str
+    base_url: str
+    api_key: str = ""
+    api_key_env: str = ""
+
+    def resolve_api_key(self) -> str:
+        """优先读取配置中保存的密钥，其次读取指定环境变量；绝不在日志或响应中回显明文。"""
+        if self.api_key:
+            return self.api_key
+        if self.api_key_env:
+            return os.environ.get(self.api_key_env, "").strip()
+        return ""
+
+    def display_mode(self) -> str:
+        if self.type == "ollama":
+            return f"本机模型 · {self.model}"
+        return f"外部 API · {self.label} ({self.model})"
+
+    def source_prefix(self) -> str:
+        if self.type == "ollama":
+            return f"本机 Ollama · {self.model}"
+        return f"外部 API · {self.label} · {self.model}"
+
+
+def mask_secret(secret: str) -> str:
+    if not secret:
+        return ""
+    if len(secret) <= 8:
+        return "••••"
+    return f"{secret[:4]}••••{secret[-4:]}"
+
+
+def _validate_base_url(raw: str, provider_type: str) -> str:
+    url = raw.strip().rstrip("/")
+    if not url:
+        if provider_type in DEFAULT_BASE_URLS:
+            url = DEFAULT_BASE_URLS[provider_type]
+        else:
+            raise ValueError("请填写接口地址（base_url）")
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+    if provider_type == "ollama":
+        if parsed.scheme != "http" or not is_loopback:
+            raise ValueError("本机 Ollama 接口地址仅允许本机回环 http://127.0.0.1 或 http://localhost")
+    else:
+        if parsed.scheme == "https" and host:
+            pass
+        elif parsed.scheme == "http" and is_loopback:
+            pass
+        else:
+            raise ValueError("外部接口地址必须使用 https://（仅本机回环服务允许 http://）")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("接口地址不应包含账号、查询参数或片段")
+    return url
+
+
+def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None = None, require_id: bool = True) -> ProviderConfig:
+    if not isinstance(payload, dict):
+        raise ValueError("模型配置须为 JSON 对象")
+    ptype = payload.get("type")
+    if not isinstance(ptype, str) or ptype not in PROVIDER_TYPES:
+        raise ValueError(f"不支持的协议类型，可选：{', '.join(PROVIDER_TYPES)}")
+    raw_id = payload.get("id")
+    if raw_id is None or not str(raw_id).strip():
+        if require_id:
+            raise ValueError("请填写配置标识（仅限小写字母、数字、-、_）")
+        pid = existing.id if existing is not None else f"{ptype}-preview"
+    else:
+        pid = str(raw_id).strip().lower()
+        if not PROVIDER_ID_RE.fullmatch(pid):
+            raise ValueError("配置标识须以小写字母或数字开头，长度 1–40，仅含 a-z、0-9、-、_")
+    raw_model = payload.get("model")
+    if not isinstance(raw_model, str) or not raw_model.strip() or len(raw_model.strip()) > 120:
+        raise ValueError("请填写有效的模型名称（1–120 字符）")
+    model = raw_model.strip()
+    if ptype == "ollama" and (model.endswith("-cloud") or model.endswith(":cloud")):
+        raise ValueError("本机 Ollama 模式不接受云端后缀模型")
+    raw_label = payload.get("label")
+    label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else f"{ptype} / {model}"
+    if len(label) > 60:
+        raise ValueError("显示名称最多 60 个字符")
+    raw_url = payload.get("base_url")
+    if raw_url is not None and not isinstance(raw_url, str):
+        raise ValueError("接口地址须为字符串")
+    base_url = _validate_base_url(raw_url or "", ptype)
+
+    raw_env = payload.get("api_key_env")
+    if raw_env is None:
+        api_key_env = existing.api_key_env if existing is not None else ""
+    elif not isinstance(raw_env, str):
+        raise ValueError("环境变量名须为字符串")
+    else:
+        api_key_env = raw_env.strip()
+        if api_key_env and not ENV_NAME_RE.fullmatch(api_key_env):
+            raise ValueError("环境变量名仅限大写字母、数字与下划线，例如 GEMINI_API_KEY")
+
+    clear_key = payload.get("clear_api_key") is True
+    raw_key = payload.get("api_key")
+    if raw_key is not None and not isinstance(raw_key, str):
+        raise ValueError("API Key 须为字符串")
+    if clear_key:
+        api_key = ""
+    elif isinstance(raw_key, str) and raw_key.strip():
+        api_key = raw_key.strip()
+    elif existing is not None:
+        api_key = existing.api_key
+    else:
+        api_key = ""
+
+    return ProviderConfig(
+        id=pid,
+        label=label,
+        type=ptype,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        api_key_env=api_key_env,
+    )
+
+
+def config_path_for(db_path: Path | str | None) -> Path | None:
+    if db_path is None:
+        return None
+    return Path(db_path).with_name("llm_providers.json")
+
+
+def db_config_path(db) -> Path | None:
+    row = db.execute("PRAGMA database_list").fetchone()
+    if row is None or not row[2]:
+        return None
+    return config_path_for(Path(row[2]))
+
+
+def _load_raw_store(path: Path | None) -> tuple[str | None, list[ProviderConfig]]:
+    if path is None or not path.is_file():
+        return None, []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ProviderError(f"模型配置文件 {path.name} 无法读取或格式损坏") from exc
+    if not isinstance(raw, dict):
+        raise ProviderError(f"模型配置文件 {path.name} 顶层须为 JSON 对象")
+    items = raw.get("providers", [])
+    if not isinstance(items, list):
+        raise ProviderError(f"模型配置文件 {path.name} 的 providers 字段格式无效")
+    providers: list[ProviderConfig] = []
+    seen = set()
+    for entry in items:
+        cfg = normalize_provider_payload(entry)
+        if cfg.id not in seen:
+            seen.add(cfg.id)
+            providers.append(cfg)
+    active = raw.get("active_id")
+    if active is not None and active not in seen:
+        active = None
+    return active, providers
+
+
+def _save_raw_store(path: Path, active_id: str | None, providers: list[ProviderConfig]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": 1,
+        "active_id": active_id,
+        "providers": [
+            {
+                "id": p.id,
+                "label": p.label,
+                "type": p.type,
+                "model": p.model,
+                "base_url": p.base_url,
+                "api_key": p.api_key,
+                "api_key_env": p.api_key_env,
+            }
+            for p in providers
+        ],
+    }
+    tmp = path.with_suffix(".json.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _public_provider(cfg: ProviderConfig, active_id: str | None) -> dict:
+    env_val = os.environ.get(cfg.api_key_env, "").strip() if cfg.api_key_env else ""
+    has_key = bool(cfg.api_key)
+    env_present = bool(env_val)
+    return {
+        "id": cfg.id,
+        "label": cfg.label,
+        "type": cfg.type,
+        "model": cfg.model,
+        "base_url": cfg.base_url,
+        "api_key_env": cfg.api_key_env,
+        "has_api_key": has_key,
+        "api_key_masked": mask_secret(cfg.api_key) if has_key else "",
+        "env_key_present": env_present,
+        "key_ready": cfg.type == "ollama" or has_key or env_present,
+        "is_active": cfg.id == active_id,
+    }
+
+
+def get_active_provider(path: Path | None) -> ProviderConfig | None:
+    active_id, providers = _load_raw_store(path)
+    if active_id is None:
+        return None
+    for cfg in providers:
+        if cfg.id == active_id:
+            return cfg
+    return None
+
+
+def public_config(path: Path | None, *, cli_model: str | None = None) -> dict:
+    active_id, providers = _load_raw_store(path)
+    active_cfg = next((p for p in providers if p.id == active_id), None)
+    if cli_model is not None:
+        active_mode = f"本机模型 · {cli_model}"
+    elif active_cfg is not None:
+        active_mode = active_cfg.display_mode()
+    else:
+        active_mode = "本地研究工具"
+    return {
+        "active_id": active_id,
+        "active_mode": active_mode,
+        "cli_override": cli_model,
+        "config_file": path.name if path is not None else None,
+        "providers": [_public_provider(p, active_id) for p in providers],
+        "presets": list(PRESETS),
+        "provider_types": list(PROVIDER_TYPES),
+        "privacy_note": "密钥仅存于本机 0600 配置文件，绝不写入数据库或代码仓库；启用外部 API 时仅发送当前问题与工具只读摘要。",
+    }
+
+
+def upsert_provider(path: Path, payload: dict, *, cli_model: str | None = None) -> dict:
+    active_id, providers = _load_raw_store(path)
+    existing_map = {p.id: p for p in providers}
+    raw_id = str(payload.get("id", "")).strip().lower()
+    existing = existing_map.get(raw_id) if raw_id else None
+    cfg = normalize_provider_payload(payload, existing=existing, require_id=True)
+    updated = [cfg if p.id == cfg.id else p for p in providers]
+    if cfg.id not in existing_map:
+        updated.append(cfg)
+    if payload.get("activate") is True:
+        active_id = cfg.id
+    _save_raw_store(path, active_id, updated)
+    return public_config(path, cli_model=cli_model)
+
+
+def delete_provider(path: Path, provider_id: str, *, cli_model: str | None = None) -> dict:
+    active_id, providers = _load_raw_store(path)
+    if not any(p.id == provider_id for p in providers):
+        raise KeyError(f"未找到模型配置 {provider_id}")
+    remaining = [p for p in providers if p.id != provider_id]
+    if active_id == provider_id:
+        active_id = None
+    _save_raw_store(path, active_id, remaining)
+    return public_config(path, cli_model=cli_model)
+
+
+def set_active_provider(path: Path, provider_id: str | None, *, cli_model: str | None = None) -> dict:
+    _, providers = _load_raw_store(path)
+    if provider_id is not None:
+        if not isinstance(provider_id, str) or not any(p.id == provider_id for p in providers):
+            raise ValueError("所选模型配置不存在")
+    _save_raw_store(path, provider_id, providers)
+    return public_config(path, cli_model=cli_model)
+
+
+def resolve_test_config(path: Path | None, payload: dict) -> ProviderConfig:
+    if not isinstance(payload, dict):
+        raise ValueError("测试参数须为 JSON 对象")
+    _, providers = _load_raw_store(path)
+    by_id = {p.id: p for p in providers}
+    raw_id = payload.get("id")
+    existing = by_id.get(str(raw_id).strip().lower()) if isinstance(raw_id, str) and raw_id.strip() else None
+    if existing is not None and "type" not in payload and "model" not in payload:
+        return existing
+    return normalize_provider_payload(payload, existing=existing, require_id=False)
+
+
+def _http_json(url: str, payload: dict, headers: dict[str, str], timeout: int = 90) -> dict:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = Request(url, data=body, headers={"Content-Type": "application/json", **headers}, method="POST")
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except HTTPError as exc:
+        detail = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            parsed = json.loads(err_body)
+            if isinstance(parsed, dict):
+                err_obj = parsed.get("error")
+                if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                    detail = err_obj["message"]
+                elif isinstance(err_obj, str):
+                    detail = err_obj
+        except (OSError, json.JSONDecodeError):
+            pass
+        suffix = f"：{detail[:180]}" if detail else ""
+        raise ProviderError(f"模型服务返回 HTTP {exc.code}{suffix}") from exc
+    except (URLError, OSError, HTTPException) as exc:
+        raise ProviderError(f"无法连接模型服务：{exc}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ProviderError("模型服务返回了非 JSON 响应") from exc
+    if not isinstance(data, dict):
+        raise ProviderError("模型服务响应结构无效")
+    return data
+
+
+class ChatSession:
+    """单次多轮工具调用会话，按各家协议原样保留轮次状态（如 Gemini thoughtSignature）。"""
+
+    def step(self) -> list[ToolCall]:
+        raise NotImplementedError
+
+    def add_tool_results(self, results: list[tuple[ToolCall, dict]]) -> None:
+        raise NotImplementedError
+
+
+class ProviderAdapter:
+    def __init__(self, config: ProviderConfig, *, http_post=None):
+        self.config = config
+        self.http_post = http_post if http_post is not None else _http_json
+
+    def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
+        raise NotImplementedError
+
+    def test_connection(self) -> dict:
+        raise NotImplementedError
+
+
+class _GeminiSession(ChatSession):
+    def __init__(self, adapter: "GeminiAdapter", system_prompt: str, user_text: str, tools: list[dict]):
+        self.adapter = adapter
+        self.system_prompt = system_prompt
+        self.contents: list[dict] = [{"role": "user", "parts": [{"text": user_text}]}]
+        self.declarations = [
+            {
+                "name": t["function"]["name"],
+                "description": t["function"]["description"],
+                "parametersJsonSchema": t["function"]["parameters"],
+            }
+            for t in tools
+        ]
+
+    def step(self) -> list[ToolCall]:
+        api_key = self.adapter.require_key()
+        endpoint = f"{self.adapter.config.base_url}/models/{quote(self.adapter.config.model, safe='')}:generateContent"
+        payload = {
+            "systemInstruction": {"parts": [{"text": self.system_prompt}]},
+            "contents": self.contents,
+            "tools": [{"functionDeclarations": self.declarations}],
+            "generationConfig": {"temperature": 0},
+        }
+        data = self.adapter.http_post(endpoint, payload, {"x-goog-api-key": api_key})
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            raise ProviderError("Gemini 未返回有效候选响应")
+        content = candidates[0].get("content")
+        if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
+            return []
+        # 原样保留模型返回的 content（包含 Gemini 2.5/3 多轮必需的 thoughtSignature）。
+        self.contents.append(content)
+        calls: list[ToolCall] = []
+        for idx, part in enumerate(content["parts"]):
+            if not isinstance(part, dict) or "functionCall" not in part:
+                continue
+            fc = part["functionCall"]
+            if not isinstance(fc, dict) or not isinstance(fc.get("name"), str):
+                raise ProviderError("Gemini 返回的工具调用格式无效")
+            args = fc.get("args")
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                raise ProviderError("Gemini 返回的工具参数不是 JSON 对象")
+            calls.append(ToolCall(call_id=f"gemini_{len(self.contents)}_{idx}", name=fc["name"], arguments=args))
+        return calls
+
+    def add_tool_results(self, results: list[tuple[ToolCall, dict]]) -> None:
+        parts = [
+            {"functionResponse": {"name": tc.name, "response": result}}
+            for tc, result in results
+        ]
+        self.contents.append({"role": "user", "parts": parts})
+
+
+class GeminiAdapter(ProviderAdapter):
+    def require_key(self) -> str:
+        key = self.config.resolve_api_key()
+        if not key:
+            hint = f"或设置环境变量 {self.config.api_key_env}" if self.config.api_key_env else ""
+            raise ProviderError(f"未配置 Gemini API Key，请在模型配置中填写密钥{hint}")
+        return key
+
+    def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
+        return _GeminiSession(self, system_prompt, user_text, tools)
+
+    def test_connection(self) -> dict:
+        api_key = self.require_key()
+        endpoint = f"{self.config.base_url}/models/{quote(self.config.model, safe='')}:generateContent"
+        t0 = time.monotonic()
+        data = self.http_post(
+            endpoint,
+            {
+                "contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}],
+                "generationConfig": {"temperature": 0, "maxOutputTokens": 16},
+            },
+            {"x-goog-api-key": api_key},
+            timeout=30,
+        )
+        latency_ms = round((time.monotonic() - t0) * 1000)
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise ProviderError("Gemini 返回了空响应")
+        parts = candidates[0].get("content", {}).get("parts", []) if isinstance(candidates[0], dict) else []
+        reply = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+        return {
+            "ok": True,
+            "type": "gemini",
+            "model": self.config.model,
+            "latency_ms": latency_ms,
+            "reply": reply[:80] or "OK",
+        }
+
+
+class _OpenAICompatSession(ChatSession):
+    def __init__(self, adapter: "OpenAICompatAdapter", system_prompt: str, user_text: str, tools: list[dict]):
+        self.adapter = adapter
+        self.tools = tools
+        self.messages: list[dict] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ]
+
+    def step(self) -> list[ToolCall]:
+        headers = self.adapter.auth_headers()
+        endpoint = f"{self.adapter.config.base_url}/chat/completions"
+        payload = {
+            "model": self.adapter.config.model,
+            "messages": self.messages,
+            "tools": self.tools,
+            "temperature": 0,
+        }
+        data = self.adapter.http_post(endpoint, payload, headers)
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ProviderError("模型服务未返回有效的 choices 结构")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ProviderError("模型服务返回的 message 结构无效")
+        raw_calls = message.get("tool_calls")
+        if not raw_calls:
+            return []
+        if not isinstance(raw_calls, list):
+            raise ProviderError("模型服务返回的 tool_calls 结构无效")
+        self.messages.append(message)
+        calls: list[ToolCall] = []
+        for idx, item in enumerate(raw_calls):
+            if not isinstance(item, dict) or not isinstance(item.get("function"), dict):
+                raise ProviderError("模型服务返回的工具调用格式无效")
+            fn = item["function"]
+            name = fn.get("name")
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError as exc:
+                    raise ProviderError("模型返回的工具参数 JSON 无效") from exc
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                raise ProviderError("模型返回的工具参数格式无效")
+            if not isinstance(name, str) or not isinstance(args, dict):
+                raise ProviderError("模型未返回有效的研究工具调用")
+            cid = str(item.get("id") or f"call_{len(self.messages)}_{idx}")
+            calls.append(ToolCall(call_id=cid, name=name, arguments=args))
+        return calls
+
+    def add_tool_results(self, results: list[tuple[ToolCall, dict]]) -> None:
+        for tc, result in results:
+            self.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.call_id,
+                    "content": json.dumps(result, ensure_ascii=False),
+                }
+            )
+
+
+class OpenAICompatAdapter(ProviderAdapter):
+    def auth_headers(self) -> dict[str, str]:
+        key = self.config.resolve_api_key()
+        host = (urlsplit(self.config.base_url).hostname or "").lower()
+        is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+        if not key and not is_loopback:
+            hint = f"或设置环境变量 {self.config.api_key_env}" if self.config.api_key_env else ""
+            raise ProviderError(f"未配置 API Key，请在模型配置中填写密钥{hint}")
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
+        return _OpenAICompatSession(self, system_prompt, user_text, tools)
+
+    def test_connection(self) -> dict:
+        headers = self.auth_headers()
+        endpoint = f"{self.config.base_url}/chat/completions"
+        t0 = time.monotonic()
+        data = self.http_post(
+            endpoint,
+            {
+                "model": self.config.model,
+                "messages": [{"role": "user", "content": "Reply OK"}],
+                "temperature": 0,
+                "max_tokens": 16,
+            },
+            headers,
+            timeout=30,
+        )
+        latency_ms = round((time.monotonic() - t0) * 1000)
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ProviderError("接口返回了空响应")
+        msg = choices[0].get("message", {})
+        reply = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
+        return {
+            "ok": True,
+            "type": "openai_compat",
+            "model": self.config.model,
+            "latency_ms": latency_ms,
+            "reply": reply[:80] or "OK",
+        }
+
+
+class _OllamaSession(ChatSession):
+    def __init__(self, adapter: "OllamaAdapter", system_prompt: str, user_text: str, tools: list[dict]):
+        self.adapter = adapter
+        self.tools = tools
+        self.messages: list[dict] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ]
+
+    def step(self) -> list[ToolCall]:
+        endpoint = f"{self.adapter.config.base_url}/api/chat"
+        data = self.adapter.http_post(
+            endpoint,
+            {
+                "model": self.adapter.config.model,
+                "messages": self.messages,
+                "tools": self.tools,
+                "stream": False,
+                "options": {"temperature": 0},
+            },
+            {},
+        )
+        if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
+            raise ProviderError("本机模型返回的响应结构无效")
+        message = data["message"]
+        raw_calls = message.get("tool_calls")
+        if raw_calls is None:
+            return []
+        if not isinstance(raw_calls, list):
+            raise ProviderError("本机模型返回的 tool_calls 结构无效")
+        if not raw_calls:
+            return []
+        self.messages.append(message)
+        calls: list[ToolCall] = []
+        for idx, item in enumerate(raw_calls):
+            if not isinstance(item, dict) or not isinstance(item.get("function"), dict):
+                raise ProviderError("本机模型返回的工具调用格式无效")
+            fn = item["function"]
+            name = fn.get("name")
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args)
+                except json.JSONDecodeError as exc:
+                    raise ProviderError("本机模型返回的工具参数 JSON 无效") from exc
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                raise ProviderError("本机模型未返回有效的研究工具调用")
+            if not isinstance(name, str) or not isinstance(args, dict):
+                raise ProviderError("本机模型未返回有效的研究工具调用")
+            calls.append(ToolCall(call_id=f"ollama_{len(self.messages)}_{idx}", name=name, arguments=args))
+        return calls
+
+    def add_tool_results(self, results: list[tuple[ToolCall, dict]]) -> None:
+        for tc, result in results:
+            self.messages.append(
+                {
+                    "role": "tool",
+                    "tool_name": tc.name,
+                    "content": json.dumps(result, ensure_ascii=False),
+                }
+            )
+
+
+class OllamaAdapter(ProviderAdapter):
+    def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
+        return _OllamaSession(self, system_prompt, user_text, tools)
+
+    def test_connection(self) -> dict:
+        t0 = time.monotonic()
+        details = self.http_post(f"{self.config.base_url}/api/show", {"model": self.config.model}, {}, timeout=15)
+        latency_ms = round((time.monotonic() - t0) * 1000)
+        has_remote_host = "remote_host" in details and bool(details["remote_host"])
+        has_remote_model = "remote_model" in details and bool(details["remote_model"])
+        if has_remote_host or has_remote_model or self.config.model.endswith(("-cloud", ":cloud")):
+            raise ProviderError("个人模式需选择已下载到本机的模型")
+        capabilities = details.get("capabilities")
+        if not isinstance(capabilities, list) or "tools" not in capabilities:
+            raise ProviderError("所选模型没有声明支持工具调用")
+        return {
+            "ok": True,
+            "type": "ollama",
+            "model": self.config.model,
+            "latency_ms": latency_ms,
+            "reply": "工具调用能力校验通过",
+        }
+
+
+ADAPTERS: dict[str, type[ProviderAdapter]] = {
+    "gemini": GeminiAdapter,
+    "openai_compat": OpenAICompatAdapter,
+    "ollama": OllamaAdapter,
+}
+
+
+def build_adapter(config: ProviderConfig, *, http_post=None) -> ProviderAdapter:
+    cls = ADAPTERS.get(config.type)
+    if cls is None:
+        raise ProviderError(f"未注册的模型协议类型：{config.type}")
+    return cls(config, http_post=http_post)

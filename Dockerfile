@@ -1,0 +1,70 @@
+FROM python:3.12-slim
+
+ENV TZ=Asia/Shanghai \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata \
+    && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+    && echo "Asia/Shanghai" > /etc/timezone \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 guanshi \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin guanshi
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY --chown=guanshi:guanshi \
+    guanshi.py \
+    live_http.py \
+    live_agent.py \
+    live_ledger.py \
+    live_model.py \
+    live_pools.py \
+    live_quant.py \
+    live_research.py \
+    live_universe.py \
+    llm_provider.py \
+    local_planner.py \
+    provider_baostock.py \
+    research_history.py \
+    research_model.py \
+    research_strategy.py \
+    live_colab.ipynb \
+    research_colab.ipynb \
+    live.html \
+    live.css \
+    live.js \
+    index.html \
+    app.css \
+    app.js \
+    challenger.js \
+    data.css \
+    data.js \
+    discover-chart.js \
+    lab.css \
+    lab.js \
+    paper.css \
+    paper.js \
+    quant.js \
+    research.css \
+    research.js \
+    watch.css \
+    watch.js \
+    ./
+
+RUN mkdir -p /data && chown 1000:1000 /data
+
+USER guanshi
+
+EXPOSE 8765
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/status', timeout=3)"
+
+ENTRYPOINT ["python", "guanshi.py", "--db", "/data/personal.sqlite3"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8765", "--after", "20:30"]

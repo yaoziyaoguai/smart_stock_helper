@@ -1,0 +1,54 @@
+.ds-page { display: grid; gap: 18px; min-width: 0; color: #172642; }
+.ds-page h2,.ds-page h3 { margin: 0; letter-spacing: -.02em; }
+.ds-page h2 { font-size: 18px; line-height: 1.5; }
+.ds-page h3 { font-size: 15px; line-height: 1.55; }
+.ds-page p,.ds-page dd { line-height: 1.7; font-size: 13px; color: #52617a; }
+.ds-page p { margin: 6px 0; }
+.ds-page .panel { background: white; border: 1px solid #dce3ed; border-radius: 12px; }
+.ds-scope { display: grid; grid-template-columns: minmax(205px,1fr) minmax(0,1.65fr); align-items: center; gap: 25px; padding: 21px 26px; background: #172742; border-radius: 12px; color: white; font-variant-numeric: tabular-nums; }
+.ds-coverage p { margin: 4px 0 0; color: #cad6eb; font-size: 12px; }
+.ds-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); margin: 0; }
+.ds-metrics div { padding-left: 22px; border-left: 1px solid #455670; }
+.ds-metrics dt { color: #c4d1e6; font-size: 12px; }
+.ds-metrics dd { margin: 3px 0 0; color: white; font-size: 25px; letter-spacing: -.025em; font-weight: 650; line-height: 1.35; }
+.ds-metrics small { margin-left: 4px; font-size: 12px; color: #c4d1e6; font-weight: 500; }
+.ds-columns { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(280px,.85fr); gap: 18px; align-items: start; }
+.ds-workflow,.ds-source,.ds-method { padding: 22px 24px; min-width: 0; }
+.ds-reference { display: grid; gap: 14px; min-width: 0; }
+.ds-steps { margin: 25px 0 0; padding: 0; list-style: none; counter-reset: lab-step; }
+.ds-steps > li { position: relative; counter-increment: lab-step; padding: 0 0 24px 37px; min-width: 0; }
+.ds-steps > li:not(:last-child)::after { content: ""; position: absolute; left: 11px; top: 25px; bottom: 2px; width: 1px; background: #dae3f3; }
+.ds-steps > li:last-child { padding-bottom: 0; }
+.ds-steps > li::before { content: counter(lab-step); position: absolute; left: 0; top: 0; width: 24px; height: 24px; display: grid; place-items: center; color: #234da0; background: #e9effc; border-radius: 50%; font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.ds-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
+.ds-page .ds-link { display: inline-flex; gap: 5px; align-items: center; padding: 4px 0; margin-top: 3px; color: #254fa4; text-decoration: none; background: transparent; border: 0; font-size: 13px; font-weight: 650; }
+.ds-link:hover { text-decoration: underline; }
+.ds-page code { font-size: 12px; overflow-wrap: anywhere; }
+.ds-method table,.ds-compare { border-collapse: collapse; width: 100%; color: #253751; font-size: 13px; font-variant-numeric: tabular-nums; }
+.ds-method table { margin: 12px 0; }
+.ds-method th,.ds-method td,.ds-compare th,.ds-compare td { padding: 8px 7px; border-bottom: 1px solid #e0e6ef; text-align: left; vertical-align: middle; }
+.ds-method thead th,.ds-compare thead th { background: #f3f6fa; color: #55647a; font-size: 12px; font-weight: 550; }
+.ds-method tbody th { width: 67px; font-weight: 650; }
+.ds-method tbody th small { display: block; margin-top: 2px; font-weight: 500; color: #65748b; }
+.ds-source dl { display: grid; grid-template-columns: 62px minmax(0,1fr); gap: 12px 10px; margin: 13px 0 0; }
+.ds-source dt { color: #334560; font-weight: 600; font-size: 13px; line-height: 1.7; }
+.ds-source dd { margin: 0; }
+.ds-results:not(:empty) { margin-top: 20px; }
+.ds-compare-scroll { overflow-x: auto; margin-top: 10px; }
+.ds-compare { min-width: 480px; }
+.ds-compare th:not(:first-child),.ds-compare td:not(:first-child) { text-align: right; }
+.ds-compare tbody td:nth-child(2) { font-weight: 650; color: #2453ae; }
+.ds-status:empty { display: none; }
+.ds-status[data-state="error"] { color: #99372d; }
+@media(max-width: 780px) {
+  .ds-columns { grid-template-columns: 1fr; }
+  .ds-scope { grid-template-columns: 1fr; gap: 14px; padding: 18px; }
+  .ds-metrics div { padding-left: 12px; }
+  .ds-metrics div:first-child { padding-left: 0; border: 0; }
+  .ds-metrics dd { font-size: 23px; }
+  .ds-workflow,.ds-source,.ds-method { padding: 17px; }
+}
+@media(max-width: 400px) {
+  .ds-steps > li { padding-left: 31px; }
+  .ds-metrics dd { font-size: 20px; }
+}

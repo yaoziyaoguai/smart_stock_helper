@@ -1,0 +1,84 @@
+.rs-drawer {
+  --rs-blue: #245cdb;
+  --rs-ink: #172642;
+  --rs-muted: #51617a;
+  --rs-line: #dce3ed;
+  width: min(480px, 100vw);
+  height: 100dvh;
+  max-width: 100vw;
+  max-height: 100dvh;
+  margin: 0 0 0 auto;
+  padding: 0;
+  border: 0;
+  color: var(--rs-ink);
+  background: white;
+  box-shadow: -12px 0 40px #0d20342a;
+  overflow: hidden;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.rs-drawer::backdrop { background: #14233d60; }
+.rs-drawer * { box-sizing: border-box; }
+.rs-drawer :focus-visible { outline: 2px solid #316cdf; outline-offset: 2px; }
+.rs-drawer button,.rs-drawer input,.rs-drawer select { font: inherit; }
+.rs-drawer button,.rs-drawer select { cursor: pointer; }
+.rs-shell { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+.rs-head { display: flex; align-items: center; gap: 14px; padding: 22px 24px; background: #152341; color: #fff; }
+.rs-emblem { display: grid; place-items: center; width: 38px; height: 38px; color: #b3cbff; background: #263e65; border: 1px solid #486087; border-radius: 9px; }
+.rs-emblem svg { width: 23px; height: 23px; }
+.rs-head h2 { margin: 0; font-size: 20px; letter-spacing: -.03em; line-height: 1.3; }
+.rs-head p { margin: 4px 0 0; color: #bfd0e7; font-size: 12px; line-height: 1.4; }
+.rs-close { display: grid; place-items: center; width: 38px; height: 38px; margin-left: auto; border: 0; border-radius: 7px; color: #dae6ff; background: transparent; }
+.rs-close:hover { background: #2c4064; }
+.rs-close svg { width: 19px; height: 19px; }
+.rs-context { display: grid; grid-template-columns: max-content minmax(0,1fr); align-items: center; column-gap: 12px; row-gap: 5px; padding: 14px 24px; border-bottom: 1px solid var(--rs-line); background: #f4f7fc; }
+.rs-context label { font-size: 12px; font-weight: 600; color: var(--rs-muted); }
+.rs-context select { justify-self: start; max-width: 100%; border: 1px solid #cbd6e4; border-radius: 6px; background: #fff; padding: 5px 8px; font-size: 13px; font-weight: 650; color: var(--rs-ink); }
+.rs-period { grid-column: 2; line-height: 1.6; color: var(--rs-muted); font-size: 12px; }
+.rs-scroll { flex: 1; overflow-y: auto; min-height: 0; padding: 23px 24px; overscroll-behavior: contain; scrollbar-color: #bbc6da transparent; }
+.rs-conversation { display: flex; flex-direction: column; gap: 20px; }
+.rs-intro,.rs-assistant { max-width: 100%; overflow-wrap: anywhere; }
+.rs-message h3,.rs-intro h3 { margin: 0; font-size: 17px; line-height: 1.5; letter-spacing: -.02em; color: var(--rs-ink); }
+.rs-message p,.rs-intro p { margin: 8px 0 0; color: #42516a; line-height: 1.7; font-size: 14px; }
+.rs-user { align-self: flex-end; padding: 10px 14px; max-width: 91%; border-radius: 12px 12px 3px 12px; background: #eaf0ff; color: #173c88; font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rs-identity { display: flex; align-items: center; gap: 5px; margin-bottom: 5px; color: #526680; font-size: 12px; font-weight: 600; }
+.rs-identity svg { width: 15px; height: 15px; color: var(--rs-blue); }
+.rs-intro .rs-start-task { display: flex; align-items: center; justify-content: space-between; gap: 14px; width: 100%; margin-top: 18px; padding: 13px 14px; border: 1px solid #c9d9fa; border-radius: 8px; background: #f3f7ff; color: #1d4389; text-align: left; font-size: 13px; font-weight: 600; line-height: 1.6; }
+.rs-start-task svg { flex: 0 0 16px; }
+.rs-start-task:hover { background: #e8efff; }
+.rs-comparison { margin-top: 16px; font-variant-numeric: tabular-nums; }
+.rs-comparison h4 { margin: 0 0 8px; font-size: 14px; line-height: 1.6; }
+.rs-comparison table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: right; }
+.rs-comparison th,.rs-comparison td { padding: 8px 7px; border-bottom: 1px solid var(--rs-line); }
+.rs-comparison thead th { background: #f1f4f9; color: #4e607c; font-size: 12px; font-weight: 500; }
+.rs-comparison th:first-child { text-align: left; }
+.rs-comparison tbody th { font-weight: 600; }
+.rs-comparison p { font-size: 12px; color: var(--rs-muted); }
+.rs-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.rs-drawer .rs-action { min-height: 32px; padding: 5px 9px; border: 1px solid #cedaf4; border-radius: 6px; background: white; color: #214ca7; font-size: 12px; font-weight: 600; }
+.rs-action:not(:disabled):hover { background: #eff4ff; }
+.rs-action:disabled { color: var(--rs-muted); cursor: default; }
+.rs-drawer footer { margin: 0; padding: 12px 20px max(16px, env(safe-area-inset-bottom)); border-top: 1px solid var(--rs-line); background: #fafbfd; }
+.rs-suggestions { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 4px; margin: 0 0 8px; }
+.rs-drawer .rs-suggestions button { padding: 7px 2px; border: 0; border-radius: 4px; background: transparent; color: #405676; text-align: center; font-size: 12px; line-height: 1.35; white-space: nowrap; }
+.rs-suggestions button:hover { color: #204b9e; background: #eaf0fb; }
+.rs-compose { display: flex; align-items: center; gap: 6px; padding: 5px; border: 1px solid #b6c4d8; border-radius: 9px; background: white; }
+.rs-compose:focus-within { border-color: var(--rs-blue); outline: 1px solid var(--rs-blue); }
+.rs-compose input { flex: 1; min-width: 0; padding: 6px 7px; border: 0; background: transparent; color: var(--rs-ink); font-size: 14px; line-height: 1.6; }
+.rs-compose input::placeholder { color: #66758d; }
+.rs-compose input:focus { outline: 0; }
+.rs-compose button { width: 34px; height: 34px; display: grid; place-items: center; border: 0; border-radius: 6px; color: white; background: var(--rs-blue); }
+.rs-compose button:disabled { cursor: default; color: #60718b; background: #e9edf5; }
+.rs-compose svg { width: 18px; }
+.rs-sr { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 520px) {
+  .rs-drawer { width: 100vw; }
+  .rs-head { padding: 15px 17px; }
+  .rs-context { padding: 10px 17px; }
+  .rs-scroll { padding: 18px 17px; }
+  .rs-drawer footer { padding: 8px 12px max(12px, env(safe-area-inset-bottom)); }
+  .rs-compose input { font-size: 16px; }
+  .rs-drawer .rs-action { min-height: 40px; }
+  .rs-drawer .rs-suggestions button { min-height: 36px; }
+  .rs-close { width: 42px; height: 42px; }
+}

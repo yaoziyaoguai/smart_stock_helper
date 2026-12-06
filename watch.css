@@ -1,0 +1,80 @@
+.wt-root { display: grid; gap: 17px; min-width: 0; color: #172642; font-variant-numeric: tabular-nums; }
+.wt-root .panel { min-width: 0; padding: 21px 23px; border: 1px solid #dce3ed; border-radius: 12px; background: white; }
+.wt-root .section-title { display: flex; align-items: center; justify-content: space-between; margin: 0 0 15px; }
+.wt-root h2,.wt-root h3 { color: #172642; letter-spacing: -.02em; }
+.wt-root h2 { margin: 0; font-size: 18px; line-height: 1.5; }
+.wt-count,.wt-history>summary span { color: #52627a; font-size: 12px; font-weight: 500; }
+.wt-empty { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 15px; padding: 20px; border: 1px dashed #c5d2e8; border-radius: 8px; background: #f6f8fc; }
+.wt-empty-icon { width: 44px; height: 44px; display: grid; place-items: center; border: 1px solid #d9e3f3; border-radius: 12px; background: white; color: #345ca2; }
+.wt-empty h3 { margin: 0; font-size: 15px; line-height: 1.7; }
+.wt-empty p,.wt-history-body>p,.wt-terms>p { margin: 3px 0 0; font-size: 13px; color: #53637c; line-height: 1.7; }
+.wt-history>summary,.wt-terms>summary { display: flex; align-items: center; gap: 12px; cursor: pointer; list-style: none; font-size: 17px; font-weight: 650; line-height: 1.5; letter-spacing: -.02em; }
+.wt-history>summary::-webkit-details-marker,.wt-terms>summary::-webkit-details-marker { display: none; }
+.wt-root summary::after { content: ""; flex: 0 0 7px; width: 7px; height: 7px; margin-left: auto; border-right: 1.5px solid #5d718e; border-bottom: 1.5px solid #5d718e; transform: rotate(45deg); }
+.wt-root details[open]>summary::after { transform: rotate(225deg); }
+.wt-history-body>p,.wt-terms>p { margin: 10px 0 15px; }
+.wt-root .wt-terms { padding-block: 15px; }
+.wt-terms>summary { font-size: 14px; }
+.wt-terms>p { margin-bottom: 0; }
+.wt-filters { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 15px; }
+.wt-filters label { display: flex; gap: 7px; align-items: center; font-size: 12px; font-weight: 550; color: #51637c; }
+.wt-filters select { padding: 5px 7px; font-size: 13px; color: #233651; border: 1px solid #cdd7e5; border-radius: 5px; background: white; }
+.wt-root .wt-table { width: 100%; margin: 0; border-collapse: collapse; text-align: left; font-size: 13px; }
+.wt-table thead th { color: #516179; background: #f2f5fa; font-size: 12px; font-weight: 550; text-align: left; }
+.wt-table th,.wt-table td { padding: 10px; border: 0; border-bottom: 1px solid #e2e7ef; vertical-align: middle; }
+.wt-table tbody tr:last-child td { border-bottom: 0; }
+.wt-table td>strong,.wt-table td>small,.wt-table td>.wt-symbol { display: block; }
+.wt-table td>strong { font-weight: 600; }
+.wt-table td>small,.wt-outcome small { margin-top: 3px; color: #566780; font-size: 12px; line-height: 1.55; }
+.wt-symbol { border: 0; background: transparent; padding: 3px 0; color: #2453aa; font-weight: 650; text-align: left; }
+.wt-symbol:hover { text-decoration: underline; }
+.wt-date time { color: #42536e; letter-spacing: .01em; white-space: nowrap; }
+.wt-status { color: #435570; }
+.wt-status[data-state="ahead"] { color: #aa3c45; }
+.wt-status[data-state="behind"] { color: #22674e; }
+.wt-actions { white-space: nowrap; }
+.wt-actions .btn { margin: 3px 2px; font-size: 12px; }
+.wt-dialog.modal { width: min(550px,calc(100% - 24px)); padding: 0; max-height: min(88dvh,800px); border: 1px solid #c8d3e1; border-radius: 13px; overflow: auto; color: #172642; background: white; font-variant-numeric: tabular-nums; }
+.wt-dialog::backdrop { background: #14233d60; }
+.wt-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; padding: 19px 23px 2px; color: white; background: #172742; }
+.wt-dialog header h2 { margin: 0; color: inherit; font-size: 19px; line-height: 1.45; }
+.wt-dialog [data-dismiss] { min-height: 32px; padding: 4px 9px; color: #ebf2ff; background: transparent; border-color: #5b6e88; }
+.wt-dialog .wt-context { margin: 0; padding: 0 23px 16px; color: #c8d6eb; background: #172742; font-size: 12px; }
+.wt-dialog section { margin: 0 23px; padding: 18px 0; }
+.wt-dialog section+section { border-top: 1px solid #dce3ed; }
+.wt-dialog h3 { margin: 0 0 6px; color: #172642; font-size: 16px; }
+.wt-dialog p,.wt-dialog dd,.wt-outcome { font-size: 13px; line-height: 1.7; }
+.wt-dialog .wt-origin,.wt-dialog .wt-now { margin: 0 0 8px; color: #42526b; }
+.wt-facts { margin: 10px 0 0; padding: 12px; display: grid; grid-template-columns: 83px minmax(0,1fr); gap: 8px 12px; background: #f3f6fb; border-radius: 6px; }
+.wt-facts dt { color: #4c607d; font-size: 12px; font-weight: 600; line-height: 1.8; }
+.wt-facts dd { margin: 0; }
+.wt-outcome>strong,.wt-outcome>small { display: block; }
+@media(max-width: 740px) {
+  .wt-root .panel { padding: 16px; }
+  .wt-root .section-title { margin-bottom: 12px; }
+  .wt-empty { grid-template-columns: minmax(0,1fr) auto; gap: 12px; padding: 16px; }
+  .wt-empty-icon { display: none; }
+  .wt-table,.wt-table tbody,.wt-table tr,.wt-table td { display: block; }
+  .wt-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .wt-table tr { border-top: 1px solid #dbe3ef; padding: 10px 0; }
+  .wt-table td,.wt-table tbody tr:last-child td { padding: 3px 0; border: 0; }
+  .wt-table td[data-label] { display: grid; grid-template-columns: 62px minmax(0,1fr); column-gap: 5px; }
+  .wt-table td[data-label]::before { content: attr(data-label); grid-area: 1/1/2/2; color: #596a81; font-size: 12px; line-height: 1.65; }
+  .wt-table td[data-label]>* { grid-column: 2; }
+  .wt-table td[data-label] small { margin-top: 0; }
+  .wt-history-list .wt-date { padding-bottom: 5px; font-weight: 600; }
+  .wt-table td>.wt-symbol { padding: 0; }
+  .wt-actions .btn { min-height: 35px; margin: 3px 4px 0 0; }
+  .wt-facts { grid-template-columns: 73px minmax(0,1fr); gap: 7px; }
+}
+@media(max-width: 480px) {
+  .wt-empty { grid-template-columns: 1fr; }
+  .wt-empty [data-discover] { justify-self: start; }
+  .wt-history>summary { gap: 8px; }
+  .wt-filters { gap: 8px; }
+  .wt-filters label { flex-direction: column; gap: 4px; align-items: flex-start; }
+  .wt-filters select { min-height: 36px; }
+  .wt-root .tablewrap { overflow: visible; }
+  .wt-dialog section { margin-inline: 16px; }
+  .wt-dialog header,.wt-dialog .wt-context { padding-inline: 16px; }
+}

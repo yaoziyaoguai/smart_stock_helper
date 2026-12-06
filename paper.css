@@ -1,0 +1,108 @@
+.pap-page,.pap-dialog {
+  --pap-ink:var(--ink,#172642); --pap-muted:#5d6b81; --pap-line:#dce2ec; --pap-blue:#245cdb;
+  font:inherit; color:var(--pap-ink); font-variant-numeric:tabular-nums;
+}
+.pap-page {display:grid;grid-template-columns:minmax(0,1.65fr) minmax(288px,1fr);align-items:stretch;gap:16px;min-width:0}
+.pap-page *,.pap-dialog * {box-sizing:border-box}
+.pap-page button,.pap-dialog button,.pap-dialog input,.pap-dialog select {font:inherit}
+.pap-page button,.pap-dialog button,.pap-rules summary,.pap-signal summary {cursor:pointer}
+.pap-page button:disabled,.pap-dialog button:disabled {opacity:.48;cursor:not-allowed}
+.pap-page :focus-visible,.pap-dialog :focus-visible {outline:2px solid var(--pap-blue);outline-offset:2px}
+.pap-overview,.pap-desk,.pap-book {background:white;border:1px solid var(--pap-line);border-radius:10px;min-width:0}
+.pap-overview {overflow:hidden;display:flex;flex-direction:column}
+.pap-summary {display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:146px;flex:1;padding:23px 25px;background:#14213e;color:#fff}
+.pap-eyebrow {font-size:13px;color:#ccdaef;line-height:1.4}
+.pap-equity {margin:8px 0 9px;font-size:clamp(34px,4.2vw,59px);line-height:1;letter-spacing:-.045em;font-weight:650}
+.pap-total {font-size:12px;color:#bac9e1}.pap-total strong {color:white;margin-left:5px}
+.pap-gain,.pap-direction-buy {color:#ae3547}.pap-loss,.pap-direction-sell {color:#13714f}.pap-total .pap-gain {color:#ff9eab}.pap-total .pap-loss {color:#79d6ab}
+.pap-curve {width:min(40%,250px);min-width:102px}.pap-spark {display:block;width:100%;height:62px}
+.pap-axis {display:flex;justify-content:space-between;font-size:11px;color:#becce3}
+.pap-curve-empty {display:grid;gap:12px;text-align:center}
+.pap-curve-empty span {height:26px;border-bottom:1px dashed #61708b;position:relative}
+.pap-curve-empty span:before {content:"";position:absolute;bottom:-3px;left:0;width:6px;height:6px;border-radius:50%;background:#92b7ff}
+.pap-curve-empty small {font-size:11px;color:#becce3}
+.pap-balances {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:5px 20px 8px}
+.pap-balances>div {padding:10px 5px;display:grid;gap:4px;align-content:center}
+.pap-balances>div:nth-child(n+4) {border-top:1px solid var(--pap-line)}
+.pap-balances small {font-size:12px;color:var(--pap-muted)}
+.pap-balances strong {font-size:clamp(16px,1.5vw,20px);line-height:1.22;letter-spacing:-.025em}
+.pap-desk {padding:18px 20px;display:grid;align-content:start;gap:13px}
+.pap-time,.pap-cap>div:first-child {display:grid;gap:8px}
+.pap-time strong,.pap-cap>div>label {font-size:15px;font-weight:680}
+.pap-time time {color:var(--pap-blue);font-size:14px;white-space:nowrap}
+.pap-time small,.pap-cap small {display:block;font-size:12px;line-height:1.55;color:var(--pap-muted)}
+.pap-time small {margin-top:5px}
+.pap-actions,.pap-cap-controls {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pap-primary,.pap-outline,.pap-text,.pap-link,.pap-close {border:0;line-height:1.3}
+.pap-page .pap-primary,.pap-dialog .pap-primary,.pap-page .pap-outline {padding:8px 13px;min-height:36px;border-radius:5px;font-size:13px;font-weight:650}
+.pap-page .pap-primary,.pap-dialog .pap-primary {background:var(--pap-blue);color:white}
+.pap-page .pap-primary:hover,.pap-dialog .pap-primary:hover {background:#184cbf}
+.pap-page .pap-outline {background:white;border:1px solid #cbd4e2;color:#263b59}
+.pap-page .pap-outline:hover {background:#f0f4fa;border-color:#adbdd5}
+.pap-page .pap-text,.pap-page .pap-link {background:transparent;color:var(--pap-blue);padding:4px 1px;font-size:13px;font-weight:640}
+.pap-page .pap-link:hover,.pap-page .pap-text:hover {text-decoration:underline;text-underline-offset:3px}
+.pap-rules {color:var(--pap-muted);font-size:12px;line-height:1.65}
+.pap-rules summary {color:#364862}.pap-rules p {max-width:790px;margin:6px 0}
+.pap-cap,.pap-replay {border-top:1px solid var(--pap-line);padding-top:11px}
+.pap-cap {display:grid;gap:8px}.pap-cap>div:first-child {gap:3px}
+.pap-cap-controls label {color:var(--pap-muted);font-size:13px}
+.pap-cap input,.pap-replay select {border-radius:5px;border:1px solid #c9d3e1;color:var(--pap-ink);background:white;padding:6px 8px;font:inherit}
+.pap-cap input {width:65px;min-height:34px}
+.pap-replay form {display:flex;align-items:end;flex-wrap:wrap;gap:8px;margin:9px 0}
+.pap-replay label {display:grid;gap:4px}
+.pap-book,.pap-page>.pap-rules {grid-column:1/-1}
+.pap-book {overflow:hidden}.pap-page>.pap-rules {padding:0 2px}
+.pap-book-nav {display:flex;gap:24px;align-items:center;padding:0 19px;border-bottom:1px solid var(--pap-line)}
+.pap-book-nav button {padding:13px 0 11px;background:transparent;border:0;border-bottom:2px solid transparent;font-size:14px;color:var(--pap-muted)}
+.pap-book-nav button.active {border-color:var(--pap-blue);color:var(--pap-blue);font-weight:700}
+.pap-book-nav i {display:inline-flex;justify-content:center;min-width:19px;padding:3px 4px;background:#f0f3f8;color:#51647f;font:600 11px/1 sans-serif;border-radius:4px}
+.pap-book-nav .active i {background:#eaf0ff;color:#234fb8}
+.pap-scroll {position:relative;overflow-x:auto}
+.pap-table {border-collapse:collapse;width:100%;text-align:left}.pap-table th,.pap-table td {white-space:nowrap;padding:11px 13px}
+.pap-table th {color:var(--pap-muted);font-size:12px;background:#f5f7fa;font-weight:600;border-bottom:1px solid var(--pap-line)}
+.pap-table td {font-size:13px;vertical-align:middle}.pap-table tr+tr {border-top:1px solid var(--pap-line)}
+.pap-table :is(td,th):first-child {padding-left:20px}.pap-table :is(td,th):last-child {padding-right:20px;text-align:right}
+.pap-table :is(td,th):is(:nth-child(2),:nth-child(3)),.pap-holdings :is(td,th):nth-child(4) {text-align:right}
+.pap-table td small {display:block;color:var(--pap-muted);font-size:12px;margin-top:3px}
+.pap-table td .pap-batch,.pap-table td .pap-signal {min-width:11em;max-width:23em;line-height:1.55;white-space:normal;margin-top:6px}
+.pap-signal {font-size:12px}.pap-signal summary {color:var(--pap-blue)}
+.pap-status {display:inline-block;border-radius:4px;padding:3px 7px;font-size:12px;font-weight:600}
+.pap-pending {background:#fcf2dd;color:#795219}.pap-filled {background:#e9efff;color:#2d51a7}.pap-expired,.pap-cancelled {background:#edf0f4;color:#546174}
+.pap-empty {display:grid;justify-items:center;gap:8px;text-align:center;padding:36px 16px}.pap-empty strong {font-size:16px}
+.pap-empty p,.pap-empty-small {color:var(--pap-muted);font-size:13px;line-height:1.55;margin:0}
+.pap-sr {position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.pap-dialog {width:480px;max-width:calc(100% - 24px);max-height:calc(100dvh - 24px);margin:auto;padding:0;overflow:hidden;background:white;border:1px solid var(--pap-line);border-radius:10px;box-shadow:0 16px 64px #0c1b3a45}
+.pap-dialog::backdrop {background:#10234070}
+.pap-form {display:flex;flex-direction:column;max-height:calc(100dvh - 26px);color:var(--pap-ink)}
+.pap-form header {position:static;display:flex;justify-content:space-between;align-items:center;gap:12px;flex:none;padding:12px 19px;border:0;border-bottom:1px solid var(--pap-line);height:auto;background:white}
+.pap-form h2 {margin:0;font-size:19px;line-height:1.4;color:var(--pap-ink)}
+.pap-close {display:grid;place-content:center;width:36px;height:36px;border-radius:5px;color:#41526a;background:#f0f3f8;font-size:23px!important}
+.pap-ticket-body {display:grid;align-content:start;gap:12px;padding:15px 20px;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.pap-ticket-foot {flex:none;display:grid;gap:6px;padding:11px 20px 14px;border-top:1px solid var(--pap-line);background:white}
+.pap-dialog .pap-submit {min-height:42px;width:100%}
+.pap-side {display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.pap-side button {padding:8px;border:1px solid var(--pap-line);border-radius:5px;color:var(--pap-muted);background:#fff}
+.pap-side [aria-pressed=true] {font-weight:700}.pap-side [data-side=buy][aria-pressed=true] {color:#a82f42;border-color:#de9ba6;background:#fff3f5}
+.pap-side [data-side=sell][aria-pressed=true] {color:#146846;border-color:#8cc5ab;background:#ebf7f1}
+.pap-form label {display:grid;gap:5px;color:#3b4e69;font-size:13px;font-weight:600;min-width:0}
+.pap-form input,.pap-form select {width:100%;min-width:0;padding:8px 9px;min-height:38px;border:1px solid #c9d3e0;border-radius:5px;background:white;color:var(--pap-ink);font-size:14px}
+.pap-fields {display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pap-reference,.pap-attempt,.pap-signal-preview,.pap-signal-origin {font-size:12px;line-height:1.55;color:var(--pap-muted)}
+.pap-reference {margin-top:-6px}.pap-signal-preview {margin:7px 0 0}.pap-signal-origin {margin:0 0 6px}
+.pap-source-fields {min-width:0;margin:0;padding:8px 11px 10px;border:1px solid var(--pap-line);border-radius:5px}
+.pap-source-fields legend {padding:0 4px;font-size:13px;font-weight:650}
+.pap-estimate {display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px 9px;padding:12px 14px;border:1px solid #d5e0fa;border-radius:6px;background:#f1f5ff;font-size:13px}
+.pap-estimate strong {font-size:18px;line-height:1.3}.pap-estimate small,.pap-estimate .pap-weight {grid-column:1/-1;font-size:12px;color:#4e607c;line-height:1.5}
+.pap-estimate .pap-weight {border-top:1px solid #d2ddf0;margin-top:4px;padding-top:7px}
+.pap-error {color:#a4293b;font-size:13px;line-height:1.5}.pap-error:empty {display:none}
+@media(min-width:1500px){.pap-balances {grid-template-columns:repeat(5,minmax(0,1fr));padding:13px 17px}.pap-balances>div:nth-child(n+4) {border:0}}
+@media(max-width:920px){.pap-page {grid-template-columns:1fr}.pap-summary {min-height:135px}.pap-balances {grid-template-columns:repeat(5,minmax(0,1fr))}.pap-balances>div:nth-child(n+4) {border:0}}
+@media(max-width:620px){
+  .pap-page {gap:12px}.pap-desk {gap:11px;padding:14px 15px}
+  .pap-summary {padding:18px 15px;gap:9px;min-height:120px}.pap-equity {font-size:34px}
+  .pap-curve {width:31%;min-width:66px}.pap-curve-empty {gap:8px}.pap-curve-empty small {font-size:10px}
+  .pap-balances {grid-template-columns:repeat(3,minmax(0,1fr));padding:3px 10px}.pap-balances>div:nth-child(n+4) {border-top:1px solid var(--pap-line)}
+  .pap-book-nav {padding:0 15px}.pap-cap input,.pap-actions button,.pap-cap-controls button,.pap-replay select,.pap-close,.pap-side button,.pap-form input,.pap-form select,.pap-replay button {min-height:44px}
+  .pap-form input,.pap-form select,.pap-cap input,.pap-replay select {font-size:16px}
+  .pap-ticket-body {padding:12px 15px}.pap-ticket-foot {padding:9px 15px 12px}.pap-form header {padding:8px 15px}
+}

@@ -1,0 +1,227 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test and build Guanshi
+    concurrency:
+      group: guanshi-verify-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run Python, JavaScript and shell checks
+        run: |
+          python -m unittest discover -v
+          node --check live.js
+          node --test quant.test.cjs paper.test.cjs watch.test.cjs
+          bash -n scripts/deploy-guanshi.sh
+
+      - name: Build linux/amd64 production image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "guanshi:release-$GITHUB_SHA" .
+          python - <<'PY'
+          import json, os, subprocess
+          sha = os.environ["GITHUB_SHA"]
+          tag = f"guanshi:release-{sha}"
+          info = json.loads(subprocess.check_output(["docker", "image", "inspect", tag]))[0]
+          assert info["Os"] + "/" + info["Architecture"] == "linux/amd64", info
+          manifest = {"sha": sha, "platform": "linux/amd64", "tag": tag, "id": info["Id"]}
+          with open("guanshi-release.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print(json.dumps(manifest))
+          PY
+
+      - name: Smoke test container offline with proxy origin guard
+        run: |
+          smoke_dir="$(mktemp -d)"
+          trap 'docker rm -f guanshi-ci-smoke >/dev/null 2>&1 || true; rm -rf "$smoke_dir"' EXIT
+          chmod 777 "$smoke_dir"
+          docker run -d \
+            --name guanshi-ci-smoke \
+            --network none \
+            -v "$smoke_dir:/data" \
+            -e GUANSHI_PUBLIC_ORIGIN="https://stock.wangjinkun333.me" \
+            "guanshi:release-$GITHUB_SHA" \
+            serve --host 0.0.0.0 --port 8765 --no-schedule
+          docker exec guanshi-ci-smoke python - <<'PY'
+          import json, time, urllib.error, urllib.request
+
+          for _ in range(25):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8765/api/status", timeout=2) as r:
+                      if r.status == 200:
+                          break
+              except OSError:
+                  time.sleep(0.2)
+          else:
+              raise SystemExit("Container failed to become healthy")
+
+          # 1. 反代授权域名 GET/POST 放行校验。
+          req = urllib.request.Request(
+              "http://127.0.0.1:8765/api/llm-config",
+              headers={"Host": "stock.wangjinkun333.me"},
+          )
+          with urllib.request.urlopen(req, timeout=5) as r:
+              assert r.status == 200
+              cfg = json.loads(r.read())
+              assert cfg["active_mode"] == "本地研究工具"
+
+          # 2. 伪造 Host 或错误 Origin 必须 403 拒绝。
+          for bad_req in (
+              urllib.request.Request("http://127.0.0.1:8765/api/status", headers={"Host": "evil.example.com"}),
+              urllib.request.Request(
+                  "http://127.0.0.1:8765/api/llm-config/active",
+                  data=b'{"id":null}',
+                  headers={
+                      "Host": "stock.wangjinkun333.me",
+                      "Origin": "http://stock.wangjinkun333.me",
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              ),
+          ):
+              try:
+                  urllib.request.urlopen(bad_req, timeout=5)
+                  raise AssertionError("Expected HTTP 403")
+              except urllib.error.HTTPError as exc:
+                  assert exc.code == 403, exc.code
+
+          print("Offline container smoke test passed.")
+          PY
+
+      - name: Package verified release image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: docker save "guanshi:release-$GITHUB_SHA" | gzip -1 > guanshi-image.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: guanshi-release
+          path: |
+            guanshi-image.tar.gz
+            guanshi-release.json
+          compression-level: 0
+          retention-days: 3
+
+  deploy:
+    name: Deploy to Alibaba ECS
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    concurrency:
+      group: guanshi-production
+      cancel-in-progress: false
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Confirm HEAD is still latest main
+        id: latest
+        run: |
+          latest="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          if [[ "$latest" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.latest.outputs.current == 'true'
+        with:
+          name: guanshi-release
+
+      - name: Prepare release bundle and image archive
+        if: steps.latest.outputs.current == 'true'
+        run: |
+          git bundle create "guanshi-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.bundle" HEAD
+          mv guanshi-image.tar.gz "guanshi-image-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
+          mv guanshi-release.json "guanshi-manifest-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+
+      - uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
+        if: steps.latest.outputs.current == 'true'
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "guanshi-release-*.bundle,guanshi-image-*.tar.gz,guanshi-manifest-*.json"
+          target: /tmp
+          command_timeout: 20m
+
+      - uses: appleboy/ssh-action@2ead5e36573f08b82fbfce1504f1a4b05a647c6f
+        if: steps.latest.outputs.current == 'true'
+        env:
+          PROJECT_PATH: ${{ secrets.PROJECT_PATH }}
+          GUANSHI_PUBLIC_ORIGIN: ${{ vars.GUANSHI_PUBLIC_ORIGIN || 'https://stock.wangjinkun333.me' }}
+          RELEASE_SHA: ${{ github.sha }}
+          DEPLOY_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          command_timeout: 20m
+          envs: PROJECT_PATH,GUANSHI_PUBLIC_ORIGIN,RELEASE_SHA,DEPLOY_RUN
+          script: |
+            set -euo pipefail
+            umask 077
+            bundle_path="/tmp/guanshi-release-${DEPLOY_RUN}.bundle"
+            image_path="/tmp/guanshi-image-${DEPLOY_RUN}.tar.gz"
+            manifest_path="/tmp/guanshi-manifest-${DEPLOY_RUN}.json"
+            trap 'rm -f "$bundle_path" "$image_path" "$manifest_path"' EXIT
+
+            exec 9>/var/lock/guanshi-deploy.lock
+            flock -w 1200 9
+
+            if [[ ! -d "$PROJECT_PATH/.git" ]]; then
+              mkdir -p "$PROJECT_PATH"
+              git init "$PROJECT_PATH"
+            fi
+            cd "$PROJECT_PATH"
+            git bundle verify "$bundle_path"
+            git -C "$PROJECT_PATH" fetch "$bundle_path" HEAD
+            test "$(git -C "$PROJECT_PATH" rev-parse FETCH_HEAD)" = "$RELEASE_SHA"
+            if [[ -s .last-successful-release ]]; then
+              git merge-base --is-ancestor "$(cat .last-successful-release)" "$RELEASE_SHA"
+            fi
+
+            release_path="${PROJECT_PATH}.release"
+            if [[ -e "$release_path/.git" ]]; then
+              if [[ -n "$(git -C "$release_path" status --porcelain=v1 --untracked-files=all)" ]]; then
+                echo "Release worktree is not clean; refusing to reuse it" >&2
+                exit 1
+              fi
+              git -C "$release_path" checkout --detach "$RELEASE_SHA"
+            else
+              git worktree add --detach "$release_path" "$RELEASE_SHA"
+            fi
+
+            docker load -i "$image_path"
+            export PROJECT_PATH GUANSHI_PUBLIC_ORIGIN RELEASE_SHA
+            bash "$release_path/scripts/deploy-guanshi.sh"

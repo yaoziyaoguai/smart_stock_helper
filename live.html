@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#14213e">
+  <title>盘后日报 · 观市</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="live.css">
+  <script src="live.js" defer></script>
+</head>
+<body class="live-page">
+  <a class="skip" href="#content">跳至主要内容</a>
+  <header class="masthead"><div class="mast-inner">
+    <a class="brandlock" href="live.html" aria-label="观市真实日报首页">
+      <svg viewBox="0 0 38 38" width="35" height="35" aria-hidden="true"><rect width="38" height="38" rx="9" fill="#295de0"/><path d="M6 23.5 14.5 15l4.5 4.5L29 9.5M9.5 28.5l6-6L20 27l12-12" fill="none" stroke="white" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/></svg><span>观市</span>
+    </a>
+    <nav class="live-nav" aria-label="个人研究工作台">
+      <a href="#report">盘后日报</a><a href="#watch">我的自选</a><a href="#backtest">历史回测</a><a href="#auto">自动模拟</a><a href="#account">手动模拟</a><a href="#models">模型配置</a>
+    </nav>
+    <a class="demo-link" href="index.html">演示工作台 ↗</a>
+  </div></header>
+  <main id="content" tabindex="-1">
+    <div class="page-head"><div><h1 id="title">盘后日报</h1><p id="subtitle"></p></div><button class="btn" id="reload" type="button">刷新</button></div>
+    <div id="attempt" role="status" hidden></div>
+    <div id="toolbar" class="live-toolbar" hidden></div>
+    <div id="screen" aria-busy="true"><p class="loading" role="status">正在读取研究记录…</p></div>
+  </main>
+  <div id="notice" role="status"></div>
+  <noscript>请启用 JavaScript 以查看个人研究工作台。</noscript>
+</body></html>

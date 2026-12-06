@@ -1,0 +1,351 @@
+"""个人研究用 BaoStock 盘后数据，交易报价与后复权收盘价分别保存。"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from contextlib import contextmanager, redirect_stdout
+from datetime import date, datetime, timedelta
+import fcntl
+from math import isfinite
+from pathlib import Path
+import re
+import sys
+from zoneinfo import ZoneInfo
+
+
+PRICE_FIELDS = "date,code,open,high,low,close,preclose,volume,tradestatus,isST,adjustflag"
+HISTORY_DAYS = 121
+UNIVERSE = "沪深300"
+
+
+class DataUnavailable(RuntimeError):
+    """上游查询失败或当期数据不完整。"""
+
+
+class NotTradingDay(ValueError):
+    """交易日历确认该日休市。"""
+
+
+def _date(value: str) -> date:
+    result = date.fromisoformat(value)
+    if result.isoformat() != value:
+        raise ValueError(f"日期必须为 YYYY-MM-DD：{value}")
+    return result
+
+
+def _check(result, label):
+    if result.error_code != "0":
+        raise DataUnavailable(f"{label}：BaoStock {result.error_code} {result.error_msg}")
+
+
+def _rows(result, label):
+    _check(result, label)
+    while result.next():
+        _check(result, label)
+        values = result.get_row_data()
+        if len(values) != len(result.fields):
+            raise DataUnavailable(f"{label}：字段与返回行不一致")
+        yield dict(zip(result.fields, values, strict=True))
+    _check(result, label)
+
+
+@contextmanager
+def _session():
+    import baostock as bs
+
+    # 另一进程从同一出口匿名登出会使已有连接报 10001001，按用户而非按业务库串行。
+    directory = Path.home() / ".guanshi"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with (directory / "baostock-session.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with redirect_stdout(sys.stderr):
+            _check(bs.login(), "匿名登录")
+            try:
+                yield bs
+            finally:
+                bs.logout()
+
+
+def _calendar_map(bs, start, end) -> dict[str, bool]:
+    rows = _rows(bs.query_trade_dates(start_date=start, end_date=end), "交易日历")
+    result = {}
+    for row in rows:
+        day = row["calendar_date"]
+        if day in result or day < start or day > end or row["is_trading_day"] not in ("0", "1"):
+            raise DataUnavailable(f"交易日历无效：{day}")
+        result[day] = row["is_trading_day"] == "1"
+    expected = (_date(end) - _date(start)).days + 1
+    if len(result) != expected:
+        raise DataUnavailable(f"交易日历未覆盖 {start} 至 {end}")
+    return result
+
+
+def _calendar(bs, start, end):
+    return sorted(day for day, opened in _calendar_map(bs, start, end).items() if opened)
+
+
+def calendar_map(start: str, end: str) -> dict[str, bool]:
+    """含首尾返回逐日开休市映射（True=开市，False=休市），供本地持久化交易所日历。"""
+    if _date(start) > _date(end):
+        raise ValueError("结束日不能早于开始日")
+    with _session() as bs:
+        return _calendar_map(bs, start, end)
+
+
+def trading_days(start: str, end: str) -> list[str]:
+    """含首尾。只有上游确认休市的区间才可返回空列表。"""
+    if _date(start) > _date(end):
+        raise ValueError("结束日不能早于开始日")
+    with _session() as bs:
+        return _calendar(bs, start, end)
+
+
+def collect_finance(code: str, asof: str) -> dict:
+    """按报告期倒序，选择最近八个完整季度中截至查询日已披露的盈利报告。"""
+    if not re.fullmatch(r"(sh|sz)\.[0-9]{6}", code):
+        raise ValueError("财报查询需要沪深证券代码")
+    day = _date(asof)
+    shanghai = ZoneInfo("Asia/Shanghai")
+    if day > datetime.now(shanghai).date():
+        raise ValueError("财报查询日期不能在未来")
+    quarter_ends = ((3, 31), (6, 30), (9, 30), (12, 31))
+    this_q = (day.month - 1) // 3
+    last_completed = day.year * 4 + this_q
+    if day < date(day.year, *quarter_ends[this_q]):
+        last_completed -= 1
+    report = None
+    with _session() as bs:
+        for quarter_number in range(last_completed, last_completed - 8, -1):
+            year, quarter0 = divmod(quarter_number, 4)
+            quarter = quarter0 + 1
+            if year < 2007:
+                break
+            period_end = date(year, *quarter_ends[quarter0])
+            candidates = {}
+            for row in _rows(bs.query_profit_data(code=code, year=year, quarter=quarter), f"{code} 季频盈利能力"):
+                published = _date(row["pubDate"])
+                if row["code"] != code or _date(row["statDate"]) != period_end or published < period_end:
+                    raise DataUnavailable(f"{code} 财报代码、报告期或披露日异常")
+                if published > day:
+                    continue
+                if published in candidates:
+                    raise DataUnavailable(f"{code} 同一报告期和披露日存在多行财报")
+                candidates[published] = row
+            if candidates:
+                published = max(candidates)
+                row = candidates[published]
+                report = {"period_end": period_end.isoformat(), "publication_date": published.isoformat()}
+                for key, field in (("net_profit_yuan", "netProfit"), ("roe_avg_ratio", "roeAvg"),
+                                   ("gross_margin_ratio", "gpMargin")):
+                    report[key] = None if row[field] == "" else _number(row, field)
+                break
+    return {"code": code, "asof": asof, "source": "BaoStock 季频盈利能力",
+            "fetched_at": datetime.now(shanghai).isoformat(timespec="seconds"),
+            "revision_note": "取最近八个完整季度中已披露的最新报告期。供应商返回当前保存的版本，仅提供披露日期，无法还原当时的原始版本及盘中可见时间。",
+            "report": report}
+
+
+def _members(bs, day, market_dates):
+    members = {}
+    dates = set()
+    for row in _rows(bs.query_hs300_stocks(date=day), "沪深300成分"):
+        code = row["code"]
+        if code in members or not row["code_name"]:
+            raise DataUnavailable(f"成分重复或缺简称：{code}")
+        members[code] = row["code_name"]
+        dates.add(_date(row["updateDate"]).isoformat())
+    if len(dates) != 1 or len(members) != 300:
+        raise DataUnavailable(f"成分快照不完整：{len(members)} 只，快照日期 {sorted(dates)}")
+    snapshot_date = dates.pop()
+    # 长假可能跨过一个自然周，只有开市的周一才应当收到新快照。
+    if snapshot_date > day or any(snapshot_date < d and _date(d).weekday() == 0 for d in market_dates):
+        raise DataUnavailable(f"{day} 成分快照不在有效周内：{snapshot_date}")
+    return members, snapshot_date
+
+
+def _number(row, field):
+    try:
+        value = float(row[field])
+    except ValueError as error:
+        raise DataUnavailable(f"{row['code']} {field} 非有效数值") from error
+    if not isfinite(value):
+        raise DataUnavailable(f"{row['code']} {field} 非有限数值")
+    return value
+
+
+def _bar(row, factor):
+    values = {field: _number(row, field) for field in ("open", "high", "low", "close", "preclose")}
+    # BaoStock 的停牌历史行可能用空串表示无成交；正常交易的缺量仍是数据错误。
+    if row["tradestatus"] == "0" and row["volume"] == "":
+        values["volume"] = 0.0
+    else:
+        values["volume"] = _number(row, "volume")
+    if (row["adjustflag"] != "3" or row["tradestatus"] not in ("0", "1")
+            or row["isST"] not in ("0", "1") or values["volume"] < 0
+            or not 0 < values["low"] <= min(values["open"], values["close"])
+            or not max(values["open"], values["close"]) <= values["high"]
+            or values["preclose"] < 0):
+        raise DataUnavailable(f"{row['code']} {row['date']} 行情或交易状态无效")
+    values["previous_close"] = values.pop("preclose")
+    return dict(values, date=row["date"], tradable=row["tradestatus"] == "1", is_st=row["isST"] == "1",
+                back_adjust_factor=factor, adjusted_close=values["close"] * factor)
+
+
+def _factor(row):
+    factor = _number(row, "backAdjustFactor")
+    if factor <= 0:
+        raise DataUnavailable(f"{row['code']} 后复权因子无效")
+    return factor
+
+
+def _events(bs, code, end):
+    # 上市后首次除权以前因子为 1。抓取窗口前的事件才能保持跨归档的后复权基准。
+    events = list(_rows(bs.query_adjust_factor(code, start_date="1990-01-01", end_date=end),
+                        f"{code} 后复权因子"))
+    event_dates = [e["dividOperateDate"] for e in events]
+    if (event_dates != sorted(set(event_dates))
+            or any(e["code"] != code or e["dividOperateDate"] > end for e in events)):
+        raise DataUnavailable(f"{code} 复权事件异常")
+    return events
+
+
+def _initial_history(bs, code, dates):
+    prices = list(_rows(bs.query_history_k_data_plus(
+        code, PRICE_FIELDS, start_date=dates[0], end_date=dates[-1], frequency="d", adjustflag="3"
+    ), f"{code} 日线"))
+    if not prices or prices[-1]["date"] != dates[-1]:
+        raise DataUnavailable(f"{code} 缺少 {dates[-1]} 收盘行情")
+    expected = dates
+    if prices[0]["date"] != dates[0]:
+        basic = list(_rows(bs.query_stock_basic(code=code), f"{code} 上市日"))
+        if len(basic) != 1 or basic[0]["code"] != code:
+            raise DataUnavailable(f"{code} 无法核实上市日")
+        expected = [day for day in dates if day >= basic[0]["ipoDate"]]
+    if [row["date"] for row in prices] != expected or any(row["code"] != code for row in prices):
+        raise DataUnavailable(f"{code} 日线未覆盖全部已上市交易日")
+
+    events = _events(bs, code, dates[-1])
+    event_dates = [e["dividOperateDate"] for e in events]
+    bars = []
+    event_index, factor = 0, 1.0
+    for row in prices:
+        while event_index < len(events) and event_dates[event_index] <= row["date"]:
+            factor = _factor(events[event_index])
+            event_index += 1
+        bars.append(_bar(row, factor))
+    return bars
+
+
+def _market_update(bs, day, members, tracked, *, allow_missing: bool = False):
+    wanted = set(members) | tracked
+    daily = {}
+    for row in _rows(bs.query_daily_history_k_AStock(date=day), f"{day} 全市场日线"):
+        code = row["code"]
+        if code in wanted:
+            if row["date"] != day or code in daily:
+                raise DataUnavailable(f"{code} 当日行情日期异常或重复")
+            daily[code] = row
+    if not allow_missing and (set(members) - daily.keys()):
+        raise DataUnavailable(f"{day} 沪深300行情不齐，缺 {sorted(set(members) - daily.keys())}")
+    factors = {}
+    for row in _rows(bs.query_daily_adjust_factor(date=day), f"{day} 当日复权事件"):
+        code = row["code"]
+        if code in wanted:
+            if row["dividOperateDate"] != day or code in factors:
+                raise DataUnavailable(f"{code} 当日复权事件日期异常或重复")
+            factors[code] = _factor(row)
+    return daily, factors
+
+
+def collect_extra_quotes(day: str, members: dict[str, str]) -> list[dict]:
+    """按调用方给出的当日扩展名单逐只冷采；任一证券缺数时不返回半张名单。"""
+    if not members or any(not re.fullmatch(r"(sh|sz)\.[0-9]{6}", code) or not name.strip()
+                          for code, name in members.items()):
+        raise ValueError("扩展名单需要有效的沪深证券代码及简称")
+    start = (_date(day) - timedelta(days=220)).isoformat()
+    with _session() as bs:
+        dates = _calendar(bs, start, day)[-HISTORY_DAYS:]
+        if day not in dates:
+            raise NotTradingDay(f"{day} 休市")
+        stocks = []
+        for code, name in sorted(members.items()):
+            history = _initial_history(bs, code, dates)
+            stocks.append(dict(history[-1], code=code, name=name, history=history,
+                               closes=[bar["adjusted_close"] for bar in history]))
+        return stocks
+
+
+def collect_day(day: str, *, previous: dict | None = None, members: dict[str, str] | None = None,
+                track_codes: Iterable[str] = ()) -> dict:
+    """采集 300 只成员。members 可传调用方核验的当日名单，缺省取供应商周快照。
+
+    紧邻交易日的 previous 可复用；更早的缓存触发冷采。track_codes 只为池外持仓估值。
+    """
+    chosen = _date(day)
+    start = (chosen - timedelta(days=220)).isoformat()
+    with _session() as bs:
+        dates = _calendar(bs, start, day)[-HISTORY_DAYS:]
+        if day not in dates:
+            raise NotTradingDay(f"{day} 休市")
+        if len(dates) < 2:
+            raise DataUnavailable("缺乏上一交易日日历")
+        if members is None:
+            members, snapshot_date = _members(bs, day, dates)
+            precision, universe_source = "weekly_snapshot", "BaoStock"
+        else:
+            if len(members) != 300 or any(not re.fullmatch(r"(sh|sz)\.[0-9]{6}", code)
+                                          or not name.strip() for code, name in members.items()):
+                raise ValueError("指定成分名单需要 300 个沪深证券代码及简称")
+            snapshot_date, precision, universe_source = day, "supplied_effective_members", "caller_supplied"
+        previous_stocks = {}
+        if previous is not None:
+            if previous["source"] != "BaoStock" or previous["universe"] != UNIVERSE:
+                raise ValueError("不能复用其他数据源或名单的行情")
+            if previous["date"] > dates[-2]:
+                raise ValueError("不能使用晚于上一交易日的缓存")
+            if previous["date"] == dates[-2]:
+                previous_stocks = {s["code"]: s for s in previous["stocks"]}
+            else:
+                # 漏跑后的窗口和复权因子均须重建，旧档不能充当上一交易日。
+                previous = None
+        tracked = set(track_codes) | (previous_stocks.keys() - members.keys())
+        tracked.difference_update(members)
+        if any(not re.fullmatch(r"(sh|sz)\.[0-9]{6}", code) for code in tracked):
+            raise ValueError("持仓跟踪代码须为沪深证券代码")
+        if previous is not None or tracked:
+            daily, factors = _market_update(bs, day, members, tracked)
+        stocks = []
+        for code, name in sorted(members.items()):
+            if code in previous_stocks:
+                prior = previous_stocks[code]["history"]
+                if prior[-1]["date"] != dates[-2]:
+                    raise DataUnavailable(f"{code} 上一交易日归档不完整")
+                factor = factors[code] if code in factors else prior[-1]["back_adjust_factor"]
+                history = [bar for bar in prior if bar["date"] >= dates[0]]
+                history.append(_bar(daily[code], factor))
+            else:
+                history = _initial_history(bs, code, dates)
+            stocks.append(dict(history[-1], code=code, name=name, history=history,
+                               closes=[bar["adjusted_close"] for bar in history]))
+        tracking_quotes, tracking_missing = [], []
+        last_quotes = dict(previous_stocks)
+        if previous is not None and "tracking_quotes" in previous:
+            last_quotes.update((quote["code"], quote) for quote in previous["tracking_quotes"])
+        for code in sorted(tracked):
+            if code not in daily:
+                tracking_missing.append(code)
+                continue
+            if code in factors:
+                factor = factors[code]
+            elif code in last_quotes:
+                factor = last_quotes[code]["back_adjust_factor"]
+            else:
+                events = _events(bs, code, day)
+                factor = _factor(events[-1]) if events else 1.0
+            # 无先前归档的外部持仓只使用证券代码作为显示名，不引入今天的简称到历史。
+            name = last_quotes[code]["name"] if code in last_quotes else code
+            tracking_quotes.append(dict(_bar(daily[code], factor), code=code, name=name))
+    return {"date": day, "previous_trading_date": dates[-2], "market_dates": dates,
+            "universe": UNIVERSE, "source": "BaoStock", "snapshot_date": snapshot_date,
+            "universe_precision": precision, "universe_source": universe_source, "stocks": stocks,
+            "tracking_quotes": tracking_quotes, "tracking_missing": tracking_missing}
