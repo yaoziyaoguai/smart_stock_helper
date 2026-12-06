@@ -916,6 +916,8 @@ def _build_qq_sectors(qq_lines: dict[str, str]) -> tuple[list[dict], list[dict]]
 
 _EM_CB_LOCK = threading.Lock()
 _DEFAULT_EM_COOLDOWN_UNTIL: float = 0.0
+_IFZQ_CB_LOCK = threading.Lock()
+_DEFAULT_IFZQ_COOLDOWN_UNTIL: float = 0.0
 _SHARED_CONS_CACHE = _TTLCache()
 _SHARED_FUNDA_CACHE = _TTLCache()
 _SHARED_RET_CACHE = _TTLCache()
@@ -960,12 +962,12 @@ class MarketFeed:
         self._time = time_fn
         self._em_cooldown_seconds = float(em_cooldown_seconds)
         self._em_cooldown_until: float = 0.0
+        self._ifzq_cooldown_seconds: float = 300.0
+        self._ifzq_cooldown_until: float = 0.0
         self._cache = _TTLCache(time_fn=time_fn)
         self._enable_datacenter_funda = self._uses_default_http if enable_datacenter_funda is None else bool(enable_datacenter_funda)
         self._funda_cache = _SHARED_FUNDA_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
         self._ret_cache = _SHARED_RET_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
-        self._ret_warm_lock = threading.Lock()
-        self._ret_warming: set[str] = set()
 
     def _now(self) -> datetime:
         return self._clock() if self._clock is not None else datetime.now(SHANGHAI)
@@ -992,6 +994,37 @@ class MarketFeed:
                 if until > _DEFAULT_EM_COOLDOWN_UNTIL:
                     _DEFAULT_EM_COOLDOWN_UNTIL = until
             _SWR_EXECUTOR.submit_bg(self._prefetch_all_constituents)
+
+    def _is_ifzq_in_cooldown(self) -> bool:
+        now_m = self._time()
+        if now_m < self._ifzq_cooldown_until:
+            return True
+        if self._uses_default_http:
+            with _IFZQ_CB_LOCK:
+                if now_m < _DEFAULT_IFZQ_COOLDOWN_UNTIL:
+                    self._ifzq_cooldown_until = _DEFAULT_IFZQ_COOLDOWN_UNTIL
+                    return True
+        return False
+
+    def _trip_ifzq_cooldown(self) -> None:
+        if self._ifzq_cooldown_seconds <= 0.0:
+            return
+        until = self._time() + self._ifzq_cooldown_seconds
+        self._ifzq_cooldown_until = until
+        if self._uses_default_http:
+            global _DEFAULT_IFZQ_COOLDOWN_UNTIL
+            with _IFZQ_CB_LOCK:
+                if until > _DEFAULT_IFZQ_COOLDOWN_UNTIL:
+                    _DEFAULT_IFZQ_COOLDOWN_UNTIL = until
+
+    def _get_qq_ifzq_json(self, path_and_query: str, timeout: float = 6.5) -> dict:
+        """优先读取腾讯 web.ifzq.gtimg.cn；若触发 WAF/501 或断流则自动熔断并切至 proxy.finance.qq.com。"""
+        if not self._is_ifzq_in_cooldown():
+            try:
+                return self._get_json(f"https://web.ifzq.gtimg.cn/{path_and_query}", timeout=timeout)
+            except MarketDataError:
+                self._trip_ifzq_cooldown()
+        return self._get_json(f"https://proxy.finance.qq.com/ifzqgtimg/{path_and_query}", timeout=timeout)
 
     def _get_json(self, url: str, timeout: float = 6.5) -> dict:
         raw = self._http_get(url, timeout=timeout)
@@ -1615,58 +1648,6 @@ class MarketFeed:
                 if item.get(key) is None and funda.get(key) is not None:
                     item[key] = funda[key]
 
-    def _warm_ret_cache_bg(self, codes: list[str], *, pool_to_refresh: str | None = None) -> None:
-        if not self._uses_default_http or not codes:
-            return
-        to_fetch: list[str] = []
-        with self._ret_warm_lock:
-            for c in codes:
-                state, _ = self._ret_cache.inspect(f"ret:{c}")
-                if state in ("fresh", "stale") or c in self._ret_warming:
-                    continue
-                self._ret_warming.add(c)
-                to_fetch.append(c)
-        if not to_fetch:
-            return
-
-        def _fetch_one_ret(c: str) -> bool:
-            qq_sym = _to_qq_symbol(c)
-            url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={qq_sym},day,,,65,qfq"
-            try:
-                d = _dict_node(self._get_json(url, timeout=5.0), "data")
-                node = _dict_node(d, qq_sym)
-                rows = _list_node(node, "qfqday") or _list_node(node, "day")
-                bars = []
-                for r in rows:
-                    if len(r) < 5:
-                        continue
-                    cp = _num(r[2])
-                    if cp is not None:
-                        bars.append({"close": cp})
-                rets = _compute_bar_returns(bars)
-                if rets:
-                    self._ret_cache.set(f"ret:{c}", rets, ttl=1800.0, stale_ttl=21600.0)
-                    return True
-                return False
-            except MarketDataError:
-                return False
-
-        def _worker() -> None:
-            updated = 0
-            try:
-                with ThreadPoolExecutor(max_workers=16, thread_name_prefix="guanshi-ret") as ex:
-                    for ok in ex.map(_fetch_one_ret, to_fetch):
-                        if ok:
-                            updated += 1
-            finally:
-                with self._ret_warm_lock:
-                    for c in to_fetch:
-                        self._ret_warming.discard(c)
-            if updated > 0 and pool_to_refresh is not None:
-                self._cache.delete(f"pool:{pool_to_refresh}")
-
-        _SWR_EXECUTOR.submit_bg(_worker)
-
     def cached_day_chart(self, code: str, limit: int = 160) -> dict | None:
         canon = normalize_symbol(code)
         state, cached = self._cache.inspect(f"chart:{canon}:day:{limit}")
@@ -1805,8 +1786,10 @@ class MarketFeed:
             except MarketDataError:
                 qq_sym = _to_qq_symbol(canon)
                 adj = "" if is_index else "qfq"
-                url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={qq_sym},{period},,,{limit},{adj}"
-                d = _dict_node(self._get_json(url, timeout=6.5), "data")
+                d = _dict_node(
+                    self._get_qq_ifzq_json(f"appstock/app/fqkline/get?param={qq_sym},{period},,,{limit},{adj}", timeout=6.5),
+                    "data",
+                )
                 node = _dict_node(d, qq_sym)
                 rows = _list_node(node, f"qfq{period}")
                 if not rows:
@@ -1891,8 +1874,10 @@ class MarketFeed:
                         )
                 except MarketDataError:
                     qq_sym = _to_qq_symbol(canon)
-                    url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={qq_sym}"
-                    d = _dict_node(self._get_json(url, timeout=6.0), "data")
+                    d = _dict_node(
+                        self._get_qq_ifzq_json(f"appstock/app/minute/query?code={qq_sym}", timeout=6.0),
+                        "data",
+                    )
                     node = _dict_node(d, qq_sym)
                     qt_node = _list_node(_dict_node(node, "qt"), qq_sym)
                     if len(qt_node) > 4:
@@ -2184,10 +2169,6 @@ class MarketFeed:
             return pool_rows
 
         res = self._cache.get_or_load(f"pool:{pool}", _load_pool_enriched, fresh_ttl=12.0, stale_ttl=90.0)
-        if self._uses_default_http:
-            missing_rets = [str(it["code"]) for it in res if it.get("chg_5d") is None or it.get("chg_60d") is None]
-            if missing_rets:
-                self._warm_ret_cache_bg(missing_rets, pool_to_refresh=pool)
         return list(res)
 
 
@@ -2195,11 +2176,14 @@ _DEFAULT_FEED = MarketFeed()
 
 
 def reset_em_circuit_breaker() -> None:
-    """重置全局及默认实例的东方财富熔断状态（供测试隔离使用）。"""
-    global _DEFAULT_EM_COOLDOWN_UNTIL
+    """重置全局及默认实例的东方财富与腾讯 WAF 熔断状态（供测试隔离使用）。"""
+    global _DEFAULT_EM_COOLDOWN_UNTIL, _DEFAULT_IFZQ_COOLDOWN_UNTIL
     with _EM_CB_LOCK:
         _DEFAULT_EM_COOLDOWN_UNTIL = 0.0
+    with _IFZQ_CB_LOCK:
+        _DEFAULT_IFZQ_COOLDOWN_UNTIL = 0.0
     _DEFAULT_FEED._em_cooldown_until = 0.0
+    _DEFAULT_FEED._ifzq_cooldown_until = 0.0
 
 
 def default_feed() -> MarketFeed:

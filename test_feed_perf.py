@@ -880,6 +880,48 @@ class FeedPerfTests(unittest.TestCase):
         self.assertIn("chg_5d", cached_item)
         self.assertEqual(len(dc_calls), 1)
 
+    def test_ifzq_waf_501_fails_over_to_proxy_finance_qq(self):
+        calls: list[str] = []
+
+        def stub_http(url: str, timeout: float = 6.5) -> bytes:
+            calls.append(url)
+            if "push2his.eastmoney.com" in url:
+                raise market_feed.MarketDataError("push2his unavailable")
+            if "web.ifzq.gtimg.cn" in url:
+                raise market_feed.MarketDataError("行情接口请求失败：HTTP 501 Not Implemented")
+            if "proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get" in url:
+                bars = [[f"2026-09-{i:02d}", "100.0", f"{100.0 + i:.2f}", "110.0", "98.0", "5000"] for i in range(1, 15)]
+                key = "sh000300" if "sh000300" in url else "sh688256"
+                return json.dumps({"code": 0, "data": {key: {"day" if key == "sh000300" else "qfqday": bars}}}).encode("utf-8")
+            if "proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query" in url:
+                return json.dumps(
+                    {
+                        "code": 0,
+                        "data": {
+                            "sh688256": {
+                                "qt": {"sh688256": ["1", "寒武纪", "688256", "1010.0", "1000.0"]},
+                                "data": {"data": ["0930 1005.0 100 10050000", "0931 1010.0 200 20150000"]},
+                            }
+                        },
+                    }
+                ).encode("utf-8")
+            raise AssertionError(f"未预期 URL: {url}")
+
+        feed = market_feed.MarketFeed(
+            http_get=stub_http,
+            clock=lambda: datetime(2026, 12, 4, 15, 5, tzinfo=market_feed.SHANGHAI),
+        )
+        chart = feed.stock_chart("sh.688256", "day", 30)
+        self.assertEqual(len(chart["bars"]), 14)
+        self.assertTrue(feed._is_ifzq_in_cooldown())
+        web_calls_before = sum(1 for u in calls if "web.ifzq.gtimg.cn" in u)
+        intra = feed.stock_chart("sh.688256", "intraday")
+        self.assertEqual(len(intra["points"]), 2)
+        bench = feed.benchmark_bars(30)
+        self.assertEqual(len(bench), 14)
+        # 触发 WAF 501 熔断后，后续分时与基准K线直接走 proxy.finance.qq.com，不再重试已受限节点
+        self.assertEqual(sum(1 for u in calls if "web.ifzq.gtimg.cn" in u), web_calls_before)
+
 
 if __name__ == "__main__":
     unittest.main()
