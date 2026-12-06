@@ -1,9 +1,13 @@
 """观市 2.0 个人工作台核心业务：自选体检、四维选股池、7×24 仿真实券商模拟盘、每日复盘计划与混合 AI 诊断。"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 import json
 import math
+import os
+from pathlib import Path
+import threading
 from zoneinfo import ZoneInfo
 
 import db_backend
@@ -32,6 +36,53 @@ PLAN_DIRECTIONS = {
     "stop_loss": {"label": "破位止损", "side": "sell"},
     "watch": {"label": "观察等待", "side": None},
 }
+
+_V2_SCHEMA_LOCK = threading.Lock()
+_V2_SCHEMA_READY: set[tuple] = set()
+_BENCH_META_LOCK = threading.Lock()
+_BENCH_PREV_DAY: dict[str, str] = {}
+_EXEC = ThreadPoolExecutor(max_workers=24, thread_name_prefix="guanshi-v2")
+
+
+def _prev_weekday_str(day_str: str) -> str:
+    d = date.fromisoformat(day_str) - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
+def _v2_schema_cache_key(db) -> tuple | None:
+    if db_backend.is_postgres_conn(db):
+        return ("pg", db.dsn, db.current_schema)
+    row = db.execute("PRAGMA database_list").fetchone()
+    if row is None or not row[2]:
+        return None
+    resolved = str(Path(row[2]).resolve())
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return ("sqlite", resolved, st.st_dev, st.st_ino)
+
+
+def invalidate_v2_schema_cache(dsn_or_path: str | Path | None = None, schema: str | None = None) -> None:
+    """清理已缓存的 v2 表初始化标记（用于测试库重建或 Schema 重置）。"""
+    with _V2_SCHEMA_LOCK:
+        if dsn_or_path is None:
+            _V2_SCHEMA_READY.clear()
+            return
+        if isinstance(dsn_or_path, str) and db_backend.is_postgres_target(dsn_or_path):
+            dsn = db_backend.dsn_for(dsn_or_path)
+            stale = {
+                k for k in _V2_SCHEMA_READY
+                if k[0] == "pg" and k[1] == dsn and (schema is None or k[2] == schema)
+            }
+        else:
+            resolved = str(Path(dsn_or_path).expanduser().resolve())
+            stale = {k for k in _V2_SCHEMA_READY if k[0] == "sqlite" and k[1] == resolved}
+        _V2_SCHEMA_READY.difference_update(stale)
 
 
 def _now_iso(feed: market_feed.MarketFeed | None = None) -> str:
@@ -149,6 +200,11 @@ def v2_personal_ddl(schema_prefix: str = "", *, pg: bool = False) -> tuple[str, 
 
 def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
     """幂等确保当前连接可见的个人 v2 表结构及初始 100 万账户与默认观察标的已就绪。"""
+    cache_key = _v2_schema_cache_key(db)
+    if cache_key is not None:
+        with _V2_SCHEMA_LOCK:
+            if cache_key in _V2_SCHEMA_READY:
+                return
     is_pg = db_backend.is_postgres_conn(db)
     if not db_backend.has_table(db, "v2_account") or not db_backend.has_table(db, "v2_ai_cache"):
         with db_backend.transaction(db):
@@ -177,6 +233,10 @@ def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
                         """,
                         (code, name, note, stamp, idx + 1),
                     )
+    ready_key = _v2_schema_cache_key(db)
+    if ready_key is not None:
+        with _V2_SCHEMA_LOCK:
+            _V2_SCHEMA_READY.add(ready_key)
 
 
 def calc_trade_fee(code: str, side: str, amount: float) -> float:
@@ -334,21 +394,15 @@ def _execute_fill(
         )
 
 
-def match_pending_orders(db, feed: market_feed.MarketFeed | None = None) -> int:
-    """自动扫描并撮合已满足行情条件的挂单（支持盘中实时触价与跨交易日开盘/盘中撮合）。"""
-    feed = feed or market_feed.default_feed()
-    ensure_v2_schema(db, feed=feed)
-    pending = db.execute("SELECT * FROM v2_orders WHERE status = 'pending' ORDER BY id ASC").fetchall()
-    if not pending:
+def _match_pending_rows(
+    db,
+    pending: list,
+    quotes: dict[str, dict],
+    *,
+    feed: market_feed.MarketFeed,
+) -> int:
+    if not pending or not quotes:
         return 0
-    codes = sorted({str(r["code"]) for r in pending})
-    try:
-        quotes = feed.batch_quotes(codes)
-    except market_feed.MarketDataError:
-        return 0
-    if not quotes:
-        return 0
-
     any_quote = next(iter(quotes.values()))
     sess = market_feed.session_info(feed._now(), latest_trade_date=any_quote["trade_date"])
     filled_count = 0
@@ -427,20 +481,57 @@ def match_pending_orders(db, feed: market_feed.MarketFeed | None = None) -> int:
     return filled_count
 
 
-def get_watchlist(db, *, mode: str = "swing", feed: market_feed.MarketFeed | None = None) -> list[dict]:
-    feed = feed or market_feed.default_feed()
+def match_pending_orders(
+    db,
+    feed: market_feed.MarketFeed | None = None,
+    *,
+    prefetched_quotes: dict[str, dict] | None = None,
+) -> int:
+    """自动扫描并撮合已满足行情条件的挂单（支持盘中实时触价与跨交易日开盘/盘中撮合）。"""
+    feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
-    rows = db.execute(
-        "SELECT code, name, note, added_price, added_at, sort_order FROM v2_watchlist ORDER BY sort_order ASC, added_at DESC"
-    ).fetchall()
+    pending = db.execute("SELECT * FROM v2_orders WHERE status = 'pending' ORDER BY id ASC").fetchall()
+    if not pending:
+        return 0
+    codes = sorted({str(r["code"]) for r in pending})
+    if prefetched_quotes is not None:
+        quotes = {c: prefetched_quotes[c] for c in codes if c in prefetched_quotes}
+    else:
+        try:
+            quotes = feed.batch_quotes(codes)
+        except market_feed.MarketDataError:
+            return 0
+    return _match_pending_rows(db, pending, quotes, feed=feed)
+
+
+def get_watchlist(
+    db,
+    *,
+    mode: str = "swing",
+    feed: market_feed.MarketFeed | None = None,
+    prefetched_quotes: dict[str, dict] | None = None,
+    _watch_rows: list | None = None,
+) -> list[dict]:
+    feed = market_feed.default_feed() if feed is None else feed
+    ensure_v2_schema(db, feed=feed)
+    rows = (
+        _watch_rows
+        if _watch_rows is not None
+        else db.execute(
+            "SELECT code, name, note, added_price, added_at, sort_order FROM v2_watchlist ORDER BY sort_order ASC, added_at DESC"
+        ).fetchall()
+    )
     if not rows:
         return []
     codes = [str(r["code"]) for r in rows]
     quotes: dict[str, dict] = {}
-    try:
-        quotes = feed.batch_quotes(codes)
-    except market_feed.MarketDataError:
-        quotes = {}
+    if prefetched_quotes is not None:
+        quotes = {c: prefetched_quotes[c] for c in codes if c in prefetched_quotes}
+    else:
+        try:
+            quotes = feed.batch_quotes(codes)
+        except market_feed.MarketDataError:
+            quotes = {}
 
     items: list[dict] = []
     for r in rows:
@@ -509,17 +600,84 @@ def remove_watchlist(db, code: str, *, feed: market_feed.MarketFeed | None = Non
     return {"ok": True, "code": canon}
 
 
-def get_account_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dict:
+def get_account_overview(
+    db,
+    *,
+    feed: market_feed.MarketFeed | None = None,
+    overview_meta: dict | None = None,
+    prefetched_quotes: dict[str, dict] | None = None,
+    prefetched_bench_bars: list[dict] | None = None,
+) -> dict:
     """汇总 7×24 仿真实券商模拟账户：自动撮合待定挂单、重估持仓市值、更新净值与沪深300对比曲线。"""
-    feed = feed or market_feed.default_feed()
+    feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
-    match_pending_orders(db, feed=feed)
+
+    pending_rows = db.execute("SELECT * FROM v2_orders WHERE status = 'pending' ORDER BY id ASC").fetchall()
+    pos_rows = db.execute("SELECT * FROM v2_positions ORDER BY updated_at DESC").fetchall()
+    eq_rows = db.execute(
+        "SELECT day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav FROM v2_equity_curve ORDER BY day ASC LIMIT 120"
+    ).fetchall()
+    known_bench_days = {str(r["day"]) for r in eq_rows if r["benchmark_close"] is not None}
+
+    needed_quote_codes = sorted(
+        {*(str(r["code"]) for r in pending_rows), *(str(r["code"]) for r in pos_rows)}
+    )
+    need_quotes = prefetched_quotes is None and bool(needed_quote_codes)
+    need_overview = overview_meta is None
+    need_bench_upfront = prefetched_bench_bars is None and not known_bench_days
+
+    task_count = int(need_quotes) + int(need_overview) + int(need_bench_upfront)
+    quotes: dict[str, dict] = dict(prefetched_quotes) if prefetched_quotes is not None else {}
+    b_bars: list[dict] | None = prefetched_bench_bars
+
+    if task_count >= 2:
+        f_q = _EXEC.submit(feed.batch_quotes, needed_quote_codes) if need_quotes else None
+        f_ov = _EXEC.submit(feed.market_overview) if need_overview else None
+        f_b = _EXEC.submit(feed.benchmark_bars, 60) if need_bench_upfront else None
+        if f_q is not None:
+            try:
+                quotes = f_q.result()
+            except market_feed.MarketDataError:
+                quotes = {}
+        if f_ov is not None:
+            try:
+                overview_meta = f_ov.result()
+            except market_feed.MarketDataError:
+                overview_meta = None
+        if f_b is not None:
+            try:
+                b_bars = f_b.result()
+            except market_feed.MarketDataError:
+                b_bars = []
+    else:
+        if need_quotes:
+            try:
+                quotes = feed.batch_quotes(needed_quote_codes)
+            except market_feed.MarketDataError:
+                quotes = {}
+        if need_overview:
+            try:
+                overview_meta = feed.market_overview()
+            except market_feed.MarketDataError:
+                overview_meta = None
+        if need_bench_upfront:
+            try:
+                b_bars = feed.benchmark_bars(limit=60)
+            except market_feed.MarketDataError:
+                b_bars = []
+
+    if pending_rows and quotes:
+        _match_pending_rows(
+            db,
+            pending_rows,
+            {c: quotes[c] for c in {str(r["code"]) for r in pending_rows} if c in quotes},
+            feed=feed,
+        )
+        pos_rows = db.execute("SELECT * FROM v2_positions ORDER BY updated_at DESC").fetchall()
 
     acc = db.execute("SELECT initial_cash, cash, created_at FROM v2_account WHERE id = 1").fetchone()
     initial_cash = float(acc["initial_cash"])
     available_cash = round(float(acc["cash"]), 2)
-
-    pos_rows = db.execute("SELECT * FROM v2_positions ORDER BY updated_at DESC").fetchall()
     order_rows = db.execute("SELECT * FROM v2_orders ORDER BY id DESC LIMIT 60").fetchall()
 
     pending_orders = [r for r in order_rows if str(r["status"]) == "pending"]
@@ -530,26 +688,17 @@ def get_account_overview(db, *, feed: market_feed.MarketFeed | None = None) -> d
             c = str(r["code"])
             pending_sell_by_code[c] = pending_sell_by_code.get(c, 0) + int(r["quantity"])
 
-    pos_codes = [str(r["code"]) for r in pos_rows]
-    quotes: dict[str, dict] = {}
-    if pos_codes:
-        try:
-            quotes = feed.batch_quotes(pos_codes)
-        except market_feed.MarketDataError:
-            quotes = {}
-
-    overview_meta = None
-    try:
-        overview_meta = feed.market_overview()
+    if overview_meta is not None:
         trade_date = overview_meta["trade_date"]
         sess = overview_meta["session"]
-    except market_feed.MarketDataError:
+    else:
         sess = market_feed.session_info(feed._now())
         trade_date = sess["today"]
 
-    with db_backend.transaction(db):
-        _unlock_t1_shares(db, trade_date)
-    pos_rows = db.execute("SELECT * FROM v2_positions ORDER BY updated_at DESC").fetchall()
+    if any(int(r["locked_today_qty"]) > 0 and str(r["locked_date"]) < trade_date for r in pos_rows):
+        with db_backend.transaction(db):
+            _unlock_t1_shares(db, trade_date)
+        pos_rows = db.execute("SELECT * FROM v2_positions ORDER BY updated_at DESC").fetchall()
 
     positions: list[dict] = []
     market_value = 0.0
@@ -607,39 +756,74 @@ def get_account_overview(db, *, feed: market_feed.MarketFeed | None = None) -> d
     pos_ratio_pct = round(market_value / total_assets * 100.0, 1) if total_assets > 0 else 0.0
     nav = round(total_assets / initial_cash, 4) if initial_cash > 0 else 1.0
 
-    # 记录当日净值与沪深300对比点
-    bench_close = None
-    try:
-        b_bars = feed.benchmark_bars(limit=60)
+    today_eq = next((r for r in eq_rows if str(r["day"]) == trade_date), None)
+    if today_eq is None and len(eq_rows) == 120:
+        today_eq = db.execute(
+            "SELECT day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav FROM v2_equity_curve WHERE day = ?",
+            (trade_date,),
+        ).fetchone()
+
+    has_today_bench = today_eq is not None and today_eq["benchmark_close"] is not None
+    bench_close: float | None = None
+    if not has_today_bench:
+        if b_bars is None:
+            try:
+                b_bars = feed.benchmark_bars(limit=60)
+            except market_feed.MarketDataError:
+                b_bars = []
         if b_bars:
             bench_close = float(b_bars[-1]["close"])
-    except market_feed.MarketDataError:
-        b_bars = []
+            if len(b_bars) >= 2:
+                with _BENCH_META_LOCK:
+                    _BENCH_PREV_DAY[trade_date] = str(b_bars[-2]["date"])
+    elif b_bars and len(b_bars) >= 2:
+        with _BENCH_META_LOCK:
+            _BENCH_PREV_DAY[trade_date] = str(b_bars[-2]["date"])
 
-    stamp = _now_iso(feed)
-    with db_backend.transaction(db):
-        first_eq = db.execute("SELECT benchmark_close FROM v2_equity_curve ORDER BY day ASC LIMIT 1").fetchone()
-        base_bench = float(first_eq["benchmark_close"]) if (first_eq is not None and first_eq["benchmark_close"]) else bench_close
-        bench_nav = round(bench_close / base_bench, 4) if (bench_close and base_bench) else 1.0
-        db.execute(
-            """
-            INSERT INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(day) DO UPDATE SET
-                total_assets = excluded.total_assets,
-                cash = excluded.cash,
-                market_value = excluded.market_value,
-                nav = excluded.nav,
-                benchmark_close = COALESCE(excluded.benchmark_close, v2_equity_curve.benchmark_close),
-                benchmark_nav = COALESCE(excluded.benchmark_nav, v2_equity_curve.benchmark_nav),
-                updated_at = excluded.updated_at
-            """,
-            (trade_date, total_assets, total_cash, market_value, nav, bench_close, bench_nav, stamp),
-        )
+    eq_unchanged = (
+        has_today_bench
+        and round(float(today_eq["total_assets"]), 2) == total_assets
+        and round(float(today_eq["cash"]), 2) == total_cash
+        and round(float(today_eq["market_value"]), 2) == market_value
+        and round(float(today_eq["nav"]), 4) == nav
+    )
+    if not eq_unchanged:
+        stamp = _now_iso(feed)
+        with db_backend.transaction(db):
+            first_eq = (
+                eq_rows[0]
+                if eq_rows
+                else db.execute("SELECT benchmark_close FROM v2_equity_curve ORDER BY day ASC LIMIT 1").fetchone()
+            )
+            base_bench = (
+                float(first_eq["benchmark_close"])
+                if (first_eq is not None and first_eq["benchmark_close"] is not None)
+                else bench_close
+            )
+            bench_nav = (
+                round(bench_close / base_bench, 4)
+                if (bench_close is not None and base_bench is not None and base_bench > 0)
+                else (1.0 if today_eq is None else None)
+            )
+            db.execute(
+                """
+                INSERT INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day) DO UPDATE SET
+                    total_assets = excluded.total_assets,
+                    cash = excluded.cash,
+                    market_value = excluded.market_value,
+                    nav = excluded.nav,
+                    benchmark_close = COALESCE(excluded.benchmark_close, v2_equity_curve.benchmark_close),
+                    benchmark_nav = COALESCE(excluded.benchmark_nav, v2_equity_curve.benchmark_nav),
+                    updated_at = excluded.updated_at
+                """,
+                (trade_date, total_assets, total_cash, market_value, nav, bench_close, bench_nav, stamp),
+            )
+        eq_rows = db.execute(
+            "SELECT day, total_assets, nav, benchmark_nav FROM v2_equity_curve ORDER BY day ASC LIMIT 120"
+        ).fetchall()
 
-    eq_rows = db.execute(
-        "SELECT day, total_assets, nav, benchmark_nav FROM v2_equity_curve ORDER BY day ASC LIMIT 120"
-    ).fetchall()
     equity_curve = [
         {
             "date": str(r["day"]),
@@ -649,9 +833,15 @@ def get_account_overview(db, *, feed: market_feed.MarketFeed | None = None) -> d
         }
         for r in eq_rows
     ]
-    if len(equity_curve) == 1 and b_bars and len(b_bars) >= 2:
-        prev_day = str(b_bars[-2]["date"])
-        if prev_day < equity_curve[0]["date"]:
+    if len(equity_curve) == 1:
+        only_day = equity_curve[0]["date"]
+        if b_bars and len(b_bars) >= 2:
+            prev_day = str(b_bars[-2]["date"])
+        else:
+            with _BENCH_META_LOCK:
+                cached_prev = _BENCH_PREV_DAY.get(only_day)
+            prev_day = cached_prev if cached_prev is not None else _prev_weekday_str(only_day)
+        if prev_day < only_day:
             equity_curve.insert(
                 0,
                 {
@@ -969,18 +1159,36 @@ def inspect_stock_workspace(
     mode: str = "swing",
     include_backtest: bool = False,
     feed: market_feed.MarketFeed | None = None,
+    prefetched: tuple[dict, dict, dict] | None = None,
+    prefetched_bench: list[dict] | None = None,
 ) -> dict:
     """聚合看盘中心单股全部上下文：盘口财报 + 分时/K线 + 0-100四维评分点位 + 自选与持仓状态。"""
-    feed = feed or market_feed.default_feed()
+    feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
     canon = market_feed.normalize_symbol(code)
-    detail = feed.stock_detail(canon)
-    day_chart = feed.stock_chart(canon, "day", limit=160)
-    chart = day_chart if period == "day" else feed.stock_chart(canon, period, limit=160)
-    score = quant_v2.score_stock_with_bars(detail, day_chart["bars"], mode=mode)
+
+    f_bench = None
+    if prefetched is not None:
+        detail, day_chart, chart = prefetched
+        if include_backtest and prefetched_bench is None:
+            f_bench = _EXEC.submit(feed.benchmark_bars, 160)
+    else:
+        f_detail = _EXEC.submit(feed.stock_detail, canon)
+        f_day = _EXEC.submit(feed.stock_chart, canon, "day", 160)
+        f_chart = _EXEC.submit(feed.stock_chart, canon, period, 160) if period != "day" else None
+        if include_backtest and prefetched_bench is None:
+            f_bench = _EXEC.submit(feed.benchmark_bars, 160)
 
     in_watch = db.execute("SELECT 1 FROM v2_watchlist WHERE code = ?", (canon,)).fetchone() is not None
     pos = db.execute("SELECT quantity, locked_today_qty, locked_date, avg_cost FROM v2_positions WHERE code = ?", (canon,)).fetchone()
+
+    if prefetched is None:
+        detail = f_detail.result()
+        day_chart = f_day.result()
+        chart = day_chart if f_chart is None else f_chart.result()
+
+    score = quant_v2.score_stock_with_bars(detail, day_chart["bars"], mode=mode)
+
     pos_info = None
     if pos is not None:
         qty = int(pos["quantity"])
@@ -998,10 +1206,13 @@ def inspect_stock_workspace(
     cached_ai = _read_ai_cache(db, f"stock:{canon}:{mode}", detail["trade_date"])
     bt = None
     if include_backtest:
-        try:
-            bench = feed.benchmark_bars(limit=160)
-        except market_feed.MarketDataError:
-            bench = None
+        if prefetched_bench is not None:
+            bench = prefetched_bench if prefetched_bench else None
+        else:
+            try:
+                bench = f_bench.result() if f_bench is not None else feed.benchmark_bars(limit=160)
+            except market_feed.MarketDataError:
+                bench = None
         bt = quant_v2.backtest_stock_signal(day_chart["bars"], bench, mode=mode)
 
     return {
@@ -1013,6 +1224,111 @@ def inspect_stock_workspace(
         "cached_ai": cached_ai,
         "backtest": bt,
     }
+
+
+def bootstrap_workspace(
+    db,
+    *,
+    mode: str = "swing",
+    include_stock: bool = False,
+    code: str | None = None,
+    period: str = "day",
+    include_backtest: bool = False,
+    feed: market_feed.MarketFeed | None = None,
+) -> dict:
+    """单轮并发聚合工作台首屏数据：大盘概览 + 自选报价 + 模拟账户 + 可选当前个股完整工作区。"""
+    feed = market_feed.default_feed() if feed is None else feed
+    ensure_v2_schema(db, feed=feed)
+
+    watch_rows = db.execute(
+        "SELECT code, name, note, added_price, added_at, sort_order FROM v2_watchlist ORDER BY sort_order ASC, added_at DESC"
+    ).fetchall()
+    pending_code_rows = db.execute("SELECT code FROM v2_orders WHERE status = 'pending'").fetchall()
+    pos_code_rows = db.execute("SELECT code FROM v2_positions").fetchall()
+    has_any_bench = (
+        db.execute("SELECT 1 FROM v2_equity_curve WHERE benchmark_close IS NOT NULL LIMIT 1").fetchone() is not None
+    )
+
+    all_quote_codes = sorted(
+        {
+            *(str(r["code"]) for r in watch_rows),
+            *(str(r["code"]) for r in pending_code_rows),
+            *(str(r["code"]) for r in pos_code_rows),
+        }
+    )
+
+    canon_stock: str | None = None
+    if include_stock:
+        raw_code = code.strip() if (isinstance(code, str) and code.strip()) else (
+            str(watch_rows[0]["code"]) if watch_rows else "sh.688256"
+        )
+        canon_stock = market_feed.normalize_symbol(raw_code)
+
+    need_bench_wave = (not has_any_bench) or (include_stock and include_backtest)
+    bench_limit = 160 if (include_stock and include_backtest) else 60
+
+    f_overview = _EXEC.submit(feed.market_overview)
+    f_quotes = _EXEC.submit(feed.batch_quotes, all_quote_codes) if all_quote_codes else None
+    f_bench = _EXEC.submit(feed.benchmark_bars, bench_limit) if need_bench_wave else None
+
+    f_detail = None
+    f_day_chart = None
+    f_target_chart = None
+    if canon_stock is not None:
+        f_detail = _EXEC.submit(feed.stock_detail, canon_stock)
+        f_day_chart = _EXEC.submit(feed.stock_chart, canon_stock, "day", 160)
+        if period != "day":
+            f_target_chart = _EXEC.submit(feed.stock_chart, canon_stock, period, 160)
+
+    overview = f_overview.result()
+    prefetched_quotes: dict[str, dict] = {}
+    if f_quotes is not None:
+        try:
+            prefetched_quotes = f_quotes.result()
+        except market_feed.MarketDataError:
+            prefetched_quotes = {}
+
+    bench_bars: list[dict] | None = None
+    if f_bench is not None:
+        try:
+            bench_bars = f_bench.result()
+        except market_feed.MarketDataError:
+            bench_bars = []
+
+    watch = get_watchlist(
+        db,
+        mode=mode,
+        feed=feed,
+        prefetched_quotes=prefetched_quotes,
+        _watch_rows=watch_rows,
+    )
+    acc = get_account_overview(
+        db,
+        feed=feed,
+        overview_meta=overview,
+        prefetched_quotes=prefetched_quotes,
+        prefetched_bench_bars=bench_bars[-60:] if (bench_bars is not None and len(bench_bars) > 60) else bench_bars,
+    )
+    result = {
+        "overview": overview,
+        "watchlist": watch,
+        "account": acc,
+    }
+    if canon_stock is not None and f_detail is not None and f_day_chart is not None:
+        detail = f_detail.result()
+        day_chart = f_day_chart.result()
+        target_chart = day_chart if f_target_chart is None else f_target_chart.result()
+        result["stock"] = inspect_stock_workspace(
+            db,
+            canon_stock,
+            period=period,
+            mode=mode,
+            include_backtest=include_backtest,
+            feed=feed,
+            prefetched=(detail, day_chart, target_chart),
+            prefetched_bench=bench_bars,
+        )
+    return result
 
 
 def _evaluate_pending_plans(db, quotes: dict[str, dict], current_trade_date: str) -> None:
@@ -1096,10 +1412,8 @@ def _rule_market_wrap(overview: dict) -> str:
 
 def get_daily_review(db, *, mode: str = "swing", feed: market_feed.MarketFeed | None = None) -> dict:
     """生成每日复盘三步流：① 市场主线总结 → ② 持仓与自选异动体检 → ③ 结构化明日计划与结果核验。"""
-    feed = feed or market_feed.default_feed()
+    feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
-    overview = feed.market_overview()
-    trade_date = overview["trade_date"]
 
     pos_rows = db.execute("SELECT code, name, quantity, avg_cost FROM v2_positions").fetchall()
     watch_rows = db.execute("SELECT code, name, note FROM v2_watchlist ORDER BY sort_order ASC").fetchall()
@@ -1108,7 +1422,15 @@ def get_daily_review(db, *, mode: str = "swing", feed: market_feed.MarketFeed | 
     held_map = {str(r["code"]): r for r in pos_rows}
     watch_map = {str(r["code"]): r for r in watch_rows}
     all_codes = list(dict.fromkeys([*held_map.keys(), *watch_map.keys(), *(str(r["code"]) for r in plan_rows)]))
-    quotes = feed.batch_quotes(all_codes) if all_codes else {}
+    if all_codes:
+        f_ov = _EXEC.submit(feed.market_overview)
+        f_q = _EXEC.submit(feed.batch_quotes, all_codes)
+        overview = f_ov.result()
+        quotes = f_q.result()
+    else:
+        overview = feed.market_overview()
+        quotes = {}
+    trade_date = overview["trade_date"]
 
     _evaluate_pending_plans(db, quotes, trade_date)
 

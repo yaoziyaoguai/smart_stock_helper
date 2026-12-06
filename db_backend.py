@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
+from psycopg.pq import TransactionStatus
 
 POSTGRES_SENTINEL = "postgres"
 DEFAULT_DB = Path.home() / ".guanshi" / "personal.sqlite3"
@@ -200,15 +203,109 @@ def _connect_pg(dsn: str):
     return psycopg.connect(dsn, **kwargs)
 
 
+class _PgConnectionPool:
+    """按 DSN 隔离的线程安全空闲 PostgreSQL 连接池（仅复用常规 autocommit 会话连接）。"""
+
+    def __init__(self, *, max_idle: int = 12):
+        self.max_idle = max_idle
+        self._lock = threading.Lock()
+        self._idle: dict[str, deque] = {}
+
+    def pop_idle(self, dsn: str):
+        stale: list = []
+        chosen = None
+        with self._lock:
+            bucket = self._idle.get(dsn)
+            while bucket:
+                cand = bucket.pop()
+                if cand.closed or cand.broken:
+                    stale.append(cand)
+                    continue
+                chosen = cand
+                break
+        for c in stale:
+            c.close()
+        return chosen
+
+    def put_idle(self, dsn: str, raw_conn) -> None:
+        if raw_conn.closed or raw_conn.broken:
+            raw_conn.close()
+            return
+        overflow = None
+        with self._lock:
+            bucket = self._idle.get(dsn)
+            if bucket is None:
+                bucket = deque()
+                self._idle[dsn] = bucket
+            if len(bucket) < self.max_idle:
+                bucket.append(raw_conn)
+            else:
+                overflow = raw_conn
+        if overflow is not None:
+            overflow.close()
+
+    def idle_count(self, dsn: str | None = None) -> int:
+        with self._lock:
+            if dsn is not None:
+                bucket = self._idle.get(dsn)
+                return len(bucket) if bucket is not None else 0
+            return sum(len(b) for b in self._idle.values())
+
+    def clear(self, dsn: str | None = None) -> None:
+        to_close: list = []
+        with self._lock:
+            if dsn is not None:
+                bucket = self._idle.pop(dsn, None)
+                if bucket is not None:
+                    to_close.extend(bucket)
+            else:
+                for bucket in self._idle.values():
+                    to_close.extend(bucket)
+                self._idle.clear()
+        for conn in to_close:
+            conn.close()
+
+
+_PG_POOL = _PgConnectionPool(max_idle=12)
+
+
+def clear_pg_pool(dsn: str | None = None) -> None:
+    """清空指定 DSN 或全部空闲 PostgreSQL 连接池（供测试重置或停机清理使用）。"""
+    _PG_POOL.clear(dsn)
+
+
 class PgConnection:
     """兼容 sqlite3.Connection 常用契约的 PostgreSQL 连接封装。"""
 
-    def __init__(self, dsn: str, *, search_path: tuple[str, ...] = ("public",)):
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        search_path: tuple[str, ...] = ("public",),
+        _raw_conn=None,
+        _pool: _PgConnectionPool | None = None,
+    ):
         self.dsn = dsn
-        self._conn = _connect_pg(dsn)
+        self._conn = _connect_pg(dsn) if _raw_conn is None else _raw_conn
+        self._pool = _pool
         self._tx_depth = 0
         self._manual_begin = False
-        self.set_search_path(*search_path)
+        self._closed = False
+        self._search_path: tuple[str, ...] = ("public",)
+        self._local_search_path: tuple[str, ...] | None = None
+        try:
+            self.set_search_path(*search_path)
+        except BaseException:
+            self._conn.close()
+            raise
+
+    @property
+    def search_path(self) -> tuple[str, ...]:
+        return self._local_search_path if self._local_search_path is not None else self._search_path
+
+    @property
+    def current_schema(self) -> str:
+        return self.search_path[0]
 
     @property
     def in_transaction(self) -> bool:
@@ -222,6 +319,10 @@ class PgConnection:
         clause = ", ".join(validated)
         with self._conn.cursor() as cur:
             cur.execute(f"{scope} search_path TO {clause}")
+        if local:
+            self._local_search_path = validated
+        else:
+            self._search_path = validated
 
     def execute(self, sql: str, params=None) -> PgCursor:
         stripped = sql.strip()
@@ -238,6 +339,7 @@ class PgConnection:
                 cur = self._conn.cursor()
                 cur.execute("COMMIT")
                 self._manual_begin = False
+                self._local_search_path = None
                 return PgCursor(cur)
             return PgCursor(None)
         if upper == "ROLLBACK":
@@ -245,6 +347,7 @@ class PgConnection:
                 cur = self._conn.cursor()
                 cur.execute("ROLLBACK")
                 self._manual_begin = False
+                self._local_search_path = None
                 return PgCursor(cur)
             return PgCursor(None)
 
@@ -277,6 +380,7 @@ class PgConnection:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self._tx_depth -= 1
         if self._tx_depth == 0 and not self._manual_begin:
+            self._local_search_path = None
             with self._conn.cursor() as cur:
                 cur.execute("ROLLBACK" if exc_type is not None else "COMMIT")
         else:
@@ -289,14 +393,46 @@ class PgConnection:
                     cur.execute(f"RELEASE SAVEPOINT {sp}")
 
     def close(self) -> None:
-        if self._manual_begin:
-            try:
-                with self._conn.cursor() as cur:
-                    cur.execute("ROLLBACK")
-            except psycopg.Error:
-                pass
+        if self._closed:
+            return
+        self._closed = True
+        self._local_search_path = None
+        raw = self._conn
+        if raw.closed or raw.broken:
+            self._tx_depth = 0
             self._manual_begin = False
-        self._conn.close()
+            raw.close()
+            return
+        tx_status = raw.info.transaction_status
+        need_rollback = (
+            self._manual_begin
+            or self._tx_depth > 0
+            or tx_status in (TransactionStatus.INTRANS, TransactionStatus.INERROR)
+        )
+        self._manual_begin = False
+        self._tx_depth = 0
+        if need_rollback:
+            try:
+                with raw.cursor() as cur:
+                    cur.execute("ROLLBACK")
+            except (psycopg.Error, OSError):
+                raw.close()
+                return
+        if self._pool is None:
+            raw.close()
+            return
+        if raw.closed or raw.broken or raw.info.transaction_status != TransactionStatus.IDLE:
+            raw.close()
+            return
+        if self._search_path != ("public",):
+            try:
+                with raw.cursor() as cur:
+                    cur.execute("SET search_path TO public")
+                self._search_path = ("public",)
+            except (psycopg.Error, OSError):
+                raw.close()
+                return
+        self._pool.put_idle(self.dsn, raw)
 
 
 def connect_sqlite(path: Path | str) -> sqlite3.Connection:
@@ -306,15 +442,30 @@ def connect_sqlite(path: Path | str) -> sqlite3.Connection:
     return db
 
 
+def _acquire_pooled_pg(dsn: str, schemas: tuple[str, ...]) -> PgConnection:
+    """从连接池借用 PostgreSQL 连接并校验 search_path；若空闲连接已断连则丢弃并透明重连一次。"""
+    raw_conn = _PG_POOL.pop_idle(dsn)
+    if raw_conn is not None:
+        try:
+            return PgConnection(dsn, search_path=schemas, _raw_conn=raw_conn, _pool=_PG_POOL)
+        except (psycopg.OperationalError, psycopg.InterfaceError, OSError):
+            # 池中空闲连接已被服务端关闭，清空同 DSN 陈旧连接后新建一次连接。
+            _PG_POOL.clear(dsn)
+    return PgConnection(dsn, search_path=schemas, _pool=_PG_POOL)
+
+
 def connect(target, *, user_schema: str | None = None, research: bool = False):
     """按目标类型打开 SQLite 或 PostgreSQL 连接。"""
     if is_postgres_target(target):
         dsn = dsn_for(target)
         if research:
             return PgConnection(dsn, search_path=("research",))
-        if user_schema is not None:
-            return PgConnection(dsn, search_path=(validate_schema_name(user_schema, user_only=True), "public"))
-        return PgConnection(dsn, search_path=("public",))
+        schemas = (
+            (validate_schema_name(user_schema, user_only=True), "public")
+            if user_schema is not None
+            else ("public",)
+        )
+        return _acquire_pooled_pg(dsn, schemas)
     if research:
         db = sqlite3.connect(Path(target).expanduser().resolve().as_uri() + "?mode=ro", uri=True)
         db.row_factory = sqlite3.Row
@@ -555,6 +706,8 @@ def _create_personal_tables_pg(db: PgConnection, schema: str) -> None:
 
 def init_pg_core(db: PgConnection) -> None:
     """幂等初始化 PostgreSQL public 共享表、自动模拟账本表、认证表与默认个人表。"""
+    import workbench_v2
+    workbench_v2.invalidate_v2_schema_cache(db.dsn)
     with db:
         _create_immutable_trigger_fn(db)
         shared_statements = (
@@ -843,7 +996,9 @@ def init_pg_core(db: PgConnection) -> None:
 
 def init_pg_user_schema(db: PgConnection, schema_name: str, *, sync_ledger_days: bool = True) -> None:
     """为单个注册用户创建独立个人空间 Schema，并同步既有归档时间线以保证后续手动委托连续撮合。"""
+    import workbench_v2
     s = validate_schema_name(schema_name, user_only=True)
+    workbench_v2.invalidate_v2_schema_cache(db.dsn, s)
     with db:
         _create_immutable_trigger_fn(db)
         db.execute(f"CREATE SCHEMA IF NOT EXISTS {s}")

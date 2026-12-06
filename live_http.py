@@ -1,9 +1,14 @@
 """仅从个人数据库提供页面和 JSON 数据。"""
+import gzip
+import hashlib
 import hmac
 import json
+import os
+from pathlib import Path
 import re
 import signal
 import threading
+import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -23,6 +28,165 @@ import workbench_v2
 SYMBOL = re.compile(r"(?:sh|sz)\.[0-9]{6}")
 ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
+GZIP_MIN_BYTES = 512
+
+_ASSET_CACHE_LOCK = threading.Lock()
+_ASSET_CACHE: dict[str, tuple[int, int, bytes, bytes, str]] = {}
+
+_LLM_SUMMARY_LOCK = threading.Lock()
+_LLM_FILE_SUMMARY_CACHE: dict[tuple[str, str | None], tuple[bool, int, int, str, str | None]] = {}
+_LLM_PG_SUMMARY_CACHE: dict[tuple[str, str | None], tuple[float, str, str | None]] = {}
+
+
+def _accepts_gzip(accept_encoding: str | None) -> bool:
+    if not accept_encoding:
+        return False
+    for part in accept_encoding.split(","):
+        tokens = [t.strip() for t in part.lower().split(";") if t.strip()]
+        if not tokens or tokens[0] not in ("gzip", "x-gzip"):
+            continue
+        q_zero = False
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    if float(param[2:]) <= 0.0:
+                        q_zero = True
+                except ValueError:
+                    pass
+        if not q_zero:
+            return True
+    return False
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    stripped = if_none_match.strip()
+    if stripped == "*":
+        return True
+    for raw_tag in stripped.split(","):
+        tag = raw_tag.strip()
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
+def _get_static_asset(filename: str) -> tuple[bytes, bytes, str]:
+    """按文件 (mtime_ns, size) 在内存中缓存静态资源的原始字节、预压缩 gzip 字节与强 ETag。"""
+    file_path = app.ROOT / filename
+    st = file_path.stat()
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
+    with _ASSET_CACHE_LOCK:
+        cached = _ASSET_CACHE.get(filename)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2], cached[3], cached[4]
+    raw_bytes = file_path.read_bytes()
+    gzipped_bytes = gzip.compress(raw_bytes, compresslevel=6)
+    digest = hashlib.blake2b(raw_bytes, digest_size=8).hexdigest()
+    etag = f'"{mtime_ns:x}-{len(raw_bytes):x}-{digest}"'
+    with _ASSET_CACHE_LOCK:
+        _ASSET_CACHE[filename] = (mtime_ns, len(raw_bytes), raw_bytes, gzipped_bytes, etag)
+    return raw_bytes, gzipped_bytes, etag
+
+
+def _invalidate_llm_summary_cache() -> None:
+    with _LLM_SUMMARY_LOCK:
+        _LLM_FILE_SUMMARY_CACHE.clear()
+        _LLM_PG_SUMMARY_CACHE.clear()
+
+
+def _fast_llm_active_summary(db, *, cli_model: str | None = None) -> tuple[str, str | None]:
+    """快速读取当前激活模型摘要，避免每次 bootstrap 重复解析配置文件或重复打开 PG 连接。"""
+    cfg_target = llm_provider.db_config_path(db)
+    if isinstance(cfg_target, Path):
+        resolved = str(cfg_target.resolve())
+        key = (resolved, cli_model)
+        try:
+            st = cfg_target.stat()
+            sig = (True, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (False, 0, 0)
+        with _LLM_SUMMARY_LOCK:
+            hit = _LLM_FILE_SUMMARY_CACHE.get(key)
+            if hit is not None and (hit[0], hit[1], hit[2]) == sig:
+                return hit[3], hit[4]
+        info = llm_provider.public_config(cfg_target, cli_model=cli_model)
+        with _LLM_SUMMARY_LOCK:
+            _LLM_FILE_SUMMARY_CACHE[key] = (sig[0], sig[1], sig[2], info["active_mode"], info["active_id"])
+        return info["active_mode"], info["active_id"]
+    if isinstance(cfg_target, llm_provider.PgConfigStore):
+        key_pg = (cfg_target.dsn, cli_model)
+        now_m = time.monotonic()
+        with _LLM_SUMMARY_LOCK:
+            hit_pg = _LLM_PG_SUMMARY_CACHE.get(key_pg)
+            if hit_pg is not None and now_m < hit_pg[0]:
+                return hit_pg[1], hit_pg[2]
+        info = llm_provider.public_config(cfg_target, cli_model=cli_model)
+        with _LLM_SUMMARY_LOCK:
+            _LLM_PG_SUMMARY_CACHE[key_pg] = (now_m + 3.0, info["active_mode"], info["active_id"])
+        return info["active_mode"], info["active_id"]
+    info = llm_provider.public_config(cfg_target, cli_model=cli_model)
+    return info["active_mode"], info["active_id"]
+
+
+class _SessionAuthCache:
+    """短 TTL 线程安全会话与认证开启态缓存，登出/登录/注册/管理变更时立即失效。"""
+
+    def __init__(self, *, ttl_seconds: float = 5.0):
+        self.ttl_seconds = ttl_seconds
+        self._lock = threading.Lock()
+        self._active_entry: tuple[float, str, bool] | None = None
+        self._sessions: dict[str, tuple[float, dict]] = {}
+        self._settings_entry: tuple[float, dict] | None = None
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._active_entry = None
+            self._sessions.clear()
+            self._settings_entry = None
+
+    def resolve_get(self, cookie_header: str | None) -> tuple[bool, dict | None] | None:
+        env_flag = os.environ.get("GUANSHI_AUTH_REQUIRED", "").strip()
+        now_m = time.monotonic()
+        token = auth_service.extract_session_token(cookie_header)
+        with self._lock:
+            if self._active_entry is None or now_m >= self._active_entry[0] or self._active_entry[1] != env_flag:
+                return None
+            active = self._active_entry[2]
+            if token is None:
+                return active, None
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            sess_hit = self._sessions.get(token_hash)
+            if sess_hit is None or now_m >= sess_hit[0]:
+                return None
+            return active, dict(sess_hit[1])
+
+    def query_and_store(self, db, cookie_header: str | None) -> tuple[bool, dict | None]:
+        env_flag = os.environ.get("GUANSHI_AUTH_REQUIRED", "").strip()
+        active = auth_service.is_auth_active(db)
+        token = auth_service.extract_session_token(cookie_header)
+        session_user = auth_service.authenticate_cookie(db, cookie_header) if token is not None else None
+        now_m = time.monotonic()
+        exp = now_m + self.ttl_seconds
+        with self._lock:
+            self._active_entry = (exp, env_flag, active)
+            if token is not None and session_user is not None:
+                token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                self._sessions[token_hash] = (exp, dict(session_user))
+        return active, session_user
+
+    def get_settings(self, db) -> dict:
+        now_m = time.monotonic()
+        with self._lock:
+            if self._settings_entry is not None and now_m < self._settings_entry[0]:
+                return dict(self._settings_entry[1])
+        settings = auth_service.get_auth_settings(db)
+        with self._lock:
+            self._settings_entry = (now_m + self.ttl_seconds, dict(settings))
+        return settings
 
 
 def horizon_value(value):
@@ -51,23 +215,26 @@ def _require_admin(user):
 
 
 def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=None):
-    feed = feed or market_feed.default_feed()
+    feed = market_feed.default_feed() if feed is None else feed
     if path == "/api/v2/bootstrap" and method == "GET":
         mode = query.get("mode", "swing")
-        cfg_info = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
-        overview = feed.market_overview()
-        watch = workbench_v2.get_watchlist(db, mode=mode, feed=feed)
-        acc = workbench_v2.get_account_overview(db, feed=feed)
-        return {
-            "overview": overview,
-            "watchlist": watch,
-            "account": acc,
-            "llm": {
-                "active_mode": cfg_info["active_mode"],
-                "active_id": cfg_info["active_id"],
-                "can_manage": user is None or user["role"] == "admin",
-            },
+        include_stock = query.get("include_stock") == "1"
+        boot = workbench_v2.bootstrap_workspace(
+            db,
+            mode=mode,
+            include_stock=include_stock,
+            code=query.get("code"),
+            period=query.get("period", "day"),
+            include_backtest=query.get("backtest") == "1",
+            feed=feed,
+        )
+        active_mode, active_id = _fast_llm_active_summary(db, cli_model=model)
+        boot["llm"] = {
+            "active_mode": active_mode,
+            "active_id": active_id,
+            "can_manage": user is None or user["role"] == "admin",
         }
+        return boot
     if path == "/api/v2/overview" and method == "GET":
         return feed.market_overview()
     if path == "/api/v2/search" and method == "GET":
@@ -171,7 +338,9 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
         cfg_path = llm_provider.db_config_path(db)
         if cfg_path is None:
             raise ValueError("内存数据库不支持持久化模型配置")
-        return dict(llm_provider.upsert_provider(cfg_path, body, cli_model=model), can_manage=True)
+        res = dict(llm_provider.upsert_provider(cfg_path, body, cli_model=model), can_manage=True)
+        _invalidate_llm_summary_cache()
+        return res
     if path == "/api/llm-config/active" and method == "POST":
         _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
@@ -181,7 +350,9 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
         if raw_id is not None and (not isinstance(raw_id, str) or not raw_id.strip()):
             raise ValueError("请提供有效的模型配置标识，或传 null 切回内置离线研究工具")
         pid = raw_id.strip().lower() if isinstance(raw_id, str) else None
-        return dict(llm_provider.set_active_provider(cfg_path, pid, cli_model=model), can_manage=True)
+        res = dict(llm_provider.set_active_provider(cfg_path, pid, cli_model=model), can_manage=True)
+        _invalidate_llm_summary_cache()
+        return res
     if path == "/api/llm-config/test" and method == "POST":
         _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
@@ -194,7 +365,9 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
             raise ValueError("内存数据库不支持持久化模型配置")
         pid = path.rsplit("/", 1)[1]
         try:
-            return dict(llm_provider.delete_provider(cfg_path, pid, cli_model=model), can_manage=True)
+            res = dict(llm_provider.delete_provider(cfg_path, pid, cli_model=model), can_manage=True)
+            _invalidate_llm_summary_cache()
+            return res
         except KeyError as exc:
             raise app.NotFound(f"未找到模型配置 {pid}") from exc
     if path == "/api/health" and method == "GET":
@@ -407,8 +580,22 @@ def allowed_host_origins(server_port, public_origin=None):
 def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
     parsed_origin = parse_public_origin(public_origin)
     rate_limiter = auth_service.RateLimiter(max_attempts=10, window_seconds=300)
+    session_cache = _SessionAuthCache(ttl_seconds=5.0)
+    host_origin_cache: dict[int, dict[str, set[str]]] = {}
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+        timeout = 15
+
+        def _allowed_map(self) -> dict[str, set[str]]:
+            srv_port = self.server.server_port
+            cached_map = host_origin_cache.get(srv_port)
+            if cached_map is None:
+                cached_map = allowed_host_origins(srv_port, public_origin)
+                host_origin_cache[srv_port] = cached_map
+            return cached_map
+
         def _client_ip(self):
             peer = self.client_address[0] if self.client_address else "unknown"
             if peer in {"127.0.0.1", "::1"}:
@@ -428,11 +615,11 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             if not provided or not hmac.compare_digest(provided, expected):
                 raise PermissionError("会话安全校验失败，请刷新页面后重试")
 
-        def reply(self, status, content, mime, *, download=None, extra_headers=None):
+        def reply(self, status, content, mime, *, download=None, extra_headers=None, cache_control="no-store"):
             self.send_response(status)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(content)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             if download:
@@ -440,8 +627,34 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             if extra_headers:
                 for k, v in extra_headers:
                     self.send_header(k, v)
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(content)
+
+        def serve_asset(self, filename: str) -> None:
+            raw_bytes, gzipped_bytes, etag = _get_static_asset(filename)
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.end_headers()
+                return
+            use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
+            payload = gzipped_bytes if use_gzip else raw_bytes
+            extra = [("ETag", etag), ("Vary", "Accept-Encoding")]
+            if use_gzip:
+                extra.append(("Content-Encoding", "gzip"))
+            self.reply(
+                200,
+                payload,
+                MIME[filename.rsplit(".", 1)[1]],
+                cache_control="no-cache",
+                extra_headers=extra,
+            )
 
         def redirect(self, location):
             self.send_response(302)
@@ -451,19 +664,29 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             self.end_headers()
 
         def as_json(self, status, data, *, extra_headers=None):
+            raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            hdrs = list(extra_headers) if extra_headers is not None else []
+            if len(raw) >= GZIP_MIN_BYTES:
+                hdrs.append(("Vary", "Accept-Encoding"))
+                if _accepts_gzip(self.headers.get("Accept-Encoding")):
+                    raw = gzip.compress(raw, compresslevel=5)
+                    hdrs.append(("Content-Encoding", "gzip"))
             self.reply(
                 status,
-                json.dumps(data, ensure_ascii=False, allow_nan=False).encode(),
+                raw,
                 "application/json; charset=utf-8",
-                extra_headers=extra_headers,
+                extra_headers=hdrs,
             )
 
         def _handle_auth_api(self, db, url_path, body):
             cookie = self.headers.get("Cookie")
-            active = auth_service.is_auth_active(db)
             if url_path == "/api/auth/session" and self.command == "GET":
-                session_user = auth_service.authenticate_cookie(db, cookie)
-                settings = auth_service.get_auth_settings(db)
+                resolved = session_cache.resolve_get(cookie)
+                if resolved is not None:
+                    active, session_user = resolved
+                else:
+                    active, session_user = session_cache.query_and_store(db, cookie)
+                settings = session_cache.get_settings(db)
                 if session_user is not None:
                     self.as_json(
                         200,
@@ -506,6 +729,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 token, meta = auth_service.create_session(
                     db, user["id"], user_agent=self.headers.get("User-Agent", "")
                 )
+                session_cache.invalidate()
                 cookie_val = auth_service.format_session_cookie(token, secure=self._is_secure_cookie())
                 self.as_json(
                     200,
@@ -541,6 +765,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 token, meta = auth_service.create_session(
                     db, user["id"], user_agent=self.headers.get("User-Agent", "")
                 )
+                session_cache.invalidate()
                 cookie_val = auth_service.format_session_cookie(token, secure=self._is_secure_cookie())
                 self.as_json(
                     201,
@@ -563,6 +788,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 if session_user is not None:
                     self._verify_csrf(session_user)
                     auth_service.revoke_session(db, cookie)
+                session_cache.invalidate()
                 cookie_val = auth_service.format_session_cookie(None, secure=self._is_secure_cookie())
                 self.as_json(200, {"ok": True}, extra_headers=[("Set-Cookie", cookie_val)])
                 return
@@ -582,10 +808,9 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 if type(raw_rotate) is not bool:
                     raise ValueError("rotate_invite 须为布尔值")
                 raw_mode = body.get("registration_mode")
-                self.as_json(
-                    200,
-                    auth_service.admin_update(db, registration_mode=raw_mode, rotate_invite=raw_rotate),
-                )
+                updated = auth_service.admin_update(db, registration_mode=raw_mode, rotate_invite=raw_rotate)
+                session_cache.invalidate()
+                self.as_json(200, updated)
                 return
 
             raise app.NotFound("没有这个接口")
@@ -593,8 +818,11 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
         def handle_request(self):
             url = urlsplit(self.path)
             req_host = self.headers.get("Host", "").strip().lower()
-            allowed_map = allowed_host_origins(self.server.server_port, public_origin)
+            allowed_map = self._allowed_map()
+            body_consumed = self.command != "POST"
             if req_host not in allowed_map:
+                if not body_consumed:
+                    self.close_connection = True
                 self.as_json(403, {"error": "此服务仅供授权域名或本机个人使用"})
                 return
             if url.path == "/api/livez" and self.command == "GET":
@@ -607,10 +835,16 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                     self.as_json(503, {"ok": False, "error": "数据库暂不可用"})
                 return
             if url.path in {"/live_colab.ipynb", "/live_model.py"} and self.command == "GET":
-                with closing(app.connect(path)) as db:
-                    if auth_service.is_auth_active(db) and auth_service.authenticate_cookie(db, self.headers.get("Cookie")) is None:
-                        self.redirect("/auth.html")
-                        return
+                cookie_hdr = self.headers.get("Cookie")
+                resolved_dl = session_cache.resolve_get(cookie_hdr)
+                if resolved_dl is not None:
+                    active_dl, user_dl = resolved_dl
+                else:
+                    with closing(app.connect(path)) as db:
+                        active_dl, user_dl = session_cache.query_and_store(db, cookie_hdr)
+                if active_dl and user_dl is None:
+                    self.redirect("/auth.html")
+                    return
                 filename = url.path[1:]
                 self.send_response(200)
                 raw = (app.ROOT / filename).read_bytes()
@@ -623,25 +857,35 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             if not url.path.startswith("/api/"):
                 filename = "live.html" if url.path == "/" else url.path.lstrip("/")
                 if self.command != "GET" or filename not in ASSETS:
+                    if not body_consumed:
+                        self.close_connection = True
                     self.as_json(404, {"error":"页面不存在"})
                     return
                 if filename in {"live.html", "auth.html"}:
-                    with closing(app.connect(path)) as db:
-                        active = auth_service.is_auth_active(db)
-                        signed_in = auth_service.authenticate_cookie(db, self.headers.get("Cookie")) is not None
+                    cookie_hdr = self.headers.get("Cookie")
+                    resolved_page = session_cache.resolve_get(cookie_hdr)
+                    if resolved_page is not None:
+                        active, sess_u = resolved_page
+                        signed_in = sess_u is not None
+                    else:
+                        with closing(app.connect(path)) as db:
+                            active, sess_u = session_cache.query_and_store(db, cookie_hdr)
+                            signed_in = sess_u is not None
                     if filename == "live.html" and active and not signed_in:
                         self.redirect("/auth.html")
                         return
                     if filename == "auth.html" and signed_in:
                         self.redirect("/live.html")
                         return
-                self.reply(200, (app.ROOT / filename).read_bytes(), MIME[filename.rsplit(".", 1)[1]])
+                self.serve_asset(filename)
                 return
             body = {}
             try:
                 if self.command in {"POST","DELETE"}:
                     origin = self.headers.get("Origin")
                     if origin is not None and origin.strip().lower() not in allowed_map[req_host]:
+                        if not body_consumed:
+                            self.close_connection = True
                         self.as_json(403, {"error":"请求来源与工作台不一致"})
                         return
                     if self.command == "POST":
@@ -652,7 +896,9 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                                      "/api/research/model": 4_000_000, "/api/v2/ai/chat": 32_768}.get(url.path, 8192)
                         if not 0 < size <= max_bytes:
                             raise ValueError("提交内容长度无效")
-                        body = json.loads(self.rfile.read(size))
+                        raw_body = self.rfile.read(size)
+                        body_consumed = True
+                        body = json.loads(raw_body)
                         if not isinstance(body, dict):
                             raise ValueError("提交内容应为 JSON 对象")
                 query = {k: v[-1] for k,v in parse_qs(url.query).items()}
@@ -660,8 +906,15 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                     if url.path.startswith("/api/auth/"):
                         self._handle_auth_api(db, url.path, body)
                         return
-                    active = auth_service.is_auth_active(db)
-                    session_user = auth_service.authenticate_cookie(db, self.headers.get("Cookie"))
+                    cookie_hdr = self.headers.get("Cookie")
+                    if self.command == "GET":
+                        resolved_api = session_cache.resolve_get(cookie_hdr)
+                        if resolved_api is not None:
+                            active, session_user = resolved_api
+                        else:
+                            active, session_user = session_cache.query_and_store(db, cookie_hdr)
+                    else:
+                        active, session_user = session_cache.query_and_store(db, cookie_hdr)
                     if active:
                         if session_user is None:
                             raise auth_service.AuthenticationError("请先登录观市账户")
@@ -677,18 +930,32 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 else:
                     self.as_json(200, data)
             except auth_service.RateLimitError as exc:
+                if not body_consumed:
+                    self.close_connection = True
                 self.as_json(429, {"error": str(exc)})
             except auth_service.AuthenticationError as exc:
+                if not body_consumed:
+                    self.close_connection = True
                 self.as_json(401, {"error": str(exc)})
             except PermissionError as exc:
+                if not body_consumed:
+                    self.close_connection = True
                 self.as_json(403, {"error": str(exc)})
             except app.NotFound as exc:
+                if not body_consumed:
+                    self.close_connection = True
                 self.as_json(404, {"error": str(exc)})
             except (local_planner.LocalModelError, llm_provider.ProviderError, market_feed.MarketDataError) as exc:
+                if not body_consumed:
+                    self.close_connection = True
                 self.as_json(503, {"error": str(exc)})
             except ValueError as exc:
+                if not body_consumed:
+                    self.close_connection = True
                 self.as_json(400, {"error": str(exc)})
             except db_backend.OperationalError:
+                if not body_consumed:
+                    self.close_connection = True
                 self.log_error("数据库操作失败")
                 self.as_json(503, {"error": "归档暂时不可用，请稍后重试"})
 
@@ -697,6 +964,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
         do_DELETE = handle_request
 
     with ThreadingHTTPServer((host, port), Handler) as server:
+        server.block_on_close = False
         if threading.current_thread() is threading.main_thread():
             def _graceful_stop(_signum, _frame):
                 threading.Thread(target=server.shutdown, daemon=True).start()
