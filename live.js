@@ -825,7 +825,7 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
 
     const count = Math.min(allBars.length, Math.max(30, klineZoomCount));
     const bars = allBars.slice(-count);
-    const padL = 56, padR = 86, padT = 14, padB = 24;
+    const padL = 56, padR = 86, padT = 14, padB = 28;
     const mainH = Math.round((H - padT - padB) * 0.66);
     const gapH = 22;
     const subTop = padT + mainH + gapH;
@@ -1058,7 +1058,7 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     baseCtx.textAlign = 'center';
     const dateTicks = [0, Math.floor(bars.length / 2), bars.length - 1];
     for (const ti of dateTicks) {
-      if (bars[ti]) baseCtx.fillText(bars[ti].date, xOf(ti), H - 7);
+      if (bars[ti]) baseCtx.fillText(bars[ti].date, xOf(ti), H - 9);
     }
 
     return {
@@ -2047,7 +2047,7 @@ function mountScreenerDom(screen, seq, data) {
               <th>股票 / 行业</th>
               <th>现价 / 今日</th>
               <th>阶段动量</th>
-              <th>综合评分 (趋/量/动/基)</th>
+              <th title="全池统一按实时盘口、换手与财报初筛，点击「看K线」将结合160日复权均线/MACD/RSI重算">全池初筛分 (趋/量/动/基)</th>
               <th>多空分级</th>
               <th>参考关注区间</th>
               <th>目标压力 / 止损</th>
@@ -2758,14 +2758,16 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
   paintQuoteBox();
   updateEst();
 
+  const tradeForm = byId('trade-ticket-form');
+  tradeForm.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && ev.target && ev.target.tagName === 'INPUT') {
+      ev.preventDefault();
+      if (ev.target === ttCode) refreshQuote(ttCode.value.trim());
+    }
+  }, true);
+
   byId('tt-quote-btn').onclick = () => refreshQuote(ttCode.value.trim());
   ttCode.onchange = () => refreshQuote(ttCode.value.trim());
-  ttCode.addEventListener('keydown', ev => {
-    if (ev.key === 'Enter') {
-      ev.preventDefault();
-      refreshQuote(ttCode.value.trim());
-    }
-  });
   ttType.onchange = updateEst;
   ttPrice.oninput = updateEst;
   ttQty.oninput = updateEst;

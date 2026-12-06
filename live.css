@@ -618,7 +618,7 @@ html[data-theme="dark"] {
 .quote-metrics {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 8px 12px;
+  gap: 8px 10px;
   margin-top: 12px;
   padding-top: 11px;
   border-top: 1px solid var(--border);
@@ -631,7 +631,8 @@ html[data-theme="dark"] {
 }
 .quote-metrics div b {
   font-weight: 700;
-  font-size: 13px;
+  font-size: 12.5px;
+  white-space: nowrap;
 }
 
 /* K线画布卡片 */

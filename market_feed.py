@@ -1977,12 +1977,19 @@ class MarketFeed:
                 pass
 
     def warm_background(self) -> None:
-        """后台守护预热：探测东财连通性/触发熔断、预载中证成份股名单、基本面与多日涨幅缓存。"""
+        """后台守护预热：探测东财连通性/触发熔断、预载中证成份股名单及默认自选日K线缓存。"""
         def _task() -> None:
             try:
                 self.market_overview()
             except MarketDataError:
                 pass
+            default_watch = ("sh.600519", "sh.688256", "sz.300750", "sz.002594", "sh.600036")
+            futs = [_IO_EXECUTOR.submit(self.stock_chart, c, "day", 160) for c in default_watch]
+            for fut in futs:
+                try:
+                    fut.result()
+                except MarketDataError:
+                    pass
             if self._is_em_in_cooldown():
                 self._prefetch_all_constituents()
                 for p in ("hs300", "kccy", "zz500"):
