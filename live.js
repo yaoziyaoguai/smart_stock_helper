@@ -38,6 +38,8 @@ const ROUTES = {
 let currentUser = null;
 let csrfToken = null;
 let sessionChecked = false;
+let sessionPromise = null;
+let redirectingToAuth = false;
 let navGeneration = 0;
 let toastTimer = null;
 
@@ -54,6 +56,52 @@ let cachedHotPool = null;
 let cachedBootstrap = null;
 const chatThreads = new Map();
 let activeChartCleanup = null;
+
+// 客户端内存 SWR 缓存（6s 内新鲜直出，6s–60s 秒开直出并静默后台刷新，写操作立即失效）
+const SWR_FRESH_MS = 6000;
+const SWR_STALE_MS = 60000;
+const HOVER_PREFETCH_MS = 90;
+const swrCache = new Map();
+const inflightGets = new Map();
+let cacheEpoch = 0;
+
+const bootCacheKey = mode => `bootstrap:${mode}`;
+const stockCacheKey = (code, period, mode) => `stock:${code}:${period}:${mode}`;
+const screenerCacheKey = (pool, mode, rating) => `screener:${pool}:${mode}:${rating}`;
+const reviewCacheKey = mode => `review:${mode}`;
+
+function readCache(key) {
+  const entry = swrCache.get(key);
+  if (!entry) return null;
+  const age = Date.now() - entry.ts;
+  if (age >= SWR_STALE_MS) {
+    swrCache.delete(key);
+    return null;
+  }
+  return {data: entry.data, fresh: age < SWR_FRESH_MS};
+}
+
+function writeCache(key, data, ts = Date.now()) {
+  if (!swrCache.has(key) && swrCache.size >= 128) {
+    const oldest = swrCache.keys().next().value;
+    if (oldest !== undefined) swrCache.delete(oldest);
+  }
+  swrCache.set(key, {data, ts});
+}
+
+function invalidateDataCache() {
+  cacheEpoch += 1;
+  swrCache.clear();
+  inflightGets.clear();
+  cachedHotPool = null;
+  cachedBootstrap = null;
+}
+
+function logBackgroundWarning(err) {
+  if (!redirectingToAuth && typeof console !== 'undefined' && console.debug) {
+    console.debug('[guanshi-swr]', err);
+  }
+}
 
 function fmtNum(v, digits = 2) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
@@ -119,8 +167,19 @@ function navigateTo(route, extraParams = {}) {
 }
 
 function redirectToAuth() {
+  if (redirectingToAuth) return;
+  redirectingToAuth = true;
   const next = encodeURIComponent(location.pathname + location.search + location.hash);
   location.replace('/auth.html?next=' + next);
+}
+
+function takeEarlyBootResponse(url) {
+  const boot = window.__guanshiBoot;
+  if (!boot || boot.url !== url || !boot.response) return null;
+  const pending = boot.response;
+  boot.url = null;
+  boot.response = null;
+  return pending;
 }
 
 async function api(url, method = 'GET', body = undefined) {
@@ -129,12 +188,15 @@ async function api(url, method = 'GET', body = undefined) {
   if (csrfToken && (method === 'POST' || method === 'DELETE')) {
     headers['X-CSRF-Token'] = csrfToken;
   }
-  const res = await fetch(url, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    cache: 'no-store',
-  });
+  const earlyRes = method === 'GET' && body === undefined ? takeEarlyBootResponse(url) : null;
+  const res = earlyRes
+    ? await earlyRes
+    : await fetch(url, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        cache: 'no-store',
+      });
   if (res.status === 401) {
     redirectToAuth();
     throw new Error('登录状态已过期，正在跳转登录页…');
@@ -144,41 +206,118 @@ async function api(url, method = 'GET', body = undefined) {
   if (!res.ok) {
     throw new Error(payload && payload.error ? payload.error : `请求失败 (${res.status})`);
   }
+  if (method === 'POST' || method === 'DELETE') {
+    invalidateDataCache();
+  }
   return payload;
 }
 
-async function ensureSession() {
-  if (sessionChecked) return true;
-  if (location.protocol === 'file:') {
-    sessionChecked = true;
-    return true;
-  }
-  const res = await fetch('/api/auth/session', {cache: 'no-store'});
-  const ct = res.headers.get('content-type') || '';
-  if (!ct.includes('application/json')) {
-    sessionChecked = true;
-    return true;
-  }
-  const session = await res.json();
-  sessionChecked = true;
-  if (session.auth_required && !session.authenticated) {
-    redirectToAuth();
-    return false;
-  }
-  if (session.authenticated && session.user) {
-    currentUser = session.user;
-    csrfToken = session.csrf_token || null;
-    const badge = byId('user-badge');
-    const logoutBtn = byId('logout-btn');
-    if (badge) {
-      const roleTag = currentUser.role === 'admin' ? '<span class="user-role-tag">管理员</span>' : '';
-      badge.innerHTML = `${escapeHtml(currentUser.display_name)}${roleTag}`;
-      badge.title = currentUser.email;
-      badge.hidden = false;
+function fetchCached(key, url, onStore) {
+  const inflight = inflightGets.get(key);
+  if (inflight) return inflight;
+  const epoch = cacheEpoch;
+  const req = api(url).then(data => {
+    if (epoch === cacheEpoch) {
+      const ts = Date.now();
+      if (onStore) onStore(data, ts);
+      else writeCache(key, data, ts);
     }
-    if (logoutBtn) logoutBtn.hidden = false;
+    return data;
+  }).finally(() => {
+    if (inflightGets.get(key) === req) {
+      inflightGets.delete(key);
+    }
+  });
+  inflightGets.set(key, req);
+  return req;
+}
+
+function storeBootstrapPayload(boot, requestedCode, period, mode, ts = Date.now()) {
+  const bootCore = {
+    overview: boot.overview,
+    watchlist: boot.watchlist,
+    account: boot.account,
+    llm: boot.llm,
+  };
+  cachedBootstrap = bootCore;
+  writeCache(bootCacheKey(mode), bootCore, ts);
+  writeCache('account', boot.account, ts);
+  if (boot.stock) {
+    const canonCode = boot.stock.detail.code;
+    writeCache(stockCacheKey(canonCode, period, mode), boot.stock, ts);
+    if (requestedCode && requestedCode !== canonCode) {
+      writeCache(stockCacheKey(requestedCode, period, mode), boot.stock, ts);
+    }
   }
-  return true;
+  return bootCore;
+}
+
+function storeStockPayload(stockWs, requestedCode, period, mode, ts = Date.now()) {
+  const canonCode = stockWs.detail.code;
+  writeCache(stockCacheKey(canonCode, period, mode), stockWs, ts);
+  if (requestedCode && requestedCode !== canonCode) {
+    writeCache(stockCacheKey(requestedCode, period, mode), stockWs, ts);
+  }
+}
+
+function fetchStockWorkspace(code, period, mode) {
+  const key = stockCacheKey(code, period, mode);
+  const url = '/api/v2/stock?' + new URLSearchParams({code, period, mode});
+  return fetchCached(key, url, (ws, ts) => storeStockPayload(ws, code, period, mode, ts));
+}
+
+function prefetchStock(code, period = currentPeriod, mode = currentMode) {
+  if (!code || redirectingToAuth) return;
+  const hit = readCache(stockCacheKey(code, period, mode));
+  if (hit && hit.fresh) return;
+  fetchStockWorkspace(code, period, mode).catch(logBackgroundWarning);
+}
+
+function ensureSession() {
+  if (sessionChecked) return Promise.resolve(true);
+  if (sessionPromise) return sessionPromise;
+  sessionPromise = (async () => {
+    try {
+      if (location.protocol === 'file:') {
+        sessionChecked = true;
+        return true;
+      }
+      const boot = window.__guanshiBoot;
+      const earlySession = boot && boot.session ? boot.session : null;
+      if (boot) boot.session = null;
+      const res = earlySession
+        ? await earlySession
+        : await fetch('/api/auth/session', {cache: 'no-store'});
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        sessionChecked = true;
+        return true;
+      }
+      const session = await res.json();
+      sessionChecked = true;
+      if (session.auth_required && !session.authenticated) {
+        redirectToAuth();
+        return false;
+      }
+      if (session.authenticated && session.user) {
+        currentUser = session.user;
+        csrfToken = session.csrf_token || null;
+        const badge = byId('user-badge');
+        const logoutBtn = byId('logout-btn');
+        if (badge) {
+          const roleTag = currentUser.role === 'admin' ? '<span class="user-role-tag">管理员</span>' : '';
+          badge.innerHTML = `${escapeHtml(currentUser.display_name)}${roleTag}`;
+          badge.title = currentUser.email;
+          badge.hidden = false;
+        }
+        if (logoutBtn) logoutBtn.hidden = false;
+      }
+      return true;
+    } finally {
+      if (!sessionChecked) sessionPromise = null;
+    }
+  })();
+  return sessionPromise;
 }
 
 /* 主题切换 */
@@ -215,10 +354,63 @@ function initModeSwitch() {
     btn.onclick = () => {
       if (btn.dataset.mode === currentMode) return;
       currentMode = btn.dataset.mode;
+      invalidateDataCache();
       syncModeSwitch();
       renderRoute(true);
     };
   }
+}
+
+/* 90ms 防抖悬停预取：左栏自选/持仓/活跃榜、板块龙头及选股表格链接 */
+function initHoverPrefetch() {
+  let hoverTimer = null;
+  let hoverPendingKey = null;
+
+  function clearHover() {
+    if (hoverTimer !== null) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+    hoverPendingKey = null;
+  }
+
+  function resolveHoverSpec(target) {
+    if (!(target instanceof Element)) return null;
+    const el = target.closest('[data-pick-code], [data-jump-stock], [data-hover-code], a[href^="#watch?code="], a[href^="#trade?code="]');
+    if (!el) return null;
+    if (el.dataset.pickCode) return {code: el.dataset.pickCode, period: currentPeriod};
+    if (el.dataset.jumpStock) return {code: el.dataset.jumpStock, period: currentPeriod};
+    if (el.dataset.hoverCode) return {code: el.dataset.hoverCode, period: currentPeriod};
+    const href = el.getAttribute('href') || '';
+    const qIdx = href.indexOf('?');
+    if (qIdx < 0) return null;
+    const qp = new URLSearchParams(href.slice(qIdx + 1));
+    const code = qp.get('code');
+    if (!code) return null;
+    return {code, period: href.startsWith('#trade') ? 'day' : currentPeriod};
+  }
+
+  document.addEventListener('mouseover', ev => {
+    if (!sessionChecked || redirectingToAuth) return;
+    const spec = resolveHoverSpec(ev.target);
+    if (!spec) {
+      clearHover();
+      return;
+    }
+    const nextKey = `${spec.code}:${spec.period}:${currentMode}`;
+    if (nextKey === hoverPendingKey) return;
+    clearHover();
+    const hit = readCache(stockCacheKey(spec.code, spec.period, currentMode));
+    if (hit && hit.fresh) return;
+    hoverPendingKey = nextKey;
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      hoverPendingKey = null;
+      prefetchStock(spec.code, spec.period, currentMode);
+    }, HOVER_PREFETCH_MS);
+  });
+
+  document.addEventListener('pointerdown', clearHover, {passive: true});
 }
 
 /* 全局全A股票快搜 */
@@ -258,7 +450,7 @@ function initGlobalSearch() {
       return;
     }
     box.innerHTML = items.map((it, idx) => `
-      <button type="button" role="option" class="search-opt${idx === activeIdx ? ' active' : ''}" data-idx="${idx}">
+      <button type="button" role="option" class="search-opt${idx === activeIdx ? ' active' : ''}" data-idx="${idx}" data-hover-code="${escapeHtml(it.code)}">
         <span><strong>${escapeHtml(it.name)}</strong> <small>${escapeHtml(it.code)}</small></span>
         <span class="board-tag">${escapeHtml(it.board)}</span>
       </button>
@@ -393,16 +585,33 @@ function renderMarketStripHtml(overview) {
   `;
 }
 
-/* 高清交互式 K 线与分时 Canvas 绘图引擎 */
-function mountStockChart(container, hudEl, chartData, levels, subInd) {
+function cleanupActiveChart() {
   if (activeChartCleanup) {
     activeChartCleanup();
     activeChartCleanup = null;
   }
+}
+
+/* 高清交互式 K 线与分时 Canvas 绘图引擎（离屏底图缓存 + rAF 120fps 十字准星合成） */
+function mountStockChart(container, hudEl, chartData, levels, subInd) {
+  cleanupActiveChart();
+  if (!container) return;
   const canvas = container.querySelector('canvas');
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
+  const baseCanvas = document.createElement('canvas');
+  const baseCtx = baseCanvas.getContext('2d');
+
   let hoverIndex = -1;
+  let renderedHoverIndex = -2;
+  let renderedHudIndex = -2;
+  let baseDirty = true;
+  let hasPendingMove = false;
+  let pendingClientX = 0;
+  let rafId = 0;
+  let layout = null;
+
+  const numOr = (v, fallback) => (v === null || v === undefined ? fallback : v);
 
   function palette() {
     const dark = document.documentElement.getAttribute('data-theme') === 'dark';
@@ -424,24 +633,17 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     };
   }
 
-  function renderIntraday() {
-    const points = chartData.points || [];
-    const dpr = window.devicePixelRatio || 1;
-    const W = container.clientWidth;
-    const H = container.clientHeight;
-    canvas.width = Math.round(W * dpr);
-    canvas.height = Math.round(H * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const pal = palette();
-    ctx.fillStyle = pal.bg;
-    ctx.fillRect(0, 0, W, H);
+  function renderIntradayBase(W, H, dpr, pal) {
+    const points = Array.isArray(chartData.points) ? chartData.points : [];
+    baseCtx.fillStyle = pal.bg;
+    baseCtx.fillRect(0, 0, W, H);
 
     if (!points.length) {
-      ctx.fillStyle = pal.axis;
-      ctx.font = '13px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('暂无当日分时明细', W / 2, H / 2);
-      return;
+      baseCtx.fillStyle = pal.axis;
+      baseCtx.font = '13px Inter, sans-serif';
+      baseCtx.textAlign = 'center';
+      baseCtx.fillText('暂无当日分时明细', W / 2, H / 2);
+      return {mode: 'intraday', empty: true, W, H, dpr, pal, plotW: 0};
     }
 
     const padL = 54, padR = 56, padT = 16, padB = 24;
@@ -451,8 +653,16 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     const subH = H - subTop - padB;
     const plotW = W - padL - padR;
 
-    const prevC = chartData.prev_close || points[0].price;
-    let maxDiff = Math.max(prevC * 0.01, ...points.map(p => Math.abs(p.price - prevC)), ...points.map(p => Math.abs(p.avg_price - prevC)));
+    const prevC = chartData.prev_close !== null && chartData.prev_close !== undefined && chartData.prev_close > 0
+      ? chartData.prev_close
+      : points[0].price;
+    let maxDiff = prevC * 0.01;
+    for (let i = 0; i < points.length; i++) {
+      const dp = Math.abs(points[i].price - prevC);
+      const da = Math.abs(points[i].avg_price - prevC);
+      if (dp > maxDiff) maxDiff = dp;
+      if (da > maxDiff) maxDiff = da;
+    }
     maxDiff *= 1.08;
     const yMax = prevC + maxDiff;
     const yMin = prevC - maxDiff;
@@ -460,119 +670,105 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     const totalSlots = Math.max(241, points.length);
     const xOf = idx => padL + (idx / (totalSlots - 1)) * plotW;
 
-    // 网格线
-    ctx.strokeStyle = pal.grid;
-    ctx.lineWidth = 1;
+    baseCtx.strokeStyle = pal.grid;
+    baseCtx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
       const y = padT + (mainH / 4) * i;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(W - padR, y);
-      ctx.stroke();
+      baseCtx.beginPath();
+      baseCtx.moveTo(padL, y);
+      baseCtx.lineTo(W - padR, y);
+      baseCtx.stroke();
       const val = yMax - ((yMax - yMin) / 4) * i;
       const pct = (val / prevC - 1) * 100;
-      ctx.fillStyle = i < 2 ? pal.up : i > 2 ? pal.down : pal.axis;
-      ctx.font = '11px Inter, sans-serif';
-      ctx.textAlign = 'right';
-      ctx.fillText(val.toFixed(2), padL - 6, y + 4);
-      ctx.textAlign = 'left';
-      ctx.fillText(`${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`, W - padR + 5, y + 4);
+      baseCtx.fillStyle = i < 2 ? pal.up : i > 2 ? pal.down : pal.axis;
+      baseCtx.font = '11px Inter, sans-serif';
+      baseCtx.textAlign = 'right';
+      baseCtx.fillText(val.toFixed(2), padL - 6, y + 4);
+      baseCtx.textAlign = 'left';
+      baseCtx.fillText(`${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`, W - padR + 5, y + 4);
     }
 
-    // 昨收虚线
-    ctx.save();
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = pal.axis;
-    ctx.beginPath();
-    ctx.moveTo(padL, yOf(prevC));
-    ctx.lineTo(W - padR, yOf(prevC));
-    ctx.stroke();
-    ctx.restore();
+    baseCtx.save();
+    baseCtx.setLineDash([4, 4]);
+    baseCtx.strokeStyle = pal.axis;
+    baseCtx.beginPath();
+    baseCtx.moveTo(padL, yOf(prevC));
+    baseCtx.lineTo(W - padR, yOf(prevC));
+    baseCtx.stroke();
+    baseCtx.restore();
 
-    // 分时价格折线与渐变面积
-    ctx.beginPath();
-    points.forEach((pt, idx) => {
-      const x = xOf(idx), y = yOf(pt.price);
-      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = pal.res;
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
+    baseCtx.beginPath();
+    for (let idx = 0; idx < points.length; idx++) {
+      const x = xOf(idx), y = yOf(points[idx].price);
+      if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
+    }
+    baseCtx.strokeStyle = pal.res;
+    baseCtx.lineWidth = 1.8;
+    baseCtx.stroke();
 
-    const grad = ctx.createLinearGradient(0, padT, 0, padT + mainH);
+    const grad = baseCtx.createLinearGradient(0, padT, 0, padT + mainH);
     grad.addColorStop(0, 'rgba(37, 99, 235, 0.22)');
     grad.addColorStop(1, 'rgba(37, 99, 235, 0.01)');
-    ctx.lineTo(xOf(points.length - 1), padT + mainH);
-    ctx.lineTo(xOf(0), padT + mainH);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
+    baseCtx.lineTo(xOf(points.length - 1), padT + mainH);
+    baseCtx.lineTo(xOf(0), padT + mainH);
+    baseCtx.closePath();
+    baseCtx.fillStyle = grad;
+    baseCtx.fill();
 
-    // 均价线
-    ctx.beginPath();
-    points.forEach((pt, idx) => {
-      const x = xOf(idx), y = yOf(pt.avg_price);
-      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = '#e67e22';
-    ctx.lineWidth = 1.3;
-    ctx.stroke();
+    baseCtx.beginPath();
+    for (let idx = 0; idx < points.length; idx++) {
+      const x = xOf(idx), y = yOf(points[idx].avg_price);
+      if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
+    }
+    baseCtx.strokeStyle = '#e67e22';
+    baseCtx.lineWidth = 1.3;
+    baseCtx.stroke();
 
-    // 成交量柱
-    const maxVol = Math.max(1, ...points.map(p => p.volume));
+    let maxVol = 1;
+    for (let i = 0; i < points.length; i++) {
+      if (points[i].volume > maxVol) maxVol = points[i].volume;
+    }
     const barW = Math.max(1, plotW / totalSlots * 0.72);
-    points.forEach((pt, idx) => {
+    for (let idx = 0; idx < points.length; idx++) {
+      const pt = points[idx];
       const prevP = idx > 0 ? points[idx - 1].price : prevC;
-      ctx.fillStyle = pt.price >= prevP ? pal.up : pal.down;
+      baseCtx.fillStyle = pt.price >= prevP ? pal.up : pal.down;
       const bh = (pt.volume / maxVol) * subH;
-      ctx.fillRect(xOf(idx) - barW / 2, subTop + subH - bh, barW, bh);
-    });
-
-    const focusPt = points[hoverIndex >= 0 && hoverIndex < points.length ? hoverIndex : points.length - 1];
-    if (hoverIndex >= 0 && hoverIndex < points.length) {
-      const cx = xOf(hoverIndex);
-      const cy = yOf(focusPt.price);
-      ctx.save();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = pal.cross;
-      ctx.beginPath();
-      ctx.moveTo(cx, padT);
-      ctx.lineTo(cx, H - padB);
-      ctx.moveTo(padL, cy);
-      ctx.lineTo(W - padR, cy);
-      ctx.stroke();
-      ctx.restore();
+      baseCtx.fillRect(xOf(idx) - barW / 2, subTop + subH - bh, barW, bh);
     }
 
-    if (hudEl && focusPt) {
-      const diffPct = ((focusPt.price / prevC - 1) * 100);
-      hudEl.innerHTML = `
-        <span>时间 <b>${escapeHtml(focusPt.time)}</b></span>
-        <span>现价 <b class="${signClass(diffPct)}">${fmtNum(focusPt.price)} (${fmtPct(diffPct)})</b></span>
-        <span style="color:#e67e22">均价 <b>${fmtNum(focusPt.avg_price)}</b></span>
-        <span>分时量 <b>${focusPt.volume}</b></span>
-      `;
-    }
+    return {
+      mode: 'intraday',
+      empty: false,
+      W,
+      H,
+      dpr,
+      pal,
+      padL,
+      padR,
+      padT,
+      padB,
+      plotW,
+      points,
+      prevC,
+      yMin,
+      yMax,
+      mainH,
+      totalSlots,
+    };
   }
 
-  function renderKline() {
-    const allBars = chartData.bars || [];
-    const dpr = window.devicePixelRatio || 1;
-    const W = container.clientWidth;
-    const H = container.clientHeight;
-    canvas.width = Math.round(W * dpr);
-    canvas.height = Math.round(H * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const pal = palette();
-    ctx.fillStyle = pal.bg;
-    ctx.fillRect(0, 0, W, H);
+  function renderKlineBase(W, H, dpr, pal) {
+    const allBars = Array.isArray(chartData.bars) ? chartData.bars : [];
+    baseCtx.fillStyle = pal.bg;
+    baseCtx.fillRect(0, 0, W, H);
 
     if (!allBars.length) {
-      ctx.fillStyle = pal.axis;
-      ctx.font = '13px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('暂无历史 K 线数据', W / 2, H / 2);
-      return;
+      baseCtx.fillStyle = pal.axis;
+      baseCtx.font = '13px Inter, sans-serif';
+      baseCtx.textAlign = 'center';
+      baseCtx.fillText('暂无历史 K 线数据', W / 2, H / 2);
+      return {mode: 'kline', empty: true, W, H, dpr, pal, plotW: 0};
     }
 
     const count = Math.min(allBars.length, Math.max(30, klineZoomCount));
@@ -586,22 +782,23 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
 
     let yMax = -Infinity;
     let yMin = Infinity;
-    for (const b of bars) {
-      yMax = Math.max(yMax, b.high);
-      yMin = Math.min(yMin, b.low);
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i];
+      if (b.high > yMax) yMax = b.high;
+      if (b.low < yMin) yMin = b.low;
       for (const k of ['ma5', 'ma10', 'ma20', 'ma60']) {
         if (b[k] !== null && b[k] !== undefined) {
-          yMax = Math.max(yMax, b[k]);
-          yMin = Math.min(yMin, b[k]);
+          if (b[k] > yMax) yMax = b[k];
+          if (b[k] < yMin) yMin = b[k];
         }
       }
     }
     if (levels && chartData.period === 'day') {
       for (const lvKey of ['resistance_price', 'support_price', 'stop_loss_price']) {
         const v = levels[lvKey];
-        if (v && v < yMax * 1.25 && v > yMin * 0.78) {
-          yMax = Math.max(yMax, v);
-          yMin = Math.min(yMin, v);
+        if (v !== null && v !== undefined && v > 0 && v < yMax * 1.25 && v > yMin * 0.78) {
+          if (v > yMax) yMax = v;
+          if (v < yMin) yMin = v;
         }
       }
     }
@@ -614,23 +811,21 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     const candleW = Math.max(2, Math.min(13, stepX * 0.68));
     const xOf = idx => padL + stepX * (idx + 0.5);
 
-    // 主图水平网格
-    ctx.strokeStyle = pal.grid;
-    ctx.lineWidth = 1;
-    ctx.font = '11px Inter, sans-serif';
+    baseCtx.strokeStyle = pal.grid;
+    baseCtx.lineWidth = 1;
+    baseCtx.font = '11px Inter, sans-serif';
     for (let i = 0; i <= 4; i++) {
       const y = padT + (mainH / 4) * i;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(W - padR, y);
-      ctx.stroke();
+      baseCtx.beginPath();
+      baseCtx.moveTo(padL, y);
+      baseCtx.lineTo(W - padR, y);
+      baseCtx.stroke();
       const val = yMax - ((yMax - yMin) / 4) * i;
-      ctx.fillStyle = pal.axis;
-      ctx.textAlign = 'right';
-      ctx.fillText(val.toFixed(2), padL - 6, y + 4);
+      baseCtx.fillStyle = pal.axis;
+      baseCtx.textAlign = 'right';
+      baseCtx.fillText(val.toFixed(2), padL - 6, y + 4);
     }
 
-    // 日K叠加支撑位 / 压力位 / 止损线
     if (levels && chartData.period === 'day') {
       const overlays = [
         {price: levels.resistance_price, label: '压力', color: pal.res},
@@ -638,50 +833,49 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
         {price: levels.stop_loss_price, label: '止损', color: pal.stop},
       ];
       for (const ov of overlays) {
-        if (!ov.price || ov.price < yMin || ov.price > yMax) continue;
+        if (ov.price === null || ov.price === undefined || ov.price <= 0 || ov.price < yMin || ov.price > yMax) continue;
         const y = yOf(ov.price);
-        ctx.save();
-        ctx.setLineDash([5, 4]);
-        ctx.strokeStyle = ov.color;
-        ctx.lineWidth = 1.15;
-        ctx.beginPath();
-        ctx.moveTo(padL, y);
-        ctx.lineTo(W - padR, y);
-        ctx.stroke();
-        ctx.fillStyle = ov.color;
-        ctx.font = '600 10.5px Inter, sans-serif';
-        ctx.textAlign = 'left';
-        ctx.fillText(`${ov.label} ${ov.price.toFixed(2)}`, W - padR + 4, y + 3.5);
-        ctx.restore();
+        baseCtx.save();
+        baseCtx.setLineDash([5, 4]);
+        baseCtx.strokeStyle = ov.color;
+        baseCtx.lineWidth = 1.15;
+        baseCtx.beginPath();
+        baseCtx.moveTo(padL, y);
+        baseCtx.lineTo(W - padR, y);
+        baseCtx.stroke();
+        baseCtx.fillStyle = ov.color;
+        baseCtx.font = '600 10.5px Inter, sans-serif';
+        baseCtx.textAlign = 'left';
+        baseCtx.fillText(`${ov.label} ${ov.price.toFixed(2)}`, W - padR + 4, y + 3.5);
+        baseCtx.restore();
       }
     }
 
-    // 蜡烛柱绘制（A股红涨绿跌）
-    bars.forEach((b, idx) => {
+    for (let idx = 0; idx < bars.length; idx++) {
+      const b = bars[idx];
       const cx = xOf(idx);
       const isUp = b.close >= b.open;
       const color = isUp ? pal.up : pal.down;
-      ctx.strokeStyle = color;
-      ctx.fillStyle = color;
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo(cx, yOf(b.high));
-      ctx.lineTo(cx, yOf(b.low));
-      ctx.stroke();
+      baseCtx.strokeStyle = color;
+      baseCtx.fillStyle = color;
+      baseCtx.lineWidth = 1.1;
+      baseCtx.beginPath();
+      baseCtx.moveTo(cx, yOf(b.high));
+      baseCtx.lineTo(cx, yOf(b.low));
+      baseCtx.stroke();
 
       const topY = yOf(Math.max(b.open, b.close));
       const botY = yOf(Math.min(b.open, b.close));
       const bodyH = Math.max(1.4, botY - topY);
       if (isUp && candleW >= 5) {
-        ctx.fillStyle = pal.bg;
-        ctx.fillRect(cx - candleW / 2, topY, candleW, bodyH);
-        ctx.strokeRect(cx - candleW / 2, topY, candleW, bodyH);
+        baseCtx.fillStyle = pal.bg;
+        baseCtx.fillRect(cx - candleW / 2, topY, candleW, bodyH);
+        baseCtx.strokeRect(cx - candleW / 2, topY, candleW, bodyH);
       } else {
-        ctx.fillRect(cx - candleW / 2, topY, candleW, bodyH);
+        baseCtx.fillRect(cx - candleW / 2, topY, candleW, bodyH);
       }
-    });
+    }
 
-    // MA 均线绘制
     const maSpecs = [
       ['ma5', pal.ma5],
       ['ma10', pal.ma10],
@@ -689,199 +883,343 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
       ['ma60', pal.ma60],
     ];
     for (const [key, color] of maSpecs) {
-      ctx.beginPath();
+      baseCtx.beginPath();
       let started = false;
-      bars.forEach((b, idx) => {
-        if (b[key] === null || b[key] === undefined) return;
-        const x = xOf(idx), y = yOf(b[key]);
-        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
-      });
+      for (let idx = 0; idx < bars.length; idx++) {
+        const v = bars[idx][key];
+        if (v === null || v === undefined) continue;
+        const x = xOf(idx), y = yOf(v);
+        if (!started) { baseCtx.moveTo(x, y); started = true; } else baseCtx.lineTo(x, y);
+      }
       if (started) {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1.35;
-        ctx.stroke();
+        baseCtx.strokeStyle = color;
+        baseCtx.lineWidth = 1.35;
+        baseCtx.stroke();
       }
     }
 
-    // 副图框架线
-    ctx.strokeStyle = pal.grid;
-    ctx.beginPath();
-    ctx.moveTo(padL, subTop);
-    ctx.lineTo(W - padR, subTop);
-    ctx.moveTo(padL, subTop + subH);
-    ctx.lineTo(W - padR, subTop + subH);
-    ctx.stroke();
+    baseCtx.strokeStyle = pal.grid;
+    baseCtx.beginPath();
+    baseCtx.moveTo(padL, subTop);
+    baseCtx.lineTo(W - padR, subTop);
+    baseCtx.moveTo(padL, subTop + subH);
+    baseCtx.lineTo(W - padR, subTop + subH);
+    baseCtx.stroke();
 
-    // 副图绘制：成交量 / MACD / KDJ / RSI
     const subTitles = {vol: '成交量 VOL', macd: 'MACD (12,26,9)', kdj: 'KDJ (9,3,3)', rsi: 'RSI (14)'};
-    ctx.fillStyle = pal.axis;
-    ctx.font = '600 10px Inter, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText(subTitles[subInd] || '', padL + 4, subTop - 5);
+    baseCtx.fillStyle = pal.axis;
+    baseCtx.font = '600 10px Inter, sans-serif';
+    baseCtx.textAlign = 'left';
+    baseCtx.fillText(subTitles[subInd] ? subTitles[subInd] : '', padL + 4, subTop - 5);
 
     if (subInd === 'vol') {
-      const maxV = Math.max(1, ...bars.map(b => b.volume || 0));
-      bars.forEach((b, idx) => {
+      let maxV = 1;
+      for (let i = 0; i < bars.length; i++) {
+        const v = numOr(bars[i].volume, 0);
+        if (v > maxV) maxV = v;
+      }
+      for (let idx = 0; idx < bars.length; idx++) {
+        const b = bars[idx];
         const isUp = b.close >= b.open;
-        ctx.fillStyle = isUp ? pal.up : pal.down;
-        const bh = Math.min(subH - 6, ((b.volume || 0) / maxV) * (subH - 6));
-        ctx.fillRect(xOf(idx) - candleW / 2, subTop + subH - bh, candleW, bh);
-      });
+        baseCtx.fillStyle = isUp ? pal.up : pal.down;
+        const bh = Math.min(subH - 6, (numOr(b.volume, 0) / maxV) * (subH - 6));
+        baseCtx.fillRect(xOf(idx) - candleW / 2, subTop + subH - bh, candleW, bh);
+      }
     } else if (subInd === 'macd') {
-      const vals = bars.flatMap(b => [b.macd_dif || 0, b.macd_dea || 0, b.macd_hist || 0]);
-      const mBound = Math.max(0.05, ...vals.map(v => Math.abs(v))) * 1.12;
+      let maxAbs = 0.05;
+      for (let i = 0; i < bars.length; i++) {
+        const b = bars[i];
+        const ad = Math.abs(numOr(b.macd_dif, 0));
+        const ae = Math.abs(numOr(b.macd_dea, 0));
+        const ah = Math.abs(numOr(b.macd_hist, 0));
+        if (ad > maxAbs) maxAbs = ad;
+        if (ae > maxAbs) maxAbs = ae;
+        if (ah > maxAbs) maxAbs = ah;
+      }
+      const mBound = maxAbs * 1.12;
       const myOf = v => subTop + (1 - (v + mBound) / (2 * mBound)) * subH;
       const zeroY = myOf(0);
-      ctx.strokeStyle = pal.grid;
-      ctx.beginPath();
-      ctx.moveTo(padL, zeroY);
-      ctx.lineTo(W - padR, zeroY);
-      ctx.stroke();
+      baseCtx.strokeStyle = pal.grid;
+      baseCtx.beginPath();
+      baseCtx.moveTo(padL, zeroY);
+      baseCtx.lineTo(W - padR, zeroY);
+      baseCtx.stroke();
 
-      bars.forEach((b, idx) => {
-        const h = b.macd_hist || 0;
-        ctx.fillStyle = h >= 0 ? pal.up : pal.down;
+      for (let idx = 0; idx < bars.length; idx++) {
+        const h = numOr(bars[idx].macd_hist, 0);
+        baseCtx.fillStyle = h >= 0 ? pal.up : pal.down;
         const y = myOf(h);
-        ctx.fillRect(xOf(idx) - Math.max(1.5, candleW * 0.35), Math.min(y, zeroY), Math.max(3, candleW * 0.7), Math.max(1, Math.abs(y - zeroY)));
-      });
+        baseCtx.fillRect(
+          xOf(idx) - Math.max(1.5, candleW * 0.35),
+          Math.min(y, zeroY),
+          Math.max(3, candleW * 0.7),
+          Math.max(1, Math.abs(y - zeroY)),
+        );
+      }
       for (const [k, col] of [['macd_dif', pal.ma5], ['macd_dea', pal.ma10]]) {
-        ctx.beginPath();
-        bars.forEach((b, idx) => {
-          const x = xOf(idx), y = myOf(b[k] || 0);
-          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        });
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 1.25;
-        ctx.stroke();
+        baseCtx.beginPath();
+        for (let idx = 0; idx < bars.length; idx++) {
+          const x = xOf(idx), y = myOf(numOr(bars[idx][k], 0));
+          if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
+        }
+        baseCtx.strokeStyle = col;
+        baseCtx.lineWidth = 1.25;
+        baseCtx.stroke();
       }
     } else if (subInd === 'kdj') {
       const kyOf = v => subTop + (1 - Math.max(-10, Math.min(110, v)) / 120) * subH;
       for (const [k, col] of [['kdj_k', pal.ma5], ['kdj_d', pal.ma10], ['kdj_j', pal.ma20]]) {
-        ctx.beginPath();
-        bars.forEach((b, idx) => {
-          const x = xOf(idx), y = kyOf(b[k] ?? 50);
-          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        });
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 1.25;
-        ctx.stroke();
+        baseCtx.beginPath();
+        for (let idx = 0; idx < bars.length; idx++) {
+          const x = xOf(idx), y = kyOf(numOr(bars[idx][k], 50));
+          if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
+        }
+        baseCtx.strokeStyle = col;
+        baseCtx.lineWidth = 1.25;
+        baseCtx.stroke();
       }
     } else if (subInd === 'rsi') {
       const ryOf = v => subTop + (1 - Math.max(0, Math.min(100, v)) / 100) * subH;
-      ctx.save();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = pal.grid;
+      baseCtx.save();
+      baseCtx.setLineDash([3, 3]);
+      baseCtx.strokeStyle = pal.grid;
       for (const lv of [30, 70]) {
         const y = ryOf(lv);
-        ctx.beginPath();
-        ctx.moveTo(padL, y);
-        ctx.lineTo(W - padR, y);
-        ctx.stroke();
+        baseCtx.beginPath();
+        baseCtx.moveTo(padL, y);
+        baseCtx.lineTo(W - padR, y);
+        baseCtx.stroke();
       }
-      ctx.restore();
-      ctx.beginPath();
-      bars.forEach((b, idx) => {
-        const x = xOf(idx), y = ryOf(b.rsi14 ?? 50);
-        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      });
-      ctx.strokeStyle = pal.ma20;
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
+      baseCtx.restore();
+      baseCtx.beginPath();
+      for (let idx = 0; idx < bars.length; idx++) {
+        const x = xOf(idx), y = ryOf(numOr(bars[idx].rsi14, 50));
+        if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
+      }
+      baseCtx.strokeStyle = pal.ma20;
+      baseCtx.lineWidth = 1.4;
+      baseCtx.stroke();
     }
 
-    // X轴日期刻度
-    ctx.fillStyle = pal.axis;
-    ctx.font = '10.5px Inter, sans-serif';
-    ctx.textAlign = 'center';
+    baseCtx.fillStyle = pal.axis;
+    baseCtx.font = '10.5px Inter, sans-serif';
+    baseCtx.textAlign = 'center';
     const dateTicks = [0, Math.floor(bars.length / 2), bars.length - 1];
     for (const ti of dateTicks) {
-      if (bars[ti]) ctx.fillText(bars[ti].date, xOf(ti), H - 7);
+      if (bars[ti]) baseCtx.fillText(bars[ti].date, xOf(ti), H - 7);
     }
 
-    const activeIdx = hoverIndex >= 0 && hoverIndex < bars.length ? hoverIndex : bars.length - 1;
-    const fb = bars[activeIdx];
-    if (hoverIndex >= 0 && hoverIndex < bars.length) {
-      const cx = xOf(hoverIndex);
-      const cy = yOf(fb.close);
-      ctx.save();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = pal.cross;
-      ctx.beginPath();
-      ctx.moveTo(cx, padT);
-      ctx.lineTo(cx, H - padB);
-      ctx.moveTo(padL, cy);
-      ctx.lineTo(W - padR, cy);
-      ctx.stroke();
-      ctx.restore();
-    }
+    return {
+      mode: 'kline',
+      empty: false,
+      W,
+      H,
+      dpr,
+      pal,
+      padL,
+      padR,
+      padT,
+      padB,
+      plotW,
+      bars,
+      stepX,
+      yMin,
+      yMax,
+      mainH,
+    };
+  }
 
-    if (hudEl && fb) {
-      hudEl.innerHTML = `
-        <span><b>${escapeHtml(fb.date)}</b></span>
-        <span>开 <b>${fmtNum(fb.open)}</b></span>
-        <span>高 <b>${fmtNum(fb.high)}</b></span>
-        <span>低 <b>${fmtNum(fb.low)}</b></span>
-        <span>收 <b class="${signClass(fb.pct_change)}">${fmtNum(fb.close)} (${fmtPct(fb.pct_change)})</b></span>
-        <span class="ma-dot ma5-c">MA5 ${fmtNum(fb.ma5)}</span>
-        <span class="ma-dot ma10-c">MA10 ${fmtNum(fb.ma10)}</span>
-        <span class="ma-dot ma20-c">MA20 ${fmtNum(fb.ma20)}</span>
-        <span class="ma-dot ma60-c">MA60 ${fmtNum(fb.ma60)}</span>
-      `;
+  function rebuildBaseLayer() {
+    const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    const W = container.clientWidth;
+    const H = container.clientHeight;
+    if (W <= 0 || H <= 0) {
+      layout = null;
+      baseDirty = false;
+      return;
+    }
+    const pxW = Math.round(W * dpr);
+    const pxH = Math.round(H * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+    if (baseCanvas.width !== pxW || baseCanvas.height !== pxH) {
+      baseCanvas.width = pxW;
+      baseCanvas.height = pxH;
+    }
+    baseCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const pal = palette();
+    layout = chartData.period === 'intraday'
+      ? renderIntradayBase(W, H, dpr, pal)
+      : renderKlineBase(W, H, dpr, pal);
+    baseDirty = false;
+    renderedHoverIndex = -2;
+    renderedHudIndex = -2;
+  }
+
+  function paintOverlay() {
+    if (!layout) return;
+    const {W, H, dpr, pal} = layout;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.drawImage(baseCanvas, 0, 0, W, H);
+    renderedHoverIndex = hoverIndex;
+
+    if (layout.empty) return;
+
+    if (layout.mode === 'intraday') {
+      const {points, prevC, padL, padR, padT, padB, plotW, totalSlots, yMin, yMax, mainH} = layout;
+      const focusIdx = hoverIndex >= 0 && hoverIndex < points.length ? hoverIndex : points.length - 1;
+      const focusPt = points[focusIdx];
+      if (hoverIndex >= 0 && hoverIndex < points.length) {
+        const cx = padL + (hoverIndex / (totalSlots - 1)) * plotW;
+        const cy = padT + (1 - (focusPt.price - yMin) / (yMax - yMin)) * mainH;
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = pal.cross;
+        ctx.beginPath();
+        ctx.moveTo(cx, padT);
+        ctx.lineTo(cx, H - padB);
+        ctx.moveTo(padL, cy);
+        ctx.lineTo(W - padR, cy);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (hudEl && focusPt && focusIdx !== renderedHudIndex) {
+        renderedHudIndex = focusIdx;
+        const diffPct = (focusPt.price / prevC - 1) * 100;
+        hudEl.innerHTML = `
+          <span>时间 <b>${escapeHtml(focusPt.time)}</b></span>
+          <span>现价 <b class="${signClass(diffPct)}">${fmtNum(focusPt.price)} (${fmtPct(diffPct)})</b></span>
+          <span style="color:#e67e22">均价 <b>${fmtNum(focusPt.avg_price)}</b></span>
+          <span>分时量 <b>${focusPt.volume}</b></span>
+        `;
+      }
+    } else {
+      const {bars, stepX, padL, padR, padT, padB, yMin, yMax, mainH} = layout;
+      const activeIdx = hoverIndex >= 0 && hoverIndex < bars.length ? hoverIndex : bars.length - 1;
+      const fb = bars[activeIdx];
+      if (hoverIndex >= 0 && hoverIndex < bars.length) {
+        const cx = padL + stepX * (hoverIndex + 0.5);
+        const cy = padT + (1 - (fb.close - yMin) / (yMax - yMin)) * mainH;
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = pal.cross;
+        ctx.beginPath();
+        ctx.moveTo(cx, padT);
+        ctx.lineTo(cx, H - padB);
+        ctx.moveTo(padL, cy);
+        ctx.lineTo(W - padR, cy);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (hudEl && fb && activeIdx !== renderedHudIndex) {
+        renderedHudIndex = activeIdx;
+        hudEl.innerHTML = `
+          <span><b>${escapeHtml(fb.date)}</b></span>
+          <span>开 <b>${fmtNum(fb.open)}</b></span>
+          <span>高 <b>${fmtNum(fb.high)}</b></span>
+          <span>低 <b>${fmtNum(fb.low)}</b></span>
+          <span>收 <b class="${signClass(fb.pct_change)}">${fmtNum(fb.close)} (${fmtPct(fb.pct_change)})</b></span>
+          <span class="ma-dot ma5-c">MA5 ${fmtNum(fb.ma5)}</span>
+          <span class="ma-dot ma10-c">MA10 ${fmtNum(fb.ma10)}</span>
+          <span class="ma-dot ma20-c">MA20 ${fmtNum(fb.ma20)}</span>
+          <span class="ma-dot ma60-c">MA60 ${fmtNum(fb.ma60)}</span>
+        `;
+      }
     }
   }
 
-  function paint() {
+  function flushFrame() {
+    rafId = 0;
     if (!canvas.isConnected) return;
-    if (chartData.period === 'intraday') renderIntraday();
-    else renderKline();
+    if (baseDirty || !layout) {
+      rebuildBaseLayer();
+    }
+    if (!layout) return;
+    if (hasPendingMove) {
+      hasPendingMove = false;
+      if (!layout.empty) {
+        const rect = canvas.getBoundingClientRect();
+        const x = pendingClientX - rect.left;
+        const plotW = rect.width - layout.padL - layout.padR;
+        if (plotW > 0 && x >= layout.padL && x <= rect.width - layout.padR) {
+          if (layout.mode === 'intraday') {
+            hoverIndex = Math.min(
+              layout.points.length - 1,
+              Math.max(0, Math.round(((x - layout.padL) / plotW) * (layout.totalSlots - 1))),
+            );
+          } else {
+            const count = layout.bars.length;
+            hoverIndex = Math.min(count - 1, Math.max(0, Math.floor(((x - layout.padL) / plotW) * count)));
+          }
+        }
+      }
+    }
+    if (hoverIndex !== renderedHoverIndex) {
+      paintOverlay();
+    }
+  }
+
+  function scheduleFrame() {
+    if (!rafId) {
+      rafId = requestAnimationFrame(flushFrame);
+    }
   }
 
   function onPointerMove(ev) {
-    const rect = canvas.getBoundingClientRect();
-    const x = (ev.touches ? ev.touches[0].clientX : ev.clientX) - rect.left;
-    const padL = chartData.period === 'intraday' ? 54 : 56;
-    const padR = chartData.period === 'intraday' ? 56 : 66;
-    const plotW = rect.width - padL - padR;
-    if (x < padL || x > rect.width - padR) return;
-    if (chartData.period === 'intraday') {
-      const pts = chartData.points || [];
-      const totalSlots = Math.max(241, pts.length);
-      const idx = Math.min(pts.length - 1, Math.max(0, Math.round(((x - padL) / plotW) * (totalSlots - 1))));
-      if (idx !== hoverIndex) { hoverIndex = idx; paint(); }
-    } else {
-      const allBars = chartData.bars || [];
-      const count = Math.min(allBars.length, Math.max(30, klineZoomCount));
-      const idx = Math.min(count - 1, Math.max(0, Math.floor(((x - padL) / plotW) * count)));
-      if (idx !== hoverIndex) { hoverIndex = idx; paint(); }
-    }
+    pendingClientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
+    hasPendingMove = true;
+    scheduleFrame();
   }
 
   function onPointerLeave() {
-    hoverIndex = -1;
-    paint();
+    hasPendingMove = false;
+    if (hoverIndex !== -1) {
+      hoverIndex = -1;
+      scheduleFrame();
+    }
   }
 
   function onWheel(ev) {
     if (chartData.period === 'intraday') return;
     ev.preventDefault();
     const delta = ev.deltaY > 0 ? 12 : -12;
-    klineZoomCount = Math.max(30, Math.min(160, klineZoomCount + delta));
-    paint();
+    const nextZoom = Math.max(30, Math.min(160, klineZoomCount + delta));
+    if (nextZoom === klineZoomCount) return;
+    klineZoomCount = nextZoom;
+    baseDirty = true;
+    scheduleFrame();
   }
 
-  canvas.addEventListener('mousemove', onPointerMove);
-  canvas.addEventListener('mouseleave', onPointerLeave);
-  canvas.addEventListener('wheel', onWheel, {passive: false});
-  window.addEventListener('resize', paint);
-  window.addEventListener('guanshi-theme-change', paint);
+  function onResize() {
+    baseDirty = true;
+    scheduleFrame();
+  }
 
-  paint();
+  function onThemeChange() {
+    if (!canvas.isConnected) return;
+    baseDirty = true;
+    flushFrame();
+  }
+
+  canvas.addEventListener('mousemove', onPointerMove, {passive: true});
+  canvas.addEventListener('mouseleave', onPointerLeave, {passive: true});
+  canvas.addEventListener('wheel', onWheel, {passive: false});
+  window.addEventListener('resize', onResize, {passive: true});
+  window.addEventListener('guanshi-theme-change', onThemeChange);
+
+  flushFrame();
   activeChartCleanup = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
     canvas.removeEventListener('mousemove', onPointerMove);
     canvas.removeEventListener('mouseleave', onPointerLeave);
     canvas.removeEventListener('wheel', onWheel);
-    window.removeEventListener('resize', paint);
-    window.removeEventListener('guanshi-theme-change', paint);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('guanshi-theme-change', onThemeChange);
   };
 }
 
@@ -923,20 +1261,78 @@ function renderDualCurveSvg(points, stratKey, benchKey, stratLabel, benchLabel) 
 }
 
 /* ==================== 页面 1：看盘（一屏三栏联动终端） ==================== */
-async function renderWatchView(screen, seq) {
-  const boot = await api('/api/v2/bootstrap?' + new URLSearchParams({mode: currentMode}));
-  if (seq !== navGeneration) return;
-  cachedBootstrap = boot;
-
-  if (!currentCode && boot.watchlist.length) {
-    currentCode = boot.watchlist[0].code;
+async function fetchWatchNetwork(requestedCode, period, mode, needBoot, needStock) {
+  if (needBoot && needStock) {
+    const q = new URLSearchParams({mode, include_stock: '1', period});
+    if (requestedCode) q.set('code', requestedCode);
+    const url = '/api/v2/bootstrap?' + q;
+    const inflightKey = `boot_bundle:${mode}:${period}:${requestedCode || ''}`;
+    const rawBoot = await fetchCached(inflightKey, url, (b, ts) => {
+      storeBootstrapPayload(b, requestedCode, period, mode, ts);
+    });
+    const bootHit = readCache(bootCacheKey(mode));
+    const bootCore = bootHit ? bootHit.data : {
+      overview: rawBoot.overview,
+      watchlist: rawBoot.watchlist,
+      account: rawBoot.account,
+      llm: rawBoot.llm,
+    };
+    if (rawBoot.stock) {
+      return {boot: bootCore, stockWs: rawBoot.stock};
+    }
+    const fallbackCode = requestedCode || (bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
+    const stockWs = await fetchStockWorkspace(fallbackCode, period, mode);
+    return {boot: bootCore, stockWs};
   }
-  const stockWs = await api('/api/v2/stock?' + new URLSearchParams({
-    code: currentCode,
-    period: currentPeriod,
-    mode: currentMode,
-  }));
-  if (seq !== navGeneration) return;
+
+  if (needBoot) {
+    const url = '/api/v2/bootstrap?' + new URLSearchParams({mode});
+    const rawBoot = await fetchCached(bootCacheKey(mode), url, (b, ts) => {
+      storeBootstrapPayload(b, null, period, mode, ts);
+    });
+    const bootHit = readCache(bootCacheKey(mode));
+    const bootCore = bootHit ? bootHit.data : rawBoot;
+    const targetCode = requestedCode || (bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
+    const stockHit = readCache(stockCacheKey(targetCode, period, mode));
+    const stockWs = stockHit ? stockHit.data : await fetchStockWorkspace(targetCode, period, mode);
+    return {boot: bootCore, stockWs};
+  }
+
+  const bootHit = readCache(bootCacheKey(mode));
+  const bootCore = bootHit ? bootHit.data : null;
+  const targetCode = requestedCode || (bootCore && bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
+  const stockWs = await fetchStockWorkspace(targetCode, period, mode);
+  return {boot: bootCore, stockWs};
+}
+
+async function loadWatchData(params) {
+  const mode = currentMode;
+  const period = currentPeriod;
+  const bootHit = readCache(bootCacheKey(mode));
+  const targetCode = params.get('code')
+    || currentCode
+    || (bootHit && bootHit.data.watchlist.length ? bootHit.data.watchlist[0].code : 'sh.688256');
+  const stockHit = readCache(stockCacheKey(targetCode, period, mode));
+  if (bootHit && stockHit) {
+    return {
+      boot: bootHit.data,
+      stockWs: stockHit.data,
+      bootStale: !bootHit.fresh,
+      stockStale: !stockHit.fresh,
+    };
+  }
+  if (bootHit && !stockHit) {
+    const stockWs = await fetchStockWorkspace(targetCode, period, mode);
+    return {boot: bootHit.data, stockWs, bootStale: !bootHit.fresh, stockStale: false};
+  }
+  const {boot, stockWs} = await fetchWatchNetwork(targetCode, period, mode, true, true);
+  return {boot, stockWs, bootStale: false, stockStale: false};
+}
+
+function mountWatchDom(screen, seq, boot, initialStockWs) {
+  let stockWs = initialStockWs;
+  cachedBootstrap = boot;
+  currentCode = stockWs.detail.code;
 
   const detail = stockWs.detail;
   const score = stockWs.score;
@@ -1148,12 +1544,19 @@ async function renderWatchView(screen, seq) {
       }));
     } else {
       if (!cachedHotPool) {
-        listEl.innerHTML = '<li style="padding:14px;font-size:12px;color:var(--text-sub)">正在加载全A活跃榜…</li>';
-        try {
-          const sc = await api('/api/v2/screener?' + new URLSearchParams({pool: 'active', mode: currentMode}));
-          cachedHotPool = sc.rows || [];
-        } catch (_) {
-          cachedHotPool = [];
+        const hotHit = readCache(screenerCacheKey('active', currentMode, 'all'));
+        if (hotHit) {
+          cachedHotPool = hotHit.data.rows;
+        } else {
+          listEl.innerHTML = '<li style="padding:14px;font-size:12px;color:var(--text-sub)">正在加载全A活跃榜…</li>';
+          try {
+            const sc = await fetchScreenerData('active', currentMode, 'all');
+            if (seq !== navGeneration) return;
+            cachedHotPool = sc.rows;
+          } catch (err) {
+            logBackgroundWarning(err);
+            cachedHotPool = [];
+          }
         }
       }
       rows = cachedHotPool.slice(0, 30).map(r => ({
@@ -1198,7 +1601,7 @@ async function renderWatchView(screen, seq) {
     };
   }
 
-  // 图表周期与副图切换
+  // 图表周期与副图切换（支持 SWR 0ms 周期秒切）
   for (const pb of screen.querySelectorAll('#period-tabs button')) {
     pb.onclick = async () => {
       if (pb.dataset.period === currentPeriod) return;
@@ -1206,10 +1609,28 @@ async function renderWatchView(screen, seq) {
       for (const x of screen.querySelectorAll('#period-tabs button')) x.classList.toggle('active', x === pb);
       byId('subind-tabs').hidden = currentPeriod === 'intraday';
       byId('zoom-btns').hidden = currentPeriod === 'intraday';
+      const periodSnap = currentPeriod;
+      const codeSnap = currentCode;
+      const modeSnap = currentMode;
+      const hit = readCache(stockCacheKey(codeSnap, periodSnap, modeSnap));
+      if (hit) {
+        stockWs = hit.data;
+        mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd);
+        if (!hit.fresh) {
+          fetchStockWorkspace(codeSnap, periodSnap, modeSnap).then(freshWs => {
+            if (seq === navGeneration && currentCode === codeSnap && currentPeriod === periodSnap && currentMode === modeSnap) {
+              stockWs = freshWs;
+              mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd);
+            }
+          }).catch(logBackgroundWarning);
+        }
+        return;
+      }
       try {
-        const refreshed = await api('/api/v2/stock?' + new URLSearchParams({code: currentCode, period: currentPeriod, mode: currentMode}));
-        if (seq !== navGeneration) return;
-        mountStockChart(byId('kline-stage'), byId('chart-hud'), refreshed.chart, refreshed.score.levels, currentSubInd);
+        const refreshed = await fetchStockWorkspace(codeSnap, periodSnap, modeSnap);
+        if (seq !== navGeneration || currentPeriod !== periodSnap) return;
+        stockWs = refreshed;
+        mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd);
       } catch (err) {
         showToast(displayError(err));
       }
@@ -1220,14 +1641,14 @@ async function renderWatchView(screen, seq) {
     sb.onclick = () => {
       currentSubInd = sb.dataset.sub;
       for (const x of screen.querySelectorAll('#subind-tabs button')) x.classList.toggle('active', x === sb);
-      mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, lv, currentSubInd);
+      mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd);
     };
   }
 
   for (const zb of screen.querySelectorAll('#zoom-btns button')) {
     zb.onclick = () => {
       klineZoomCount = Math.max(30, Math.min(160, klineZoomCount + Number(zb.dataset.zoom)));
-      mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, lv, currentSubInd);
+      mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd);
     };
   }
 
@@ -1383,6 +1804,7 @@ async function renderWatchView(screen, seq) {
         force: Boolean(stockWs.cached_ai),
       });
       stockWs.cached_ai = res;
+      storeStockPayload(stockWs, detail.code, currentPeriod, currentMode);
       aiBox.innerHTML = `<div class="ai-body" style="white-space:normal">${renderRichText(res.content)}</div><p style="margin:6px 0 0;font-size:11px;color:var(--text-faint)">模型：${escapeHtml(res.model)}</p>`;
       aiBtn.textContent = '重新诊断';
     } catch (err) {
@@ -1441,14 +1863,13 @@ function bindSectorJumps(root) {
 }
 
 /* ==================== 页面 2：选股 · 预测（0-100 多维量化雷达） ==================== */
-async function renderScreenerView(screen, seq) {
-  const data = await api('/api/v2/screener?' + new URLSearchParams({
-    pool: screenerPool,
-    mode: currentMode,
-    rating: screenerRating,
-  }));
-  if (seq !== navGeneration) return;
+function fetchScreenerData(pool, mode, rating) {
+  const key = screenerCacheKey(pool, mode, rating);
+  const url = '/api/v2/screener?' + new URLSearchParams({pool, mode, rating});
+  return fetchCached(key, url);
+}
 
+function mountScreenerDom(screen, seq, data) {
   const c = data.counts;
   const ratingTabs = [
     {id: 'all', label: '全部覆盖', count: data.total_count},
@@ -1586,9 +2007,13 @@ async function renderScreenerView(screen, seq) {
 }
 
 /* ==================== 页面 3：每日复盘（盘后三步闭环） ==================== */
-async function renderReviewView(screen, seq, params) {
-  const rev = await api('/api/v2/review?' + new URLSearchParams({mode: currentMode}));
-  if (seq !== navGeneration) return;
+function fetchReviewData(mode) {
+  const key = reviewCacheKey(mode);
+  const url = '/api/v2/review?' + new URLSearchParams({mode});
+  return fetchCached(key, url);
+}
+
+function mountReviewDom(screen, seq, rev, params) {
   const presetPlanCode = params.get('plan_code') || (rev.checkup[0] ? rev.checkup[0].code : 'sh.688256');
 
   const checkupRows = rev.checkup.map(item => `
@@ -1846,19 +2271,44 @@ async function renderReviewView(screen, seq, params) {
 }
 
 /* ==================== 页面 4：模拟交易（7×24 仿真实券商账户） ==================== */
-async function renderTradeView(screen, seq, params) {
-  const acc = await api('/api/v2/account');
-  if (seq !== navGeneration) return;
+async function fetchOptionalStock(code, mode) {
+  try {
+    return await fetchStockWorkspace(code, 'day', mode);
+  } catch (err) {
+    if (redirectingToAuth) throw err;
+    logBackgroundWarning(err);
+    return null;
+  }
+}
+
+async function fetchTradeData(params, mode, forceAccount = false, forceQuote = false) {
+  const accHit = !forceAccount ? readCache('account') : null;
+  const specCode = params.get('code')
+    || (accHit && accHit.data.positions[0] ? accHit.data.positions[0].code : (currentCode || 'sh.688256'));
+  const quoteHit = !forceQuote ? readCache(stockCacheKey(specCode, 'day', mode)) : null;
+
+  const [acc, specWs] = await Promise.all([
+    accHit ? Promise.resolve(accHit.data) : fetchCached('account', '/api/v2/account'),
+    quoteHit ? Promise.resolve(quoteHit.data) : fetchOptionalStock(specCode, mode),
+  ]);
+
+  const initCode = params.get('code') || (acc.positions[0] ? acc.positions[0].code : (currentCode || 'sh.688256'));
+  let finalWs = specWs;
+  if (initCode !== specCode) {
+    const matchedHit = !forceQuote ? readCache(stockCacheKey(initCode, 'day', mode)) : null;
+    finalWs = matchedHit ? matchedHit.data : await fetchOptionalStock(initCode, mode);
+  }
+  return {
+    acc,
+    quoteInfo: finalWs ? finalWs.detail : null,
+    initCode,
+  };
+}
+
+function mountTradeDom(screen, seq, acc, quoteInfo, params) {
   const s = acc.summary;
   const initCode = params.get('code') || (acc.positions[0] ? acc.positions[0].code : currentCode || 'sh.688256');
   const initSide = params.get('side') === 'sell' ? 'sell' : 'buy';
-
-  let quoteInfo = null;
-  try {
-    const ws = await api('/api/v2/stock?' + new URLSearchParams({code: initCode, period: 'day', mode: currentMode}));
-    if (seq !== navGeneration) return;
-    quoteInfo = ws.detail;
-  } catch (_) {}
 
   const posRows = acc.positions.map(p => `
     <tr>
@@ -2143,7 +2593,7 @@ async function renderTradeView(screen, seq, params) {
 
   async function refreshQuote(codeRaw) {
     try {
-      const ws = await api('/api/v2/stock?' + new URLSearchParams({code: codeRaw, period: 'day', mode: currentMode}));
+      const ws = await fetchStockWorkspace(codeRaw, 'day', currentMode);
       activeQuote = ws.detail;
       ttCode.value = activeQuote.code;
       if (activeQuote.price) ttPrice.value = Number(activeQuote.price).toFixed(2);
@@ -2246,13 +2696,7 @@ async function renderTradeView(screen, seq, params) {
 }
 
 /* ==================== 页面 5：模型与管理员设置（#settings） ==================== */
-async function renderSettingsView(screen, seq) {
-  const [llmData, adminData] = await Promise.all([
-    api('/api/llm-config'),
-    currentUser && currentUser.role === 'admin' ? api('/api/auth/admin') : Promise.resolve(null),
-  ]);
-  if (seq !== navGeneration) return;
-
+function mountSettingsDom(screen, llmData, adminData) {
   let latestAdmin = adminData;
   const typeNames = {gemini: 'Gemini API', openai_compat: 'OpenAI 兼容', ollama: '本机 Ollama'};
 
@@ -2515,7 +2959,130 @@ async function renderSettingsView(screen, seq) {
   buildSettingsDom(llmData);
 }
 
-/* 主路由调度 */
+/* 主路由调度（支持 SWR 0ms 秒开直出 + 冷启动会话与业务数据 1-RTT 并发加载） */
+function canBackgroundRefreshDom(screen, seq) {
+  if (seq !== navGeneration || redirectingToAuth) return false;
+  const active = document.activeElement;
+  if (active && screen.contains(active)) {
+    const tag = active.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return false;
+  }
+  const btDrawer = byId('bt-drawer');
+  if (btDrawer && !btDrawer.hidden) return false;
+  const resetBox = byId('reset-account-box');
+  if (resetBox && !resetBox.hidden) return false;
+  return true;
+}
+
+function tryPaintRouteFromCache(route, params, screen, seq) {
+  if (!sessionChecked || redirectingToAuth) return false;
+
+  if (route === 'watch') {
+    const modeSnap = currentMode;
+    const periodSnap = currentPeriod;
+    const bootHit = readCache(bootCacheKey(modeSnap));
+    if (!bootHit) return false;
+    const targetCode = params.get('code')
+      || currentCode
+      || (bootHit.data.watchlist.length ? bootHit.data.watchlist[0].code : 'sh.688256');
+    const stockHit = readCache(stockCacheKey(targetCode, periodSnap, modeSnap));
+    if (!stockHit) return false;
+
+    mountWatchDom(screen, seq, bootHit.data, stockHit.data);
+    screen.setAttribute('aria-busy', 'false');
+
+    if (!bootHit.fresh || !stockHit.fresh) {
+      const codeSnap = stockHit.data.detail.code;
+      fetchWatchNetwork(codeSnap, periodSnap, modeSnap, !bootHit.fresh, !stockHit.fresh)
+        .then(({boot, stockWs}) => {
+          if (
+            canBackgroundRefreshDom(screen, seq)
+            && currentMode === modeSnap
+            && currentPeriod === periodSnap
+            && currentCode === stockWs.detail.code
+          ) {
+            mountWatchDom(screen, seq, boot, stockWs);
+          }
+        })
+        .catch(logBackgroundWarning);
+    }
+    return true;
+  }
+
+  if (route === 'screener') {
+    const poolSnap = screenerPool;
+    const modeSnap = currentMode;
+    const ratingSnap = screenerRating;
+    const scHit = readCache(screenerCacheKey(poolSnap, modeSnap, ratingSnap));
+    if (!scHit) return false;
+
+    mountScreenerDom(screen, seq, scHit.data);
+    screen.setAttribute('aria-busy', 'false');
+
+    if (!scHit.fresh) {
+      fetchScreenerData(poolSnap, modeSnap, ratingSnap)
+        .then(fresh => {
+          if (
+            canBackgroundRefreshDom(screen, seq)
+            && screenerPool === poolSnap
+            && currentMode === modeSnap
+            && screenerRating === ratingSnap
+          ) {
+            mountScreenerDom(screen, seq, fresh);
+          }
+        })
+        .catch(logBackgroundWarning);
+    }
+    return true;
+  }
+
+  if (route === 'review') {
+    const modeSnap = currentMode;
+    const revHit = readCache(reviewCacheKey(modeSnap));
+    if (!revHit) return false;
+
+    mountReviewDom(screen, seq, revHit.data, params);
+    screen.setAttribute('aria-busy', 'false');
+
+    if (!revHit.fresh) {
+      fetchReviewData(modeSnap)
+        .then(fresh => {
+          if (canBackgroundRefreshDom(screen, seq) && currentMode === modeSnap) {
+            mountReviewDom(screen, seq, fresh, params);
+          }
+        })
+        .catch(logBackgroundWarning);
+    }
+    return true;
+  }
+
+  if (route === 'trade') {
+    const modeSnap = currentMode;
+    const accHit = readCache('account');
+    if (!accHit) return false;
+    const initCode = params.get('code')
+      || (accHit.data.positions[0] ? accHit.data.positions[0].code : (currentCode || 'sh.688256'));
+    const quoteHit = readCache(stockCacheKey(initCode, 'day', modeSnap));
+    if (!quoteHit) return false;
+
+    mountTradeDom(screen, seq, accHit.data, quoteHit.data.detail, params);
+    screen.setAttribute('aria-busy', 'false');
+
+    if (!accHit.fresh || !quoteHit.fresh) {
+      fetchTradeData(params, modeSnap, !accHit.fresh, !quoteHit.fresh)
+        .then(({acc, quoteInfo}) => {
+          if (canBackgroundRefreshDom(screen, seq) && currentMode === modeSnap) {
+            mountTradeDom(screen, seq, acc, quoteInfo, params);
+          }
+        })
+        .catch(logBackgroundWarning);
+    }
+    return true;
+  }
+
+  return false;
+}
+
 async function renderRoute(showSkeleton = true) {
   const seq = ++navGeneration;
   const {route, params} = parseRoute();
@@ -2528,29 +3095,74 @@ async function renderRoute(showSkeleton = true) {
     link.classList.toggle('active', link.dataset.route === route);
   }
 
+  if (route !== 'watch') {
+    cleanupActiveChart();
+  }
+
   const screen = byId('screen');
+  if (tryPaintRouteFromCache(route, params, screen, seq)) {
+    return;
+  }
+
   screen.setAttribute('aria-busy', 'true');
   if (showSkeleton) {
     screen.innerHTML = '<div class="v2-loading" role="status">正在同步实时行情与个人数据…</div>';
   }
 
   try {
-    const authed = await ensureSession();
-    if (!authed || seq !== navGeneration) return;
+    const sessionTask = ensureSession();
 
     if (route === 'watch') {
-      await renderWatchView(screen, seq);
+      const modeSnap = currentMode;
+      const periodSnap = currentPeriod;
+      const [authed, bundle] = await Promise.all([sessionTask, loadWatchData(params)]);
+      if (!authed || seq !== navGeneration) return;
+      mountWatchDom(screen, seq, bundle.boot, bundle.stockWs);
+      if (bundle.bootStale || bundle.stockStale) {
+        const codeSnap = bundle.stockWs.detail.code;
+        fetchWatchNetwork(codeSnap, periodSnap, modeSnap, bundle.bootStale, bundle.stockStale)
+          .then(({boot, stockWs}) => {
+            if (
+              canBackgroundRefreshDom(screen, seq)
+              && currentMode === modeSnap
+              && currentPeriod === periodSnap
+              && currentCode === stockWs.detail.code
+            ) {
+              mountWatchDom(screen, seq, boot, stockWs);
+            }
+          })
+          .catch(logBackgroundWarning);
+      }
     } else if (route === 'screener') {
-      await renderScreenerView(screen, seq);
+      const [authed, data] = await Promise.all([
+        sessionTask,
+        fetchScreenerData(screenerPool, currentMode, screenerRating),
+      ]);
+      if (!authed || seq !== navGeneration) return;
+      mountScreenerDom(screen, seq, data);
     } else if (route === 'review') {
-      await renderReviewView(screen, seq, params);
+      const [authed, rev] = await Promise.all([
+        sessionTask,
+        fetchReviewData(currentMode),
+      ]);
+      if (!authed || seq !== navGeneration) return;
+      mountReviewDom(screen, seq, rev, params);
     } else if (route === 'trade') {
-      await renderTradeView(screen, seq, params);
+      const [authed, tradeBundle] = await Promise.all([
+        sessionTask,
+        fetchTradeData(params, currentMode),
+      ]);
+      if (!authed || seq !== navGeneration) return;
+      mountTradeDom(screen, seq, tradeBundle.acc, tradeBundle.quoteInfo, params);
     } else {
-      await renderSettingsView(screen, seq);
+      const llmTask = api('/api/llm-config');
+      const adminTask = sessionTask.then(ok => (ok && currentUser && currentUser.role === 'admin' ? api('/api/auth/admin') : null));
+      const [authed, llmData, adminData] = await Promise.all([sessionTask, llmTask, adminTask]);
+      if (!authed || seq !== navGeneration) return;
+      mountSettingsDom(screen, llmData, adminData);
     }
   } catch (err) {
-    if (seq === navGeneration) {
+    if (seq === navGeneration && !redirectingToAuth) {
       screen.innerHTML = `
         <section class="v2-card side-card" style="max-width:560px;margin:32px auto;text-align:center">
           <h2>行情或服务暂时未能响应</h2>
@@ -2562,7 +3174,9 @@ async function renderRoute(showSkeleton = true) {
       if (rb) rb.onclick = () => renderRoute(true);
     }
   } finally {
-    if (seq === navGeneration) screen.setAttribute('aria-busy', 'false');
+    if (seq === navGeneration && !redirectingToAuth) {
+      screen.setAttribute('aria-busy', 'false');
+    }
   }
 }
 
@@ -2570,6 +3184,7 @@ async function renderRoute(showSkeleton = true) {
 initThemeToggle();
 initModeSwitch();
 initGlobalSearch();
+initHoverPrefetch();
 
 const logoutBtn = byId('logout-btn');
 if (logoutBtn) {

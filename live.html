@@ -15,6 +15,38 @@
         document.documentElement.setAttribute('data-theme', savedTheme);
       }
     } catch (_) {}
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      const rawHash = location.hash.slice(1);
+      const [rawName, hashQuery] = rawHash.split('?');
+      const params = new URLSearchParams(location.search);
+      if (hashQuery) new URLSearchParams(hashQuery).forEach((v, k) => params.set(k, v));
+      const alias = rawName === 'models' ? 'settings'
+        : rawName === 'account' ? 'trade'
+        : rawName === 'report' ? 'watch'
+        : rawName;
+      const route = (alias === 'screener' || alias === 'review' || alias === 'trade' || alias === 'settings') ? alias : 'watch';
+      // 提前并发预热会话与首屏接口；空分支仅抑制 defer 加载前的未捕获告警，原 Promise 异常仍由 live.js await 处理
+      const noop = () => {};
+      const sessReq = fetch('/api/auth/session', {cache: 'no-store'});
+      sessReq.catch(noop);
+      let dataUrl = null;
+      if (route === 'watch') {
+        const q = new URLSearchParams({
+          mode: 'swing',
+          include_stock: '1',
+          period: 'day',
+          code: params.get('code') || 'sh.688256',
+        });
+        dataUrl = '/api/v2/bootstrap?' + q;
+      } else if (route === 'screener') {
+        dataUrl = '/api/v2/screener?pool=hs300&mode=swing&rating=all';
+      } else if (route === 'review') {
+        dataUrl = '/api/v2/review?mode=swing';
+      }
+      const dataReq = dataUrl ? fetch(dataUrl, {cache: 'no-store'}) : null;
+      if (dataReq) dataReq.catch(noop);
+      window.__guanshiBoot = {session: sessReq, url: dataUrl, response: dataReq};
+    }
   </script>
   <script src="live.js" defer></script>
 </head>
