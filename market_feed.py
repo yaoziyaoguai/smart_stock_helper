@@ -1,17 +1,22 @@
 """观市 2.0 全 A 股准实时行情、复权 K 线、板块冷热与拼音搜索网关（东方财富主源 + 腾讯财经双源容灾）。"""
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as day_time
-from http.client import HTTPException
+import gzip
+from http.client import BadStatusLine, HTTPConnection, HTTPException, HTTPSConnection, RemoteDisconnected
 import json
 import math
+import queue
 import re
+import socket
+import ssl
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urljoin, urlsplit
+import zlib
 from zoneinfo import ZoneInfo
 
 import quant_v2
@@ -25,6 +30,12 @@ BARE_RE = re.compile(r"^[0-9]{6}$")
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
     "Referer": "https://quote.eastmoney.com/",
+}
+
+_POOL_HEADERS = {
+    **HEADERS,
+    "Accept-Encoding": "gzip",
+    "Connection": "keep-alive",
 }
 
 CORE_INDICES = (
@@ -126,35 +137,430 @@ def _list_node(obj: dict, key: str) -> list:
     return val if isinstance(val, list) else []
 
 
+class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
+    """守护线程有界工作池：继承 ThreadPoolExecutor，并将工作线程标记为 daemon 以免后台 SWR 刷新阻塞进程退出。"""
+
+    def __init__(self, max_workers: int = 8, thread_name_prefix: str = "guanshi-swr"):
+        super().__init__(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
+        self._sem = threading.BoundedSemaphore(max_workers * 16)
+
+    def _adjust_thread_count(self) -> None:
+        if self._idle_semaphore.acquire(timeout=0):
+            return
+        num_threads = len(self._threads)
+        if num_threads < self._max_workers:
+            t = threading.Thread(
+                name=f"{self._thread_name_prefix}_{num_threads}",
+                target=self._daemon_worker,
+                daemon=True,
+            )
+            t.start()
+            self._threads.add(t)
+
+    def _daemon_worker(self) -> None:
+        work_queue = self._work_queue
+        idle_sem = self._idle_semaphore
+        while True:
+            work_item = work_queue.get(block=True)
+            if work_item is None:
+                work_queue.put(None)
+                return
+            work_item.run()
+            del work_item
+            idle_sem.release()
+
+    def submit_bg(self, fn) -> bool:
+        if not self._sem.acquire(blocking=False):
+            return False
+        def _wrapped() -> None:
+            try:
+                fn()
+            finally:
+                self._sem.release()
+        try:
+            self.submit(_wrapped)
+            return True
+        except RuntimeError:
+            self._sem.release()
+            return False
+
+
+_SWR_EXECUTOR = _DaemonThreadPoolExecutor(max_workers=8, thread_name_prefix="guanshi-swr")
+_IO_EXECUTOR = _DaemonThreadPoolExecutor(max_workers=24, thread_name_prefix="guanshi-io")
+
+
+class _SingleFlight:
+    __slots__ = ("event", "value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: object = None
+        self.error: BaseException | None = None
+
+
 class _TTLCache:
-    def __init__(self):
+    """支持 Stale-While-Revalidate (SWR) 零阻塞后台重验与冷未命中 Singleflight 并发合并的线程安全缓存。"""
+
+    def __init__(self, *, time_fn=time.monotonic, bg_executor: _DaemonThreadPoolExecutor | None = None):
         self._lock = threading.Lock()
-        self._data: dict[str, tuple[float, object]] = {}
+        self._time = time_fn
+        self._bg = bg_executor if bg_executor is not None else _SWR_EXECUTOR
+        self._data: dict[str, tuple[float, float, object]] = {}
+        self._inflight: dict[str, _SingleFlight] = {}
 
     def get(self, key: str):
-        now_t = time.monotonic()
+        now_t = self._time()
         with self._lock:
             hit = self._data.get(key)
             if hit is None:
                 return None
-            exp, value = hit
-            if now_t >= exp:
+            fresh_exp, stale_exp, value = hit
+            if now_t < fresh_exp:
+                return value
+            if now_t >= stale_exp:
                 self._data.pop(key, None)
-                return None
-            return value
+            return None
 
-    def set(self, key: str, value: object, ttl: float) -> None:
+    def inspect(self, key: str) -> tuple[str, object]:
+        now_t = self._time()
         with self._lock:
-            self._data[key] = (time.monotonic() + ttl, value)
+            hit = self._data.get(key)
+            if hit is None:
+                return "miss", None
+            fresh_exp, stale_exp, value = hit
+            if now_t < fresh_exp:
+                return "fresh", value
+            if now_t < stale_exp:
+                return "stale", value
+            self._data.pop(key, None)
+            return "miss", None
+
+    def set(self, key: str, value: object, ttl: float, stale_ttl: float | None = None) -> None:
+        now_t = self._time()
+        fresh_exp = now_t + ttl
+        stale_exp = (now_t + max(ttl, stale_ttl)) if (stale_ttl is not None and stale_ttl > 0.0) else fresh_exp
+        with self._lock:
+            self._data[key] = (fresh_exp, stale_exp, value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def singleflight(self, key: str, loader):
+        with self._lock:
+            flight = self._inflight.get(key)
+            if flight is not None:
+                is_leader = False
+            else:
+                flight = _SingleFlight()
+                self._inflight[key] = flight
+                is_leader = True
+
+        if not is_leader:
+            flight.event.wait()
+            if flight.error is not None:
+                raise flight.error
+            return flight.value
+
+        try:
+            loaded = loader()
+        except BaseException as exc:
+            with self._lock:
+                flight.error = exc
+                self._inflight.pop(key, None)
+                flight.event.set()
+            raise
+
+        with self._lock:
+            flight.value = loaded
+            self._inflight.pop(key, None)
+            flight.event.set()
+        return loaded
+
+    def refresh_async(self, key: str, loader) -> None:
+        with self._lock:
+            if key in self._inflight:
+                return
+            flight = _SingleFlight()
+            self._inflight[key] = flight
+
+        def _bg_task() -> None:
+            try:
+                loaded = loader()
+            except (MarketDataError, HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError, json.JSONDecodeError) as exc:
+                with self._lock:
+                    flight.error = exc
+                    self._inflight.pop(key, None)
+                    flight.event.set()
+                return
+            except BaseException as exc:
+                with self._lock:
+                    flight.error = exc
+                    self._inflight.pop(key, None)
+                    flight.event.set()
+                raise
+            with self._lock:
+                flight.value = loaded
+                self._inflight.pop(key, None)
+                flight.event.set()
+
+        if not self._bg.submit_bg(_bg_task):
+            with self._lock:
+                flight.error = MarketDataError("后台刷新队列繁忙")
+                self._inflight.pop(key, None)
+                flight.event.set()
+
+    def get_or_load(
+        self,
+        key: str,
+        loader,
+        fresh_ttl: float,
+        stale_ttl: float | None = None,
+        *,
+        ttl_resolver=None,
+    ):
+        eff_stale = stale_ttl if stale_ttl is not None else max(fresh_ttl * 6.0, 30.0)
+        now_t = self._time()
+        bg_flight: _SingleFlight | None = None
+        sync_flight: _SingleFlight | None = None
+        is_leader = False
+        stale_value: object = None
+        has_stale = False
+
+        with self._lock:
+            hit = self._data.get(key)
+            if hit is not None:
+                fresh_exp, stale_exp, cached_val = hit
+                if now_t < fresh_exp:
+                    return cached_val
+                if now_t < stale_exp:
+                    stale_value = cached_val
+                    has_stale = True
+                    if key not in self._inflight:
+                        bg_flight = _SingleFlight()
+                        self._inflight[key] = bg_flight
+                else:
+                    self._data.pop(key, None)
+
+            if not has_stale:
+                existing = self._inflight.get(key)
+                if existing is not None:
+                    sync_flight = existing
+                    is_leader = False
+                else:
+                    sync_flight = _SingleFlight()
+                    self._inflight[key] = sync_flight
+                    is_leader = True
+
+        if has_stale:
+            if bg_flight is not None:
+                def _bg_revalidate() -> None:
+                    assert bg_flight is not None
+                    try:
+                        loaded = loader()
+                    except (MarketDataError, HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError, json.JSONDecodeError) as exc:
+                        with self._lock:
+                            bg_flight.error = exc
+                            self._inflight.pop(key, None)
+                            bg_flight.event.set()
+                        return
+                    except BaseException as exc:
+                        with self._lock:
+                            bg_flight.error = exc
+                            self._inflight.pop(key, None)
+                            bg_flight.event.set()
+                        raise
+                    write_t = self._time()
+                    f_ttl, s_ttl = ttl_resolver(loaded) if ttl_resolver is not None else (fresh_ttl, eff_stale)
+                    s_win = max(f_ttl, s_ttl) if s_ttl > 0.0 else f_ttl
+                    with self._lock:
+                        self._data[key] = (write_t + f_ttl, write_t + s_win, loaded)
+                        bg_flight.value = loaded
+                        self._inflight.pop(key, None)
+                        bg_flight.event.set()
+
+                if not self._bg.submit_bg(_bg_revalidate):
+                    with self._lock:
+                        bg_flight.error = MarketDataError("后台重验队列繁忙")
+                        self._inflight.pop(key, None)
+                        bg_flight.event.set()
+            return stale_value
+
+        assert sync_flight is not None
+        if not is_leader:
+            sync_flight.event.wait()
+            if sync_flight.error is not None:
+                raise sync_flight.error
+            return sync_flight.value
+
+        try:
+            loaded = loader()
+        except BaseException as exc:
+            with self._lock:
+                sync_flight.error = exc
+                self._inflight.pop(key, None)
+                sync_flight.event.set()
+            raise
+
+        write_t = self._time()
+        f_ttl, s_ttl = ttl_resolver(loaded) if ttl_resolver is not None else (fresh_ttl, eff_stale)
+        s_win = max(f_ttl, s_ttl) if s_ttl > 0.0 else f_ttl
+        with self._lock:
+            self._data[key] = (write_t + f_ttl, write_t + s_win, loaded)
+            sync_flight.value = loaded
+            self._inflight.pop(key, None)
+            sync_flight.event.set()
+        return loaded
+
+
+_SSL_CONTEXT = ssl.create_default_context()
+
+
+class _FastHTTPConnection(HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+class _FastHTTPSConnection(HTTPSConnection):
+    def connect(self) -> None:
+        # 在 TLS 握手前启用 TCP_NODELAY，消除 ClientHello/Finished 往返上的 Nagle 延迟
+        HTTPConnection.connect(self)
+        raw_sock = self.sock
+        if raw_sock is None:
+            raise MarketDataError("行情上游 TCP 连接未就绪")
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            server_hostname = self._tunnel_host if self._tunnel_host else self.host
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+        except (OSError, TimeoutError):
+            self.sock = None
+            raw_sock.close()
+            raise
+
+
+class _KeepAliveHTTPPool:
+    """按 (scheme, host, port) 维护线程安全的 HTTP/1.1 Keep-Alive + Gzip 连接池。"""
+
+    def __init__(self, *, max_per_host: int = 16, ssl_context: ssl.SSLContext | None = None):
+        self._lock = threading.Lock()
+        self._max_per_host = max_per_host
+        self._ssl_context = ssl_context if ssl_context is not None else _SSL_CONTEXT
+        self._idle: dict[tuple[str, str, int], deque[HTTPConnection]] = {}
+
+    def _make_conn(self, scheme: str, host: str, port: int, timeout: float) -> HTTPConnection:
+        if scheme == "https":
+            return _FastHTTPSConnection(host, port, timeout=timeout, context=self._ssl_context)
+        return _FastHTTPConnection(host, port, timeout=timeout)
+
+    def _borrow(self, scheme: str, host: str, port: int, timeout: float) -> tuple[HTTPConnection, bool]:
+        key = (scheme, host, port)
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                conn = bucket.pop()
+                sock = conn.sock
+                if sock is None or sock.fileno() < 0:
+                    conn.close()
+                    continue
+                try:
+                    conn.timeout = timeout
+                    sock.settimeout(timeout)
+                except OSError:
+                    conn.close()
+                    continue
+                return conn, True
+        return self._make_conn(scheme, host, port, timeout), False
+
+    def _release(self, key: tuple[str, str, int], conn: HTTPConnection) -> None:
+        if conn.sock is None:
+            conn.close()
+            return
+        evicted: HTTPConnection | None = None
+        with self._lock:
+            bucket = self._idle.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._idle[key] = bucket
+            if len(bucket) >= self._max_per_host:
+                evicted = bucket.popleft()
+            bucket.append(conn)
+        if evicted is not None:
+            evicted.close()
+
+    def close_all(self) -> None:
+        conns: list[HTTPConnection] = []
+        with self._lock:
+            for bucket in self._idle.values():
+                conns.extend(bucket)
+            self._idle.clear()
+        for conn in conns:
+            conn.close()
+
+    def get(self, url: str, timeout: float = 6.5) -> bytes:
+        cur_url = url
+        for _ in range(4):
+            parts = urlsplit(cur_url)
+            scheme = parts.scheme.lower()
+            host = parts.hostname
+            if scheme not in ("http", "https") or host is None or not host:
+                raise MarketDataError(f"无效的行情请求地址：{cur_url}")
+            try:
+                raw_port = parts.port
+            except ValueError as exc:
+                raise MarketDataError(f"行情请求端口无效：{exc}") from exc
+            port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
+            path = parts.path if parts.path else "/"
+            target = f"{path}?{parts.query}" if parts.query else path
+            pool_key = (scheme, host, port)
+
+            conn, reused = self._borrow(scheme, host, port, timeout)
+            while True:
+                try:
+                    conn.request("GET", target, headers=_POOL_HEADERS)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    break
+                except (RemoteDisconnected, BadStatusLine, ConnectionError, TimeoutError, OSError, HTTPException) as exc:
+                    conn.close()
+                    if reused:
+                        # 长连接空闲期间被对端回收时，透明新建连接重试一次
+                        conn = self._make_conn(scheme, host, port, timeout)
+                        reused = False
+                        continue
+                    raise MarketDataError(f"行情接口请求失败：{exc}") from exc
+
+            if not resp.will_close and conn.sock is not None:
+                self._release(pool_key, conn)
+            else:
+                conn.close()
+
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
+                if loc is not None and loc.strip():
+                    cur_url = urljoin(cur_url, loc.strip())
+                    continue
+
+            if resp.status < 200 or resp.status >= 400:
+                raise MarketDataError(f"行情接口请求失败：HTTP {resp.status} {resp.reason}")
+
+            enc_hdr = resp.getheader("Content-Encoding")
+            if enc_hdr is not None and "gzip" in enc_hdr.lower() and raw:
+                try:
+                    return gzip.decompress(raw)
+                except (OSError, EOFError, zlib.error) as exc:
+                    raise MarketDataError(f"行情响应 gzip 解压失败：{exc}") from exc
+            return raw
+
+        raise MarketDataError("行情接口重定向次数过多")
+
+
+_HTTP_POOL = _KeepAliveHTTPPool(max_per_host=16)
 
 
 def _default_http_get(url: str, timeout: float = 6.5) -> bytes:
-    req = Request(url, headers=HEADERS)
-    try:
-        with urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-    except (HTTPError, URLError, TimeoutError, OSError, HTTPException) as exc:
-        raise MarketDataError(f"行情接口请求失败：{exc}") from exc
+    return _HTTP_POOL.get(url, timeout=timeout)
 
 
 def session_info(clock: datetime | None = None, latest_trade_date: str | None = None) -> dict:
@@ -225,6 +631,25 @@ def _temperature_summary(up_count: int, down_count: int, avg_idx_pct: float) -> 
     if score >= 26:
         return score, "偏冷谨慎"
     return score, "冰点防御"
+
+
+def _fmt_sector(r: dict) -> dict:
+    raw_c6 = r.get("f140")
+    lead_c6 = str(raw_c6) if raw_c6 is not None else ""
+    lead_mkt = r.get("f141")
+    lead_code = None
+    if len(lead_c6) == 6 and lead_c6.isdigit():
+        lead_code = f"{'sh' if lead_mkt == 1 else 'sz'}.{lead_c6}"
+    raw_leader = r.get("f128")
+    leader_name = str(raw_leader).strip() if raw_leader not in (None, "", "-") else "—"
+    return {
+        "board_code": str(r.get("f12", "")),
+        "name": str(r.get("f14", "")),
+        "pct_change": _num(r.get("f3")),
+        "leader_name": leader_name,
+        "leader_code": lead_code,
+        "leader_pct": _num(r.get("f136")),
+    }
 
 
 class MarketFeed:
@@ -325,8 +750,113 @@ class MarketFeed:
             "trade_date": trade_date,
         }
 
+    def _fetch_quote_chunk(self, chunk: list[str]) -> dict[str, dict]:
+        chunk_out: dict[str, dict] = {}
+        fetched_chunk = False
+        try:
+            secids = ",".join(_to_em_secid(c) for c in chunk)
+            em_url = (
+                "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2"
+                f"&secids={secids}"
+                "&fields=f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115,f124"
+            )
+            diff = _list_node(_dict_node(self._get_json(em_url, timeout=5.5), "data"), "diff")
+            by_secid = {_to_em_secid(c): c for c in chunk}
+            for r in diff:
+                c6 = str(r.get("f12", "")).strip()
+                mkt = r.get("f13")
+                canon = by_secid.get(f"{mkt}.{c6}")
+                if canon is None:
+                    continue
+                name = str(r.get("f14", "")).strip()
+                price = _num(r.get("f2"))
+                prev_c = _num(r.get("f18"))
+                if price is None and prev_c is None:
+                    continue
+                eff_p = price if price is not None else prev_c
+                vol_lots_raw = _num(r.get("f5"))
+                vol_lots = round(vol_lots_raw) if vol_lots_raw is not None else 0
+                open_p = _num(r.get("f17"))
+                total_mv = _num(r.get("f20"))
+                float_mv = _num(r.get("f21"))
+                pe_ttm = _num(r.get("f115"))
+                pe_dyn = _num(r.get("f9"))
+                ts = _num(r.get("f124"))
+                t_date = (
+                    datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
+                    if ts is not None and ts > 1_000_000_000
+                    else self._now().date().isoformat()
+                )
+                is_st = "ST" in name.upper() or "退" in name
+                is_20pct = canon.startswith(("sh.688", "sh.689", "sz.300", "sz.301"))
+                lim_mult = 0.30 if canon.startswith("bj.") else (0.20 if is_20pct else (0.05 if is_st else 0.10))
+                lim_up = round(prev_c * (1.0 + lim_mult), 2) if prev_c is not None else None
+                lim_dn = round(prev_c * (1.0 - lim_mult), 2) if prev_c is not None else None
+                ind_raw = r.get("f100")
+                parsed = {
+                    "code": canon,
+                    "name": name,
+                    "board": board_name(canon),
+                    "industry": str(ind_raw).strip() if ind_raw not in (None, "", "-") else "—",
+                    "price": eff_p,
+                    "open": open_p,
+                    "high": _num(r.get("f15")),
+                    "low": _num(r.get("f16")),
+                    "prev_close": prev_c,
+                    "change": _num(r.get("f4")),
+                    "pct_change": _num_or(r.get("f3"), 0.0),
+                    "chg_5d": _num(r.get("f109")),
+                    "chg_60d": _num(r.get("f24")),
+                    "ytd_chg": _num(r.get("f25")),
+                    "volume_lots": vol_lots,
+                    "amount_yuan": _num(r.get("f6")),
+                    "turnover_rate": _num(r.get("f8")),
+                    "volume_ratio": _num(r.get("f10")),
+                    "limit_up": lim_up,
+                    "limit_down": lim_dn,
+                    "pe_dynamic": pe_ttm if pe_ttm is not None else pe_dyn,
+                    "pb": _num(r.get("f23")),
+                    "roe": _num(r.get("f37")),
+                    "gross_margin": None,
+                    "revenue_yi": None,
+                    "revenue_yoy": None,
+                    "net_profit_yoy": None,
+                    "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
+                    "float_mv_yi": round(float_mv / 1e8, 2) if float_mv is not None else None,
+                    "is_st": is_st,
+                    "tradable": price is not None and price > 0 and (vol_lots > 0 or (open_p is not None and open_p > 0)),
+                    "trade_date": t_date,
+                }
+                self._cache.set(f"q:{canon}", parsed, ttl=4.0, stale_ttl=30.0)
+                chunk_out[canon] = parsed
+            fetched_chunk = bool(diff)
+        except MarketDataError:
+            fetched_chunk = False
+        if fetched_chunk:
+            return chunk_out
+
+        q_str = ",".join(_to_qq_symbol(c) for c in chunk)
+        raw = self._http_get(f"https://qt.gtimg.cn/q={q_str}", timeout=6.0)
+        text = raw.decode("gbk", errors="replace")
+        by_qq = {_to_qq_symbol(c): c for c in chunk}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("v_") or '="' not in line:
+                continue
+            head, rest = line.split('="', 1)
+            qq_sym = head[2:]
+            body = rest.rsplit('"', 1)[0]
+            canon = by_qq.get(qq_sym)
+            if canon is None:
+                continue
+            parsed = self._parse_qq_line(canon, body, is_index=False)
+            if parsed is not None:
+                self._cache.set(f"q:{canon}", parsed, ttl=4.0, stale_ttl=30.0)
+                chunk_out[canon] = parsed
+        return chunk_out
+
     def batch_quotes(self, codes: list[str]) -> dict[str, dict]:
-        """批量查询多只 A 股实时盘口（每批最多 60 只，走腾讯极速行情接口）。"""
+        """批量查询多只 A 股实时盘口（支持 SWR 零阻塞返回与分批 Singleflight 合并）。"""
         normalized: list[str] = []
         seen: set[str] = set()
         for raw in codes:
@@ -337,129 +867,73 @@ class MarketFeed:
         if not normalized:
             return {}
         results: dict[str, dict] = {}
+        stale_syms: list[str] = []
         missing: list[str] = []
         for sym in normalized:
-            cached = self._cache.get(f"q:{sym}")
-            if cached is not None:
+            state, cached = self._cache.inspect(f"q:{sym}")
+            if state == "fresh":
+                assert isinstance(cached, dict)
                 results[sym] = dict(cached)
+            elif state == "stale":
+                assert isinstance(cached, dict)
+                results[sym] = dict(cached)
+                stale_syms.append(sym)
             else:
                 missing.append(sym)
-        for i in range(0, len(missing), 55):
-            chunk = missing[i : i + 55]
-            fetched_chunk = False
-            try:
-                secids = ",".join(_to_em_secid(c) for c in chunk)
-                em_url = (
-                    "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2"
-                    f"&secids={secids}"
-                    "&fields=f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115,f124"
-                )
-                diff = _list_node(_dict_node(self._get_json(em_url, timeout=5.5), "data"), "diff")
-                by_secid = {_to_em_secid(c): c for c in chunk}
-                for r in diff:
-                    c6 = str(r.get("f12", "")).strip()
-                    mkt = r.get("f13")
-                    canon = by_secid.get(f"{mkt}.{c6}")
-                    if canon is None:
-                        continue
-                    name = str(r.get("f14", "")).strip()
-                    price = _num(r.get("f2"))
-                    prev_c = _num(r.get("f18"))
-                    if price is None and prev_c is None:
-                        continue
-                    eff_p = price if price is not None else prev_c
-                    vol_lots_raw = _num(r.get("f5"))
-                    vol_lots = round(vol_lots_raw) if vol_lots_raw is not None else 0
-                    open_p = _num(r.get("f17"))
-                    total_mv = _num(r.get("f20"))
-                    float_mv = _num(r.get("f21"))
-                    pe_ttm = _num(r.get("f115"))
-                    pe_dyn = _num(r.get("f9"))
-                    ts = _num(r.get("f124"))
-                    t_date = (
-                        datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
-                        if ts is not None and ts > 1_000_000_000
-                        else self._now().date().isoformat()
-                    )
-                    is_st = "ST" in name.upper() or "退" in name
-                    is_20pct = canon.startswith(("sh.688", "sh.689", "sz.300", "sz.301"))
-                    lim_mult = 0.30 if canon.startswith("bj.") else (0.20 if is_20pct else (0.05 if is_st else 0.10))
-                    lim_up = round(prev_c * (1.0 + lim_mult), 2) if prev_c is not None else None
-                    lim_dn = round(prev_c * (1.0 - lim_mult), 2) if prev_c is not None else None
-                    ind_raw = r.get("f100")
-                    parsed = {
-                        "code": canon,
-                        "name": name,
-                        "board": board_name(canon),
-                        "industry": str(ind_raw).strip() if ind_raw not in (None, "", "-") else "—",
-                        "price": eff_p,
-                        "open": open_p,
-                        "high": _num(r.get("f15")),
-                        "low": _num(r.get("f16")),
-                        "prev_close": prev_c,
-                        "change": _num(r.get("f4")),
-                        "pct_change": _num_or(r.get("f3"), 0.0),
-                        "chg_5d": _num(r.get("f109")),
-                        "chg_60d": _num(r.get("f24")),
-                        "ytd_chg": _num(r.get("f25")),
-                        "volume_lots": vol_lots,
-                        "amount_yuan": _num(r.get("f6")),
-                        "turnover_rate": _num(r.get("f8")),
-                        "volume_ratio": _num(r.get("f10")),
-                        "limit_up": lim_up,
-                        "limit_down": lim_dn,
-                        "pe_dynamic": pe_ttm if pe_ttm is not None else pe_dyn,
-                        "pb": _num(r.get("f23")),
-                        "roe": _num(r.get("f37")),
-                        "gross_margin": None,
-                        "revenue_yi": None,
-                        "revenue_yoy": None,
-                        "net_profit_yoy": None,
-                        "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
-                        "float_mv_yi": round(float_mv / 1e8, 2) if float_mv is not None else None,
-                        "is_st": is_st,
-                        "tradable": price is not None and price > 0 and (vol_lots > 0 or (open_p is not None and open_p > 0)),
-                        "trade_date": t_date,
-                    }
-                    self._cache.set(f"q:{canon}", parsed, ttl=4.0)
-                    results[canon] = dict(parsed)
-                fetched_chunk = bool(diff)
-            except MarketDataError:
-                fetched_chunk = False
-            if fetched_chunk:
-                continue
-            q_str = ",".join(_to_qq_symbol(c) for c in chunk)
-            raw = self._http_get(f"https://qt.gtimg.cn/q={q_str}", timeout=6.0)
-            text = raw.decode("gbk", errors="replace")
-            by_qq = {_to_qq_symbol(c): c for c in chunk}
-            for line in text.splitlines():
-                line = line.strip()
-                if not line.startswith("v_") or '="' not in line:
-                    continue
-                head, rest = line.split('="', 1)
-                qq_sym = head[2:]
-                body = rest.rsplit('"', 1)[0]
-                canon = by_qq.get(qq_sym)
-                if canon is None:
-                    continue
-                parsed = self._parse_qq_line(canon, body, is_index=False)
-                if parsed is not None:
-                    self._cache.set(f"q:{canon}", parsed, ttl=4.0)
-                    results[canon] = dict(parsed)
+
+        for i in range(0, len(stale_syms), 55):
+            st_chunk = stale_syms[i : i + 55]
+            self._cache.refresh_async(f"bq:{','.join(st_chunk)}", lambda ch=st_chunk: self._fetch_quote_chunk(ch))
+
+        if not missing:
+            return results
+
+        chunks = [missing[i : i + 55] for i in range(0, len(missing), 55)]
+        if len(chunks) == 1:
+            c0 = chunks[0]
+            fetched = self._cache.singleflight(f"bq:{','.join(c0)}", lambda: self._fetch_quote_chunk(c0))
+            for canon, parsed in fetched.items():
+                results[canon] = dict(parsed)
+            return results
+
+        tail_futs = [
+            _IO_EXECUTOR.submit(self._cache.singleflight, f"bq:{','.join(ch)}", lambda c=ch: self._fetch_quote_chunk(c))
+            for ch in chunks[1:]
+        ]
+        first_res = self._cache.singleflight(f"bq:{','.join(chunks[0])}", lambda: self._fetch_quote_chunk(chunks[0]))
+        for canon, parsed in first_res.items():
+            results[canon] = dict(parsed)
+        for fut in tail_futs:
+            for canon, parsed in fut.result().items():
+                results[canon] = dict(parsed)
         return results
 
-    def market_overview(self) -> dict:
-        """获取四大核心指数、两市成交额与涨跌家数温度、领涨与领跌一级行业。"""
-        cached = self._cache.get("overview")
-        if cached is not None:
-            return cached
+    def _load_overview(self) -> dict:
+        def _fetch_sectors() -> tuple[list[dict], list[dict]]:
+            try:
+                # 一次拉取全部一级行业（按涨跌幅降序），前 6 为领涨行业，末 4 逆序为领跌行业
+                sectors_url = (
+                    "https://push2.eastmoney.com/api/qt/clist/get?"
+                    "pn=1&pz=128&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
+                    "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
+                )
+                rows = _list_node(_dict_node(self._get_json(sectors_url, timeout=5.0), "data"), "diff")
+                valid = [r for r in rows if isinstance(r, dict) and _num(r.get("f3")) is not None]
+                ordered = valid if valid else [r for r in rows if isinstance(r, dict)]
+                leading = [_fmt_sector(r) for r in ordered[:6]]
+                lagging = [_fmt_sector(r) for r in reversed(ordered[-4:])] if ordered else []
+                return leading, lagging
+            except MarketDataError:
+                return [], []
+
+        sec_fut = _IO_EXECUTOR.submit(_fetch_sectors)
 
         indices: list[dict] = []
         up_count = 0
         down_count = 0
         flat_count = 0
         total_turnover_yi = 0.0
-        trade_date = None
+        trade_date: str | None = None
 
         try:
             idx_url = (
@@ -515,55 +989,20 @@ class MarketFeed:
                         total_turnover_yi += parsed["turnover_yi"]
                     indices.append(parsed)
 
-        leading_sectors: list[dict] = []
-        lagging_sectors: list[dict] = []
-        try:
-            top_url = (
-                "https://push2.eastmoney.com/api/qt/clist/get?"
-                "pn=1&pz=6&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
-                "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
-            )
-            bot_url = (
-                "https://push2.eastmoney.com/api/qt/clist/get?"
-                "pn=1&pz=4&po=0&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
-                "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
-            )
-            top_rows = _list_node(_dict_node(self._get_json(top_url, timeout=5.0), "data"), "diff")
-            bot_rows = _list_node(_dict_node(self._get_json(bot_url, timeout=5.0), "data"), "diff")
-
-            def _fmt_sector(r: dict) -> dict:
-                raw_c6 = r.get("f140")
-                lead_c6 = str(raw_c6) if raw_c6 is not None else ""
-                lead_mkt = r.get("f141")
-                lead_code = None
-                if len(lead_c6) == 6 and lead_c6.isdigit():
-                    lead_code = f"{'sh' if lead_mkt == 1 else 'sz'}.{lead_c6}"
-                return {
-                    "board_code": str(r.get("f12", "")),
-                    "name": str(r.get("f14", "")),
-                    "pct_change": _num(r.get("f3")),
-                    "leader_name": str(r.get("f128") or "—"),
-                    "leader_code": lead_code,
-                    "leader_pct": _num(r.get("f136")),
-                }
-
-            leading_sectors = [_fmt_sector(r) for r in top_rows]
-            lagging_sectors = [_fmt_sector(r) for r in bot_rows]
-        except MarketDataError:
-            pass
+        leading_sectors, lagging_sectors = sec_fut.result()
 
         pcts = [float(i["pct_change"]) for i in indices if i.get("pct_change") is not None]
         avg_pct = (sum(pcts) / len(pcts)) if pcts else 0.0
         if up_count == 0 and down_count == 0 and indices:
-            # 指数回退通道未返回家数时，按指数均幅做显式中性估计并标明
+            # 指数回退通道未返回家数时，按指数均幅做显式中性估计
             up_count = max(300, min(4700, round(2500 + avg_pct * 750)))
             down_count = 5100 - up_count
 
         temp_score, temp_label = _temperature_summary(up_count, down_count, avg_pct)
         sess = session_info(self._now(), latest_trade_date=trade_date)
         total_breadth = max(up_count + down_count + flat_count, 1)
-        overview = {
-            "trade_date": trade_date or sess["today"],
+        return {
+            "trade_date": trade_date if trade_date is not None else sess["today"],
             "session": sess,
             "indices": indices,
             "breadth": {
@@ -578,8 +1017,16 @@ class MarketFeed:
             "leading_sectors": leading_sectors,
             "lagging_sectors": lagging_sectors,
         }
-        self._cache.set("overview", overview, ttl=8.0 if sess["is_trading_hours"] else 45.0)
-        return overview
+
+    def market_overview(self) -> dict:
+        """获取四大核心指数、两市成交额与涨跌家数温度、领涨与领跌一级行业（并行 1-RTT + SWR 缓存）。"""
+        return self._cache.get_or_load(
+            "overview",
+            self._load_overview,
+            fresh_ttl=8.0,
+            stale_ttl=60.0,
+            ttl_resolver=lambda ov: (8.0, 60.0) if ov["session"]["is_trading_hours"] else (45.0, 300.0),
+        )
 
     def search_stocks(self, query: str, limit: int = 12) -> list[dict]:
         """支持 6 位代码、中文简称或拼音首字母检索全 A 股票。"""
@@ -587,325 +1034,353 @@ class MarketFeed:
         if not q:
             return []
         cache_key = f"search:{q.lower()}:{limit}"
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return list(cached)
 
-        items: list[dict] = []
-        seen: set[str] = set()
-        try:
-            url = f"https://searchapi.eastmoney.com/api/suggest/get?input={quote(q)}&type=14&count={max(limit * 2, 16)}"
-            data = self._get_json(url, timeout=5.0)
-            rows = (data.get("QuotationCodeTable") or {}).get("Data") or []
-            for r in rows:
-                c6 = str(r.get("Code", "")).strip()
-                mkt = str(r.get("MktNum", ""))
-                sec_type = str(r.get("SecurityTypeName", ""))
-                classify = str(r.get("Classify", ""))
-                if not BARE_RE.fullmatch(c6):
-                    continue
-                if classify == "NEEQ" or "三板" in sec_type or "B" in sec_type or "基金" in sec_type or "债" in sec_type:
-                    continue
-                if mkt == "1" and c6.startswith("6"):
-                    canon = f"sh.{c6}"
-                elif mkt == "0" and c6.startswith(("0", "3")):
-                    canon = f"sz.{c6}"
-                elif c6.startswith(("4", "8", "9")) and "北" in sec_type:
-                    canon = f"bj.{c6}"
-                else:
-                    continue
-                if canon in seen:
-                    continue
-                seen.add(canon)
-                items.append(
-                    {
-                        "code": canon,
-                        "name": str(r.get("Name", "")).strip(),
-                        "pinyin": str(r.get("PinYin", "")).strip(),
-                        "board": board_name(canon),
-                    }
-                )
-                if len(items) >= limit:
-                    break
-        except MarketDataError:
-            raw = self._http_get(f"https://smartbox.gtimg.cn/s3/?v=2&q={quote(q)}&t=gp", timeout=5.0)
-            text = raw.decode("utf-8", errors="replace")
-            if '="' in text:
-                body = text.split('="', 1)[1].rsplit('"', 1)[0]
-                for entry in body.split("^"):
-                    seg = entry.split("~")
-                    if len(seg) < 5:
+        def _load() -> list[dict]:
+            items: list[dict] = []
+            seen: set[str] = set()
+            try:
+                url = f"https://searchapi.eastmoney.com/api/suggest/get?input={quote(q)}&type=14&count={max(limit * 2, 16)}"
+                data = self._get_json(url, timeout=5.0)
+                rows = _list_node(_dict_node(data, "QuotationCodeTable"), "Data")
+                for r in rows:
+                    c6 = str(r.get("Code", "")).strip()
+                    mkt = str(r.get("MktNum", ""))
+                    sec_type = str(r.get("SecurityTypeName", ""))
+                    classify = str(r.get("Classify", ""))
+                    if not BARE_RE.fullmatch(c6):
                         continue
-                    mkt, c6, raw_name, py, kind = seg[0], seg[1], seg[2], seg[3], seg[4]
-                    if mkt not in ("sh", "sz", "bj") or not BARE_RE.fullmatch(c6) or not kind.startswith("GP"):
+                    if classify == "NEEQ" or "三板" in sec_type or "B" in sec_type or "基金" in sec_type or "债" in sec_type:
                         continue
-                    canon = f"{mkt}.{c6}"
+                    if mkt == "1" and c6.startswith("6"):
+                        canon = f"sh.{c6}"
+                    elif mkt == "0" and c6.startswith(("0", "3")):
+                        canon = f"sz.{c6}"
+                    elif c6.startswith(("4", "8", "9")) and "北" in sec_type:
+                        canon = f"bj.{c6}"
+                    else:
+                        continue
                     if canon in seen:
                         continue
-                    try:
-                        decoded_name = raw_name.encode("utf-8").decode("unicode_escape") if "\\u" in raw_name else raw_name
-                    except UnicodeDecodeError:
-                        decoded_name = raw_name
                     seen.add(canon)
-                    items.append({"code": canon, "name": decoded_name, "pinyin": py.upper(), "board": board_name(canon)})
+                    items.append(
+                        {
+                            "code": canon,
+                            "name": str(r.get("Name", "")).strip(),
+                            "pinyin": str(r.get("PinYin", "")).strip(),
+                            "board": board_name(canon),
+                        }
+                    )
                     if len(items) >= limit:
                         break
+            except MarketDataError:
+                raw = self._http_get(f"https://smartbox.gtimg.cn/s3/?v=2&q={quote(q)}&t=gp", timeout=5.0)
+                text = raw.decode("utf-8", errors="replace")
+                if '="' in text:
+                    body = text.split('="', 1)[1].rsplit('"', 1)[0]
+                    for entry in body.split("^"):
+                        seg = entry.split("~")
+                        if len(seg) < 5:
+                            continue
+                        mkt, c6, raw_name, py, kind = seg[0], seg[1], seg[2], seg[3], seg[4]
+                        if mkt not in ("sh", "sz", "bj") or not BARE_RE.fullmatch(c6) or not kind.startswith("GP"):
+                            continue
+                        canon = f"{mkt}.{c6}"
+                        if canon in seen:
+                            continue
+                        try:
+                            decoded_name = raw_name.encode("utf-8").decode("unicode_escape") if "\\u" in raw_name else raw_name
+                        except UnicodeDecodeError:
+                            decoded_name = raw_name
+                        seen.add(canon)
+                        items.append({"code": canon, "name": decoded_name, "pinyin": py.upper(), "board": board_name(canon)})
+                        if len(items) >= limit:
+                            break
+            return items
 
-        self._cache.set(cache_key, items, ttl=300.0)
-        return items
+        res = self._cache.get_or_load(cache_key, _load, fresh_ttl=300.0, stale_ttl=1800.0)
+        return list(res)
 
     def stock_detail(self, code: str) -> dict:
         """获取单只 A 股实时报价、涨跌停价与核心估值/财务增长指标。"""
         canon = normalize_symbol(code)
-        cached = self._cache.get(f"detail:{canon}")
-        if cached is not None:
-            return dict(cached)
 
-        try:
-            secid = _to_em_secid(canon)
-            url = (
-                "https://push2.eastmoney.com/api/qt/stock/get?fltt=2&invt=2"
-                f"&secid={secid}"
-                "&fields=f43,f44,f45,f46,f47,f48,f50,f51,f52,f57,f58,f60,f86,"
-                "f116,f117,f127,f162,f167,f168,f169,f170,f173,f183,f184,f185,f186"
-            )
-            d = (self._get_json(url, timeout=5.5)).get("data")
-            if not isinstance(d, dict) or not d.get("f58"):
-                raise MarketDataError(f"未查到股票 {canon} 的实时行情")
-            name = str(d["f58"]).strip()
-            price = _num(d.get("f43"))
-            prev_close = _num(d.get("f60"))
-            if price is None and prev_close is not None:
-                price = prev_close
-            vol_lots_raw = _num(d.get("f47"))
-            vol_lots = round(vol_lots_raw) if vol_lots_raw is not None else 0
-            amt = _num(d.get("f48"))
-            total_mv = _num(d.get("f116"))
-            float_mv = _num(d.get("f117"))
-            rev = _num(d.get("f183"))
-            ts = _num(d.get("f86"))
-            trade_date = (
-                datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
-                if ts is not None and ts > 1_000_000_000
-                else self._now().date().isoformat()
-            )
-            is_st = "ST" in name.upper() or "退" in name
-            open_p = _num(d.get("f46"))
-            tradable = price is not None and price > 0 and (vol_lots > 0 or (open_p is not None and open_p > 0))
-            detail = {
-                "code": canon,
-                "name": name,
-                "board": board_name(canon),
-                "industry": str(d.get("f127") or "—").strip(),
-                "price": price,
-                "open": open_p,
-                "high": _num(d.get("f44")),
-                "low": _num(d.get("f45")),
-                "prev_close": prev_close,
-                "change": _num(d.get("f169")),
-                "pct_change": _num(d.get("f170")),
-                "volume_lots": vol_lots,
-                "amount_yuan": amt,
-                "turnover_rate": _num(d.get("f168")),
-                "volume_ratio": _num(d.get("f50")),
-                "limit_up": _num(d.get("f51")),
-                "limit_down": _num(d.get("f52")),
-                "pe_dynamic": _num(d.get("f162")),
-                "pb": _num(d.get("f167")),
-                "roe": _num(d.get("f173")),
-                "gross_margin": _num(d.get("f186")),
-                "revenue_yi": round(rev / 1e8, 2) if rev is not None else None,
-                "revenue_yoy": _num(d.get("f184")),
-                "net_profit_yoy": _num(d.get("f185")),
-                "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
-                "float_mv_yi": round(float_mv / 1e8, 2) if float_mv is not None else None,
-                "is_st": is_st,
-                "tradable": tradable,
-                "trade_date": trade_date,
-            }
-        except MarketDataError:
-            batch = self.batch_quotes([canon])
-            if canon not in batch:
-                raise MarketDataError(f"无法获取 {canon} 的实时行情，请检查代码是否正确")
-            detail = batch[canon]
+        def _load() -> dict:
+            try:
+                secid = _to_em_secid(canon)
+                url = (
+                    "https://push2.eastmoney.com/api/qt/stock/get?fltt=2&invt=2"
+                    f"&secid={secid}"
+                    "&fields=f43,f44,f45,f46,f47,f48,f50,f51,f52,f57,f58,f60,f86,"
+                    "f116,f117,f127,f162,f167,f168,f169,f170,f173,f183,f184,f185,f186"
+                )
+                d = (self._get_json(url, timeout=5.5)).get("data")
+                if not isinstance(d, dict) or not d.get("f58"):
+                    raise MarketDataError(f"未查到股票 {canon} 的实时行情")
+                name = str(d["f58"]).strip()
+                price = _num(d.get("f43"))
+                prev_close = _num(d.get("f60"))
+                if price is None and prev_close is not None:
+                    price = prev_close
+                vol_lots_raw = _num(d.get("f47"))
+                vol_lots = round(vol_lots_raw) if vol_lots_raw is not None else 0
+                amt = _num(d.get("f48"))
+                total_mv = _num(d.get("f116"))
+                float_mv = _num(d.get("f117"))
+                rev = _num(d.get("f183"))
+                ts = _num(d.get("f86"))
+                trade_date = (
+                    datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
+                    if ts is not None and ts > 1_000_000_000
+                    else self._now().date().isoformat()
+                )
+                is_st = "ST" in name.upper() or "退" in name
+                open_p = _num(d.get("f46"))
+                tradable = price is not None and price > 0 and (vol_lots > 0 or (open_p is not None and open_p > 0))
+                raw_ind = d.get("f127")
+                return {
+                    "code": canon,
+                    "name": name,
+                    "board": board_name(canon),
+                    "industry": str(raw_ind).strip() if raw_ind not in (None, "", "-") else "—",
+                    "price": price,
+                    "open": open_p,
+                    "high": _num(d.get("f44")),
+                    "low": _num(d.get("f45")),
+                    "prev_close": prev_close,
+                    "change": _num(d.get("f169")),
+                    "pct_change": _num(d.get("f170")),
+                    "volume_lots": vol_lots,
+                    "amount_yuan": amt,
+                    "turnover_rate": _num(d.get("f168")),
+                    "volume_ratio": _num(d.get("f50")),
+                    "limit_up": _num(d.get("f51")),
+                    "limit_down": _num(d.get("f52")),
+                    "pe_dynamic": _num(d.get("f162")),
+                    "pb": _num(d.get("f167")),
+                    "roe": _num(d.get("f173")),
+                    "gross_margin": _num(d.get("f186")),
+                    "revenue_yi": round(rev / 1e8, 2) if rev is not None else None,
+                    "revenue_yoy": _num(d.get("f184")),
+                    "net_profit_yoy": _num(d.get("f185")),
+                    "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
+                    "float_mv_yi": round(float_mv / 1e8, 2) if float_mv is not None else None,
+                    "is_st": is_st,
+                    "tradable": tradable,
+                    "trade_date": trade_date,
+                }
+            except MarketDataError:
+                batch = self.batch_quotes([canon])
+                if canon not in batch:
+                    raise MarketDataError(f"无法获取 {canon} 的实时行情，请检查代码是否正确")
+                return batch[canon]
 
-        self._cache.set(f"detail:{canon}", detail, ttl=5.0)
-        return dict(detail)
+        res = self._cache.get_or_load(f"detail:{canon}", _load, fresh_ttl=5.0, stale_ttl=45.0)
+        return dict(res)
 
     def _fetch_raw_kline(self, canon: str, period: str, limit: int, *, is_index: bool = False) -> list[dict]:
         klt_map = {"day": "101", "week": "102", "month": "103"}
         if period not in klt_map:
             raise ValueError("K 线周期须为 intraday、day、week 或 month")
         cache_key = f"kline:{canon}:{period}:{limit}:{int(is_index)}"
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return list(cached)
 
-        bars: list[dict] = []
-        try:
-            secid = _to_em_secid(canon, is_index=is_index)
-            fqt = "0" if is_index else "1"
-            url = (
-                "https://push2his.eastmoney.com/api/qt/stock/kline/get?"
-                f"secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
-                "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
-                f"&klt={klt_map[period]}&fqt={fqt}&end=20500101&lmt={limit}"
-            )
-            d = _dict_node(self._get_json(url, timeout=6.5), "data")
-            lines = _list_node(d, "klines")
-            if not lines:
-                raise MarketDataError(f"未查到 {canon} 的 K 线记录")
-            for row in lines:
-                seg = str(row).split(",")
-                if len(seg) < 11:
-                    continue
-                open_p, close_p, high_p, low_p = _num(seg[1]), _num(seg[2]), _num(seg[3]), _num(seg[4])
-                if None in (open_p, close_p, high_p, low_p):
-                    continue
-                bars.append(
-                    {
-                        "date": seg[0],
-                        "open": open_p,
-                        "close": close_p,
-                        "high": high_p,
-                        "low": low_p,
-                        "volume": _num_or(seg[5], 0.0),
-                        "amount": _num_or(seg[6], 0.0),
-                        "amplitude": _num(seg[7]),
-                        "pct_change": _num(seg[8]),
-                        "change": _num(seg[9]),
-                        "turnover_rate": _num(seg[10]),
-                    }
-                )
-        except MarketDataError:
-            qq_sym = _to_qq_symbol(canon)
-            adj = "" if is_index else "qfq"
-            url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={qq_sym},{period},,,{limit},{adj}"
-            d = _dict_node(self._get_json(url, timeout=6.5), "data")
-            node = _dict_node(d, qq_sym)
-            rows = _list_node(node, f"qfq{period}")
-            if not rows:
-                rows = _list_node(node, period)
-            prev_c = None
-            for r in rows:
-                if len(r) < 6:
-                    continue
-                open_p, close_p, high_p, low_p, vol = _num(r[1]), _num(r[2]), _num(r[3]), _num(r[4]), _num(r[5])
-                if None in (open_p, close_p, high_p, low_p):
-                    continue
-                pct = ((close_p / prev_c - 1.0) * 100.0) if (prev_c is not None and prev_c > 0) else 0.0
-                chg = (close_p - prev_c) if prev_c is not None else 0.0
-                prev_c = close_p
-                bars.append(
-                    {
-                        "date": str(r[0]),
-                        "open": open_p,
-                        "close": close_p,
-                        "high": high_p,
-                        "low": low_p,
-                        "volume": 0.0 if vol is None else vol,
-                        "amount": 0.0,
-                        "amplitude": round((high_p - low_p) / max(prev_c, 0.01) * 100.0, 2),
-                        "pct_change": round(pct, 2),
-                        "change": round(chg, 2),
-                        "turnover_rate": None,
-                    }
-                )
-        if not bars:
-            raise MarketDataError(f"未查到 {canon} 的历史 K 线")
-        self._cache.set(cache_key, bars, ttl=15.0)
-        return list(bars)
-
-    def stock_chart(self, code: str, period: str = "day", limit: int = 160) -> dict:
-        """获取分时图或前复权日/周/月 K 线（自动附带 MA / MACD / KDJ / RSI / ATR 序列）。"""
-        canon = normalize_symbol(code)
-        if period == "intraday":
-            cache_key = f"intra:{canon}"
-            cached = self._cache.get(cache_key)
-            if cached is not None:
-                return dict(cached)
-            points: list[dict] = []
-            prev_close = None
-            trade_date = self._now().date().isoformat()
+        def _load() -> list[dict]:
+            bars: list[dict] = []
             try:
-                secid = _to_em_secid(canon)
+                secid = _to_em_secid(canon, is_index=is_index)
+                fqt = "0" if is_index else "1"
                 url = (
-                    "https://push2his.eastmoney.com/api/qt/stock/trends2/get?"
-                    f"secid={secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13"
-                    "&fields2=f51,f52,f53,f54,f55,f56,f57,f58&iscr=0&ndays=1"
+                    "https://push2his.eastmoney.com/api/qt/stock/kline/get?"
+                    f"secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
+                    "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+                    f"&klt={klt_map[period]}&fqt={fqt}&end=20500101&lmt={limit}"
                 )
-                d = _dict_node(self._get_json(url, timeout=6.0), "data")
-                prev_close = _num(d.get("prePrice"))
-                for row in _list_node(d, "trends"):
+                d = _dict_node(self._get_json(url, timeout=6.5), "data")
+                lines = _list_node(d, "klines")
+                if not lines:
+                    raise MarketDataError(f"未查到 {canon} 的 K 线记录")
+                for row in lines:
                     seg = str(row).split(",")
-                    if len(seg) < 8:
+                    if len(seg) < 11:
                         continue
-                    dt_part = seg[0].strip()
-                    if " " in dt_part:
-                        trade_date, hm = dt_part.split(" ", 1)
-                    else:
-                        hm = dt_part
-                    p = _num(seg[2])
-                    avg_p = _num(seg[7])
-                    vol = _num(seg[5])
-                    if p is None:
+                    open_p, close_p, high_p, low_p = _num(seg[1]), _num(seg[2]), _num(seg[3]), _num(seg[4])
+                    if None in (open_p, close_p, high_p, low_p):
                         continue
-                    points.append(
+                    bars.append(
                         {
-                            "time": hm[:5],
-                            "price": round(p, 2),
-                            "avg_price": round(avg_p, 2) if avg_p is not None else round(p, 2),
-                            "volume": round(vol) if vol is not None else 0,
+                            "date": seg[0],
+                            "open": open_p,
+                            "close": close_p,
+                            "high": high_p,
+                            "low": low_p,
+                            "volume": _num_or(seg[5], 0.0),
+                            "amount": _num_or(seg[6], 0.0),
+                            "amplitude": _num(seg[7]),
+                            "pct_change": _num(seg[8]),
+                            "change": _num(seg[9]),
+                            "turnover_rate": _num(seg[10]),
                         }
                     )
             except MarketDataError:
                 qq_sym = _to_qq_symbol(canon)
-                url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={qq_sym}"
-                d = _dict_node(self._get_json(url, timeout=6.0), "data")
+                adj = "" if is_index else "qfq"
+                url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={qq_sym},{period},,,{limit},{adj}"
+                d = _dict_node(self._get_json(url, timeout=6.5), "data")
                 node = _dict_node(d, qq_sym)
-                qt_node = _list_node(_dict_node(node, "qt"), qq_sym)
-                if len(qt_node) > 4:
-                    prev_close = _num(qt_node[4])
-                m_rows = _list_node(_dict_node(node, "data"), "data")
-                prev_cum_vol = 0.0
-                for raw_line in m_rows:
-                    seg = str(raw_line).split()
-                    if len(seg) < 3:
+                rows = _list_node(node, f"qfq{period}")
+                if not rows:
+                    rows = _list_node(node, period)
+                prev_c: float | None = None
+                for r in rows:
+                    if len(r) < 6:
                         continue
-                    hhmm, p, cum_vol = seg[0], _num(seg[1]), _num_or(seg[2], 0.0)
-                    cum_amt = _num(seg[3]) if len(seg) > 3 else None
-                    if p is None:
+                    open_p, close_p, high_p, low_p, vol = _num(r[1]), _num(r[2]), _num(r[3]), _num(r[4]), _num(r[5])
+                    if None in (open_p, close_p, high_p, low_p):
                         continue
-                    delta_v = max(0.0, cum_vol - prev_cum_vol)
-                    prev_cum_vol = cum_vol
-                    avg_p = (cum_amt / (cum_vol * 100.0)) if (cum_amt and cum_vol > 0 and not canon.startswith("sh.68")) else p
-                    hm = f"{hhmm[:2]}:{hhmm[2:4]}" if len(hhmm) == 4 else hhmm
-                    points.append(
+                    assert open_p is not None and close_p is not None and high_p is not None and low_p is not None
+                    pct = ((close_p / prev_c - 1.0) * 100.0) if (prev_c is not None and prev_c > 0) else 0.0
+                    chg = (close_p - prev_c) if prev_c is not None else 0.0
+                    prev_c = close_p
+                    bars.append(
                         {
-                            "time": hm,
-                            "price": round(p, 2),
-                            "avg_price": round(avg_p, 2),
-                            "volume": round(delta_v),
+                            "date": str(r[0]),
+                            "open": open_p,
+                            "close": close_p,
+                            "high": high_p,
+                            "low": low_p,
+                            "volume": 0.0 if vol is None else vol,
+                            "amount": 0.0,
+                            "amplitude": round((high_p - low_p) / max(prev_c, 0.01) * 100.0, 2),
+                            "pct_change": round(pct, 2),
+                            "change": round(chg, 2),
+                            "turnover_rate": None,
                         }
                     )
-            res = {
-                "code": canon,
-                "period": "intraday",
-                "trade_date": trade_date,
-                "prev_close": prev_close,
-                "points": points,
-            }
-            self._cache.set(cache_key, res, ttl=6.0)
-            return dict(res)
+            if not bars:
+                raise MarketDataError(f"未查到 {canon} 的历史 K 线")
+            return bars
 
-        raw_bars = self._fetch_raw_kline(canon, period, limit, is_index=False)
-        enriched = quant_v2.enrich_bars(raw_bars)
-        return {
-            "code": canon,
-            "period": period,
-            "trade_date": enriched[-1]["date"] if enriched else self._now().date().isoformat(),
-            "bars": enriched,
-        }
+        res = self._cache.get_or_load(cache_key, _load, fresh_ttl=15.0, stale_ttl=120.0)
+        return list(res)
+
+    def stock_chart(self, code: str, period: str = "day", limit: int = 160) -> dict:
+        """获取分时图或前复权日/周/月 K 线（自动附带 MA / MACD / KDJ / RSI / ATR 序列并缓存计算结果）。"""
+        canon = normalize_symbol(code)
+        if period == "intraday":
+            cache_key = f"intra:{canon}"
+
+            def _load_intra() -> dict:
+                points: list[dict] = []
+                prev_close = None
+                trade_date = self._now().date().isoformat()
+                try:
+                    secid = _to_em_secid(canon)
+                    url = (
+                        "https://push2his.eastmoney.com/api/qt/stock/trends2/get?"
+                        f"secid={secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13"
+                        "&fields2=f51,f52,f53,f54,f55,f56,f57,f58&iscr=0&ndays=1"
+                    )
+                    d = _dict_node(self._get_json(url, timeout=6.0), "data")
+                    prev_close = _num(d.get("prePrice"))
+                    for row in _list_node(d, "trends"):
+                        seg = str(row).split(",")
+                        if len(seg) < 8:
+                            continue
+                        dt_part = seg[0].strip()
+                        if " " in dt_part:
+                            trade_date, hm = dt_part.split(" ", 1)
+                        else:
+                            hm = dt_part
+                        p = _num(seg[2])
+                        avg_p = _num(seg[7])
+                        vol = _num(seg[5])
+                        if p is None:
+                            continue
+                        points.append(
+                            {
+                                "time": hm[:5],
+                                "price": round(p, 2),
+                                "avg_price": round(avg_p, 2) if avg_p is not None else round(p, 2),
+                                "volume": round(vol) if vol is not None else 0,
+                            }
+                        )
+                except MarketDataError:
+                    qq_sym = _to_qq_symbol(canon)
+                    url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={qq_sym}"
+                    d = _dict_node(self._get_json(url, timeout=6.0), "data")
+                    node = _dict_node(d, qq_sym)
+                    qt_node = _list_node(_dict_node(node, "qt"), qq_sym)
+                    if len(qt_node) > 4:
+                        prev_close = _num(qt_node[4])
+                    m_rows = _list_node(_dict_node(node, "data"), "data")
+                    prev_cum_vol = 0.0
+                    for raw_line in m_rows:
+                        seg = str(raw_line).split()
+                        if len(seg) < 3:
+                            continue
+                        hhmm, p, cum_vol = seg[0], _num(seg[1]), _num_or(seg[2], 0.0)
+                        cum_amt = _num(seg[3]) if len(seg) > 3 else None
+                        if p is None:
+                            continue
+                        delta_v = max(0.0, cum_vol - prev_cum_vol)
+                        prev_cum_vol = cum_vol
+                        avg_p = (
+                            (cum_amt / (cum_vol * 100.0))
+                            if (cum_amt is not None and cum_amt > 0.0 and cum_vol > 0.0 and not canon.startswith("sh.68"))
+                            else p
+                        )
+                        hm = f"{hhmm[:2]}:{hhmm[2:4]}" if len(hhmm) == 4 else hhmm
+                        points.append(
+                            {
+                                "time": hm,
+                                "price": round(p, 2),
+                                "avg_price": round(avg_p, 2),
+                                "volume": round(delta_v),
+                            }
+                        )
+                return {
+                    "code": canon,
+                    "period": "intraday",
+                    "trade_date": trade_date,
+                    "prev_close": prev_close,
+                    "points": points,
+                }
+
+            intra = self._cache.get_or_load(cache_key, _load_intra, fresh_ttl=6.0, stale_ttl=45.0)
+            return dict(intra)
+
+        if period not in ("day", "week", "month"):
+            raise ValueError("K 线周期须为 intraday、day、week 或 month")
+
+        chart_key = f"chart:{canon}:{period}:{limit}"
+
+        def _load_chart() -> dict:
+            raw_bars = self._fetch_raw_kline(canon, period, limit, is_index=False)
+            enriched = quant_v2.enrich_bars(raw_bars)
+            return {
+                "code": canon,
+                "period": period,
+                "trade_date": enriched[-1]["date"] if enriched else self._now().date().isoformat(),
+                "bars": enriched,
+            }
+
+        chart = self._cache.get_or_load(chart_key, _load_chart, fresh_ttl=15.0, stale_ttl=120.0)
+        return dict(chart)
+
+    def stock_detail_and_chart(self, code: str, period: str = "day", limit: int = 160) -> tuple[dict, dict, dict]:
+        """并行拉取单股实时盘口、日 K 线及目标周期图表，将串行多轮请求压缩至单次 RTT。"""
+        canon = normalize_symbol(code)
+        if period not in ("intraday", "day", "week", "month"):
+            raise ValueError("K 线周期须为 intraday、day、week 或 month")
+        if period == "day":
+            day_fut = _IO_EXECUTOR.submit(self.stock_chart, canon, "day", limit)
+            detail = self.stock_detail(canon)
+            day_chart = day_fut.result()
+            return detail, day_chart, day_chart
+
+        day_fut = _IO_EXECUTOR.submit(self.stock_chart, canon, "day", limit)
+        target_fut = _IO_EXECUTOR.submit(self.stock_chart, canon, period, limit)
+        detail = self.stock_detail(canon)
+        return detail, day_fut.result(), target_fut.result()
 
     def benchmark_bars(self, limit: int = 160) -> list[dict]:
         """获取沪深 300 指数 (sh.000300) 日线序列作为策略回测与模拟账户净值对比基准。"""
@@ -922,85 +1397,86 @@ class MarketFeed:
             quotes = self.batch_quotes(codes)
             return [quotes[c] for c in codes if c in quotes]
 
-        cached = self._cache.get(f"pool:{pool}")
-        if cached is not None:
-            return list(cached)
+        def _load_pool() -> list[dict]:
+            spec = POOL_DEFS[pool]
+            fs = spec["fs"]
+            pages = int(spec["pages"])
+            fields = "f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115"
 
-        spec = POOL_DEFS[pool]
-        fs = spec["fs"]
-        pages = int(spec["pages"])
-        fields = "f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115"
+            def _fetch_page(pn: int) -> list[dict]:
+                url = (
+                    "https://push2.eastmoney.com/api/qt/clist/get?"
+                    f"pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f6&fs={fs}&fields={fields}"
+                )
+                d = self._get_json(url, timeout=6.5)
+                return _list_node(_dict_node(d, "data"), "diff")
 
-        def _fetch_page(pn: int) -> list[dict]:
-            url = (
-                "https://push2.eastmoney.com/api/qt/clist/get?"
-                f"pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f6&fs={fs}&fields={fields}"
-            )
-            d = self._get_json(url, timeout=6.5)
-            return _list_node(_dict_node(d, "data"), "diff")
+            raw_rows: list[dict] = []
+            if pages <= 1:
+                raw_rows = _fetch_page(1)
+            else:
+                tail_futs = [_IO_EXECUTOR.submit(_fetch_page, pn) for pn in range(2, pages + 1)]
+                raw_rows.extend(_fetch_page(1))
+                for fut in tail_futs:
+                    raw_rows.extend(fut.result())
 
-        raw_rows: list[dict] = []
-        if pages == 1:
-            raw_rows = _fetch_page(1)
-        else:
-            with ThreadPoolExecutor(max_workers=pages) as pool_exec:
-                for page_rows in pool_exec.map(_fetch_page, range(1, pages + 1)):
-                    raw_rows.extend(page_rows)
+            parsed: list[dict] = []
+            seen: set[str] = set()
+            for r in raw_rows:
+                c6 = str(r.get("f12", "")).strip()
+                mkt = r.get("f13")
+                if not BARE_RE.fullmatch(c6):
+                    continue
+                canon = f"{'sh' if mkt == 1 else 'sz'}.{c6}"
+                if canon in seen:
+                    continue
+                seen.add(canon)
+                name = str(r.get("f14", "")).strip()
+                price = _num(r.get("f2"))
+                prev_c = _num(r.get("f18"))
+                if price is None and prev_c is None:
+                    continue
+                eff_price = price if price is not None else prev_c
+                vol_lots = _num(r.get("f5"))
+                open_p = _num(r.get("f17"))
+                total_mv = _num(r.get("f20"))
+                pe_ttm = _num(r.get("f115"))
+                pe_dyn = _num(r.get("f9"))
+                is_st = "ST" in name.upper() or "退" in name
+                tradable = price is not None and price > 0 and ((vol_lots is not None and vol_lots > 0) or (open_p is not None and open_p > 0))
+                raw_ind = r.get("f100")
+                parsed.append(
+                    {
+                        "code": canon,
+                        "name": name,
+                        "board": board_name(canon),
+                        "industry": str(raw_ind).strip() if raw_ind not in (None, "", "-") else "—",
+                        "price": eff_price,
+                        "open": open_p,
+                        "high": _num(r.get("f15")),
+                        "low": _num(r.get("f16")),
+                        "prev_close": prev_c,
+                        "change": _num(r.get("f4")),
+                        "pct_change": _num_or(r.get("f3"), 0.0),
+                        "chg_5d": _num(r.get("f109")),
+                        "chg_60d": _num(r.get("f24")),
+                        "ytd_chg": _num(r.get("f25")),
+                        "turnover_rate": _num(r.get("f8")),
+                        "volume_ratio": _num(r.get("f10")),
+                        "pe_dynamic": pe_ttm if pe_ttm is not None else pe_dyn,
+                        "pb": _num(r.get("f23")),
+                        "roe": _num(r.get("f37")),
+                        "revenue_yoy": None,
+                        "net_profit_yoy": None,
+                        "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
+                        "is_st": is_st,
+                        "tradable": tradable,
+                    }
+                )
+            return parsed
 
-        parsed: list[dict] = []
-        seen: set[str] = set()
-        for r in raw_rows:
-            c6 = str(r.get("f12", "")).strip()
-            mkt = r.get("f13")
-            if not BARE_RE.fullmatch(c6):
-                continue
-            canon = f"{'sh' if mkt == 1 else 'sz'}.{c6}"
-            if canon in seen:
-                continue
-            seen.add(canon)
-            name = str(r.get("f14", "")).strip()
-            price = _num(r.get("f2"))
-            prev_c = _num(r.get("f18"))
-            if price is None and prev_c is None:
-                continue
-            eff_price = price if price is not None else prev_c
-            vol_lots = _num(r.get("f5"))
-            open_p = _num(r.get("f17"))
-            total_mv = _num(r.get("f20"))
-            pe_ttm = _num(r.get("f115"))
-            pe_dyn = _num(r.get("f9"))
-            is_st = "ST" in name.upper() or "退" in name
-            tradable = price is not None and price > 0 and ((vol_lots is not None and vol_lots > 0) or (open_p is not None and open_p > 0))
-            parsed.append(
-                {
-                    "code": canon,
-                    "name": name,
-                    "board": board_name(canon),
-                    "industry": str(r.get("f100") or "—").strip(),
-                    "price": eff_price,
-                    "open": open_p,
-                    "high": _num(r.get("f15")),
-                    "low": _num(r.get("f16")),
-                    "prev_close": prev_c,
-                    "change": _num(r.get("f4")),
-                    "pct_change": _num_or(r.get("f3"), 0.0),
-                    "chg_5d": _num(r.get("f109")),
-                    "chg_60d": _num(r.get("f24")),
-                    "ytd_chg": _num(r.get("f25")),
-                    "turnover_rate": _num(r.get("f8")),
-                    "volume_ratio": _num(r.get("f10")),
-                    "pe_dynamic": pe_ttm if pe_ttm is not None else pe_dyn,
-                    "pb": _num(r.get("f23")),
-                    "roe": _num(r.get("f37")),
-                    "revenue_yoy": None,
-                    "net_profit_yoy": None,
-                    "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
-                    "is_st": is_st,
-                    "tradable": tradable,
-                }
-            )
-        self._cache.set(f"pool:{pool}", parsed, ttl=12.0)
-        return list(parsed)
+        res = self._cache.get_or_load(f"pool:{pool}", _load_pool, fresh_ttl=12.0, stale_ttl=90.0)
+        return list(res)
 
 
 _DEFAULT_FEED = MarketFeed()

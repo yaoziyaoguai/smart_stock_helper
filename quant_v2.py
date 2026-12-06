@@ -1,7 +1,9 @@
 """观市 2.0 多维量化评分、技术指标、买卖参考点位与轻量回测引擎。"""
 from __future__ import annotations
 
+from itertools import repeat
 import math
+import operator
 
 MODES = ("swing", "trend")
 
@@ -12,23 +14,50 @@ RATING_META = {
     "avoid": {"label": "破位回避", "tone": "bear"},
 }
 
+_GET_OPEN = operator.itemgetter("open")
+_GET_CLOSE = operator.itemgetter("close")
+_GET_HIGH = operator.itemgetter("high")
+_GET_LOW = operator.itemgetter("low")
+_MUL = operator.mul
+_SUB = operator.sub
+_TRUEDIV = operator.truediv
+
 
 def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
-    return max(low, min(high, value))
+    return low if value < low else (high if value > high else value)
 
 
 def _round2(value: float | None) -> float | None:
-    if value is None or math.isnan(value) or math.isinf(value):
+    if value is None:
         return None
-    return round(float(value), 2)
+    f = float(value)
+    if not math.isfinite(f):
+        return None
+    return round(f, 2)
 
 
-def enrich_bars(raw_bars: list[dict]) -> list[dict]:
-    """在标准日/周/月 K 线序列上计算 MA5/10/20/60、MACD(12,26,9)、KDJ(9,3,3)、RSI(14) 与 ATR(14)。"""
-    if not raw_bars:
-        return []
+def _round_vec(vals: list[float], scale: float, ndigits: int):
+    # 利用 IEEE-754 单参 round(x * scale) / scale 在 C 层批量舍入；贴近 .5 边界时回退精确十进制 round 保证结果完全一致
+    scaled = list(map(_MUL, vals, repeat(scale)))
+    rounded = list(map(round, scaled))
+    if max(map(abs, map(_SUB, scaled, rounded))) < 0.49999:
+        return map(_TRUEDIV, rounded, repeat(scale))
+    return [k / scale if -0.49999 < s - k < 0.49999 else round(v, ndigits) for v, s, k in zip(vals, scaled, rounded)]
+
+
+def _prep_2dp(vals: list[float]):
+    cand = list(map(_TRUEDIV, map(round, map(_MUL, vals, repeat(100.0))), repeat(100.0)))
+    return vals if cand == vals else _round_vec(vals, 100.0, 2)
+
+
+def _enrich_bars_nonfinite(
+    raw_bars: list[dict],
+    opens: list[float],
+    closes: list[float],
+    highs: list[float],
+    lows: list[float],
+) -> list[dict]:
     out: list[dict] = []
-    closes: list[float] = []
     ema12 = 0.0
     ema26 = 0.0
     dea = 0.0
@@ -39,17 +68,16 @@ def enrich_bars(raw_bars: list[dict]) -> list[dict]:
     atr = 0.0
 
     for idx, bar in enumerate(raw_bars):
-        close = float(bar["close"])
-        high = float(bar["high"])
-        low = float(bar["low"])
-        open_p = float(bar["open"])
-        prev_c = closes[-1] if closes else close
-        closes.append(close)
+        close = closes[idx]
+        high = highs[idx]
+        low = lows[idx]
+        open_p = opens[idx]
+        prev_c = closes[idx - 1] if idx > 0 else close
 
-        ma5 = sum(closes[-5:]) / 5.0 if len(closes) >= 5 else None
-        ma10 = sum(closes[-10:]) / 10.0 if len(closes) >= 10 else None
-        ma20 = sum(closes[-20:]) / 20.0 if len(closes) >= 20 else None
-        ma60 = sum(closes[-60:]) / 60.0 if len(closes) >= 60 else None
+        ma5 = sum(closes[idx - 4 : idx + 1]) / 5.0 if idx >= 4 else None
+        ma10 = sum(closes[idx - 9 : idx + 1]) / 10.0 if idx >= 9 else None
+        ma20 = sum(closes[idx - 19 : idx + 1]) / 20.0 if idx >= 19 else None
+        ma60 = sum(closes[idx - 59 : idx + 1]) / 60.0 if idx >= 59 else None
 
         if idx == 0:
             ema12 = close
@@ -63,17 +91,17 @@ def enrich_bars(raw_bars: list[dict]) -> list[dict]:
             dea = dea * (8.0 / 10.0) + dif * (2.0 / 10.0)
         macd_hist = (dif - dea) * 2.0
 
-        win_start = max(0, idx - 8)
-        low9 = min(float(raw_bars[j]["low"]) for j in range(win_start, idx + 1))
-        high9 = max(float(raw_bars[j]["high"]) for j in range(win_start, idx + 1))
+        win_start = 0 if idx < 8 else idx - 8
+        low9 = min(lows[win_start : idx + 1])
+        high9 = max(highs[win_start : idx + 1])
         rsv = 50.0 if high9 <= low9 else (close - low9) / (high9 - low9) * 100.0
         k_val = (2.0 / 3.0) * k_val + (1.0 / 3.0) * rsv
         d_val = (2.0 / 3.0) * d_val + (1.0 / 3.0) * k_val
         j_val = 3.0 * k_val - 2.0 * d_val
 
         delta = close - prev_c
-        gain = max(delta, 0.0)
-        loss = max(-delta, 0.0)
+        gain = delta if delta > 0.0 else 0.0
+        loss = -delta if delta < 0.0 else 0.0
         if idx == 0:
             rsi14 = 50.0
         elif idx < 14:
@@ -95,9 +123,9 @@ def enrich_bars(raw_bars: list[dict]) -> list[dict]:
         else:
             atr = (atr * 13.0 + tr) / 14.0
 
-        enriched = dict(bar)
-        enriched.update(
+        out.append(
             {
+                **bar,
                 "open": _round2(open_p),
                 "close": _round2(close),
                 "high": _round2(high),
@@ -116,8 +144,215 @@ def enrich_bars(raw_bars: list[dict]) -> list[dict]:
                 "atr14": round(atr, 3),
             }
         )
-        out.append(enriched)
     return out
+
+
+def enrich_bars(raw_bars: list[dict]) -> list[dict]:
+    """在标准日/周/月 K 线序列上计算 MA5/10/20/60、MACD(12,26,9)、KDJ(9,3,3)、RSI(14) 与 ATR(14)。"""
+    n = len(raw_bars)
+    if n == 0:
+        return []
+
+    closes = list(map(float, map(_GET_CLOSE, raw_bars)))
+    highs = list(map(float, map(_GET_HIGH, raw_bars)))
+    lows = list(map(float, map(_GET_LOW, raw_bars)))
+    opens = list(map(float, map(_GET_OPEN, raw_bars)))
+
+    _sum = sum
+    if not math.isfinite(_sum(closes) + _sum(highs) + _sum(lows) + _sum(opens)):
+        return _enrich_bars_nonfinite(raw_bars, opens, closes, highs, lows)
+
+    _round = round
+    _min = min
+    _max = max
+
+    ma5s: list[float | None] = [None] * n
+    ma10s: list[float | None] = [None] * n
+    ma20s: list[float | None] = [None] * n
+    ma60s: list[float | None] = [None] * n
+    difs = [0.0] * n
+    deas = [0.0] * n
+    hists = [0.0] * n
+    ks = [0.0] * n
+    ds = [0.0] * n
+    js = [0.0] * n
+    rsis = [50.0] * n
+    atrs = [0.0] * n
+
+    s5 = 0.0
+    s10 = 0.0
+    s20 = 0.0
+    s60 = 0.0
+
+    c0 = closes[0]
+    ema12 = c0
+    ema26 = c0
+    dea = 0.0
+    k_val = 50.0
+    d_val = 50.0
+    avg_gain = 0.0
+    avg_loss = 0.0
+    atr = highs[0] - lows[0]
+    prev_c = c0
+    low9 = lows[0]
+    low9_idx = 0
+    high9 = highs[0]
+    high9_idx = 0
+
+    c_11_13 = 11.0 / 13.0
+    c_2_13 = 2.0 / 13.0
+    c_25_27 = 25.0 / 27.0
+    c_2_27 = 2.0 / 27.0
+    c_8_10 = 8.0 / 10.0
+    c_2_10 = 2.0 / 10.0
+    c_2_3 = 2.0 / 3.0
+    c_1_3 = 1.0 / 3.0
+    c_100_60 = 100.0 / 60.0
+
+    for idx in range(n):
+        c = closes[idx]
+        h = highs[idx]
+        l = lows[idx]
+
+        s5 += c
+        s10 += c
+        s20 += c
+        s60 += c
+        if idx >= 5:
+            s5 -= closes[idx - 5]
+        if idx >= 10:
+            s10 -= closes[idx - 10]
+        if idx >= 20:
+            s20 -= closes[idx - 20]
+        if idx >= 60:
+            s60 -= closes[idx - 60]
+
+        if idx >= 4:
+            t = s5 * 20.0
+            k = _round(t)
+            ma5s[idx] = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 4 : idx + 1]) / 5.0, 2)
+            if idx >= 9:
+                t = s10 * 10.0
+                k = _round(t)
+                ma10s[idx] = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 9 : idx + 1]) / 10.0, 2)
+                if idx >= 19:
+                    t = s20 * 5.0
+                    k = _round(t)
+                    ma20s[idx] = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 19 : idx + 1]) / 20.0, 2)
+                    if idx >= 59:
+                        t = s60 * c_100_60
+                        k = _round(t)
+                        ma60s[idx] = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 59 : idx + 1]) / 60.0, 2)
+
+        if idx > 0:
+            ema12 = ema12 * c_11_13 + c * c_2_13
+            ema26 = ema26 * c_25_27 + c * c_2_27
+            dif = ema12 - ema26
+            dea = dea * c_8_10 + dif * c_2_10
+            difs[idx] = dif
+            deas[idx] = dea
+            hists[idx] = (dif - dea) * 2.0
+
+            dlt = c - prev_c
+            if idx < 14:
+                if dlt >= 0.0:
+                    avg_gain = (avg_gain * (idx - 1) + dlt) / idx
+                    avg_loss = avg_loss * (idx - 1) / idx
+                else:
+                    avg_gain = avg_gain * (idx - 1) / idx
+                    avg_loss = (avg_loss * (idx - 1) - dlt) / idx
+                tr = h - l
+                d1 = h - prev_c if h >= prev_c else prev_c - h
+                d2 = l - prev_c if l >= prev_c else prev_c - l
+                if d1 > tr:
+                    tr = d1
+                if d2 > tr:
+                    tr = d2
+                atr = (atr * idx + tr) / (idx + 1)
+            else:
+                if dlt >= 0.0:
+                    avg_gain = (avg_gain * 13.0 + dlt) / 14.0
+                    avg_loss = avg_loss * 13.0 / 14.0
+                else:
+                    avg_gain = avg_gain * 13.0 / 14.0
+                    avg_loss = (avg_loss * 13.0 - dlt) / 14.0
+                tr = h - l
+                d1 = h - prev_c if h >= prev_c else prev_c - h
+                d2 = l - prev_c if l >= prev_c else prev_c - l
+                if d1 > tr:
+                    tr = d1
+                if d2 > tr:
+                    tr = d2
+                atr = (atr * 13.0 + tr) / 14.0
+            rs = avg_gain / avg_loss if avg_loss > 1e-9 else 99.0
+            rsis[idx] = 100.0 - (100.0 / (1.0 + rs))
+        atrs[idx] = atr
+
+        win_start = idx - 8
+        if l <= low9:
+            low9 = l
+            low9_idx = idx
+        elif low9_idx < win_start:
+            w_l = lows[win_start : idx + 1]
+            low9 = _min(w_l)
+            low9_idx = win_start + w_l.index(low9)
+
+        if h >= high9:
+            high9 = h
+            high9_idx = idx
+        elif high9_idx < win_start:
+            w_h = highs[win_start : idx + 1]
+            high9 = _max(w_h)
+            high9_idx = win_start + w_h.index(high9)
+
+        rsv = 50.0 if high9 <= low9 else (c - low9) / (high9 - low9) * 100.0
+        k_val = c_2_3 * k_val + c_1_3 * rsv
+        d_val = c_2_3 * d_val + c_1_3 * k_val
+        ks[idx] = k_val
+        ds[idx] = d_val
+        js[idx] = 3.0 * k_val - 2.0 * d_val
+        prev_c = c
+
+    return [
+        {
+            **bar,
+            "open": o,
+            "close": c,
+            "high": h,
+            "low": l,
+            "ma5": m5,
+            "ma10": m10,
+            "ma20": m20,
+            "ma60": m60,
+            "macd_dif": md,
+            "macd_dea": mdea,
+            "macd_hist": mh,
+            "kdj_k": kk,
+            "kdj_d": kd,
+            "kdj_j": kj,
+            "rsi14": rsi,
+            "atr14": a,
+        }
+        for bar, o, c, h, l, m5, m10, m20, m60, md, mdea, mh, kk, kd, kj, rsi, a in zip(
+            raw_bars,
+            _prep_2dp(opens),
+            _prep_2dp(closes),
+            _prep_2dp(highs),
+            _prep_2dp(lows),
+            ma5s,
+            ma10s,
+            ma20s,
+            ma60s,
+            _round_vec(difs, 1000.0, 3),
+            _round_vec(deas, 1000.0, 3),
+            _round_vec(hists, 1000.0, 3),
+            _round_vec(ks, 100.0, 2),
+            _round_vec(ds, 100.0, 2),
+            _round_vec(js, 100.0, 2),
+            _round_vec(rsis, 100.0, 2),
+            _round_vec(atrs, 1000.0, 3),
+        )
+    ]
 
 
 def compute_price_levels(bars: list[dict], current_price: float, mode: str = "swing") -> dict:
@@ -153,25 +388,23 @@ def compute_price_levels(bars: list[dict], current_price: float, mode: str = "sw
     atr = max(float(atr_raw), price * 0.012)
 
     if mode == "swing":
-        look_low = min(float(b["low"]) for b in bars[-12:])
-        look_high = max(float(b["high"]) for b in bars[-20:])
+        look_low = min(map(float, map(_GET_LOW, bars[-12:])))
+        look_high = max(map(float, map(_GET_HIGH, bars[-20:])))
         anchors = [v for v in (last.get("ma10"), last.get("ma20"), look_low) if v is not None and float(v) <= price * 1.01]
         raw_support = max(anchors) if anchors else price - 1.0 * atr
         support = _clamp(float(raw_support), price * 0.91, price * 0.985)
         stop_loss = _clamp(min(support - 0.75 * atr, price - 1.45 * atr), price * 0.89, price * 0.972)
-        resistance = max(look_high, price + 2.15 * atr)
-        resistance = min(resistance, price * 1.24)
+        resistance = min(max(look_high, price + 2.15 * atr), price * 1.24)
         entry_low = support
         entry_high = min(price * 1.012, support + 0.75 * atr)
     else:
-        look_low = min(float(b["low"]) for b in bars[-45:])
-        look_high = max(float(b["high"]) for b in bars[-60:])
+        look_low = min(map(float, map(_GET_LOW, bars[-45:])))
+        look_high = max(map(float, map(_GET_HIGH, bars[-60:])))
         anchors = [v for v in (last.get("ma20"), last.get("ma60"), look_low) if v is not None and float(v) <= price * 1.015]
         raw_support = max(anchors) if anchors else price - 1.8 * atr
         support = _clamp(float(raw_support), price * 0.84, price * 0.965)
         stop_loss = _clamp(min(support - 1.15 * atr, price - 2.35 * atr), price * 0.80, price * 0.945)
-        resistance = max(look_high, price + 3.8 * atr)
-        resistance = min(resistance, price * 1.42)
+        resistance = min(max(look_high, price + 3.8 * atr), price * 1.42)
         entry_low = support
         entry_high = min(price * 1.015, support + 1.1 * atr)
 
@@ -258,7 +491,7 @@ def _score_fundamental(
     if total_mv_yi is not None and total_mv_yi >= 500.0:
         score += 3.0
 
-    return _clamp(score), bulls, risks
+    return (0.0 if score < 0.0 else (100.0 if score > 100.0 else score)), bulls, risks
 
 
 def _classify_rating(total: int, trend: int, is_st: bool, tradable: bool) -> str:
@@ -342,11 +575,15 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
     # 2. 量价配合 (0-100)
     vol_score = 52.0
     vols = [float(b["volume"]) for b in enriched_bars[-6:-1] if b.get("volume") is not None]
-    avg_vol5 = (sum(vols) / len(vols)) if vols else float(last.get("volume") if last.get("volume") is not None else 1.0)
+    avg_vol5 = (sum(vols) / len(vols)) if vols else float(last["volume"] if last.get("volume") is not None else 1.0)
     cur_vol = float(last["volume"]) if last.get("volume") is not None else avg_vol5
     vol_ratio_calc = cur_vol / max(avg_vol5, 1.0)
     vr = float(detail["volume_ratio"]) if detail.get("volume_ratio") is not None else vol_ratio_calc
-    pct = float(detail["pct_change"]) if detail.get("pct_change") is not None else float(last.get("pct_change") if last.get("pct_change") is not None else 0.0)
+    pct = (
+        float(detail["pct_change"])
+        if detail.get("pct_change") is not None
+        else float(last["pct_change"] if last.get("pct_change") is not None else 0.0)
+    )
     turnover = detail.get("turnover_rate")
 
     if pct >= 1.8 and vr >= 1.25:
@@ -472,32 +709,49 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
     """对股票池截面行情与财务快照进行毫秒级四维量化打分，用于全池筛选排名。"""
     if mode not in MODES:
         raise ValueError("评分周期须为 swing 或 trend")
+    _round = round
+    isfinite = math.isfinite
+
     is_st = bool(item.get("is_st", False))
     tradable = bool(item.get("tradable", True))
-    price = float(item["price"]) if item.get("price") is not None else 0.0
-    pct = float(item["pct_change"]) if item.get("pct_change") is not None else 0.0
-    chg5 = float(item["chg_5d"]) if item.get("chg_5d") is not None else pct * 1.6
-    chg60 = float(item["chg_60d"]) if item.get("chg_60d") is not None else chg5 * 2.0
-    vr = float(item["volume_ratio"]) if item.get("volume_ratio") is not None else 1.0
-    tr = float(item["turnover_rate"]) if item.get("turnover_rate") is not None else 1.5
-    high_p = float(item["high"]) if item.get("high") is not None else price
-    low_p = float(item["low"]) if item.get("low") is not None else price
+    p_raw = item.get("price")
+    price = float(p_raw) if p_raw is not None else 0.0
+    pct_raw = item.get("pct_change")
+    pct = float(pct_raw) if pct_raw is not None else 0.0
+    c5_raw = item.get("chg_5d")
+    chg5 = float(c5_raw) if c5_raw is not None else pct * 1.6
+    c60_raw = item.get("chg_60d")
+    chg60 = float(c60_raw) if c60_raw is not None else chg5 * 2.0
+    vr_raw = item.get("volume_ratio")
+    vr = float(vr_raw) if vr_raw is not None else 1.0
+    tr_raw = item.get("turnover_rate")
+    tr = float(tr_raw) if tr_raw is not None else 1.5
+    h_raw = item.get("high")
+    high_p = float(h_raw) if h_raw is not None else price
+    l_raw = item.get("low")
+    low_p = float(l_raw) if l_raw is not None else price
 
     # 1. 趋势分
-    trend = 50.0 + _clamp(chg60 * 0.65, -24.0, 26.0) + _clamp(chg5 * 1.25, -16.0, 18.0)
-    if pct > 0 and chg5 > 0 and chg60 > 0:
+    t_c60 = chg60 * 0.65
+    t_c5 = chg5 * 1.25
+    trend = (
+        50.0
+        + (-24.0 if t_c60 < -24.0 else (26.0 if t_c60 > 26.0 else t_c60))
+        + (-16.0 if t_c5 < -16.0 else (18.0 if t_c5 > 18.0 else t_c5))
+    )
+    if pct > 0.0 and chg5 > 0.0 and chg60 > 0.0:
         trend += 6.0
-    trend_score = round(_clamp(trend))
+    trend_score = _round(0.0 if trend < 0.0 else (100.0 if trend > 100.0 else trend))
 
     # 2. 量价分
     vol = 52.0
     if pct >= 1.5 and vr >= 1.2:
         vol += 20.0
-    elif -2.0 <= pct <= 0.8 and vr <= 0.85 and chg60 > 0:
+    elif -2.0 <= pct <= 0.8 and vr <= 0.85 and chg60 > 0.0:
         vol += 13.0
     elif pct <= -2.5 and vr >= 1.3:
         vol -= 18.0
-    elif pct > 0:
+    elif pct > 0.0:
         vol += 6.0
     if high_p > low_p:
         vol += ((price - low_p) / (high_p - low_p) - 0.5) * 12.0
@@ -505,47 +759,57 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
         vol += 7.0
     elif tr > 24.0:
         vol -= 9.0
-    volume_score = round(_clamp(vol))
+    volume_score = _round(0.0 if vol < 0.0 else (100.0 if vol > 100.0 else vol))
 
     # 3. 动量分
-    mom = 50.0 + _clamp(chg5 * 1.8, -22.0, 24.0) + _clamp(pct * 2.0, -14.0, 16.0)
+    m_c5 = chg5 * 1.8
+    m_pct = pct * 2.0
+    mom = (
+        50.0
+        + (-22.0 if m_c5 < -22.0 else (24.0 if m_c5 > 24.0 else m_c5))
+        + (-14.0 if m_pct < -14.0 else (16.0 if m_pct > 16.0 else m_pct))
+    )
     if chg5 > 18.0 and pct > 6.0:
         mom -= 8.0
-    momentum_score = round(_clamp(mom))
+    momentum_score = _round(0.0 if mom < 0.0 else (100.0 if mom > 100.0 else mom))
 
     # 4. 基本面分
+    pe_val = item.get("pe_dynamic")
+    pb_val = item.get("pb")
+    roe_val = item.get("roe")
+    mv_val = item.get("total_mv_yi")
     fund_raw, bulls, risks = _score_fundamental(
-        roe=item.get("roe"),
-        pe=item.get("pe_dynamic"),
-        pb=item.get("pb"),
+        roe=roe_val,
+        pe=pe_val,
+        pb=pb_val,
         revenue_yoy=item.get("revenue_yoy"),
         profit_yoy=item.get("net_profit_yoy"),
-        total_mv_yi=item.get("total_mv_yi"),
+        total_mv_yi=mv_val,
         is_st=is_st,
     )
-    fundamental_score = round(fund_raw)
+    fundamental_score = _round(fund_raw)
 
     if mode == "swing":
         composite = 0.35 * trend_score + 0.30 * volume_score + 0.25 * momentum_score + 0.10 * fundamental_score
     else:
         composite = 0.30 * trend_score + 0.15 * volume_score + 0.20 * momentum_score + 0.35 * fundamental_score
 
-    total_score = round(_clamp(composite))
-    if is_st:
-        total_score = min(total_score, 35)
+    total_score = _round(0.0 if composite < 0.0 else (100.0 if composite > 100.0 else composite))
+    if is_st and total_score > 35:
+        total_score = 35
     rating = _classify_rating(total_score, trend_score, is_st, tradable)
     meta = RATING_META[rating]
 
-    amp = (high_p - low_p) / price if price > 0 and high_p > low_p else 0.026
+    amp = (high_p - low_p) / price if price > 0.0 and high_p > low_p else 0.026
     est_atr = max(price * amp, price * 0.018)
     if mode == "swing":
-        support = round(max(min(low_p, price - 0.85 * est_atr), price * 0.92), 2)
-        stop_loss = round(max(support - 0.8 * est_atr, price * 0.90), 2)
-        resistance = round(min(max(high_p, price + 2.1 * est_atr), price * 1.22), 2)
+        support = _round(max(min(low_p, price - 0.85 * est_atr), price * 0.92), 2)
+        stop_loss = _round(max(support - 0.8 * est_atr, price * 0.90), 2)
+        resistance = _round(min(max(high_p, price + 2.1 * est_atr), price * 1.22), 2)
     else:
-        support = round(max(price - 1.6 * est_atr, price * 0.86), 2)
-        stop_loss = round(max(support - 1.1 * est_atr, price * 0.82), 2)
-        resistance = round(min(price + 3.6 * est_atr, price * 1.38), 2)
+        support = _round(max(price - 1.6 * est_atr, price * 0.86), 2)
+        stop_loss = _round(max(support - 1.1 * est_atr, price * 0.82), 2)
+        resistance = _round(min(price + 3.6 * est_atr, price * 1.38), 2)
 
     if chg5 >= 3.0 and vr >= 1.15:
         bulls.insert(0, f"近5日累涨 {chg5:+.2f}% 且量比 {vr:.2f}，波段资金活跃")
@@ -559,27 +823,27 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
     risk_amt = max(price - stop_loss, max(price * 0.01, 0.01))
     levels = {
         "entry_low": support,
-        "entry_high": round(min(price * 1.01, support + 0.65 * est_atr), 2),
+        "entry_high": _round(min(price * 1.01, support + 0.65 * est_atr), 2),
         "support_price": support,
         "resistance_price": resistance,
         "stop_loss_price": stop_loss,
-        "risk_reward": round(max(resistance - price, 0.01) / risk_amt, 2) if price > 0 else None,
+        "risk_reward": _round(max(resistance - price, 0.01) / risk_amt, 2) if price > 0.0 else None,
     }
     ind_val = item.get("industry")
     return {
         "code": item["code"],
         "name": item["name"],
         "industry": ind_val if ind_val not in (None, "") else "—",
-        "price": _round2(price),
-        "pct_change": _round2(pct),
-        "chg_5d": _round2(chg5),
-        "chg_60d": _round2(chg60),
-        "turnover_rate": _round2(tr),
-        "volume_ratio": _round2(vr),
-        "pe_dynamic": _round2(item.get("pe_dynamic")),
-        "pb": _round2(item.get("pb")),
-        "roe": _round2(item.get("roe")),
-        "total_mv_yi": _round2(item.get("total_mv_yi")),
+        "price": _round(price, 2) if isfinite(price) else None,
+        "pct_change": _round(pct, 2) if isfinite(pct) else None,
+        "chg_5d": _round(chg5, 2) if isfinite(chg5) else None,
+        "chg_60d": _round(chg60, 2) if isfinite(chg60) else None,
+        "turnover_rate": _round(tr, 2) if isfinite(tr) else None,
+        "volume_ratio": _round(vr, 2) if isfinite(vr) else None,
+        "pe_dynamic": _round(float(pe_val), 2) if (pe_val is not None and isfinite(float(pe_val))) else None,
+        "pb": _round(float(pb_val), 2) if (pb_val is not None and isfinite(float(pb_val))) else None,
+        "roe": _round(float(roe_val), 2) if (roe_val is not None and isfinite(float(roe_val))) else None,
+        "total_mv_yi": _round(float(mv_val), 2) if (mv_val is not None and isfinite(float(mv_val))) else None,
         "mode": mode,
         "total_score": total_score,
         "rating": rating,
@@ -602,7 +866,8 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
     hold_days = 7 if mode == "swing" else 20
     stop_mult = 1.45 if mode == "swing" else 2.30
     fee_roundtrip = 0.0008
-    if len(enriched_bars) < 35:
+    n = len(enriched_bars)
+    if n < 35:
         return {
             "ready": False,
             "mode": mode,
@@ -611,12 +876,16 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
             "curve": [],
         }
 
+    _round = round
+    is_swing = mode == "swing"
     start_idx = 22
     nav = 1.0
     peak = 1.0
     max_dd = 0.0
     trades: list[dict] = []
     curve: list[dict] = []
+    curve_append = curve.append
+    trades_append = trades.append
 
     bench_rows = benchmark_bars if benchmark_bars is not None else []
     bench_by_date = {b["date"]: float(b["close"]) for b in bench_rows if b.get("close") is not None}
@@ -624,6 +893,7 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
     bench_base = bench_by_date.get(first_date)
     if bench_base is None and benchmark_bars:
         bench_base = float(benchmark_bars[0]["close"])
+    has_bench = bench_base is not None and bench_base > 0.0
     stock_base = float(enriched_bars[start_idx]["close"])
 
     in_pos = False
@@ -631,82 +901,91 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
     entry_date = ""
     stop_price = 0.0
     held = 0
+    last_entry_idx = n - 1
 
-    for idx in range(start_idx, len(enriched_bars)):
+    prev_bar = enriched_bars[start_idx - 1]
+    prev_c = float(prev_bar["close"])
+
+    for idx in range(start_idx, n):
         bar = enriched_bars[idx]
         close = float(bar["close"])
         low = float(bar["low"])
         open_p = float(bar["open"])
-        prev_bar = enriched_bars[idx - 1]
+        b_date = bar["date"]
 
         if in_pos:
             held += 1
             exit_reason = None
             exit_price = close
             if low <= stop_price:
-                exit_price = min(open_p, stop_price)
+                exit_price = open_p if open_p < stop_price else stop_price
                 exit_reason = "触及止损"
             elif held >= hold_days:
                 exit_reason = f"满{hold_days}日止盈/轮换"
-            elif prev_bar["ma20"] is not None and float(prev_bar["close"]) < float(prev_bar["ma20"]) and mode == "swing" and held >= 3:
-                exit_price = open_p
-                exit_reason = "跌破MA20离场"
+            elif is_swing and held >= 3:
+                p_ma20 = prev_bar["ma20"]
+                if p_ma20 is not None and prev_c < float(p_ma20):
+                    exit_price = open_p
+                    exit_reason = "跌破MA20离场"
 
             if exit_reason is not None:
                 ret = (exit_price / entry_price - 1.0) - fee_roundtrip
-                nav *= (1.0 + ret)
-                trades.append(
+                nav *= 1.0 + ret
+                trades_append(
                     {
                         "entry_date": entry_date,
-                        "exit_date": bar["date"],
-                        "entry_price": round(entry_price, 2),
-                        "exit_price": round(exit_price, 2),
-                        "return_pct": round(ret * 100.0, 2),
+                        "exit_date": b_date,
+                        "entry_price": _round(entry_price, 2),
+                        "exit_price": _round(exit_price, 2),
+                        "return_pct": _round(ret * 100.0, 2),
                         "reason": exit_reason,
                     }
                 )
                 in_pos = False
-        else:
+        elif idx < last_entry_idx:
             ma20 = prev_bar["ma20"]
             ma5 = prev_bar["ma5"]
-            dif = float(prev_bar["macd_dif"])
-            dea = float(prev_bar["macd_dea"])
-            rsi = float(prev_bar["rsi14"])
-            prev_c = float(prev_bar["close"])
-            bull_signal = (
-                ma20 is not None
-                and ma5 is not None
-                and prev_c > float(ma20)
-                and float(ma5) >= float(ma20) * 0.995
-                and dif >= dea
-                and 42.0 <= rsi <= 74.0
-            )
-            if bull_signal and idx < len(enriched_bars) - 1:
-                in_pos = True
-                entry_price = open_p
-                entry_date = bar["date"]
-                atr = max(float(prev_bar["atr14"]), entry_price * 0.018)
-                stop_price = entry_price - stop_mult * atr
-                held = 0
+            if ma20 is not None and ma5 is not None:
+                ma20_f = float(ma20)
+                if (
+                    prev_c > ma20_f
+                    and float(ma5) >= ma20_f * 0.995
+                    and float(prev_bar["macd_dif"]) >= float(prev_bar["macd_dea"])
+                    and 42.0 <= float(prev_bar["rsi14"]) <= 74.0
+                ):
+                    in_pos = True
+                    entry_price = open_p
+                    entry_date = b_date
+                    p_atr = float(prev_bar["atr14"])
+                    min_atr = entry_price * 0.018
+                    atr = p_atr if p_atr >= min_atr else min_atr
+                    stop_price = entry_price - stop_mult * atr
+                    held = 0
 
-        mark_nav = nav * (close / entry_price if in_pos and entry_price > 0 else 1.0)
-        peak = max(peak, mark_nav)
-        if peak > 0:
-            max_dd = max(max_dd, (peak - mark_nav) / peak)
-        b_close = bench_by_date.get(bar["date"])
-        b_nav = (b_close / bench_base) if (b_close is not None and bench_base) else (close / stock_base)
-        curve.append(
+        mark_nav = nav * (close / entry_price if in_pos and entry_price > 0.0 else 1.0)
+        if mark_nav > peak:
+            peak = mark_nav
+        elif peak > 0.0:
+            dd = (peak - mark_nav) / peak
+            if dd > max_dd:
+                max_dd = dd
+
+        b_close = bench_by_date.get(b_date)
+        b_nav = (b_close / bench_base) if (b_close is not None and has_bench and bench_base is not None) else (close / stock_base)
+        curve_append(
             {
-                "date": bar["date"],
-                "strategy_nav": round(mark_nav, 4),
-                "benchmark_nav": round(b_nav, 4),
+                "date": b_date,
+                "strategy_nav": _round(mark_nav, 4),
+                "benchmark_nav": _round(b_nav, 4),
             }
         )
+        prev_bar = bar
+        prev_c = close
 
     final_nav = curve[-1]["strategy_nav"] if curve else 1.0
     bench_nav = curve[-1]["benchmark_nav"] if curve else 1.0
-    wins = sum(1 for t in trades if t["return_pct"] > 0)
-    win_rate = round(wins / len(trades) * 100.0, 1) if trades else 0.0
+    wins = sum(1 for t in trades if t["return_pct"] > 0.0)
+    win_rate = _round(wins / len(trades) * 100.0, 1) if trades else 0.0
     return {
         "ready": True,
         "mode": mode,
@@ -714,10 +993,10 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
         "period_end": enriched_bars[-1]["date"],
         "trade_count": len(trades),
         "win_rate_pct": win_rate,
-        "strategy_return_pct": round((final_nav - 1.0) * 100.0, 2),
-        "benchmark_return_pct": round((bench_nav - 1.0) * 100.0, 2),
-        "excess_return_pct": round((final_nav - bench_nav) * 100.0, 2),
-        "max_drawdown_pct": round(max_dd * 100.0, 2),
+        "strategy_return_pct": _round((final_nav - 1.0) * 100.0, 2),
+        "benchmark_return_pct": _round((bench_nav - 1.0) * 100.0, 2),
+        "excess_return_pct": _round((final_nav - bench_nav) * 100.0, 2),
+        "max_drawdown_pct": _round(max_dd * 100.0, 2),
         "trades": list(reversed(trades[-12:])),
         "curve": curve,
     }
