@@ -243,7 +243,13 @@ def _publish(db):
         """,
         (revision, *_quality_counts(db, start)),
     )
-    db.execute("UPDATE build_state SET status='ready',revision=?,pid=NULL WHERE id=1", (revision,))
+    db.execute(
+        """
+        INSERT INTO build_state VALUES(1,NULL,'ready',NULL,?)
+        ON CONFLICT(id) DO UPDATE SET status='ready', revision=excluded.revision, pid=NULL
+        """,
+        (revision,),
+    )
 
 
 def _state(status, pid):

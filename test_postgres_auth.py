@@ -293,9 +293,7 @@ class TestAuthHttpFlowSqlite(unittest.TestCase):
 
 def _reset_pg_test_db(dsn: str) -> None:
     """清空测试 PostgreSQL 实例中的所有用户 Schema、research Schema 及 public 对象。"""
-    import psycopg
-
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with db_backend._connect_pg(dsn) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -413,8 +411,8 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
 
             _, _, _, acc1 = _http(port, "GET", "/api/account", headers={"Cookie": u1_cookie})
             _, _, _, acc2 = _http(port, "GET", "/api/account", headers={"Cookie": u2_cookie})
-            self.assertEqual([(h["code"], h["quantity"]) for h in acc1["holdings"]], [(code_a, 100)])
-            self.assertEqual([(h["code"], h["quantity"]) for h in acc2["holdings"]], [(code_b, 200)])
+            self.assertEqual([(h["code"], h["quantity"]) for h in acc1["positions"]], [(code_a, 100)])
+            self.assertEqual([(h["code"], h["quantity"]) for h in acc2["positions"]], [(code_b, 200)])
             self.assertLess(acc1["cash"], 100_000.0)
             self.assertLess(acc2["cash"], 100_000.0)
 

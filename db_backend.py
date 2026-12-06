@@ -9,6 +9,7 @@ import re
 import sqlite3
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 
 POSTGRES_SENTINEL = "postgres"
 DEFAULT_DB = Path.home() / ".guanshi" / "personal.sqlite3"
@@ -188,12 +189,23 @@ class PgCursor:
             self._raw.close()
 
 
+def _connect_pg(dsn: str):
+    """建立 autocommit PostgreSQL 连接；未显式指定时关闭 GSSAPI 探测并设 10s 连接超时，避免本机 libpq 卡顿。"""
+    parsed = conninfo_to_dict(dsn)
+    kwargs: dict[str, object] = {"autocommit": True}
+    if "gssencmode" not in parsed:
+        kwargs["gssencmode"] = "disable"
+    if "connect_timeout" not in parsed:
+        kwargs["connect_timeout"] = 10
+    return psycopg.connect(dsn, **kwargs)
+
+
 class PgConnection:
     """兼容 sqlite3.Connection 常用契约的 PostgreSQL 连接封装。"""
 
     def __init__(self, dsn: str, *, search_path: tuple[str, ...] = ("public",)):
         self.dsn = dsn
-        self._conn = psycopg.connect(dsn, autocommit=True)
+        self._conn = _connect_pg(dsn)
         self._tx_depth = 0
         self._manual_begin = False
         self.set_search_path(*search_path)
@@ -346,7 +358,7 @@ def list_tables(db) -> set[str]:
 def advisory_lock(target, key_id: int, *, non_blocking: bool = False):
     """使用 PostgreSQL 会话级咨询锁串行化采集或研究库构建任务。"""
     dsn = dsn_for(target)
-    conn = psycopg.connect(dsn, autocommit=True)
+    conn = _connect_pg(dsn)
     acquired = False
     try:
         with conn.cursor() as cur:
