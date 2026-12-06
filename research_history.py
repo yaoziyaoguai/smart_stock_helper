@@ -8,13 +8,14 @@ import os
 import sqlite3
 import sys
 from bisect import bisect_left
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import db_backend
 import provider_baostock as bs_source
 
 
@@ -28,13 +29,40 @@ INSERT_BAR = "INSERT INTO bars VALUES(" + ",".join("?" for _ in COLUMNS) + ")"
 
 
 def open_research(path=DEFAULT_PATH):
+    if db_backend.is_postgres_target(path):
+        return db_backend.connect(path, research=True)
     db = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + "?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     return db
 
 
+@contextmanager
+def _research_session(path, *, require_existing: bool = False):
+    """以互斥锁打开可写研究库连接（PostgreSQL 用咨询锁，SQLite 用本地锁文件）。"""
+    if db_backend.is_postgres_target(path):
+        with db_backend.advisory_lock(path, db_backend.RESEARCH_LOCK_KEY, non_blocking=True):
+            with closing(db_backend.connect(path, research=True)) as db:
+                if require_existing and not db_backend.has_table(db, "span"):
+                    raise ValueError("请先建成研究库")
+                yield db
+        return
+    file_path = Path(path).expanduser()
+    if require_existing:
+        if not file_path.is_file():
+            raise ValueError("请先建成研究库")
+    else:
+        file_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with closing(sqlite3.connect(file_path, timeout=45)) as db, Path(str(file_path) + ".build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield db
+
+
 def _setup(db):
-    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if db_backend.is_postgres_conn(db):
+        db_backend.init_pg_research(db)
+        db.set_search_path("research")
+        return
+    tables = db_backend.list_tables(db)
     if tables and not {"span", "calendar", "weeks", "members", "symbols", "bars"}.issubset(tables):
         raise ValueError("所选文件已有其他数据，请使用独立的研究库路径")
     db.execute("PRAGMA journal_mode=WAL")
@@ -70,7 +98,7 @@ def _seed(db, api, start, end):
     since = bs_source._date(start)
     if since > _closed_date(end):
         raise ValueError("研究起点不能晚于截止日期")
-    span = db.execute("SELECT start,end FROM span").fetchone()
+    span = db.execute('SELECT start,"end" FROM span').fetchone()
     if span:
         if tuple(span) != (start, end):
             raise ValueError("研究库区间与本次请求不同，请另建数据库")
@@ -88,7 +116,7 @@ def _seed(db, api, start, end):
             week = (d - timedelta(days=d.weekday())).isoformat()
             db.execute("INSERT INTO calendar VALUES(?,?,?)", (day, trading[i - 1], week))
             if day >= start:
-                db.execute("INSERT OR IGNORE INTO weeks(week,anchor) VALUES(?,?)", (week, day))
+                db.execute("INSERT INTO weeks(week,anchor) VALUES(?,?) ON CONFLICT(week) DO NOTHING", (week, day))
         db.execute("INSERT INTO symbols(code) VALUES(?)", (BENCHMARK,))
 
 
@@ -100,7 +128,7 @@ def _store_members(db, api, week, day):
         raise bs_source.DataUnavailable(f"{stamp} 周成分的重复查询不一致")
     if not saved:
         db.executemany("INSERT INTO members VALUES(?,?,?)", ((stamp, c, n) for c, n in members.items()))
-    db.executemany("INSERT OR IGNORE INTO symbols(code) VALUES(?)", ((c,) for c in members))
+    db.executemany("INSERT INTO symbols(code) VALUES(?) ON CONFLICT(code) DO NOTHING", ((c,) for c in members))
     db.execute("UPDATE weeks SET stamp=? WHERE week=?", (stamp, week))
 
 
@@ -157,7 +185,7 @@ def _revision(db):
         "SELECT * FROM members ORDER BY stamp,code",
         "SELECT * FROM bars ORDER BY date,code",
     ]
-    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = db_backend.list_tables(db)
     if "securities" in tables:
         queries.append("SELECT code,name,ipo_date,out_date,security_type,status FROM securities ORDER BY code")
     if "gap_notes" in tables:
@@ -196,14 +224,25 @@ def _publish(db):
     """, (start,)).fetchall()
     if delisted_gaps:
         db.executemany(
-            "INSERT OR REPLACE INTO gap_notes(date,code,name,reason,evidence) VALUES(?,?,?,?,?)",
+            """
+            INSERT INTO gap_notes(date,code,name,reason,evidence) VALUES(?,?,?,?,?)
+            ON CONFLICT(date,code) DO UPDATE SET name=excluded.name, reason=excluded.reason, evidence=excluded.evidence
+            """,
             [(day, code, name, "delisted_weekly_lag",
               f"BaoStock query_stock_basic: outDate={out_date}, status={status}, snapshot={stamp}")
              for day, code, name, out_date, status, stamp in delisted_gaps],
         )
     revision = _revision(db)
-    db.execute("INSERT OR REPLACE INTO quality VALUES(1,?,?,?,?,?,?,?,?)",
-               (revision, *_quality_counts(db, start)))
+    db.execute(
+        """
+        INSERT INTO quality VALUES(1,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+            revision=excluded.revision, slots=excluded.slots, priced=excluded.priced,
+            amount=excluded.amount, turnover=excluded.turnover, pe=excluded.pe,
+            pb=excluded.pb, missing_etf=excluded.missing_etf
+        """,
+        (revision, *_quality_counts(db, start)),
+    )
     db.execute("UPDATE build_state SET status='ready',revision=?,pid=NULL WHERE id=1", (revision,))
 
 
@@ -218,10 +257,10 @@ def _state(status, pid):
 
 def coverage(db):
     empty = dict(status="empty", sessions=0, rows=0, revision=None, benchmark=BENCHMARK)
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='span'").fetchone():
+    if not db_backend.has_table(db, "span"):
         return empty
     run = db.execute("SELECT pid,status,error,revision FROM build_state WHERE id=1").fetchone()
-    span = db.execute("SELECT start,end,warmup_start FROM span").fetchone()
+    span = db.execute('SELECT start,"end",warmup_start FROM span').fetchone()
     if span is None:
         if run is not None:
             empty.update(status=_state(run[1], run[0]), last_error=run[2])
@@ -257,7 +296,7 @@ def coverage(db):
         result.update(member_slots=slots, missing_member_bars=slots-priced,
                       missing_member_fields=dict(amount=slots-amount, turnover=slots-turn, pe_ttm=slots-pe, pb=slots-pb))
         result["missing_benchmark_days"] = missing_etf
-        has_sec = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='securities'").fetchone() is not None
+        has_sec = db_backend.has_table(db, "securities")
         delisted_rows = db.execute("""
             SELECT m.code, m.name, sec.out_date, d.date
             FROM calendar d JOIN weeks w ON w.week=d.week JOIN members m ON m.stamp=w.stamp
@@ -273,13 +312,13 @@ def coverage(db):
         result.update(delisted_member_bars=len(delisted_rows),
                       unexplained_member_bars=(slots - priced) - len(delisted_rows),
                       delisted_members=list(grouped.values()))
-        has_gaps = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gap_notes'").fetchone() is not None
+        has_gaps = db_backend.has_table(db, "gap_notes")
         if has_gaps:
             result["gap_notes"] = [
                 dict(date=r[0], code=r[1], name=r[2], reason=r[3], evidence=r[4])
                 for r in db.execute("SELECT date,code,name,reason,evidence FROM gap_notes ORDER BY date,code")
             ]
-        has_revs = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='revision_notes'").fetchone() is not None
+        has_revs = db_backend.has_table(db, "revision_notes")
         if has_revs:
             result["revision_notes"] = [
                 dict(detected_at=r[0], date=r[1], code=r[2], kind=r[3], old_value=r[4], new_value=r[5], source=r[6])
@@ -308,12 +347,18 @@ def _sync_securities(db, api):
     """)]
     if not missing:
         return
+    sec_upsert = """
+        INSERT INTO securities(code,name,ipo_date,out_date,security_type,status) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(code) DO UPDATE SET
+            name=excluded.name, ipo_date=excluded.ipo_date, out_date=excluded.out_date,
+            security_type=excluded.security_type, status=excluded.status
+    """
     def save(batch):
         if db.in_transaction:
-            db.executemany("INSERT OR REPLACE INTO securities VALUES(?,?,?,?,?,?)", batch)
+            db.executemany(sec_upsert, batch)
         else:
             with db:
-                db.executemany("INSERT OR REPLACE INTO securities VALUES(?,?,?,?,?,?)", batch)
+                db.executemany(sec_upsert, batch)
     batch = []
     for code in missing:
         batch.append(_fetch_security(api, code))
@@ -326,21 +371,24 @@ def _sync_securities(db, api):
 
 def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, max_items=None):
     """每完成一周名单或一个证券即提交。中断或上游报错后使用同样参数继续。"""
-    path = Path(path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if max_items is not None and (type(max_items) is not int or max_items < 1):
         raise ValueError("max_items 须为正整数")
-    with closing(sqlite3.connect(path, timeout=45)) as db, Path(str(path) + ".build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _research_session(path, require_existing=False) as db:
         _setup(db)
-        existing = db.execute("SELECT start,end FROM span").fetchone()
+        existing = db.execute('SELECT start,"end" FROM span').fetchone()
         if existing is not None and tuple(existing) != (start, end):
             raise ValueError("研究库区间与本次请求不同，请另建数据库")
         published = db.execute("SELECT revision FROM build_state WHERE id=1 AND status='ready'").fetchone()
         if published:
             return coverage(db)
         with db:
-            db.execute("INSERT OR REPLACE INTO build_state VALUES(1,?,'collecting',NULL,NULL)", (os.getpid(),))
+            db.execute(
+                """
+                INSERT INTO build_state VALUES(1,?,'collecting',NULL,NULL)
+                ON CONFLICT(id) DO UPDATE SET pid=excluded.pid, status=excluded.status, error=excluded.error, revision=excluded.revision
+                """,
+                (os.getpid(),),
+            )
         try:
             w, wd, s, sd = _totals(db)
             missing_meta = db.execute("""
@@ -380,7 +428,7 @@ def _build_jobs(db, api, start, end, max_items):
             return
     trading = {r[0] for r in db.execute("SELECT date FROM calendar")}
     warmup = min(trading)
-    jobs = db.execute("SELECT code FROM symbols WHERE done=0 ORDER BY code!=?,code", (BENCHMARK,)).fetchall()
+    jobs = db.execute("SELECT code FROM symbols WHERE done=0 ORDER BY CASE WHEN code=? THEN 0 ELSE 1 END,code", (BENCHMARK,)).fetchall()
     for code, in jobs:
         rows = list(_read_prices(api, code, warmup, end, trading))
         if not rows:
@@ -420,12 +468,23 @@ def _append_day(db, api, day):
             if not out_date or day < out_date:
                 fresh = _fetch_security(api, code)
                 if fresh is not None:
-                    db.execute("INSERT OR REPLACE INTO securities VALUES(?,?,?,?,?,?)", fresh)
+                    db.execute(
+                        """
+                        INSERT INTO securities(code,name,ipo_date,out_date,security_type,status) VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(code) DO UPDATE SET
+                            name=excluded.name, ipo_date=excluded.ipo_date, out_date=excluded.out_date,
+                            security_type=excluded.security_type, status=excluded.status
+                        """,
+                        fresh,
+                    )
                     out_date, status = fresh[3], fresh[5]
             if out_date and day >= out_date:
                 confirmed_delisted.add(code)
                 db.execute(
-                    "INSERT OR REPLACE INTO gap_notes(date,code,name,reason,evidence) VALUES(?,?,?,?,?)",
+                    """
+                    INSERT INTO gap_notes(date,code,name,reason,evidence) VALUES(?,?,?,?,?)
+                    ON CONFLICT(date,code) DO UPDATE SET name=excluded.name, reason=excluded.reason, evidence=excluded.evidence
+                    """,
                     (day, code, members[code], "delisted_weekly_lag",
                      f"BaoStock query_stock_basic: outDate={out_date}, status={status}, snapshot={stamp_val}"),
                 )
@@ -479,7 +538,7 @@ def _append_day(db, api, day):
     if len(etf) != 1 or not etf[0][COLUMNS.index("tradable")]:
         raise bs_source.DataUnavailable(f"{day} 缺少可交易沪深300ETF收盘")
     db.execute(INSERT_BAR, etf[0])
-    db.execute("UPDATE span SET end=?", (day,))
+    db.execute('UPDATE span SET "end"=?', (day,))
 
 
 def _closed_date(value):
@@ -492,19 +551,21 @@ def _closed_date(value):
 
 def extend_research(path, through):
     """逐批追加已收盘的交易日。每五日原子发布一次，失败仍可读取上一个完整版本。"""
-    path = Path(path).expanduser()
-    if not path.is_file():
-        raise ValueError("请先建成研究库")
     _closed_date(through)
-    with closing(sqlite3.connect(path, timeout=45)) as db, Path(str(path) + ".build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _research_session(path, require_existing=True) as db:
         _setup(db)
         _, old_end, _ = _require_ready(db)
         seen = db.execute("SELECT target FROM extension WHERE status='ready'").fetchone()
         if through <= old_end or (seen and through <= seen[0]):
             return coverage(db)
         with db:
-            db.execute("INSERT OR REPLACE INTO extension VALUES(1,?,?,'collecting',NULL)", (os.getpid(), through))
+            db.execute(
+                """
+                INSERT INTO extension VALUES(1,?,?,'collecting',NULL)
+                ON CONFLICT(id) DO UPDATE SET pid=excluded.pid, target=excluded.target, status=excluded.status, error=excluded.error
+                """,
+                (os.getpid(), through),
+            )
         try:
             with bs_source._session() as api:
                 begin = (date.fromisoformat(old_end) + timedelta(days=1)).isoformat()
@@ -538,11 +599,7 @@ def reconcile_recent_factors(path=DEFAULT_PATH, *, lookback_days=10):
     """回查最近 N 个交易日供应商后复权因子是否修订；任一标的命中修订时按该股全史重算，避免窗口左边界产生伪跳空。"""
     if type(lookback_days) is not int or lookback_days < 1:
         raise ValueError("lookback_days 须为正整数")
-    path = Path(path).expanduser()
-    if not path.is_file():
-        raise ValueError("请先建成研究库")
-    with closing(sqlite3.connect(path, timeout=45)) as db, Path(str(path) + ".build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _research_session(path, require_existing=True) as db:
         _setup(db)
         _require_ready(db)
         recent_days = [r[0] for r in db.execute(
@@ -640,7 +697,7 @@ def reconcile_recent_factors(path=DEFAULT_PATH, *, lookback_days=10):
 
 def _require_ready(db):
     row = db.execute("""
-        SELECT s.start, s.end, s.warmup_start
+        SELECT s.start, s."end", s.warmup_start
         FROM span s JOIN build_state b ON b.id=1
         WHERE b.status='ready'
     """).fetchone()

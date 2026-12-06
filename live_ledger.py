@@ -11,6 +11,8 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
+import db_backend
+
 HORIZONS: tuple[int, ...] = (5, 20, 120)
 STARTING_CASH_CENTS = 10_000_000  # 100,000.00 元
 DEFAULT_POSITION_CAP_PCT = 25
@@ -418,10 +420,7 @@ def _has_ex_rights_break(
 
 
 def _has_table(db: sqlite3.Connection, name: str) -> bool:
-    return (
-        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
-        is not None
-    )
+    return db_backend.has_table(db, name)
 
 
 def init_ledger(db: sqlite3.Connection) -> None:
@@ -615,14 +614,15 @@ def init_ledger(db: sqlite3.Connection) -> None:
         db.execute(sql)
 
     db.execute(
-        "INSERT OR IGNORE INTO manual_account(id, cash_cents, position_cap_pct) VALUES(1, ?, ?)",
+        "INSERT INTO manual_account(id, cash_cents, position_cap_pct) VALUES(1, ?, ?) ON CONFLICT(id) DO NOTHING",
         (STARTING_CASH_CENTS, DEFAULT_POSITION_CAP_PCT),
     )
     for horizon in HORIZONS:
         db.execute(
             """
-            INSERT OR IGNORE INTO auto_ledgers(horizon, cash_cents, peak_equity_cents, max_drawdown, has_equity_marks, gap_tainted)
+            INSERT INTO auto_ledgers(horizon, cash_cents, peak_equity_cents, max_drawdown, has_equity_marks, gap_tainted)
             VALUES(?, ?, ?, 0.0, 0, 0)
+            ON CONFLICT(horizon) DO NOTHING
             """,
             (horizon, STARTING_CASH_CENTS, STARTING_CASH_CENTS),
         )
@@ -815,14 +815,17 @@ def place_order(
         reserved_cents = 0
 
     msg = "待下一交易日开盘撮合（单边费用按成交额 0.10% 模拟估算）"
-    cur = db.execute(
-        """
-        INSERT INTO manual_orders(submitted_date, submitted_at, code, name, side, quantity, reserved_cents, status, message)
-        VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-        """,
-        (snap.day, stamp, symbol, stock_name, side, quantity, reserved_cents, msg),
+    order_id = int(
+        db.execute(
+            """
+            INSERT INTO manual_orders(submitted_date, submitted_at, code, name, side, quantity, reserved_cents, status, message)
+            VALUES(?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            RETURNING id
+            """,
+            (snap.day, stamp, symbol, stock_name, side, quantity, reserved_cents, msg),
+        ).fetchone()[0]
     )
-    row = db.execute("SELECT * FROM manual_orders WHERE id = ?", (cur.lastrowid,)).fetchone()
+    row = db.execute("SELECT * FROM manual_orders WHERE id = ?", (order_id,)).fetchone()
     return _order_dict(row)
 
 
@@ -1297,20 +1300,22 @@ def record_corporate_action(
             )
             tax_updated = True
     else:
-        cur = db.execute(
-            """
-            INSERT INTO corporate_actions(
-                code, announce_date, record_date, ex_date, pay_date,
-                cash_per_10_cents, bonus_per_10, transfer_per_10, tax_cents, source_note, created_at
-            )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                code, announce_date, record_date, ex_date, pay_date,
-                cash_per_10_cents, bonus_per_10, transfer_per_10, tax_cents, source_note.strip(), _utc_now_iso(),
-            ),
+        action_id = int(
+            db.execute(
+                """
+                INSERT INTO corporate_actions(
+                    code, announce_date, record_date, ex_date, pay_date,
+                    cash_per_10_cents, bonus_per_10, transfer_per_10, tax_cents, source_note, created_at
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
+                """,
+                (
+                    code, announce_date, record_date, ex_date, pay_date,
+                    cash_per_10_cents, bonus_per_10, transfer_per_10, tax_cents, source_note.strip(), _utc_now_iso(),
+                ),
+            ).fetchone()[0]
         )
-        action_id = int(cur.lastrowid)
 
     snap = _parse_snapshot(snapshot_or_none, require_prev=False) if snapshot_or_none is not None else None
     max_day_row = db.execute("SELECT MAX(day) AS max_day FROM ledger_days").fetchone()
@@ -2049,20 +2054,24 @@ def _advance_single_auto_horizon(
             if not planned:
                 notes.append("「考虑买入」候选因整手门槛或风险警示未生成有效委托，保持空仓")
             else:
-                cur = db.execute(
-                    "INSERT INTO auto_periods(horizon, signal_date, status, start_equity_cents) VALUES(?, ?, 'entering', ?)",
-                    (horizon, snap.day, cash_now),
+                new_pid = int(
+                    db.execute(
+                        "INSERT INTO auto_periods(horizon, signal_date, status, start_equity_cents) VALUES(?, ?, 'entering', ?) RETURNING id",
+                        (horizon, snap.day, cash_now),
+                    ).fetchone()[0]
                 )
-                new_pid = int(cur.lastrowid)
                 labels = []
                 for cand, qty, budget, price in planned:
-                    order_id = db.execute(
-                        """
-                        INSERT INTO auto_orders(horizon, period_id, submitted_date, code, name, side, quantity, status, message)
-                        VALUES(?, ?, ?, ?, ?, 'buy', ?, 'pending', '按当日冻结预算生成下一交易日开盘买单')
-                        """,
-                        (horizon, new_pid, snap.day, cand.code, cand.name, qty),
-                    ).lastrowid
+                    order_id = int(
+                        db.execute(
+                            """
+                            INSERT INTO auto_orders(horizon, period_id, submitted_date, code, name, side, quantity, status, message)
+                            VALUES(?, ?, ?, ?, ?, 'buy', ?, 'pending', '按当日冻结预算生成下一交易日开盘买单')
+                            RETURNING id
+                            """,
+                            (horizon, new_pid, snap.day, cand.code, cand.name, qty),
+                        ).fetchone()[0]
+                    )
                     db.execute('INSERT INTO auto_sizing VALUES(?,?,?)',(order_id,budget,price))
                     labels.append(f"{cand.code}({qty}股)")
                 notes.append(f"按当日冻结预算登记新周期买单：{'、'.join(labels)}")
@@ -2077,10 +2086,14 @@ def advance(
     *,
     forward: bool,
     consecutive: bool,
+    include_manual: bool = True,
+    include_auto: bool = True,
 ) -> dict:
     """推进单日账本：仅在当日晚真实连续前瞻运行时撮合前序委托并生成新自动委托；重跑幂等。"""
     if type(forward) is not bool or type(consecutive) is not bool:
         raise ValueError("forward 与 consecutive 必须为布尔值")
+    if type(include_manual) is not bool or type(include_auto) is not bool or (not include_manual and not include_auto):
+        raise ValueError("include_manual 与 include_auto 须为布尔值且至少开启一项")
     snap = _parse_snapshot(snapshot, require_prev=True)
     rep = _parse_report(report, snap.day)
     if snap.previous_trading_date is None:
@@ -2102,8 +2115,10 @@ def advance(
     )
     if not forward and not has_prior_forward:
         # 启用实时前瞻之前的纯历史回填：绝不生成自动模拟实绩，仅清理早于该日的残留挂单（若存在）。
-        _expire_stale_manual_orders(db, snap.day, f"{snap.day} 为历史补算而非实时运行，前序委托不补撮合")
-        _expire_stale_auto_orders(db, snap.day, f"{snap.day} 为历史补算，不补撮合")
+        if include_manual:
+            _expire_stale_manual_orders(db, snap.day, f"{snap.day} 为历史补算而非实时运行，前序委托不补撮合")
+        if include_auto:
+            _expire_stale_auto_orders(db, snap.day, f"{snap.day} 为历史补算，不补撮合")
         db.execute(
             "INSERT INTO ledger_days(day, prev_day, forward, consecutive, recorded_at) VALUES(?, ?, 0, ?, ?)",
             (snap.day, prev_day, int(consecutive), _utc_now_iso()),
@@ -2115,8 +2130,10 @@ def advance(
     if not forward and latest_ledger_day is not None and snap.day < str(latest_ledger_day):
         # 晚于该日的交易日已先完成归档：此处为事后补录旧漏跑日，只登记回填留痕与更早挂单失效，绝不干扰后续已发生账本状态。
         reason = f"{snap.day} 为事后补录的历史回填日，不回写或改写后续交易日账本"
-        _expire_stale_manual_orders(db, snap.day, reason)
-        _expire_stale_auto_orders(db, snap.day, reason)
+        if include_manual:
+            _expire_stale_manual_orders(db, snap.day, reason)
+        if include_auto:
+            _expire_stale_auto_orders(db, snap.day, reason)
         db.execute(
             "INSERT INTO ledger_days(day, prev_day, forward, consecutive, recorded_at) VALUES(?, ?, 0, ?, ?)",
             (snap.day, prev_day, int(consecutive), _utc_now_iso()),
@@ -2126,13 +2143,15 @@ def advance(
     if not forward:
         # 启用实时前瞻之后发生的事后历史补算：绝不回写成交，失效前序委托并明确标记实绩缺口。
         reason = f"{snap.day} 为事后历史补算（非当日晚实时运行），委托保守失效不补撮合"
-        _expire_stale_manual_orders(db, snap.day, reason)
-        _expire_stale_auto_orders(db, snap.day, reason)
-        _refresh_manual_lots_continuity(db, snap, is_gap=False)
-        for h in HORIZONS:
-            _taint_auto_horizon_on_gap(
-                db, h, snap.day, f"当日为历史回补归档而非实时运行，拒绝回写成交并标记实绩缺口"
-            )
+        if include_manual:
+            _expire_stale_manual_orders(db, snap.day, reason)
+            _refresh_manual_lots_continuity(db, snap, is_gap=False)
+        if include_auto:
+            _expire_stale_auto_orders(db, snap.day, reason)
+            for h in HORIZONS:
+                _taint_auto_horizon_on_gap(
+                    db, h, snap.day, f"当日为历史回补归档而非实时运行，拒绝回写成交并标记实绩缺口"
+                )
         db.execute(
             "INSERT INTO ledger_days(day, prev_day, forward, consecutive, recorded_at) VALUES(?, ?, 0, ?, ?)",
             (snap.day, prev_day, int(consecutive), _utc_now_iso()),
@@ -2145,30 +2164,19 @@ def advance(
     ).fetchone()
     prev_record = db.execute("SELECT forward FROM ledger_days WHERE day = ?", (prev_day,)).fetchone()
 
-    has_pending_prior = (
-        db.execute(
-            """
-            SELECT 1 FROM manual_orders WHERE status = 'pending' AND submitted_date < ?
-            UNION ALL
-            SELECT 1 FROM auto_orders WHERE status = 'pending' AND submitted_date < ?
-            LIMIT 1
-            """,
-            (snap.day, snap.day),
-        ).fetchone()
-        is not None
-    )
-    has_older_than_prev = (
-        db.execute(
-            """
-            SELECT 1 FROM manual_orders WHERE status = 'pending' AND submitted_date < ?
-            UNION ALL
-            SELECT 1 FROM auto_orders WHERE status = 'pending' AND submitted_date < ?
-            LIMIT 1
-            """,
-            (prev_day, prev_day),
-        ).fetchone()
-        is not None
-    )
+    def _has_pending_before(cutoff: str) -> bool:
+        parts = []
+        args: list[str] = []
+        if include_manual:
+            parts.append("SELECT 1 FROM manual_orders WHERE status = 'pending' AND submitted_date < ?")
+            args.append(cutoff)
+        if include_auto:
+            parts.append("SELECT 1 FROM auto_orders WHERE status = 'pending' AND submitted_date < ?")
+            args.append(cutoff)
+        return db.execute(" UNION ALL ".join(parts) + " LIMIT 1", tuple(args)).fetchone() is not None
+
+    has_pending_prior = _has_pending_before(snap.day)
+    has_older_than_prev = _has_pending_before(prev_day)
 
     is_gap = False
     if has_older_than_prev:
@@ -2187,14 +2195,16 @@ def advance(
 
     if is_gap:
         gap_msg = f"{snap.day} 前存在漏跑或非实时回补缺口（上一交易日 {prev_day} 未连续实时运行），委托失效不补撮合"
-        _expire_stale_manual_orders(db, snap.day, gap_msg)
-        _expire_stale_auto_orders(db, snap.day, gap_msg)
-        _apply_corporate_actions(db, snap.day, snap)
-        _refresh_manual_lots_continuity(db, snap, is_gap=True)
-        for h in HORIZONS:
-            _taint_auto_horizon_on_gap(
-                db, h, snap.day, f"检测到实绩归档缺口（上一交易日 {prev_day} 未连续实时运行），前序委托不撮合并标记缺口"
-            )
+        if include_manual:
+            _expire_stale_manual_orders(db, snap.day, gap_msg)
+            _apply_corporate_actions(db, snap.day, snap)
+            _refresh_manual_lots_continuity(db, snap, is_gap=True)
+        if include_auto:
+            _expire_stale_auto_orders(db, snap.day, gap_msg)
+            for h in HORIZONS:
+                _taint_auto_horizon_on_gap(
+                    db, h, snap.day, f"检测到实绩归档缺口（上一交易日 {prev_day} 未连续实时运行），前序委托不撮合并标记缺口"
+                )
         db.execute(
             "INSERT INTO ledger_days(day, prev_day, forward, consecutive, recorded_at) VALUES(?, ?, 1, ?, ?)",
             (snap.day, prev_day, int(consecutive), _utc_now_iso()),
@@ -2202,15 +2212,17 @@ def advance(
         return {"date": snap.day, "already_advanced": False, "forward": True, "gap": True}
 
     can_match_prior = consecutive and (has_prior_forward or has_pending_prior)
-    # 先对已登记公告的公司行动对账，再核验存量手动持仓除权连续性，防止除权日按旧股数半价错卖。
-    _apply_corporate_actions(db, snap.day, snap)
-    _refresh_manual_lots_continuity(db, snap, is_gap=False)
-    if can_match_prior:
-        _match_manual_orders_at_open(db, snap, prev_day)
-    _refresh_manual_lots_continuity(db, snap, is_gap=False)
+    if include_manual:
+        # 先对已登记公告的公司行动对账，再核验存量手动持仓除权连续性，防止除权日按旧股数半价错卖。
+        _apply_corporate_actions(db, snap.day, snap)
+        _refresh_manual_lots_continuity(db, snap, is_gap=False)
+        if can_match_prior:
+            _match_manual_orders_at_open(db, snap, prev_day)
+        _refresh_manual_lots_continuity(db, snap, is_gap=False)
 
-    for h in HORIZONS:
-        _advance_single_auto_horizon(db, h, snap, rep, prev_day, can_match_prior=can_match_prior)
+    if include_auto:
+        for h in HORIZONS:
+            _advance_single_auto_horizon(db, h, snap, rep, prev_day, can_match_prior=can_match_prior)
 
     db.execute(
         "INSERT INTO ledger_days(day, prev_day, forward, consecutive, recorded_at) VALUES(?, ?, 1, ?, ?)",

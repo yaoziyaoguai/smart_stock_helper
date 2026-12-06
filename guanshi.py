@@ -18,6 +18,7 @@ from datetime import date, datetime, time as day_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import db_backend
 import live_quant
 from live_universe import load_members
 
@@ -44,24 +45,27 @@ def encoded(value):
 
 
 def decoded(blob):
-    return json.loads(zlib.decompress(blob))
+    return json.loads(zlib.decompress(bytes(blob)))
 
 
-def connect(path):
-    db = sqlite3.connect(path, timeout=40, isolation_level=None)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
+def connect(path, *, user_schema=None):
+    return db_backend.connect(path, user_schema=user_schema)
 
 
 @contextmanager
 def transaction(db):
-    with db:
-        db.execute("BEGIN IMMEDIATE")
+    with db_backend.transaction(db):
         yield
 
 
 def initialize(path):
+    if db_backend.is_postgres_target(path):
+        import auth_service
+        with closing(connect(path)) as db:
+            db_backend.init_pg_core(db)
+            auth_service.ensure_auth_schema(db)
+        auth_service.bootstrap_from_env(path)
+        return
     import live_ledger
     import live_model
     import live_pools
@@ -130,6 +134,9 @@ def initialize(path):
         live_ledger.init_ledger(db)
         live_model.init_model(db)
         live_pools.init_pools(db)
+        import auth_service
+        auth_service.ensure_auth_schema(db)
+    auth_service.bootstrap_from_env(path)
 
 
 def latest(db):
@@ -149,9 +156,16 @@ def get_blob(db, day, field):
 
 
 def _has_table(db, name):
-    return db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
-    ).fetchone() is not None
+    return db_backend.has_table(db, name)
+
+
+def _user_schemas(db):
+    if not db_backend.is_postgres_conn(db) or not _has_table(db, "auth_users"):
+        return []
+    rows = db.execute(
+        "SELECT schema_name FROM public.auth_users WHERE schema_name IS NOT NULL ORDER BY id ASC"
+    ).fetchall()
+    return [str(r[0]) for r in rows]
 
 
 def save_calendar(db, cal_map, *, source="BaoStock", overwrite=True):
@@ -159,9 +173,16 @@ def save_calendar(db, cal_map, *, source="BaoStock", overwrite=True):
     if not cal_map or not _has_table(db, "trading_calendar"):
         return
     stamp = now().isoformat(timespec="seconds")
-    verb = "INSERT OR REPLACE" if overwrite else "INSERT OR IGNORE"
     rows = [(iso_day(day), 1 if opened else 0, source, stamp) for day, opened in sorted(cal_map.items())]
-    db.executemany(f"{verb} INTO trading_calendar(day,is_open,source,updated_at) VALUES(?,?,?,?)", rows)
+    conflict = (
+        "ON CONFLICT(day) DO UPDATE SET is_open=excluded.is_open, source=excluded.source, updated_at=excluded.updated_at"
+        if overwrite
+        else "ON CONFLICT(day) DO NOTHING"
+    )
+    db.executemany(
+        f"INSERT INTO trading_calendar(day,is_open,source,updated_at) VALUES(?,?,?,?) {conflict}",
+        rows,
+    )
 
 
 def _seed_calendar_from_market_dates(db, market_dates):
@@ -507,9 +528,26 @@ def persist(db, snapshot, *, mode, membership, at, origin="provider"):
                 forward_dates=forward, independent_dates=independent)
         compact = live_quant.compact_day(snapshot)
         continuous = previous == snapshot["previous_trading_date"]
-        live_ledger.advance(db, snapshot, report, forward=mode == "forward", consecutive=continuous)
-        if setting is not None and mode == "forward":
-            report["planned_buys"] = live_ledger.planned_buys(db, day)
+        schemas = _user_schemas(db)
+        if schemas:
+            # 多用户 PostgreSQL 模式：共享自动账本在 public 推进，各用户手动账本在同一事务内按独立 Schema 原子推进。
+            live_ledger.advance(
+                db, snapshot, report, forward=mode == "forward", consecutive=continuous,
+                include_manual=False, include_auto=True,
+            )
+            if setting is not None and mode == "forward":
+                report["planned_buys"] = live_ledger.planned_buys(db, day)
+            for schema_name in schemas:
+                db.set_search_path(schema_name, "public", local=True)
+                live_ledger.advance(
+                    db, snapshot, report, forward=mode == "forward", consecutive=continuous,
+                    include_manual=True, include_auto=False,
+                )
+            db.set_search_path("public", local=True)
+        else:
+            live_ledger.advance(db, snapshot, report, forward=mode == "forward", consecutive=continuous)
+            if setting is not None and mode == "forward":
+                report["planned_buys"] = live_ledger.planned_buys(db, day)
         db.execute("INSERT INTO archives VALUES(?,?,?,?,?,?,?,?,?,?)", (day, mode, live_quant.STRATEGY_VERSION,
                    at.isoformat(), fingerprint(), int(membership is not None), origin, encoded(snapshot), encoded(compact), encoded(report)))
         if _has_table(db, "pending_backfill_days"):
@@ -563,7 +601,15 @@ def collect(path, day, members_file=None, import_file=None):
             else:
                 previous = db.execute("SELECT snapshot FROM archives WHERE day<? ORDER BY day DESC LIMIT 1", (day,)).fetchone()
                 import live_ledger
-                track = live_ledger.tracked_codes(db)
+                tracked = set(live_ledger.tracked_codes(db))
+                for schema_name in _user_schemas(db):
+                    s = db_backend.validate_schema_name(schema_name, user_only=True)
+                    rows = db.execute(
+                        f"SELECT code FROM {s}.manual_lots WHERE quantity > 0 "
+                        f"UNION SELECT code FROM {s}.manual_orders WHERE status = 'pending'"
+                    ).fetchall()
+                    tracked.update(str(r[0]) for r in rows)
+                track = sorted(tracked)
                 snapshot = collect_day(day, previous=decoded(previous[0]) if previous else None,
                                        members=members, track_codes=track)
             validate_snapshot(snapshot, day)
@@ -2119,7 +2165,7 @@ def export_csv(snapshot):
 
 def collect_isolated(path, day, members=None, seed=None):
     """将第三方 SDK 放在子进程中，断线卡死时保留旧归档，按失败状态退出。"""
-    command = [sys.executable, str(Path(__file__).resolve()), "--db", str(path), "_collect", "--date", day]
+    command = [sys.executable, str(Path(__file__).resolve()), "--db", db_backend.cli_db_arg(path), "_collect", "--date", day]
     if members:
         command += ["--members", str(members)]
     if seed:
@@ -2140,6 +2186,10 @@ def collect_isolated(path, day, members=None, seed=None):
 
 @contextmanager
 def collection_lock(path):
+    if db_backend.is_postgres_target(path):
+        with db_backend.advisory_lock(path, db_backend.COLLECT_LOCK_KEY):
+            yield
+        return
     import fcntl
     lockfile = Path(str(path) + ".lock")
     with lockfile.open("a") as lock:
@@ -2215,7 +2265,7 @@ def latest_for_day(path, day):
 def sync_calendar_isolated(path, start, end):
     """在子进程中同步并持久化交易所开休市日历，避免 SDK 异常影响主服务。"""
     command = [
-        sys.executable, str(Path(__file__).resolve()), "--db", str(path),
+        sys.executable, str(Path(__file__).resolve()), "--db", db_backend.cli_db_arg(path),
         "_sync_calendar", "--start", start, "--end", end,
     ]
     try:
@@ -2381,7 +2431,7 @@ def _scheduled_tick(path, after, state):
             _record_runtime(path, stage="refresh_pools", day=day, state="running",
                             message=f"正在更新 {day} 的 {len(pending)} 份扩展名单")
             try:
-                subprocess.run([sys.executable, str(Path(__file__).resolve()), "--db", str(path),
+                subprocess.run([sys.executable, str(Path(__file__).resolve()), "--db", db_backend.cli_db_arg(path),
                                 "refresh-pools", "--date", day], check=True, timeout=1800)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 retry_at = (now() + timedelta(seconds=1800)).isoformat(timespec="seconds")
@@ -2392,16 +2442,17 @@ def _scheduled_tick(path, after, state):
         if state["research_checked"] != day and time.monotonic() >= state["research_retry_at"]:
             state["research_retry_at"] = time.monotonic() + 1800
             try:
-                info = live_research.status(Path(path).with_name("research.sqlite3"))
+                research_target = path if db_backend.is_postgres_target(path) else Path(path).with_name("research.sqlite3")
+                info = live_research.status(research_target)
                 if info["status"] == "ready" and info["end"] < day:
                     _record_runtime(path, stage="research_update", day=day, state="running",
                                     message=f"正在追加历史研究库至 {day}")
-                    subprocess.run([sys.executable, str(Path(__file__).resolve()), "--db", str(path),
+                    subprocess.run([sys.executable, str(Path(__file__).resolve()), "--db", db_backend.cli_db_arg(path),
                                     "research-update", "--through", day], check=True, timeout=1800)
                 if info["status"] in {"ready", "missing"}:
                     state["research_checked"] = day
                     _record_runtime(path, stage="idle", day=day, state="ok", message=f"{day} 盘后任务已完成")
-            except (sqlite3.OperationalError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            except (*db_backend.OperationalError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 retry_at = (now() + timedelta(seconds=1800)).isoformat(timespec="seconds")
                 _record_runtime(path, stage="research_update", day=day, state="failed",
                                 message=f"历史研究库更新失败：{exc}", next_retry_at=retry_at)
@@ -2410,13 +2461,13 @@ def _scheduled_tick(path, after, state):
 
 
 def _run_tick_with_lock_guard(path, after, state):
-    """仅对 SQLite locked/busy 边界异常执行有界退避重试，避免后台调度线程意外终止。"""
+    """仅对数据库锁竞争或短暂不可用边界异常执行有界退避重试，避免后台调度线程意外终止。"""
     try:
         return _scheduled_tick(path, after, state)
-    except sqlite3.OperationalError as exc:
+    except db_backend.OperationalError as exc:
         msg = str(exc).lower()
-        if "locked" in msg or "busy" in msg:
-            logging.getLogger("guanshi").warning("定时调度遇到数据库锁竞争，60秒后自动重试：%s", exc)
+        if "locked" in msg or "busy" in msg or "connection" in msg:
+            logging.getLogger("guanshi").warning("定时调度遇到数据库锁竞争或短暂断连，60秒后自动重试：%s", exc)
             state["last_lock_error"] = str(exc)
             return 60
         raise
@@ -2431,7 +2482,7 @@ def scheduled(path, after):
 
 def cli():
     parser = argparse.ArgumentParser(description="观市免费个人研究版")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--db", default=None)
     commands = parser.add_subparsers(dest="command", required=True)
     server = commands.add_parser("serve", help="启动本机网页和每晚的自动采集")
     server.add_argument("--host", default=os.environ.get("GUANSHI_HOST", "127.0.0.1"), help="监听地址（容器内可设为 0.0.0.0 并由宿主机绑定 127.0.0.1）")
@@ -2481,10 +2532,13 @@ def cli():
         from provider_baostock import collect_finance
         print(json.dumps(collect_finance(args.code, iso_day(args.date)), ensure_ascii=False))
         return
-    path = args.db.expanduser().resolve()
-    research_path = path.with_name("research.sqlite3")
-    if path == research_path:
-        parser.error("--db 指向个人账本路径，research.sqlite3 为同目录的独立研究库")
+    path = db_backend.resolve_db_target(args.db, default_db=DEFAULT_DB)
+    if db_backend.is_postgres_target(path):
+        research_path = path
+    else:
+        research_path = path.with_name("research.sqlite3")
+        if path == research_path:
+            parser.error("--db 指向个人账本路径，research.sqlite3 为同目录的独立研究库")
     if args.command in {"research-history", "research-update", "research-status"}:
         import live_research
         import research_history

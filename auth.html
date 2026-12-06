@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#14213e">
+  <title>登录 · 观市</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="auth.css">
+  <script src="auth.js" defer></script>
+</head>
+<body class="auth-page">
+  <main class="auth-shell">
+    <section class="auth-brand" aria-label="观市工作台简介">
+      <div class="auth-brand-top">
+        <a class="brandlock auth-lockup" href="auth.html" aria-label="观市">
+          <svg viewBox="0 0 38 38" width="36" height="36" aria-hidden="true"><rect width="38" height="38" rx="9" fill="#295de0"/><path d="M6 23.5 14.5 15l4.5 4.5L29 9.5M9.5 28.5l6-6L20 27l12-12" fill="none" stroke="white" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>观市</span>
+        </a>
+        <a class="auth-demo-mobile" href="index.html">演示工作台 ↗</a>
+      </div>
+
+      <div class="auth-hero">
+        <p class="auth-kicker">A股盘后研究工作台</p>
+        <h1>盘后留档，独立复盘。</h1>
+
+        <figure class="auth-preview" aria-hidden="true">
+          <div class="auth-preview-head">
+            <span>沪深300截面观察 · 净值对照示意</span>
+            <span class="auth-preview-legend">
+              <i>截面策略</i>
+              <i class="bench">510300 基准</i>
+            </span>
+          </div>
+          <svg viewBox="0 0 420 148" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="authCurveFill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#81aaff" stop-opacity="0.28"/>
+                <stop offset="100%" stop-color="#81aaff" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <line x1="0" y1="32" x2="420" y2="32" class="auth-grid-line"/>
+            <line x1="0" y1="74" x2="420" y2="74" class="auth-grid-line"/>
+            <line x1="0" y1="116" x2="420" y2="116" class="auth-grid-line"/>
+            <path d="M0 112 L42 106 L84 109 L126 95 L168 98 L210 81 L252 84 L294 64 L336 69 L378 46 L420 34 L420 148 L0 148 Z" fill="url(#authCurveFill)"/>
+            <polyline points="0,116 42,113 84,115 126,108 168,111 210,101 252,104 294,92 336,95 378,84 420,78" class="auth-bench-line"/>
+            <polyline points="0,112 42,106 84,109 126,95 168,98 210,81 252,84 294,64 336,69 378,46 420,34" class="auth-strat-line"/>
+          </svg>
+          <dl class="auth-preview-stats">
+            <div><dt>日频留档</dt><dd>收盘冻结</dd></div>
+            <div><dt>个人模拟盘</dt><dd>¥100,000</dd></div>
+            <div><dt>数据隔离</dt><dd>独立空间</dd></div>
+          </dl>
+        </figure>
+
+        <ul class="auth-pillars">
+          <li>每日盘后自动归档沪深300与三年历史回测</li>
+          <li>每位成员独享自选股、模拟仓位与复盘日志</li>
+          <li>所有判断均附带可回溯的价格与换手证据链</li>
+        </ul>
+      </div>
+
+      <footer class="auth-brand-foot">
+        <a class="auth-demo-link" href="index.html">免登录查看演示工作台 ↗</a>
+      </footer>
+    </section>
+
+    <section class="auth-panel" aria-label="账户认证">
+      <div class="auth-card">
+        <div class="seg auth-seg" role="tablist" aria-label="认证方式">
+          <button type="button" role="tab" id="tab-login" aria-selected="true" class="active" data-mode="login">登录</button>
+          <button type="button" role="tab" id="tab-register" aria-selected="false" data-mode="register">受邀注册</button>
+        </div>
+
+        <h2 id="auth-heading">登录个人空间</h2>
+        <div id="auth-error" class="auth-error" role="alert" hidden></div>
+
+        <form id="login-form" class="auth-form" novalidate>
+          <label class="auth-field">
+            <span>邮箱</span>
+            <input id="login-email" name="email" type="email" autocomplete="email" inputmode="email" required placeholder="name@example.com">
+          </label>
+          <label class="auth-field">
+            <span>密码</span>
+            <div class="pwd-wrap">
+              <input id="login-password" name="password" type="password" autocomplete="current-password" required placeholder="输入登录密码">
+              <button type="button" class="pwd-toggle" data-toggle-pwd="login-password" aria-label="显示密码">显示</button>
+            </div>
+          </label>
+          <button type="submit" class="btn primary auth-submit" id="login-submit">进入工作台</button>
+        </form>
+
+        <div id="register-panel" hidden>
+          <div id="register-closed" class="auth-closed" hidden>
+            当前已暂停新用户注册，请联系管理员开启邀请码准入。
+          </div>
+          <form id="register-form" class="auth-form" novalidate>
+            <label class="auth-field">
+              <span>称呼</span>
+              <input id="reg-name" name="display_name" type="text" maxlength="32" autocomplete="name" required placeholder="如：王先生">
+            </label>
+            <label class="auth-field">
+              <span>邮箱</span>
+              <input id="reg-email" name="email" type="email" autocomplete="email" inputmode="email" required placeholder="name@example.com">
+            </label>
+            <div class="auth-pwd-row">
+              <label class="auth-field">
+                <span>密码（至少 8 位）</span>
+                <div class="pwd-wrap">
+                  <input id="reg-password" name="password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required placeholder="8 位以上">
+                  <button type="button" class="pwd-toggle" data-toggle-pwd="reg-password" aria-label="显示密码">显示</button>
+                </div>
+              </label>
+              <label class="auth-field">
+                <span>确认密码</span>
+                <input id="reg-password-confirm" name="password_confirm" type="password" minlength="8" maxlength="128" autocomplete="new-password" required placeholder="再次输入">
+              </label>
+            </div>
+            <label class="auth-field">
+              <span>注册邀请码</span>
+              <input id="reg-invite" name="invite_code" class="invite-input" type="text" maxlength="20" autocomplete="off" spellcheck="false" required placeholder="XXXX-XXXX-XXXX">
+            </label>
+            <button type="submit" class="btn primary auth-submit" id="reg-submit">创建个人空间</button>
+          </form>
+        </div>
+
+        <p class="auth-switch">
+          <button type="button" class="text-btn" id="auth-switch-btn">使用邀请码注册新账号</button>
+        </p>
+      </div>
+    </section>
+  </main>
+  <noscript>请启用 JavaScript 以登录观市工作台。</noscript>
+</body>
+</html>

@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""将现有观市 SQLite 数据库（personal.sqlite3 / research.sqlite3）与 llm_providers.json 幂等迁移至 PostgreSQL。"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import auth_service
+import db_backend
+import llm_provider
+import research_history
+
+# 按外键依赖顺序排列，确保迁移无约束冲突。
+PUBLIC_SHARED_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
+    ("archives", ("day", "mode", "strategy", "created", "fingerprint", "verified", "origin", "snapshot", "compact", "report"), "day"),
+    ("attempts", ("id", "day", "at", "status", "message"), "id"),
+    ("holdouts", ("id", "starts", "ends", "registered", "fingerprint"), "id"),
+    ("fundamentals", ("code", "day", "fetched", "result"), "code, day"),
+    ("strategy_settings", ("id", "budget"), "id"),
+    ("research_experiments", ("id", "asof", "horizon", "model_name", "created", "result"), "id"),
+    ("list_versions", ("name", "starts", "members"), "name, starts"),
+    ("trading_calendar", ("day", "is_open", "source", "updated_at"), "day"),
+    ("runtime_state", ("id", "stage", "day", "status", "message", "next_retry_at", "updated_at"), "id"),
+    ("industry_classifications", ("code", "standard", "industry", "effective_date", "observed_at", "source"), "code, standard, effective_date"),
+    ("pending_backfill_days", ("day", "discovered_at", "last_error", "updated_at"), "day"),
+    ("challengers", ("through", "dataset_sha256", "artifact"), "through"),
+    ("pool_archives", ("id", "name", "day", "stock_count", "members_sha256", "created_at", "payload"), "id"),
+    ("ledger_days", ("day", "prev_day", "forward", "consecutive", "recorded_at"), "day"),
+    ("auto_ledgers", ("horizon", "cash_cents", "peak_equity_cents", "max_drawdown", "has_equity_marks", "gap_tainted"), "horizon"),
+    ("auto_periods", ("id", "horizon", "signal_date", "status", "start_equity_cents", "end_equity_cents", "exit_date"), "id"),
+    ("auto_lots", ("id", "horizon", "period_id", "code", "name", "acquired_date", "quantity", "held_sessions", "last_date", "last_close_cents", "last_adj_factor"), "id"),
+    ("auto_orders", ("id", "horizon", "period_id", "submitted_date", "code", "name", "side", "quantity", "status", "settled_date", "fill_price_cents", "fee_cents", "message"), "id"),
+    ("auto_sizing", ("order_id", "budget_cents", "signal_price_cents"), "order_id"),
+    ("auto_records", ("id", "horizon", "day", "detail"), "id"),
+)
+
+PERSONAL_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
+    ("subscriptions", ("name",), "name"),
+    ("watchlist", ("code", "name", "added_date", "horizon", "reason"), "code"),
+    ("decision_notes", ("id", "report_date", "code", "name", "horizon", "stance", "reason_tag", "note", "report_sha256", "is_retrospective", "created_at", "reviewed_at"), "id"),
+    ("ledger_days", ("day", "prev_day", "forward", "consecutive", "recorded_at"), "day"),
+    ("manual_account", ("id", "cash_cents", "position_cap_pct"), "id"),
+    ("manual_lots", ("id", "code", "name", "acquired_date", "quantity", "cost_cents", "last_date", "last_close_cents", "last_adj_factor", "ex_rights_tainted"), "id"),
+    ("manual_orders", ("id", "submitted_date", "submitted_at", "code", "name", "side", "quantity", "reserved_cents", "status", "settled_date", "fill_price_cents", "fee_cents", "message"), "id"),
+    ("corporate_actions", ("id", "code", "announce_date", "record_date", "ex_date", "pay_date", "cash_per_10_cents", "bonus_per_10", "transfer_per_10", "tax_cents", "source_note", "created_at"), "id"),
+    ("ledger_events", ("id", "action_id", "lot_id", "code", "ex_date", "pay_date", "old_quantity", "added_shares", "gross_dividend_cents", "tax_cents", "cash_settled", "created_at"), "id"),
+    ("manual_lot_breaks", ("lot_id", "break_date", "resolved_action_id"), "lot_id, break_date"),
+    ("dividend_settlements", ("action_id", "code", "ex_date", "pay_date", "gross_dividend_cents", "tax_cents", "settled_gross_cents", "deducted_tax_cents", "cash_settled", "updated_at"), "action_id"),
+)
+
+RESEARCH_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
+    ("build_state", ("id", "pid", "status", "error", "revision"), "id"),
+    ("extension", ("id", "pid", "target", "status", "error"), "id"),
+    ("quality", ("id", "revision", "slots", "priced", "amount", "turnover", "pe", "pb", "missing_etf"), "id"),
+    ("span", ("start", "end", "warmup_start"), None),
+    ("calendar", ("date", "previous", "week"), "date"),
+    ("weeks", ("week", "anchor", "stamp"), "week"),
+    ("members", ("stamp", "code", "name"), "stamp, code"),
+    ("symbols", ("code", "done"), "code"),
+    ("securities", ("code", "name", "ipo_date", "out_date", "security_type", "status"), "code"),
+    ("gap_notes", ("date", "code", "name", "reason", "evidence"), "date, code"),
+    ("revision_notes", ("id", "detected_at", "date", "code", "kind", "old_value", "new_value", "source"), "id"),
+)
+
+UPSERT_SEED_TABLES = frozenset({"auto_ledgers", "manual_account", "strategy_settings", "runtime_state", "build_state", "extension", "quality"})
+
+SERIAL_TABLES: dict[str, tuple[str, ...]] = {
+    "public": ("attempts", "holdouts", "pool_archives", "auto_periods", "auto_lots", "auto_orders", "auto_records"),
+    "personal": ("decision_notes", "manual_lots", "manual_orders", "corporate_actions", "ledger_events"),
+    "research": ("revision_notes",),
+}
+
+
+def _quote_col(col: str) -> str:
+    return f'"{col}"' if col == "end" else col
+
+
+def _sqlite_has_table(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+
+def _copy_table(
+    src: sqlite3.Connection,
+    dst: db_backend.PgConnection,
+    *,
+    schema: str,
+    table: str,
+    columns: tuple[str, ...],
+    conflict_cols: str | None,
+) -> int:
+    if not _sqlite_has_table(src, table):
+        return 0
+    col_sql = ", ".join(_quote_col(c) for c in columns)
+    rows = [tuple(r) for r in src.execute(f"SELECT {col_sql} FROM {table}")]
+    if not rows:
+        return 0
+
+    if table == "span":
+        existing = dst.execute(f"SELECT COUNT(*) FROM {schema}.span").fetchone()[0]
+        if existing > 0:
+            return len(rows)
+
+    placeholders = ", ".join("?" for _ in columns)
+    if conflict_cols is None:
+        sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders})"
+    elif table in UPSERT_SEED_TABLES:
+        pk_set = {c.strip() for c in conflict_cols.split(",")}
+        updates = ", ".join(f"{_quote_col(c)} = excluded.{_quote_col(c)}" for c in columns if c not in pk_set)
+        sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders}) ON CONFLICT({conflict_cols}) DO UPDATE SET {updates}"
+    else:
+        sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders}) ON CONFLICT({conflict_cols}) DO NOTHING"
+
+    dst.executemany(sql, rows)
+    return len(rows)
+
+
+def _reset_sequence(dst: db_backend.PgConnection, schema: str, table: str) -> None:
+    max_id = dst.execute(f"SELECT MAX(id) FROM {schema}.{table}").fetchone()[0]
+    if max_id is None:
+        dst.execute(f"SELECT setval(pg_get_serial_sequence('{schema}.{table}', 'id'), 1, false)")
+    else:
+        dst.execute(f"SELECT setval(pg_get_serial_sequence('{schema}.{table}', 'id'), ?, true)", (int(max_id),))
+
+
+def _copy_research_bars(src: sqlite3.Connection, dst: db_backend.PgConnection) -> int:
+    if not _sqlite_has_table(src, "bars"):
+        return 0
+    cols = research_history.COLUMNS
+    col_sql = ", ".join(cols)
+    src_count = int(src.execute("SELECT COUNT(*) FROM bars").fetchone()[0])
+    if src_count == 0:
+        return 0
+    dst_count = int(dst.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
+    if dst_count == 0:
+        # 首次空表迁入走 PostgreSQL COPY 流式写入，32 万行可在数秒内完成。
+        with dst._conn.cursor() as cur:
+            with cur.copy(f"COPY research.bars({col_sql}) FROM STDIN") as copy:
+                for row in src.execute(f"SELECT {col_sql} FROM bars"):
+                    copy.write_row(tuple(row))
+        return src_count
+    if dst_count == src_count:
+        return src_count
+
+    placeholders = ", ".join("?" for _ in cols)
+    sql = f"INSERT INTO research.bars({col_sql}) VALUES({placeholders}) ON CONFLICT(date, code) DO NOTHING"
+    batch: list[tuple] = []
+    for row in src.execute(f"SELECT {col_sql} FROM bars"):
+        batch.append(tuple(row))
+        if len(batch) >= 5000:
+            dst.executemany(sql, batch)
+            batch.clear()
+    if batch:
+        dst.executemany(sql, batch)
+    return src_count
+
+
+def migrate(
+    pg_target: str,
+    *,
+    personal_db: Path | None = None,
+    research_db: Path | None = None,
+    llm_config: Path | None = None,
+    admin_email: str | None = None,
+    admin_password: str | None = None,
+    admin_name: str = "管理员",
+    update_admin_password: bool = False,
+) -> dict:
+    """将本地 SQLite 与模型配置迁入 PostgreSQL 并逐项校验行数与研究库版本一致性。"""
+    report: dict = {"public": {}, "user_schema": None, "personal": {}, "research": {}, "llm_migrated": False}
+
+    with closing(db_backend.connect(pg_target)) as pg:
+        db_backend.init_pg_core(pg)
+        auth_service.ensure_auth_schema(pg)
+
+        target_schema = "public"
+        if admin_email:
+            if not admin_password:
+                raise ValueError("创建或校验管理员账户时请通过 GUANSHI_BOOTSTRAP_ADMIN_PASSWORD 或 --password-stdin 提供密码")
+            admin_user = auth_service.ensure_admin_user(
+                pg,
+                email=admin_email,
+                password=admin_password,
+                display_name=admin_name,
+                update_password=update_admin_password,
+            )
+            target_schema = str(admin_user["schema_name"])
+            report["admin_user"] = {"id": admin_user["id"], "email": admin_user["email"], "schema_name": target_schema}
+        else:
+            first_admin = pg.execute("SELECT schema_name FROM public.auth_users ORDER BY id ASC LIMIT 1").fetchone()
+            if first_admin is not None and first_admin[0]:
+                target_schema = str(first_admin[0])
+        report["user_schema"] = target_schema
+
+        if personal_db is not None and personal_db.is_file():
+            with closing(sqlite3.connect(personal_db.as_uri() + "?mode=ro", uri=True)) as src:
+                with db_backend.transaction(pg):
+                    for table, cols, conflict in PUBLIC_SHARED_TABLES:
+                        count = _copy_table(src, pg, schema="public", table=table, columns=cols, conflict_cols=conflict)
+                        pg_count = int(pg.execute(f"SELECT COUNT(*) FROM public.{table}").fetchone()[0])
+                        if pg_count < count:
+                            raise RuntimeError(f"表 public.{table} 迁移行数不足：{pg_count} < {count}")
+                        report["public"][table] = pg_count
+                    for seq_table in SERIAL_TABLES["public"]:
+                        _reset_sequence(pg, "public", seq_table)
+
+                    for table, cols, conflict in PERSONAL_TABLES:
+                        count = _copy_table(src, pg, schema=target_schema, table=table, columns=cols, conflict_cols=conflict)
+                        pg_count = int(pg.execute(f"SELECT COUNT(*) FROM {target_schema}.{table}").fetchone()[0])
+                        if pg_count < count:
+                            raise RuntimeError(f"表 {target_schema}.{table} 迁移行数不足：{pg_count} < {count}")
+                        report["personal"][table] = pg_count
+                    for seq_table in SERIAL_TABLES["personal"]:
+                        _reset_sequence(pg, target_schema, seq_table)
+
+        if llm_config is not None and llm_config.is_file():
+            active_id, providers = llm_provider._load_raw_store(llm_config)
+            if providers or active_id is not None:
+                llm_provider._save_raw_store(llm_provider.PgConfigStore(pg.dsn), active_id, providers)
+                report["llm_migrated"] = True
+                report["llm_provider_count"] = len(providers)
+                report["llm_active_id"] = active_id
+
+        if research_db is not None and research_db.is_file():
+            db_backend.init_pg_research(pg)
+            with closing(sqlite3.connect(research_db.as_uri() + "?mode=ro", uri=True)) as rsrc:
+                with db_backend.transaction(pg):
+                    for table, cols, conflict in RESEARCH_TABLES:
+                        count = _copy_table(rsrc, pg, schema="research", table=table, columns=cols, conflict_cols=conflict)
+                        pg_count = int(pg.execute(f"SELECT COUNT(*) FROM research.{table}").fetchone()[0])
+                        if pg_count < count:
+                            raise RuntimeError(f"表 research.{table} 迁移行数不足：{pg_count} < {count}")
+                        report["research"][table] = pg_count
+                    for seq_table in SERIAL_TABLES["research"]:
+                        _reset_sequence(pg, "research", seq_table)
+                bars_src = _copy_research_bars(rsrc, pg)
+                bars_pg = int(pg.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
+                if bars_pg < bars_src:
+                    raise RuntimeError(f"表 research.bars 迁移行数不足：{bars_pg} < {bars_src}")
+                report["research"]["bars"] = bars_pg
+
+            with closing(research_history.open_research(pg_target)) as pg_res:
+                cov = research_history.coverage(pg_res)
+                report["research_coverage"] = {
+                    "status": cov["status"],
+                    "start": cov.get("start"),
+                    "end": cov.get("end"),
+                    "rows": cov.get("rows"),
+                    "revision": cov.get("revision"),
+                }
+
+    report["migrated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="将观市 SQLite 归档、三年研究库与模型配置迁移至 PostgreSQL")
+    parser.add_argument("--sqlite-dir", type=Path, help="包含 personal.sqlite3 / research.sqlite3 / llm_providers.json 的目录")
+    parser.add_argument("--personal-db", type=Path)
+    parser.add_argument("--research-db", type=Path)
+    parser.add_argument("--llm-config", type=Path)
+    parser.add_argument("--admin-email", help="初始化首位管理员邮箱（绑定 user_1 继承既有数据）")
+    parser.add_argument("--admin-name", default="管理员")
+    parser.add_argument("--password-stdin", action="store_true", help="从标准输入读取管理员密码（避免出现在命令行历史）")
+    parser.add_argument("--update-admin-password", action="store_true", help="若管理员已存在则同步更新其密码")
+    args = parser.parse_args()
+
+    personal = args.personal_db if args.personal_db is not None else (args.sqlite_dir / "personal.sqlite3" if args.sqlite_dir is not None else None)
+    research = args.research_db if args.research_db is not None else (args.sqlite_dir / "research.sqlite3" if args.sqlite_dir is not None else None)
+    llm_cfg = args.llm_config if args.llm_config is not None else (args.sqlite_dir / "llm_providers.json" if args.sqlite_dir is not None else None)
+
+    admin_pwd = None
+    if args.password_stdin:
+        admin_pwd = sys.stdin.read().rstrip("\r\n")
+    elif os.environ.get("GUANSHI_BOOTSTRAP_ADMIN_PASSWORD"):
+        admin_pwd = os.environ["GUANSHI_BOOTSTRAP_ADMIN_PASSWORD"]
+
+    result = migrate(
+        db_backend.POSTGRES_SENTINEL,
+        personal_db=personal,
+        research_db=research,
+        llm_config=llm_cfg,
+        admin_email=args.admin_email,
+        admin_password=admin_pwd,
+        admin_name=args.admin_name,
+        update_admin_password=args.update_admin_password,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

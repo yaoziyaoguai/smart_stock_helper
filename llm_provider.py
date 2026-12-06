@@ -1,5 +1,7 @@
 """可扩展的模型 Provider 适配与安全配置存储（支持 Gemini、OpenAI 兼容接口与本机 Ollama）。"""
+from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http.client import HTTPException
 import json
 import os
@@ -9,6 +11,8 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
+
+import db_backend
 
 
 class ProviderError(RuntimeError):
@@ -225,31 +229,32 @@ def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None
     )
 
 
+@dataclass(frozen=True)
+class PgConfigStore:
+    dsn: str
+
+
 def config_path_for(db_path: Path | str | None) -> Path | None:
     if db_path is None:
         return None
     return Path(db_path).with_name("llm_providers.json")
 
 
-def db_config_path(db) -> Path | None:
+def db_config_path(db) -> Path | PgConfigStore | None:
+    if db_backend.is_postgres_conn(db):
+        return PgConfigStore(db.dsn)
     row = db.execute("PRAGMA database_list").fetchone()
     if row is None or not row[2]:
         return None
     return config_path_for(Path(row[2]))
 
 
-def _load_raw_store(path: Path | None) -> tuple[str | None, list[ProviderConfig]]:
-    if path is None or not path.is_file():
-        return None, []
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ProviderError(f"模型配置文件 {path.name} 无法读取或格式损坏") from exc
+def _parse_store_dict(raw: object, label: str) -> tuple[str | None, list[ProviderConfig]]:
     if not isinstance(raw, dict):
-        raise ProviderError(f"模型配置文件 {path.name} 顶层须为 JSON 对象")
+        raise ProviderError(f"模型配置 {label} 顶层须为 JSON 对象")
     items = raw.get("providers", [])
     if not isinstance(items, list):
-        raise ProviderError(f"模型配置文件 {path.name} 的 providers 字段格式无效")
+        raise ProviderError(f"模型配置 {label} 的 providers 字段格式无效")
     providers: list[ProviderConfig] = []
     seen = set()
     for entry in items:
@@ -263,8 +268,31 @@ def _load_raw_store(path: Path | None) -> tuple[str | None, list[ProviderConfig]
     return active, providers
 
 
-def _save_raw_store(path: Path, active_id: str | None, providers: list[ProviderConfig]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _load_raw_store(path: Path | PgConfigStore | None) -> tuple[str | None, list[ProviderConfig]]:
+    if path is None:
+        return None, []
+    if isinstance(path, PgConfigStore):
+        with closing(db_backend.connect(path.dsn)) as conn:
+            if not db_backend.has_table(conn, "llm_settings"):
+                return None, []
+            row = conn.execute("SELECT payload FROM public.llm_settings WHERE id = 1").fetchone()
+            if row is None or not row[0]:
+                return None, []
+            try:
+                raw = json.loads(row[0])
+            except json.JSONDecodeError as exc:
+                raise ProviderError("PostgreSQL 中的模型配置 JSON 格式损坏") from exc
+            return _parse_store_dict(raw, "public.llm_settings")
+    if not path.is_file():
+        return None, []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ProviderError(f"模型配置文件 {path.name} 无法读取或格式损坏") from exc
+    return _parse_store_dict(raw, path.name)
+
+
+def _save_raw_store(path: Path | PgConfigStore, active_id: str | None, providers: list[ProviderConfig]) -> None:
     payload = {
         "schema": 1,
         "active_id": active_id,
@@ -281,6 +309,19 @@ def _save_raw_store(path: Path, active_id: str | None, providers: list[ProviderC
             for p in providers
         ],
     }
+    if isinstance(path, PgConfigStore):
+        encoded_json = json.dumps(payload, ensure_ascii=False)
+        stamp = datetime.now(timezone.utc).isoformat()
+        with closing(db_backend.connect(path.dsn)) as conn, db_backend.transaction(conn):
+            conn.execute(
+                """
+                INSERT INTO public.llm_settings(id, payload, updated_at) VALUES(1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+                """,
+                (encoded_json, stamp),
+            )
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -322,7 +363,7 @@ def get_active_provider(path: Path | None) -> ProviderConfig | None:
     return None
 
 
-def public_config(path: Path | None, *, cli_model: str | None = None) -> dict:
+def public_config(path: Path | PgConfigStore | None, *, cli_model: str | None = None) -> dict:
     active_id, providers = _load_raw_store(path)
     active_cfg = next((p for p in providers if p.id == active_id), None)
     if cli_model is not None:
@@ -331,15 +372,20 @@ def public_config(path: Path | None, *, cli_model: str | None = None) -> dict:
         active_mode = active_cfg.display_mode()
     else:
         active_mode = "本地研究工具"
+    is_pg = isinstance(path, PgConfigStore)
     return {
         "active_id": active_id,
         "active_mode": active_mode,
         "cli_override": cli_model,
-        "config_file": path.name if path is not None else None,
+        "config_file": "postgresql:public.llm_settings" if is_pg else (path.name if path is not None else None),
         "providers": [_public_provider(p, active_id) for p in providers],
         "presets": list(PRESETS),
         "provider_types": list(PROVIDER_TYPES),
-        "privacy_note": "密钥仅存于本机 0600 配置文件，绝不写入数据库或代码仓库；启用外部 API 时仅发送当前问题与工具只读摘要。",
+        "privacy_note": (
+            "密钥存于私有 PostgreSQL 数据库，接口响应与日志仅展示脱敏值；启用外部 API 时仅发送当前问题与工具只读摘要。"
+            if is_pg
+            else "密钥仅存于本机 0600 配置文件，绝不写入数据库或代码仓库；启用外部 API 时仅发送当前问题与工具只读摘要。"
+        ),
     }
 
 

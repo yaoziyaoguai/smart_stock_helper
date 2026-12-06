@@ -61,7 +61,7 @@ def _encode_payload(data: dict) -> bytes:
 
 
 def _decode_payload(blob: bytes) -> dict:
-    return json.loads(zlib.decompress(blob))
+    return json.loads(zlib.decompress(bytes(blob)))
 
 
 def _parse_bool_token(value: object, label: str) -> bool:

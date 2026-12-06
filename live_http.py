@@ -1,13 +1,15 @@
 """仅从个人数据库提供页面和 JSON 数据。"""
+import hmac
 import json
 import re
 import signal
-import sqlite3
 import threading
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+import auth_service
+import db_backend
 import guanshi as app
 import live_ledger
 import live_model
@@ -17,7 +19,7 @@ import llm_provider
 import local_planner
 
 SYMBOL = re.compile(r"(?:sh|sz)\.[0-9]{6}")
-ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js""".split())
+ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 
 
@@ -41,18 +43,38 @@ def find_stock(snapshot, code):
     return result
 
 
-def dispatch(db, method, path, query, body, *, model=None):
+def _require_admin(user):
+    if user is not None and user["role"] != "admin":
+        raise PermissionError("仅管理员可执行此全局配置操作")
+
+
+def dispatch(db, method, path, query, body, *, model=None, user=None):
     if path == "/api/status" and method == "GET":
         cfg_info = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
         return dict(app.status(db), assistant_mode=cfg_info["active_mode"], active_provider_id=cfg_info["active_id"])
     if path == "/api/llm-config" and method == "GET":
-        return llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
+        cfg = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
+        if user is not None and user["role"] != "admin":
+            return {
+                "can_manage": False,
+                "active_id": cfg["active_id"],
+                "active_mode": cfg["active_mode"],
+                "cli_override": cfg["cli_override"],
+                "config_file": None,
+                "providers": [],
+                "presets": [],
+                "provider_types": [],
+                "privacy_note": "当前研究助手模型由管理员统一维护；问答时仅发送当前问题与工具只读摘要。",
+            }
+        return dict(cfg, can_manage=True)
     if path == "/api/llm-config/providers" and method == "POST":
+        _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
         if cfg_path is None:
             raise ValueError("内存数据库不支持持久化模型配置")
-        return llm_provider.upsert_provider(cfg_path, body, cli_model=model)
+        return dict(llm_provider.upsert_provider(cfg_path, body, cli_model=model), can_manage=True)
     if path == "/api/llm-config/active" and method == "POST":
+        _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
         if cfg_path is None:
             raise ValueError("内存数据库不支持持久化模型配置")
@@ -60,18 +82,20 @@ def dispatch(db, method, path, query, body, *, model=None):
         if raw_id is not None and (not isinstance(raw_id, str) or not raw_id.strip()):
             raise ValueError("请提供有效的模型配置标识，或传 null 切回内置离线研究工具")
         pid = raw_id.strip().lower() if isinstance(raw_id, str) else None
-        return llm_provider.set_active_provider(cfg_path, pid, cli_model=model)
+        return dict(llm_provider.set_active_provider(cfg_path, pid, cli_model=model), can_manage=True)
     if path == "/api/llm-config/test" and method == "POST":
+        _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
         test_cfg = llm_provider.resolve_test_config(cfg_path, body)
         return llm_provider.build_adapter(test_cfg).test_connection()
     if method == "DELETE" and re.fullmatch(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]{0,39}", path):
+        _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
         if cfg_path is None:
             raise ValueError("内存数据库不支持持久化模型配置")
         pid = path.rsplit("/", 1)[1]
         try:
-            return llm_provider.delete_provider(cfg_path, pid, cli_model=model)
+            return dict(llm_provider.delete_provider(cfg_path, pid, cli_model=model), can_manage=True)
         except KeyError as exc:
             raise app.NotFound(f"未找到模型配置 {pid}") from exc
     if path == "/api/health" and method == "GET":
@@ -80,6 +104,7 @@ def dispatch(db, method, path, query, body, *, model=None):
     if path == "/api/research/status" and method == "GET":
         return live_research.status(live_research.research_path(db))
     if path == "/api/research/model" and method == "POST":
+        _require_admin(user)
         return live_research.record_scores(db, body)
     if path in {"/api/research/model", "/api/research/model-bundle", "/api/research/walk-forward", "/api/research/scorecard"} and method == "GET":
         day = app.iso_day(query.get("date"))
@@ -103,7 +128,7 @@ def dispatch(db, method, path, query, body, *, model=None):
                 known = name == "沪深300" or db.execute("SELECT 1 FROM list_versions WHERE name=? UNION SELECT 1 FROM pool_archives WHERE name=? LIMIT 1",(name,name)).fetchone()
                 if not known:
                     raise ValueError("未找到所选名单")
-                db.execute("INSERT OR IGNORE INTO subscriptions(name) VALUES(?)",(name,))
+                db.execute("INSERT INTO subscriptions(name) VALUES(?) ON CONFLICT(name) DO NOTHING",(name,))
             else:
                 db.execute("DELETE FROM subscriptions WHERE name=?",(name,))
         return {"names":[r[0] for r in db.execute("SELECT name FROM subscriptions ORDER BY name")]}
@@ -113,6 +138,7 @@ def dispatch(db, method, path, query, body, *, model=None):
         result["configured"] = [dict(r) for r in db.execute("SELECT name,MAX(starts) AS effective_date FROM list_versions GROUP BY name ORDER BY name")]
         return result
     if path == "/api/pools" and method == "POST":
+        _require_admin(user)
         return app.enable_pool(db,string_field(body,"name"),string_field(body,"effective_date"),string_field(body,"csv"))
     if path == "/api/changes" and method == "GET":
         day = query.get("date", latest)
@@ -149,6 +175,7 @@ def dispatch(db, method, path, query, body, *, model=None):
     if path == "/api/model" and method == "GET" and latest is not None:
         return live_model.get_challenger(db, app.iso_day(query.get("date", latest)), horizon_value(query.get("horizon","20")))
     if path == "/api/model" and method == "POST":
+        _require_admin(user)
         with app.transaction(db):
             return live_model.import_challenger(db, body)
     if path == "/api/training" and method == "GET" and latest is not None:
@@ -280,9 +307,29 @@ def allowed_host_origins(server_port, public_origin=None):
 
 def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
     parsed_origin = parse_public_origin(public_origin)
+    rate_limiter = auth_service.RateLimiter(max_attempts=10, window_seconds=300)
 
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, status, content, mime, *, download=None):
+        def _client_ip(self):
+            peer = self.client_address[0] if self.client_address else "unknown"
+            if peer in {"127.0.0.1", "::1"}:
+                real_ip = self.headers.get("X-Real-IP", "").strip()
+                if real_ip:
+                    return real_ip
+            return peer
+
+        def _is_secure_cookie(self):
+            if parsed_origin is not None and parsed_origin[0] == "https":
+                return True
+            return self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
+
+        def _verify_csrf(self, session_user):
+            expected = session_user["csrf_token"]
+            provided = self.headers.get("X-CSRF-Token", "").strip()
+            if not provided or not hmac.compare_digest(provided, expected):
+                raise PermissionError("会话安全校验失败，请刷新页面后重试")
+
+        def reply(self, status, content, mime, *, download=None, extra_headers=None):
             self.send_response(status)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(content)))
@@ -291,11 +338,158 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             self.send_header("X-Frame-Options", "DENY")
             if download:
                 self.send_header("Content-Disposition", f'attachment; filename="{download}"')
+            if extra_headers:
+                for k, v in extra_headers:
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(content)
 
-        def as_json(self, status, data):
-            self.reply(status, json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), "application/json; charset=utf-8")
+        def redirect(self, location):
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def as_json(self, status, data, *, extra_headers=None):
+            self.reply(
+                status,
+                json.dumps(data, ensure_ascii=False, allow_nan=False).encode(),
+                "application/json; charset=utf-8",
+                extra_headers=extra_headers,
+            )
+
+        def _handle_auth_api(self, db, url_path, body):
+            cookie = self.headers.get("Cookie")
+            active = auth_service.is_auth_active(db)
+            if url_path == "/api/auth/session" and self.command == "GET":
+                session_user = auth_service.authenticate_cookie(db, cookie)
+                settings = auth_service.get_auth_settings(db)
+                if session_user is not None:
+                    self.as_json(
+                        200,
+                        {
+                            "authenticated": True,
+                            "auth_required": active,
+                            "registration_open": settings["registration_open"],
+                            "user": {
+                                "id": session_user["id"],
+                                "email": session_user["email"],
+                                "display_name": session_user["display_name"],
+                                "role": session_user["role"],
+                            },
+                            "csrf_token": session_user["csrf_token"],
+                        },
+                    )
+                    return
+                self.as_json(
+                    200,
+                    {
+                        "authenticated": False,
+                        "auth_required": active,
+                        "registration_open": settings["registration_open"],
+                        "user": None,
+                    },
+                )
+                return
+
+            if url_path == "/api/auth/login" and self.command == "POST":
+                ip = self._client_ip()
+                rate_limiter.check_allowed(ip)
+                try:
+                    user = auth_service.authenticate_password(
+                        db, email=body.get("email"), password=body.get("password")
+                    )
+                except auth_service.AuthenticationError:
+                    rate_limiter.record_failure(ip)
+                    raise
+                rate_limiter.reset(ip)
+                token, meta = auth_service.create_session(
+                    db, user["id"], user_agent=self.headers.get("User-Agent", "")
+                )
+                cookie_val = auth_service.format_session_cookie(token, secure=self._is_secure_cookie())
+                self.as_json(
+                    200,
+                    {
+                        "authenticated": True,
+                        "user": {
+                            "id": user["id"],
+                            "email": user["email"],
+                            "display_name": user["display_name"],
+                            "role": user["role"],
+                        },
+                        "csrf_token": meta["csrf_token"],
+                    },
+                    extra_headers=[("Set-Cookie", cookie_val)],
+                )
+                return
+
+            if url_path == "/api/auth/register" and self.command == "POST":
+                ip = self._client_ip()
+                rate_limiter.check_allowed(ip)
+                try:
+                    user = auth_service.register_user(
+                        db,
+                        email=body.get("email"),
+                        display_name=body.get("display_name"),
+                        password=body.get("password"),
+                        invite_code=body.get("invite_code"),
+                    )
+                except PermissionError:
+                    rate_limiter.record_failure(ip)
+                    raise
+                rate_limiter.reset(ip)
+                token, meta = auth_service.create_session(
+                    db, user["id"], user_agent=self.headers.get("User-Agent", "")
+                )
+                cookie_val = auth_service.format_session_cookie(token, secure=self._is_secure_cookie())
+                self.as_json(
+                    201,
+                    {
+                        "authenticated": True,
+                        "user": {
+                            "id": user["id"],
+                            "email": user["email"],
+                            "display_name": user["display_name"],
+                            "role": user["role"],
+                        },
+                        "csrf_token": meta["csrf_token"],
+                    },
+                    extra_headers=[("Set-Cookie", cookie_val)],
+                )
+                return
+
+            if url_path == "/api/auth/logout" and self.command == "POST":
+                session_user = auth_service.authenticate_cookie(db, cookie)
+                if session_user is not None:
+                    self._verify_csrf(session_user)
+                    auth_service.revoke_session(db, cookie)
+                cookie_val = auth_service.format_session_cookie(None, secure=self._is_secure_cookie())
+                self.as_json(200, {"ok": True}, extra_headers=[("Set-Cookie", cookie_val)])
+                return
+
+            if url_path == "/api/auth/admin" and self.command in {"GET", "POST"}:
+                session_user = auth_service.authenticate_cookie(db, cookie)
+                if session_user is None:
+                    raise auth_service.AuthenticationError("请先登录观市账户")
+                if self.command == "POST":
+                    self._verify_csrf(session_user)
+                if session_user["role"] != "admin":
+                    raise PermissionError("仅管理员可访问成员与邀请码设置")
+                if self.command == "GET":
+                    self.as_json(200, auth_service.admin_overview(db))
+                    return
+                raw_rotate = body.get("rotate_invite", False)
+                if type(raw_rotate) is not bool:
+                    raise ValueError("rotate_invite 须为布尔值")
+                raw_mode = body.get("registration_mode")
+                self.as_json(
+                    200,
+                    auth_service.admin_update(db, registration_mode=raw_mode, rotate_invite=raw_rotate),
+                )
+                return
+
+            raise app.NotFound("没有这个接口")
 
         def handle_request(self):
             url = urlsplit(self.path)
@@ -304,7 +498,20 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             if req_host not in allowed_map:
                 self.as_json(403, {"error": "此服务仅供授权域名或本机个人使用"})
                 return
+            if url.path == "/api/livez" and self.command == "GET":
+                try:
+                    with closing(app.connect(path)) as db:
+                        db.execute("SELECT 1").fetchone()
+                    self.as_json(200, {"ok": True})
+                except db_backend.OperationalError:
+                    self.log_error("数据库连通性检查失败")
+                    self.as_json(503, {"ok": False, "error": "数据库暂不可用"})
+                return
             if url.path in {"/live_colab.ipynb", "/live_model.py"} and self.command == "GET":
+                with closing(app.connect(path)) as db:
+                    if auth_service.is_auth_active(db) and auth_service.authenticate_cookie(db, self.headers.get("Cookie")) is None:
+                        self.redirect("/auth.html")
+                        return
                 filename = url.path[1:]
                 self.send_response(200)
                 raw = (app.ROOT / filename).read_bytes()
@@ -318,8 +525,18 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 filename = "live.html" if url.path == "/" else url.path.lstrip("/")
                 if self.command != "GET" or filename not in ASSETS:
                     self.as_json(404, {"error":"页面不存在"})
-                else:
-                    self.reply(200, (app.ROOT / filename).read_bytes(), MIME[filename.rsplit(".", 1)[1]])
+                    return
+                if filename in {"live.html", "auth.html"}:
+                    with closing(app.connect(path)) as db:
+                        active = auth_service.is_auth_active(db)
+                        signed_in = auth_service.authenticate_cookie(db, self.headers.get("Cookie")) is not None
+                    if filename == "live.html" and active and not signed_in:
+                        self.redirect("/auth.html")
+                        return
+                    if filename == "auth.html" and signed_in:
+                        self.redirect("/live.html")
+                        return
+                self.reply(200, (app.ROOT / filename).read_bytes(), MIME[filename.rsplit(".", 1)[1]])
                 return
             body = {}
             try:
@@ -341,20 +558,38 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                             raise ValueError("提交内容应为 JSON 对象")
                 query = {k: v[-1] for k,v in parse_qs(url.query).items()}
                 with closing(app.connect(path)) as db:
-                    data = dispatch(db, self.command, url.path, query, body, model=model)
+                    if url.path.startswith("/api/auth/"):
+                        self._handle_auth_api(db, url.path, body)
+                        return
+                    active = auth_service.is_auth_active(db)
+                    session_user = auth_service.authenticate_cookie(db, self.headers.get("Cookie"))
+                    if active:
+                        if session_user is None:
+                            raise auth_service.AuthenticationError("请先登录观市账户")
+                        if self.command in {"POST", "DELETE"}:
+                            self._verify_csrf(session_user)
+                    if session_user is not None and db_backend.is_postgres_conn(db) and session_user["schema_name"]:
+                        db.set_search_path(session_user["schema_name"], "public")
+                    data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user)
                 if url.path == "/api/research/model-bundle":
                     self.reply(200, data, "application/zip", download="guanshi-research-model.zip")
                 elif isinstance(data, bytes):
                     self.reply(200, data, "text/csv; charset=utf-8", download="guanshi-training.csv" if url.path == "/api/training" else "guanshi-prices.csv")
                 else:
                     self.as_json(200, data)
+            except auth_service.RateLimitError as exc:
+                self.as_json(429, {"error": str(exc)})
+            except auth_service.AuthenticationError as exc:
+                self.as_json(401, {"error": str(exc)})
+            except PermissionError as exc:
+                self.as_json(403, {"error": str(exc)})
             except app.NotFound as exc:
                 self.as_json(404, {"error": str(exc)})
             except (local_planner.LocalModelError, llm_provider.ProviderError) as exc:
                 self.as_json(503, {"error": str(exc)})
             except ValueError as exc:
                 self.as_json(400, {"error": str(exc)})
-            except sqlite3.OperationalError:
+            except db_backend.OperationalError:
                 self.log_error("数据库操作失败")
                 self.as_json(503, {"error": "归档暂时不可用，请稍后重试"})
 

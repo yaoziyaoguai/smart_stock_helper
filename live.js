@@ -26,6 +26,7 @@ let selectedDate = getParams().get('date');
 let researchStart = getParams().get('start');
 let selectedCode = getParams().get('stock');
 let orderCode = '', orderSide = 'buy', appStatus, generation = 0, noticeTimer;
+let currentUser = null, csrfToken = null, sessionChecked = false;
 const page = () => Object.hasOwn(pages, location.hash.slice(1).split('?')[0]) ? location.hash.slice(1).split('?')[0] : 'report';
 const escape = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 const currency = new Intl.NumberFormat('zh-CN', {style:'currency', currency:'CNY'});
@@ -51,14 +52,56 @@ function panelUrl(panel, date, term, options = {}) {
   const params = new URLSearchParams({date,horizon:term,...options});
   return 'live.html?' + params + '#' + panel;
 }
+function redirectToAuth() {
+  const next = encodeURIComponent(location.pathname + location.search + location.hash);
+  location.replace('/auth.html?next=' + next);
+}
+async function ensureSession() {
+  if (sessionChecked) return true;
+  if (location.protocol === 'file:') {
+    sessionChecked = true;
+    return true;
+  }
+  const res = await fetch('/api/auth/session', {cache: 'no-store'});
+  if (!res.headers.get('content-type')?.includes('application/json')) {
+    sessionChecked = true;
+    return true;
+  }
+  const session = await res.json();
+  sessionChecked = true;
+  if (session.auth_required && !session.authenticated) {
+    redirectToAuth();
+    return false;
+  }
+  if (session.authenticated && session.user) {
+    currentUser = session.user;
+    csrfToken = session.csrf_token || null;
+    const badge = byId('user-badge');
+    const logoutBtn = byId('logout-btn');
+    if (badge) {
+      const roleTag = currentUser.role === 'admin' ? '<span class="user-role-tag">管理员</span>' : '';
+      badge.innerHTML = `${escape(currentUser.display_name)}${roleTag}`;
+      badge.title = currentUser.email;
+      badge.hidden = false;
+    }
+    if (logoutBtn) logoutBtn.hidden = false;
+  }
+  return true;
+}
 async function api(path, method = 'GET', body) {
   if (location.protocol === 'file:') throw new Error('请从运行观市服务的网页地址打开真实工作台。');
-  const options = {method, cache:'no-store'};
+  const headers = {};
+  const options = {method, cache:'no-store', headers};
+  if (csrfToken && method !== 'GET') headers['X-CSRF-Token'] = csrfToken;
   if (body !== undefined) {
-    options.headers = {'Content-Type':'application/json'};
+    headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(body);
   }
   const res = await fetch(path, options);
+  if (res.status === 401) {
+    redirectToAuth();
+    throw new Error('会话已失效，正在跳转至登录页…');
+  }
   if (!res.headers.get('content-type')?.includes('application/json')) {
     throw new Error('当前地址没有连接观市数据服务。演示工作台仍可通过右上角访问。');
   }
@@ -1391,10 +1434,86 @@ function renderAccount(data) {
     catch(err){notice(displayError(err));btn.disabled=false;}
   };
 }
-function renderModels(cfg) {
+function renderModels(cfg, adminData = null) {
   const typeNames = {gemini: 'Gemini API', openai_compat: 'OpenAI 兼容', ollama: '本机 Ollama'};
   const screen = byId('screen');
   let editingId = null;
+
+  if (cfg.can_manage === false) {
+    screen.innerHTML = `<section class="live-card member-readonly">
+      <div class="compare-title"><h2>当前研究助手</h2><span class="llm-badge active">${escape(cfg.active_mode)}</span></div>
+      <p class="dim">${escape(cfg.privacy_note)}</p>
+      <p class="dim">您的自选股、模拟账户与复盘日志均保存在独立个人空间中；全局模型接口与成员邀请码由管理员统一维护。</p>
+    </section>`;
+    return;
+  }
+
+  let latestAdmin = adminData;
+
+  function renderAdminSection(container) {
+    if (!latestAdmin || !container) return;
+    const isOpen = latestAdmin.registration_open;
+    const rows = latestAdmin.users.map(u => [
+      `<strong>${escape(u.display_name)}</strong>`,
+      escape(u.email),
+      u.role === 'admin' ? '<span class="llm-badge active">管理员</span>' : '<span class="llm-badge">成员</span>',
+      escape(u.created_at.slice(0, 16).replace('T', ' ')),
+      escape(u.last_login_at ? u.last_login_at.slice(0, 16).replace('T', ' ') : '—'),
+    ]);
+    container.innerHTML = `<section class="live-card admin-access-card">
+      <div class="compare-title">
+        <h2>成员准入与邀请码</h2>
+        <span class="llm-badge ${isOpen ? 'active' : ''}">${isOpen ? '凭邀请码开放注册' : '已暂停新用户注册'}</span>
+      </div>
+      <div class="invite-bar">
+        <div class="invite-meta">
+          <span class="dim">当前注册邀请码</span>
+          <code class="invite-code-value" id="admin-invite-code">${escape(latestAdmin.invite_code)}</code>
+        </div>
+        <div class="admin-ops">
+          <button type="button" class="btn" id="admin-copy-invite">复制邀请码</button>
+          <button type="button" class="btn" id="admin-rotate-invite">更换邀请码</button>
+          <button type="button" class="btn ${isOpen ? '' : 'primary'}" id="admin-toggle-reg">${isOpen ? '暂停新注册' : '重新开放注册'}</button>
+        </div>
+      </div>
+      <h3>已注册成员（${latestAdmin.users.length}）</h3>
+      ${table(['称呼', '邮箱', '角色', '注册时间 (UTC)', '最近登录 (UTC)'], rows)}
+    </section>`;
+
+    byId('admin-copy-invite').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(latestAdmin.invite_code);
+        notice('已复制注册邀请码。');
+      } catch (_) {
+        notice(`当前邀请码：${latestAdmin.invite_code}`);
+      }
+    };
+    byId('admin-rotate-invite').onclick = async () => {
+      const btn = byId('admin-rotate-invite');
+      btn.disabled = true;
+      try {
+        latestAdmin = await api('/api/auth/admin', 'POST', {rotate_invite: true});
+        notice('已生成新邀请码，旧邀请码立即失效。');
+        renderAdminSection(container);
+      } catch (err) {
+        notice(displayError(err));
+        btn.disabled = false;
+      }
+    };
+    byId('admin-toggle-reg').onclick = async () => {
+      const btn = byId('admin-toggle-reg');
+      btn.disabled = true;
+      try {
+        const nextMode = latestAdmin.registration_open ? 'closed' : 'invite';
+        latestAdmin = await api('/api/auth/admin', 'POST', {registration_mode: nextMode});
+        notice(nextMode === 'invite' ? '已开放凭邀请码注册。' : '已暂停新用户注册。');
+        renderAdminSection(container);
+      } catch (err) {
+        notice(displayError(err));
+        btn.disabled = false;
+      }
+    };
+  }
 
   function buildUi(state) {
     if (appStatus) {
@@ -1484,7 +1603,9 @@ function renderModels(cfg) {
         </form>
         <p class="dim llm-privacy">${escape(state.privacy_note)}</p>
       </section>
-    </div>`;
+    </div>
+    <div id="admin-access-slot"></div>`;
+    renderAdminSection(byId('admin-access-slot'));
 
     const form = byId('llm-form');
     const presetSel = byId('llm-preset');
@@ -1651,6 +1772,8 @@ async function render(refresh=false) {
   screen.innerHTML = '<p class="loading" role="status">正在读取研究记录…</p>';
   byId('toolbar').hidden=true;byId('attempt').hidden=true;
   try {
+    const authed = await ensureSession();
+    if (!authed || seq !== generation) return;
     if (!appStatus || refresh) {
       const status = await api('/api/status');
       if (seq!==generation) return;
@@ -1703,9 +1826,12 @@ async function render(refresh=false) {
       return;
     }
     if (current === 'models') {
-      const llmData = await api('/api/llm-config');
+      const [llmData, adminData] = await Promise.all([
+        api('/api/llm-config'),
+        currentUser && currentUser.role === 'admin' ? api('/api/auth/admin') : Promise.resolve(null),
+      ]);
       if (seq !== generation) return;
-      renderModels(llmData);
+      renderModels(llmData, adminData);
       return;
     }
     const get = current === 'report' ? '/api/reports/'+encodeURIComponent(selectedDate) : current === 'account' ? '/api/account' : current === 'backtest'
@@ -1723,6 +1849,17 @@ async function render(refresh=false) {
   }
 }
 byId('reload').onclick = () => {if (!getParams().has('date')) selectedDate=null;render(true);};
+if (byId('logout-btn')) {
+  byId('logout-btn').onclick = async () => {
+    byId('logout-btn').disabled = true;
+    try {
+      await api('/api/auth/logout', 'POST', {});
+    } catch (_) {
+      // 忽略网络异常，强制返回登录页。
+    }
+    location.replace('/auth.html');
+  };
+}
 document.querySelector('.skip').onclick = event => {event.preventDefault();byId('content').focus();};
 window.addEventListener('hashchange',()=>{
   const params = getParams(), term = Number(params.get('horizon'));

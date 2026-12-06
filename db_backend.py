@@ -1,0 +1,968 @@
+"""观市双后端数据访问层：生产支持 PostgreSQL（分 Schema 多用户隔离），本地离线测试保留 SQLite。"""
+
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+import os
+from pathlib import Path
+import re
+import sqlite3
+
+import psycopg
+
+POSTGRES_SENTINEL = "postgres"
+DEFAULT_DB = Path.home() / ".guanshi" / "personal.sqlite3"
+
+IntegrityError = (sqlite3.IntegrityError, psycopg.IntegrityError)
+OperationalError = (sqlite3.OperationalError, psycopg.OperationalError)
+
+_USER_SCHEMA_RE = re.compile(r"^user_[0-9]+$")
+_VALID_SCHEMA_RE = re.compile(r"^(?:public|research|user_[0-9]+)$")
+
+# PostgreSQL 进程间咨询锁键，替代本地文件 flock，避免容器间或非文件目标冲突。
+COLLECT_LOCK_KEY = 71829001
+RESEARCH_LOCK_KEY = 71829002
+
+
+def is_postgres_conn(db) -> bool:
+    return isinstance(db, PgConnection)
+
+
+def is_postgres_target(target) -> bool:
+    if isinstance(target, PgConnection):
+        return True
+    if not isinstance(target, str):
+        return False
+    text = target.strip()
+    return text == POSTGRES_SENTINEL or text.startswith(("postgresql://", "postgres://"))
+
+
+def resolve_db_target(cli_db, *, default_db: Path | None = None):
+    """解析数据库目标：显式 --db 优先；未显式指定时若配置 DATABASE_URL 则自动使用 PostgreSQL。"""
+    if cli_db is not None:
+        raw = str(cli_db).strip()
+        if is_postgres_target(raw):
+            return raw
+        return Path(raw).expanduser().resolve()
+    if os.environ.get("DATABASE_URL", "").strip():
+        return POSTGRES_SENTINEL
+    env_default = os.environ.get("GUANSHI_DEFAULT_DB", "").strip()
+    if env_default:
+        return Path(env_default).expanduser().resolve()
+    fallback_path = default_db if default_db is not None else DEFAULT_DB
+    return fallback_path.expanduser().resolve()
+
+
+def dsn_for(target) -> str:
+    if isinstance(target, PgConnection):
+        return target.dsn
+    if not isinstance(target, str):
+        raise ValueError("非 PostgreSQL 目标没有连接串")
+    text = target.strip()
+    if text == POSTGRES_SENTINEL:
+        env_dsn = os.environ.get("DATABASE_URL", "").strip()
+        if not env_dsn:
+            raise RuntimeError("未配置 DATABASE_URL 环境变量，无法连接 PostgreSQL")
+        return env_dsn
+    if text.startswith(("postgresql://", "postgres://")):
+        return text
+    raise ValueError("无效的 PostgreSQL 目标")
+
+
+def cli_db_arg(target) -> str:
+    """生成传递给子进程的 --db 参数；PostgreSQL 模式固定传 postgres，绝不将含密码 DSN 暴露在 argv。"""
+    if is_postgres_target(target):
+        return POSTGRES_SENTINEL
+    return str(target)
+
+
+def validate_schema_name(name: str, *, user_only: bool = False) -> str:
+    if not isinstance(name, str):
+        raise ValueError("Schema 名称须为字符串")
+    pattern = _USER_SCHEMA_RE if user_only else _VALID_SCHEMA_RE
+    if not pattern.fullmatch(name):
+        raise ValueError(f"非法的 Schema 标识：{name}")
+    return name
+
+
+def _translate_sql(sql: str) -> str:
+    """将 SQLite 风格的 ? 参数占位符转换为 psycopg 的 %s，并转义字面量百分号。"""
+    out: list[str] = []
+    in_single = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == "%":
+            out.append("%%")
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class PgRow:
+    """兼容 sqlite3.Row 的行对象：同时支持下标访问、列名访问、解包与 dict(row)。"""
+
+    __slots__ = ("_columns", "_values", "_index")
+
+    def __init__(self, columns: tuple[str, ...], values: tuple):
+        self._columns = columns
+        self._values = tuple(bytes(v) if isinstance(v, memoryview) else v for v in values)
+        self._index = {col: idx for idx, col in enumerate(columns)}
+
+    def keys(self) -> tuple[str, ...]:
+        return self._columns
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, slice)):
+            return self._values[key]
+        if isinstance(key, str):
+            return self._values[self._index[key]]
+        raise TypeError(f"不支持的行索引类型：{type(key).__name__}")
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, PgRow):
+            return self._values == other._values
+        if isinstance(other, tuple):
+            return self._values == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        pairs = ", ".join(f"{k}={v!r}" for k, v in zip(self._columns, self._values, strict=True))
+        return f"PgRow({pairs})"
+
+
+class PgCursor:
+    """包装 psycopg Cursor，使 fetchone/fetchall/迭代均返回 PgRow。"""
+
+    def __init__(self, raw_cursor):
+        self._raw = raw_cursor
+        self._columns: tuple[str, ...] = (
+            tuple(desc.name for desc in raw_cursor.description)
+            if raw_cursor is not None and raw_cursor.description
+            else ()
+        )
+
+    @property
+    def rowcount(self) -> int:
+        return self._raw.rowcount if self._raw is not None else 0
+
+    def _wrap(self, row):
+        if row is None:
+            return None
+        return PgRow(self._columns, row)
+
+    def fetchone(self):
+        if self._raw is None or not self._columns:
+            return None
+        return self._wrap(self._raw.fetchone())
+
+    def fetchall(self) -> list[PgRow]:
+        if self._raw is None or not self._columns:
+            return []
+        return [PgRow(self._columns, row) for row in self._raw.fetchall()]
+
+    def __iter__(self):
+        if self._raw is None or not self._columns:
+            return iter(())
+        return (PgRow(self._columns, row) for row in self._raw)
+
+    def close(self) -> None:
+        if self._raw is not None:
+            self._raw.close()
+
+
+class PgConnection:
+    """兼容 sqlite3.Connection 常用契约的 PostgreSQL 连接封装。"""
+
+    def __init__(self, dsn: str, *, search_path: tuple[str, ...] = ("public",)):
+        self.dsn = dsn
+        self._conn = psycopg.connect(dsn, autocommit=True)
+        self._tx_depth = 0
+        self._manual_begin = False
+        self.set_search_path(*search_path)
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._tx_depth > 0 or self._manual_begin
+
+    def set_search_path(self, *schemas: str, local: bool = False) -> None:
+        validated = tuple(validate_schema_name(s) for s in schemas)
+        if not validated:
+            raise ValueError("search_path 不能为空")
+        scope = "SET LOCAL" if local else "SET"
+        clause = ", ".join(validated)
+        with self._conn.cursor() as cur:
+            cur.execute(f"{scope} search_path TO {clause}")
+
+    def execute(self, sql: str, params=None) -> PgCursor:
+        stripped = sql.strip()
+        upper = stripped.upper()
+        if upper in {"BEGIN", "BEGIN IMMEDIATE", "BEGIN DEFERRED", "BEGIN EXCLUSIVE"}:
+            if not self._manual_begin and self._tx_depth == 0:
+                cur = self._conn.cursor()
+                cur.execute("BEGIN")
+                self._manual_begin = True
+                return PgCursor(cur)
+            return PgCursor(None)
+        if upper == "COMMIT":
+            if self._manual_begin:
+                cur = self._conn.cursor()
+                cur.execute("COMMIT")
+                self._manual_begin = False
+                return PgCursor(cur)
+            return PgCursor(None)
+        if upper == "ROLLBACK":
+            if self._manual_begin:
+                cur = self._conn.cursor()
+                cur.execute("ROLLBACK")
+                self._manual_begin = False
+                return PgCursor(cur)
+            return PgCursor(None)
+
+        cur = self._conn.cursor()
+        if params is None or (isinstance(params, (tuple, list)) and len(params) == 0):
+            cur.execute(sql)
+        else:
+            cur.execute(_translate_sql(sql), tuple(params))
+        return PgCursor(cur)
+
+    def executemany(self, sql: str, seq_of_params) -> PgCursor:
+        rows = [tuple(r) for r in seq_of_params]
+        if not rows:
+            return PgCursor(None)
+        cur = self._conn.cursor()
+        cur.executemany(_translate_sql(sql), rows)
+        return PgCursor(cur)
+
+    def __enter__(self) -> "PgConnection":
+        if self._tx_depth == 0 and not self._manual_begin:
+            with self._conn.cursor() as cur:
+                cur.execute("BEGIN")
+        else:
+            sp = f"guanshi_sp_{self._tx_depth + 1}"
+            with self._conn.cursor() as cur:
+                cur.execute(f"SAVEPOINT {sp}")
+        self._tx_depth += 1
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self._tx_depth -= 1
+        if self._tx_depth == 0 and not self._manual_begin:
+            with self._conn.cursor() as cur:
+                cur.execute("ROLLBACK" if exc_type is not None else "COMMIT")
+        else:
+            sp = f"guanshi_sp_{self._tx_depth + 1}"
+            with self._conn.cursor() as cur:
+                if exc_type is not None:
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    cur.execute(f"RELEASE SAVEPOINT {sp}")
+                else:
+                    cur.execute(f"RELEASE SAVEPOINT {sp}")
+
+    def close(self) -> None:
+        if self._manual_begin:
+            try:
+                with self._conn.cursor() as cur:
+                    cur.execute("ROLLBACK")
+            except psycopg.Error:
+                pass
+            self._manual_begin = False
+        self._conn.close()
+
+
+def connect_sqlite(path: Path | str) -> sqlite3.Connection:
+    db = sqlite3.connect(path, timeout=40, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
+
+
+def connect(target, *, user_schema: str | None = None, research: bool = False):
+    """按目标类型打开 SQLite 或 PostgreSQL 连接。"""
+    if is_postgres_target(target):
+        dsn = dsn_for(target)
+        if research:
+            return PgConnection(dsn, search_path=("research",))
+        if user_schema is not None:
+            return PgConnection(dsn, search_path=(validate_schema_name(user_schema, user_only=True), "public"))
+        return PgConnection(dsn, search_path=("public",))
+    if research:
+        db = sqlite3.connect(Path(target).expanduser().resolve().as_uri() + "?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        return db
+    return connect_sqlite(target)
+
+
+@contextmanager
+def transaction(db):
+    if is_postgres_conn(db):
+        with db:
+            yield
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def has_table(db, name: str) -> bool:
+    if is_postgres_conn(db):
+        row = db.execute(
+            "SELECT 1 FROM pg_tables WHERE schemaname = ANY(current_schemas(false)) AND tablename = ? LIMIT 1",
+            (name,),
+        ).fetchone()
+        return row is not None
+    row = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+    return row is not None
+
+
+def list_tables(db) -> set[str]:
+    if is_postgres_conn(db):
+        rows = db.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = ANY(current_schemas(false))"
+        ).fetchall()
+        return {str(r[0]) for r in rows}
+    rows = db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    return {str(r[0]) for r in rows}
+
+
+@contextmanager
+def advisory_lock(target, key_id: int, *, non_blocking: bool = False):
+    """使用 PostgreSQL 会话级咨询锁串行化采集或研究库构建任务。"""
+    dsn = dsn_for(target)
+    conn = psycopg.connect(dsn, autocommit=True)
+    acquired = False
+    try:
+        with conn.cursor() as cur:
+            if non_blocking:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (key_id,))
+                acquired = bool(cur.fetchone()[0])
+                if not acquired:
+                    raise BlockingIOError("另一个研究库任务正在运行")
+            else:
+                cur.execute("SELECT pg_advisory_lock(%s)", (key_id,))
+                acquired = True
+        yield
+    finally:
+        if acquired:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (key_id,))
+            except psycopg.Error:
+                pass
+        conn.close()
+
+
+def _create_immutable_trigger_fn(db: PgConnection) -> None:
+    db.execute(
+        """
+        CREATE OR REPLACE FUNCTION public.guanshi_abort_immutable()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            RAISE EXCEPTION '%', TG_ARGV[0] USING ERRCODE = 'integrity_constraint_violation';
+        END;
+        $$ LANGUAGE plpgsql
+        """
+    )
+
+
+def _create_personal_tables_pg(db: PgConnection, schema: str) -> None:
+    """在指定 schema（public 兜底或独立 user_<id>）下幂等创建个人私有空间表结构。"""
+    s = validate_schema_name(schema)
+    statements = (
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.subscriptions(
+            name TEXT PRIMARY KEY
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.watchlist(
+            code TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            added_date TEXT NOT NULL REFERENCES public.archives(day),
+            horizon INTEGER NOT NULL,
+            reason TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.decision_notes(
+            id BIGSERIAL PRIMARY KEY,
+            report_date TEXT NOT NULL REFERENCES public.archives(day),
+            code TEXT NOT NULL,
+            name TEXT NOT NULL,
+            horizon INTEGER NOT NULL CHECK (horizon IN (5, 20, 120)),
+            stance TEXT NOT NULL CHECK (stance IN ('watch', 'skip', 'simulate')),
+            reason_tag TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            report_sha256 TEXT NOT NULL,
+            is_retrospective INTEGER NOT NULL CHECK (is_retrospective IN (0, 1)),
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT,
+            UNIQUE(report_date, code, horizon)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.ledger_days(
+            day TEXT PRIMARY KEY,
+            prev_day TEXT NOT NULL,
+            forward INTEGER NOT NULL CHECK (forward IN (0, 1)),
+            consecutive INTEGER NOT NULL CHECK (consecutive IN (0, 1)),
+            recorded_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE OR REPLACE TRIGGER trg_ledger_days_immutable_upd
+        BEFORE UPDATE ON {s}.ledger_days
+        FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('已归档账本日期记录不可篡改')
+        """,
+        f"""
+        CREATE OR REPLACE TRIGGER trg_ledger_days_immutable_del
+        BEFORE DELETE ON {s}.ledger_days
+        FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('已归档账本日期记录不可删除')
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.manual_account(
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            cash_cents BIGINT NOT NULL CHECK (cash_cents >= 0),
+            position_cap_pct INTEGER NOT NULL CHECK (position_cap_pct BETWEEN 1 AND 100)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.manual_lots(
+            id BIGSERIAL PRIMARY KEY,
+            code TEXT NOT NULL,
+            name TEXT NOT NULL,
+            acquired_date TEXT NOT NULL,
+            quantity INTEGER NOT NULL CHECK (quantity > 0),
+            cost_cents BIGINT NOT NULL CHECK (cost_cents >= 0),
+            last_date TEXT NOT NULL,
+            last_close_cents BIGINT NOT NULL,
+            last_adj_factor DOUBLE PRECISION,
+            ex_rights_tainted INTEGER NOT NULL DEFAULT 0 CHECK (ex_rights_tainted IN (0, 1))
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.manual_orders(
+            id BIGSERIAL PRIMARY KEY,
+            submitted_date TEXT NOT NULL,
+            submitted_at TEXT NOT NULL,
+            code TEXT NOT NULL,
+            name TEXT NOT NULL,
+            side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+            quantity INTEGER NOT NULL CHECK (quantity > 0),
+            reserved_cents BIGINT NOT NULL DEFAULT 0 CHECK (reserved_cents >= 0),
+            status TEXT NOT NULL CHECK (status IN ('pending', 'filled', 'expired', 'cancelled')),
+            settled_date TEXT,
+            fill_price_cents BIGINT,
+            fee_cents BIGINT,
+            message TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.corporate_actions(
+            id BIGSERIAL PRIMARY KEY,
+            code TEXT NOT NULL,
+            announce_date TEXT,
+            record_date TEXT,
+            ex_date TEXT NOT NULL,
+            pay_date TEXT,
+            cash_per_10_cents BIGINT NOT NULL DEFAULT 0 CHECK (cash_per_10_cents >= 0),
+            bonus_per_10 DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (bonus_per_10 >= 0.0),
+            transfer_per_10 DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (transfer_per_10 >= 0.0),
+            tax_cents BIGINT CHECK (tax_cents IS NULL OR tax_cents >= 0),
+            source_note TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(code, ex_date)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.ledger_events(
+            id BIGSERIAL PRIMARY KEY,
+            action_id BIGINT NOT NULL REFERENCES {s}.corporate_actions(id),
+            lot_id BIGINT NOT NULL,
+            code TEXT NOT NULL,
+            ex_date TEXT NOT NULL,
+            pay_date TEXT,
+            old_quantity INTEGER NOT NULL CHECK (old_quantity > 0),
+            added_shares INTEGER NOT NULL DEFAULT 0 CHECK (added_shares >= 0),
+            gross_dividend_cents BIGINT NOT NULL DEFAULT 0 CHECK (gross_dividend_cents >= 0),
+            tax_cents BIGINT CHECK (tax_cents IS NULL OR tax_cents >= 0),
+            cash_settled INTEGER NOT NULL DEFAULT 0 CHECK (cash_settled IN (0, 1)),
+            created_at TEXT NOT NULL,
+            UNIQUE(action_id, lot_id)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.manual_lot_breaks(
+            lot_id BIGINT NOT NULL,
+            break_date TEXT NOT NULL,
+            resolved_action_id BIGINT,
+            PRIMARY KEY(lot_id, break_date)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {s}.dividend_settlements(
+            action_id BIGINT PRIMARY KEY REFERENCES {s}.corporate_actions(id),
+            code TEXT NOT NULL,
+            ex_date TEXT NOT NULL,
+            pay_date TEXT,
+            gross_dividend_cents BIGINT NOT NULL DEFAULT 0 CHECK (gross_dividend_cents >= 0),
+            tax_cents BIGINT CHECK (tax_cents IS NULL OR tax_cents >= 0),
+            settled_gross_cents BIGINT NOT NULL DEFAULT 0 CHECK (settled_gross_cents >= 0),
+            deducted_tax_cents BIGINT NOT NULL DEFAULT 0 CHECK (deducted_tax_cents >= 0),
+            cash_settled INTEGER NOT NULL DEFAULT 0 CHECK (cash_settled IN (0, 1)),
+            updated_at TEXT NOT NULL
+        )
+        """,
+    )
+    for sql in statements:
+        db.execute(sql)
+    db.execute(
+        f"INSERT INTO {s}.manual_account(id, cash_cents, position_cap_pct) VALUES(1, 10000000, 25) ON CONFLICT(id) DO NOTHING"
+    )
+
+
+def init_pg_core(db: PgConnection) -> None:
+    """幂等初始化 PostgreSQL public 共享表、自动模拟账本表、认证表与默认个人表。"""
+    with db:
+        _create_immutable_trigger_fn(db)
+        shared_statements = (
+            """
+            CREATE TABLE IF NOT EXISTS public.archives(
+                day TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                created TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                verified INTEGER NOT NULL,
+                origin TEXT NOT NULL,
+                snapshot BYTEA NOT NULL,
+                compact BYTEA NOT NULL,
+                report BYTEA NOT NULL
+            )
+            """,
+            """
+            CREATE OR REPLACE TRIGGER archive_immutable_update
+            BEFORE UPDATE ON public.archives
+            FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('日报已封存')
+            """,
+            """
+            CREATE OR REPLACE TRIGGER archive_immutable_delete
+            BEFORE DELETE ON public.archives
+            FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('日报已封存')
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.attempts(
+                id BIGSERIAL PRIMARY KEY,
+                day TEXT NOT NULL,
+                at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.holdouts(
+                id BIGSERIAL PRIMARY KEY,
+                starts TEXT NOT NULL,
+                ends TEXT NOT NULL,
+                registered TEXT NOT NULL,
+                fingerprint TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE OR REPLACE TRIGGER holdout_immutable_update
+            BEFORE UPDATE ON public.holdouts
+            FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('验证区间已登记')
+            """,
+            """
+            CREATE OR REPLACE TRIGGER holdout_immutable_delete
+            BEFORE DELETE ON public.holdouts
+            FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('验证区间已登记')
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.fundamentals(
+                code TEXT NOT NULL,
+                day TEXT NOT NULL,
+                fetched TEXT NOT NULL,
+                result BYTEA NOT NULL,
+                PRIMARY KEY(code, day)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.strategy_settings(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                budget DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.research_experiments(
+                id TEXT PRIMARY KEY,
+                asof TEXT NOT NULL,
+                horizon INTEGER NOT NULL,
+                model_name TEXT NOT NULL,
+                created TEXT NOT NULL,
+                result BYTEA NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.list_versions(
+                name TEXT NOT NULL,
+                starts TEXT NOT NULL,
+                members TEXT NOT NULL,
+                PRIMARY KEY(name, starts)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.trading_calendar(
+                day TEXT PRIMARY KEY,
+                is_open INTEGER NOT NULL CHECK (is_open IN (0, 1)),
+                source TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.runtime_state(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                stage TEXT,
+                day TEXT,
+                status TEXT,
+                message TEXT,
+                next_retry_at TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.industry_classifications(
+                code TEXT NOT NULL,
+                standard TEXT NOT NULL,
+                industry TEXT NOT NULL,
+                effective_date TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                source TEXT NOT NULL,
+                PRIMARY KEY(code, standard, effective_date)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.pending_backfill_days(
+                day TEXT PRIMARY KEY,
+                discovered_at TEXT NOT NULL,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.challengers(
+                through TEXT PRIMARY KEY,
+                dataset_sha256 TEXT NOT NULL,
+                artifact TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.pool_archives(
+                id BIGSERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                day TEXT NOT NULL,
+                stock_count INTEGER NOT NULL CHECK (stock_count > 0),
+                members_sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                payload BYTEA NOT NULL,
+                UNIQUE(name, day)
+            )
+            """,
+            """
+            CREATE OR REPLACE TRIGGER trg_pool_archives_immutable_upd
+            BEFORE UPDATE ON public.pool_archives
+            FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('已归档扩展名单快照不可覆盖修改')
+            """,
+            """
+            CREATE OR REPLACE TRIGGER trg_pool_archives_immutable_del
+            BEFORE DELETE ON public.pool_archives
+            FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('已归档扩展名单快照不可删除')
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auto_ledgers(
+                horizon INTEGER PRIMARY KEY CHECK (horizon IN (5, 20, 120)),
+                cash_cents BIGINT NOT NULL CHECK (cash_cents >= 0),
+                peak_equity_cents BIGINT NOT NULL CHECK (peak_equity_cents > 0),
+                max_drawdown DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (max_drawdown >= 0.0),
+                has_equity_marks INTEGER NOT NULL DEFAULT 0 CHECK (has_equity_marks IN (0, 1)),
+                gap_tainted INTEGER NOT NULL DEFAULT 0 CHECK (gap_tainted IN (0, 1))
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auto_periods(
+                id BIGSERIAL PRIMARY KEY,
+                horizon INTEGER NOT NULL REFERENCES public.auto_ledgers(horizon),
+                signal_date TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('entering', 'holding', 'exiting', 'completed', 'unresolved')),
+                start_equity_cents BIGINT NOT NULL,
+                end_equity_cents BIGINT,
+                exit_date TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auto_lots(
+                id BIGSERIAL PRIMARY KEY,
+                horizon INTEGER NOT NULL REFERENCES public.auto_ledgers(horizon),
+                period_id BIGINT NOT NULL REFERENCES public.auto_periods(id),
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                acquired_date TEXT NOT NULL,
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                held_sessions INTEGER NOT NULL DEFAULT 0 CHECK (held_sessions >= 0),
+                last_date TEXT NOT NULL,
+                last_close_cents BIGINT NOT NULL,
+                last_adj_factor DOUBLE PRECISION
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auto_orders(
+                id BIGSERIAL PRIMARY KEY,
+                horizon INTEGER NOT NULL REFERENCES public.auto_ledgers(horizon),
+                period_id BIGINT NOT NULL REFERENCES public.auto_periods(id),
+                submitted_date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                status TEXT NOT NULL CHECK (status IN ('pending', 'filled', 'expired')),
+                settled_date TEXT,
+                fill_price_cents BIGINT,
+                fee_cents BIGINT,
+                message TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auto_sizing(
+                order_id BIGINT PRIMARY KEY REFERENCES public.auto_orders(id),
+                budget_cents BIGINT NOT NULL,
+                signal_price_cents BIGINT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auto_records(
+                id BIGSERIAL PRIMARY KEY,
+                horizon INTEGER NOT NULL REFERENCES public.auto_ledgers(horizon),
+                day TEXT NOT NULL,
+                detail TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auth_users(
+                id BIGSERIAL PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+                schema_name TEXT UNIQUE,
+                created_at TEXT NOT NULL,
+                last_login_at TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auth_sessions(
+                token_hash TEXT PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES public.auth_users(id) ON DELETE CASCADE,
+                csrf_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                user_agent TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id ON public.auth_sessions(user_id)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auth_settings(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                registration_mode TEXT NOT NULL CHECK (registration_mode IN ('invite', 'closed')),
+                invite_code_hash TEXT NOT NULL,
+                invite_code_plain TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.llm_settings(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+        )
+        for sql in shared_statements:
+            db.execute(sql)
+        for horizon in (5, 20, 120):
+            db.execute(
+                """
+                INSERT INTO public.auto_ledgers(horizon, cash_cents, peak_equity_cents, max_drawdown, has_equity_marks, gap_tainted)
+                VALUES(?, 10000000, 10000000, 0.0, 0, 0)
+                ON CONFLICT(horizon) DO NOTHING
+                """,
+                (horizon,),
+            )
+        _create_personal_tables_pg(db, "public")
+
+
+def init_pg_user_schema(db: PgConnection, schema_name: str, *, sync_ledger_days: bool = True) -> None:
+    """为单个注册用户创建独立个人空间 Schema，并同步既有归档时间线以保证后续手动委托连续撮合。"""
+    s = validate_schema_name(schema_name, user_only=True)
+    with db:
+        _create_immutable_trigger_fn(db)
+        db.execute(f"CREATE SCHEMA IF NOT EXISTS {s}")
+        _create_personal_tables_pg(db, s)
+        if sync_ledger_days:
+            db.execute(
+                f"""
+                INSERT INTO {s}.ledger_days(day, prev_day, forward, consecutive, recorded_at)
+                SELECT day, prev_day, forward, consecutive, recorded_at FROM public.ledger_days
+                ON CONFLICT(day) DO NOTHING
+                """
+            )
+
+
+def init_pg_research(db: PgConnection) -> None:
+    """幂等初始化 PostgreSQL research Schema 下的历史研究库表结构。"""
+    with db:
+        db.execute("CREATE SCHEMA IF NOT EXISTS research")
+        statements = (
+            """
+            CREATE TABLE IF NOT EXISTS research.build_state(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                pid INTEGER,
+                status TEXT,
+                error TEXT,
+                revision TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.extension(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                pid INTEGER,
+                target TEXT,
+                status TEXT,
+                error TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.quality(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision TEXT NOT NULL,
+                slots INTEGER,
+                priced INTEGER,
+                amount INTEGER,
+                turnover INTEGER,
+                pe INTEGER,
+                pb INTEGER,
+                missing_etf INTEGER
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.span(
+                start TEXT,
+                "end" TEXT,
+                warmup_start TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.calendar(
+                date TEXT PRIMARY KEY,
+                previous TEXT,
+                week TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.weeks(
+                week TEXT PRIMARY KEY,
+                anchor TEXT NOT NULL,
+                stamp TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.members(
+                stamp TEXT,
+                code TEXT,
+                name TEXT NOT NULL,
+                PRIMARY KEY(stamp, code)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.symbols(
+                code TEXT PRIMARY KEY,
+                done INTEGER NOT NULL DEFAULT 0
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.securities(
+                code TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                ipo_date TEXT NOT NULL,
+                out_date TEXT NOT NULL,
+                security_type TEXT NOT NULL,
+                status TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.gap_notes(
+                date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                evidence TEXT NOT NULL,
+                PRIMARY KEY(date, code)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.revision_notes(
+                id BIGSERIAL PRIMARY KEY,
+                detected_at TEXT NOT NULL,
+                date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                old_value TEXT,
+                new_value TEXT,
+                source TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.bars(
+                date TEXT,
+                code TEXT,
+                open DOUBLE PRECISION,
+                high DOUBLE PRECISION,
+                low DOUBLE PRECISION,
+                close DOUBLE PRECISION,
+                previous_close DOUBLE PRECISION,
+                adjusted_close DOUBLE PRECISION,
+                back_adjust_factor DOUBLE PRECISION,
+                amount DOUBLE PRECISION,
+                volume DOUBLE PRECISION,
+                turnover DOUBLE PRECISION,
+                pe_ttm DOUBLE PRECISION,
+                pb DOUBLE PRECISION,
+                tradable INTEGER NOT NULL,
+                is_st INTEGER NOT NULL,
+                PRIMARY KEY(date, code)
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_bars_code_date ON research.bars(code, date)
+            """,
+        )
+        for sql in statements:
+            db.execute(sql)

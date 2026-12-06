@@ -175,7 +175,7 @@ def _load_finance(db: sqlite3.Connection, code: str, day: str) -> tuple[dict | N
     ).fetchone()
     if row is None:
         return None, "本地尚未缓存该股财报（可在个股详情展开「最近已披露财报」拉取核对）"
-    data = json.loads(zlib.decompress(row["result"]))
+    data = json.loads(zlib.decompress(bytes(row["result"])))
     fin = data["report"]
     if fin is None or str(fin["publication_date"]) > day:
         return None, None
@@ -185,10 +185,10 @@ def _load_finance(db: sqlite3.Connection, code: str, day: str) -> tuple[dict | N
 def _load_research_bar(db: sqlite3.Connection, code: str, day: str) -> dict | None:
     """只读查询历史研究库当日个股换手率、成交额与解释性 PE/PB，严守查询日不越过研究库区间。"""
     path = live_research.research_path(db)
-    if path is None or not path.is_file():
+    if not live_research.has_research_store(path):
         return None
     with closing(research_history.open_research(path)) as rdb:
-        span = rdb.execute("SELECT end FROM span").fetchone()
+        span = rdb.execute('SELECT "end" FROM span').fetchone()
         if span is None or span[0] is None or day > str(span[0]):
             return None
         row = rdb.execute(
@@ -207,10 +207,10 @@ def _load_research_bar(db: sqlite3.Connection, code: str, day: str) -> dict | No
 
 def _has_research_valuation(db: sqlite3.Connection, day: str) -> bool:
     path = live_research.research_path(db)
-    if path is None or not path.is_file():
+    if not live_research.has_research_store(path):
         return False
     with closing(research_history.open_research(path)) as rdb:
-        span = rdb.execute("SELECT end FROM span").fetchone()
+        span = rdb.execute('SELECT "end" FROM span').fetchone()
         if span is None or span[0] is None or day > str(span[0]):
             return False
         return (

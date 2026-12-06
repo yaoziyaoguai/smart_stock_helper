@@ -18,7 +18,11 @@
     <nav class="live-nav" aria-label="个人研究工作台">
       <a href="#report">盘后日报</a><a href="#watch">我的自选</a><a href="#backtest">历史回测</a><a href="#auto">自动模拟</a><a href="#account">手动模拟</a><a href="#models">模型配置</a>
     </nav>
-    <a class="demo-link" href="index.html">演示工作台 ↗</a>
+    <div class="mast-actions">
+      <span id="user-badge" class="user-badge" hidden></span>
+      <button class="mast-logout" id="logout-btn" type="button" hidden>退出</button>
+      <a class="demo-link" href="index.html">演示工作台 ↗</a>
+    </div>
   </div></header>
   <main id="content" tabindex="-1">
     <div class="page-head"><div><h1 id="title">盘后日报</h1><p id="subtitle"></p></div><button class="btn" id="reload" type="button">刷新</button></div>

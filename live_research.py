@@ -6,6 +6,7 @@ from threading import Lock
 import hashlib
 import json
 
+import db_backend
 import research_history
 import research_strategy
 
@@ -27,12 +28,23 @@ def _lock_for(key):
 
 
 def research_path(account_db):
+    if db_backend.is_postgres_conn(account_db):
+        return account_db.dsn
     filename = account_db.execute("SELECT file FROM pragma_database_list WHERE name='main'").fetchone()[0]
     return Path(filename).with_name("research.sqlite3") if filename else None
 
 
+def has_research_store(target) -> bool:
+    if target is None:
+        return False
+    if db_backend.is_postgres_target(target):
+        with closing(research_history.open_research(target)) as db:
+            return db_backend.has_table(db, "span")
+    return Path(target).is_file()
+
+
 def status(path):
-    if path is None or not path.is_file():
+    if not has_research_store(path):
         return {"status": "missing", "start": None, "end": None, "revision": None}
     with closing(research_history.open_research(path)) as db:
         return research_history.coverage(db)
@@ -109,7 +121,7 @@ def _published(path, revision, through, horizon, method, start):
 def model_bundle(account, day, horizon):
     import research_model
     path = research_path(account)
-    if path is None or not path.is_file():
+    if not has_research_store(path):
         raise ValueError("请先使用 research-history 建立历史研究库")
     with closing(research_history.open_research(path)) as market:
         market.execute("BEGIN")
@@ -192,7 +204,7 @@ def record_scores(account, payload):
     import guanshi
     import research_model
     path = research_path(account)
-    if path is None or not path.is_file():
+    if not has_research_store(path):
         raise ValueError("本机缺少核对这些预测所用的研究库")
     with closing(research_history.open_research(path)) as market:
         market.execute("BEGIN")

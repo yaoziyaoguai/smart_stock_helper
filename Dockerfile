@@ -3,7 +3,8 @@ FROM python:3.12-slim
 ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    GUANSHI_DEFAULT_DB=/data/personal.sqlite3
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \
@@ -20,6 +21,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=guanshi:guanshi \
     guanshi.py \
+    db_backend.py \
+    auth_service.py \
     live_http.py \
     live_agent.py \
     live_ledger.py \
@@ -36,6 +39,9 @@ COPY --chown=guanshi:guanshi \
     research_strategy.py \
     live_colab.ipynb \
     research_colab.ipynb \
+    auth.html \
+    auth.css \
+    auth.js \
     live.html \
     live.css \
     live.js \
@@ -56,6 +62,7 @@ COPY --chown=guanshi:guanshi \
     watch.css \
     watch.js \
     ./
+COPY --chown=guanshi:guanshi scripts/migrate_sqlite_to_pg.py ./scripts/migrate_sqlite_to_pg.py
 
 RUN mkdir -p /data && chown 1000:1000 /data
 
@@ -64,7 +71,7 @@ USER guanshi
 EXPOSE 8765
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/status', timeout=3)"
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/livez', timeout=3)"
 
-ENTRYPOINT ["python", "guanshi.py", "--db", "/data/personal.sqlite3"]
+ENTRYPOINT ["python", "guanshi.py"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "8765", "--after", "20:30"]

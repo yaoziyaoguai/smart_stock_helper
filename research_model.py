@@ -68,7 +68,7 @@ def _window(db, as_of, horizon):
         raise ValueError('仅支持5、20、120日模型')
     if not isinstance(as_of,str) or date.fromisoformat(as_of).isoformat() != as_of:
         raise ValueError('截止日期无效')
-    dates = [r[0] for r in db.execute('SELECT date FROM calendar,span WHERE date BETWEEN span.start AND min(span.end,?) ORDER BY date',(as_of,))]
+    dates = [r[0] for r in db.execute('SELECT date FROM calendar,span WHERE date >= span.start AND date <= span."end" AND date <= ? ORDER BY date',(as_of,))]
     split = len(dates)*7//10
     # 训练期每5个交易日取一个截面；测试期各笔交易的可买开盘至到期卖出开盘互不重叠。
     train = {dates[i]:(dates[i+1],dates[i+horizon+1]) for i in range(0,split,5) if i+horizon+1<split}
@@ -1010,7 +1010,7 @@ def walk_forward_summary(db, *, as_of, horizon=20):
     if not isinstance(as_of, str) or date.fromisoformat(as_of).isoformat() != as_of:
         raise ValueError('截止日期无效')
     dates = [r[0] for r in db.execute(
-        'SELECT date FROM calendar,span WHERE date BETWEEN span.start AND min(span.end,?) ORDER BY date',
+        'SELECT date FROM calendar,span WHERE date >= span.start AND date <= span."end" AND date <= ? ORDER BY date',
         (as_of,),
     )]
     if not dates:
