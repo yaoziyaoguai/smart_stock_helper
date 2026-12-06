@@ -15,6 +15,7 @@ llm_providers.json
 scripts/*
 !scripts/migrate_sqlite_to_pg.py
 deploy
+docs
 PRODUCT.md
 DESIGN.md
 README.md

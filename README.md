@@ -1,10 +1,172 @@
-# 观市
+<p align="center">
+  <img src="docs/images/hero-banner.jpg" alt="观市 · A 股盘后投研工作台主视觉" width="100%">
+</p>
 
-观市是给白天上班的 A 股投资者使用的个人盘后研究工作台。打开日报就能看到沪深 300 在 5、20、120 个交易日期限的观察名单、入选理由，以及是否有股票通过了「考虑买入」的验证门槛。每个交易日保留原始判断，方便以后复盘。
+<h1 align="center">观市 · Guanshi</h1>
 
-## 本机启动
+<p align="center">
+  <strong>面向白天上班的 A 股个人投资者：盘后自动留档、三年历史对照、多用户隔离模拟盘与可核对证据链的开源投研工作台。</strong>
+</p>
 
-需要 Python 3.11 或更高版本、能够访问 BaoStock 和中证指数的网络。以下命令在项目目录执行。
+<p align="center">
+  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-245cdb?style=flat-square&logo=python&logoColor=white">
+  <img alt="PostgreSQL 15 & SQLite" src="https://img.shields.io/badge/Storage-PostgreSQL%2015%20%7C%20SQLite-14213e?style=flat-square&logo=postgresql&logoColor=white">
+  <img alt="LLM Providers" src="https://img.shields.io/badge/Assistant-Offline%20%7C%20Gemini%20%7C%20OpenAI%20%7C%20Ollama-295de0?style=flat-square">
+  <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-157257?style=flat-square">
+  <a href="https://stock.wangjinkun333.me/"><img alt="Live Workbench" src="https://img.shields.io/badge/Live-stock.wangjinkun333.me-b97926?style=flat-square"></a>
+</p>
+
+---
+
+## 为什么做观市
+
+收盘后打开工作台，先回答三个最实际的问题：**今天看哪只、为什么看、自己的资金买不买得起。** 每个交易日收盘后将名单、行情、排名理由与委托计划原子冻结，过一周、一个月或一年仍能回到当时的原始日报逐笔核对结果，避免事后美化记忆。
+
+| 核心模块 | 解决的问题 | 关键设计 |
+| :--- | :--- | :--- |
+| **盘后冻结日报** | 避免回看改写与漏跑断档 | 每日 `20:30`（上海时间）自动采集沪深 300 与中证当日成分并封存；支持漏跑日自动补存为「历史回填」而不补算模拟成交 |
+| **三年历史对照** | 区分策略表现与大盘 Beta | 独立保留 `2023-12-01` 起的周成分快照、原始/后复权日线与 `510300` ETF 基准，支持 252 日锚定滚动样本外检验与候选成绩单 |
+| **多用户隔离账本** | 团队/亲友共用行情但账本独立 | PostgreSQL 分 Schema 隔离（`user_<id>`），每人独享自选股、10 万元手动模拟账户、公司行动/红利税台账与决策日记 |
+| **可核对研究助手** | 杜绝模型编造数字与未来穿越 | 默认内置零延迟离线工具；网页支持热切换 **Gemini API / OpenAI 兼容 / 本机 Ollama**，模型只做只读工具编排，页面直出工具数值与证据链接 |
+| **受控准入安全** | 公开部署防止外部滥用额度 | 独立登录与受邀注册界面、PBKDF2 密码哈希、30 天 `HttpOnly` 会话、`X-CSRF-Token`、IP 限流及管理员邀请码轮换 |
+
+---
+
+## 界面预览
+
+### 1. 独立登录与受邀注册（桌面端 & 移动端）
+
+内置深靛蓝双栏认证页与手机端自适应布局，新成员凭管理员发放的 `XXXX-XXXX-XXXX` 邀请码即可自助开通独立个人空间。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/ui-auth-login.png" alt="观市桌面端登录页" width="100%">
+      <br><sub>桌面端登录界面（1380×900）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/ui-auth-register.png" alt="观市桌面端受邀注册页" width="100%">
+      <br><sub>桌面端受邀注册界面（自动分段邀请码校验）</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+  <summary>查看移动端（390×844）自适应登录效果</summary>
+  <p align="center">
+    <img src="docs/images/ui-auth-mobile.png" alt="观市手机端登录页" width="320">
+  </p>
+</details>
+
+---
+
+### 2. 盘后日报、收盘变化清单与小账户预算核对
+
+顶部提供一行盘后健康状态条（区分前瞻与回填份数、核对当日名单、除权状态与下一交易日历）及「今晚值得知道的变化」，直观标出 10 万元 / 单票 25% 上限下的整手可买股数、收盘可买递补与 60 日相关性。
+
+<p align="center">
+  <img src="docs/images/ui-report.png" alt="观市盘后日报、健康状态条与收盘变化清单" width="100%">
+</p>
+
+---
+
+### 3. 带可追溯证据链的多模型研究助手
+
+支持围绕当前日报、显式历史截止日/自然月区间、收盘变化、候选成绩单、滚动样本外与个人决策日记做中文多轮追问；用户显式指定历史日期时无条件锁死时间窗口，所有回答均附工作台直达查证链接。
+
+<p align="center">
+  <img src="docs/images/ui-assistant.png" alt="观市研究助手与可核对证据链接" width="100%">
+</p>
+
+---
+
+### 4. 三年历史回测与同期 ETF 基准对照
+
+以 10 万元起步、单票上限 25%、日线开盘价保守撮合（考虑停牌、成交量、ST、板块涨跌停及科创板 200+1 股数步长）对比策略扣费净值与约 75% 买入持有 `510300` ETF，并支持滑块逐日查看与一键跳转当期持仓明细。
+
+<p align="center">
+  <img src="docs/images/ui-backtest.png" alt="观市三年历史回测与沪深300ETF对照曲线" width="100%">
+</p>
+
+---
+
+### 5. 独立十万模拟账户与公司行动对账
+
+每位注册用户拥有独立模拟账本：基于最新前瞻日报在下一交易日 `09:15` 前提交开盘模拟委托，严格执行 T+1 与整手约束，完整拆分未实现价差、已到账红利、净应收红利、账户级红利税与累计手续费。
+
+<p align="center">
+  <img src="docs/images/ui-account.png" alt="观市独立十万手动模拟账户与公司行动对账" width="100%">
+</p>
+
+---
+
+### 6. 模型 Provider 热切换与成员准入管理
+
+管理员可在 `#models` 一站式配置 **Google Gemini（支持 AI Studio / Ultra 赠金）**、**DeepSeek / OpenAI / 通义千问 / OpenRouter / 自定义 OpenAI 兼容接口** 与 **本机 Ollama**，并随时测试连接、热切换当前模型、复制/轮换注册邀请码或一键暂停新注册。
+
+<p align="center">
+  <img src="docs/images/ui-models.png" alt="观市模型配置与成员准入邀请码管理面板" width="100%">
+</p>
+
+---
+
+## 系统架构与存储设计
+
+<p align="center">
+  <img src="docs/images/architecture-visual.jpg" alt="观市多用户 PostgreSQL 分层存储与 AI 投研架构概念图" width="100%">
+</p>
+
+```mermaid
+flowchart LR
+    subgraph Sources["免费公开数据源（每晚 20:30 零 Token 采集）"]
+        BS["BaoStock 日线 / 复权 / 日历 / 财报"]
+        CSI["中证指数 当日沪深300成分 XLS"]
+    end
+
+    subgraph Runtime["观市容器服务（Python 3.12）"]
+        SCHED["guanshi.py 盘后调度与原子归档"]
+        HTTP["live_http.py + auth_service.py\nHttpOnly Session / CSRF / 限流"]
+        AGENT["local_planner.py + live_agent.py\n只读证据工具编排"]
+    end
+
+    subgraph PG["PostgreSQL 15（guanshi_prod）"]
+        PUB["public Schema\n共享日报 / 日历 / 自动账本 / 认证 / 模型配置"]
+        RES["research Schema\n三年周名单 / 32万+ 日线 / 510300 基准"]
+        USR["user_1 .. user_N Schema\n独立自选 / 10万模拟账户 / 公司行动 / 决策日记"]
+    end
+
+    subgraph LLM["可扩展研究助手引擎"]
+        OFF["内置离线研究工具（默认）"]
+        API["Gemini / OpenAI 兼容 / 本机 Ollama"]
+    end
+
+    BS --> SCHED
+    CSI --> SCHED
+    SCHED -->|"单事务原子推进共享与全部用户账本"| PUB
+    SCHED -->|"按交易日增量续传"| RES
+    SCHED -->|"SET LOCAL search_path"| USR
+    HTTP -->|"按登录态切换 search_path"| PUB
+    HTTP --> RES
+    HTTP --> USR
+    HTTP --> AGENT
+    AGENT --> OFF
+    AGENT --> API
+```
+
+### PostgreSQL 分 Schema 隔离与离线双后端
+
+- **`public` Schema**：存储共享的不可变盘后日报（`archives`，附防改删触发器）、交易所开休市日历、三期限自动模拟账本（`auto_*`）、账户会话表（`auth_*`）与脱敏模型配置（`llm_settings`）。
+- **`research` Schema**：存储独立的历史研究库（周名单快照、381 只历史成分证券元数据、32 万+ 行原始与后复权日线及 `510300` ETF）。
+- **`user_<id>` Schema**：每位成员注册即自动分配独立 Schema 并同步历史归档时间线，自选股、模拟持仓/委托、公司行动与决策日记物理级隔离，互不可见。
+- **本机 SQLite 兼容**：未设置 `DATABASE_URL` 时自动回落至本地 SQLite（默认 `~/.guanshi/personal.sqlite3` 与同目录 `research.sqlite3`），本机开发与 138 项离线回归测试无需启动外部数据库。
+
+---
+
+## 快速开始
+
+### 方式一：本机快速启动（SQLite 零依赖模式）
+
+需要 Python 3.11+ 以及可访问 BaoStock / 中证指数的网络环境：
 
 ```sh
 python3 -m venv .venv
@@ -12,53 +174,81 @@ python3 -m venv .venv
 .venv/bin/python guanshi.py serve
 ```
 
-打开 [个人工作台](http://127.0.0.1:8765/)。服务默认在上海时间 20:30 检查盘后更新，失败后每半小时重试至当日结束。若本机休眠或断网错过了之前的开市日，定时服务恢复时会先同步本地缓存的交易所日历，再按时间顺序将漏跑交易日补存为「历史回填」（不补算自动或手动模拟成交，旧挂单保守失效），未补清单持久化于 `pending_backfill_days`，即便旧漏跑日临时回补失败且今晚实时前瞻日报已冻结、服务重启后仍可自动续补；岁末未覆盖次年交易日历时自动按小时重查，遇到 SQLite 锁竞争按 60 秒有界退避重试而不退出后台线程。首页顶部提供一行盘后健康状态条（`GET /api/health`）与 JSON 导出，区分前瞻与回填份数、核对当日名单、自选/持仓除权跳变、自选缺报价与次日交易日历。启动进程需要持续运行；关闭浏览器不影响任务。首次开机时没有已归档行情，页面会显示空状态。可先补一段过去的交易日，例如：
+浏览器打开 `http://127.0.0.1:8765/`。首次启动尚无归档时，可先拉取一段历史回填与三年历史研究库：
 
 ```sh
-.venv/bin/python guanshi.py backfill --start 2026-10-26 --end 2026-12-02
+# 补采一段近期历史交易日
+.venv/bin/python guanshi.py backfill --start 2026-10-26 --end 2026-12-04
 .venv/bin/python guanshi.py status
-```
 
-需要调整启动时间可用 `serve --after 19:30`。只查看历史可用 `serve --no-schedule`。默认本机库为个人目录下的 `.guanshi/personal.sqlite3`；不同实例可在子命令前加 `--db /path/to/personal.sqlite3`。当设置 `DATABASE_URL`（如 `postgresql://...`）或传 `--db postgres` 时，服务自动切换至 PostgreSQL 存储：共享盘后归档与自动模拟存放在 `public` Schema、三年历史研究库存放在 `research` Schema、每位注册成员独享 `user_<id>` Schema 中的自选股/十万模拟账户/公司行动/决策日记，模型配置存于 `public.llm_settings`。通过反向代理挂个人 HTTPS 域名时，可传 `--host 0.0.0.0 --public-origin https://stock.wangjinkun333.me`（或环境变量 `GUANSHI_PUBLIC_ORIGIN`），宿主机端口仅映射 `127.0.0.1:8765` 并由 Nginx 启用 HTTPS（参考 [deploy/nginx-stock.wangjinkun333.me.conf](deploy/nginx-stock.wangjinkun333.me.conf)）；工作台内置独立登录与受邀注册页（[auth.html](auth.html)），使用 `HttpOnly` 会话 Cookie、`X-CSRF-Token` 防护与管理员邀请码准入（管理员可在 `#models` 查看/更换邀请码并开关新注册）。容器镜像、数据迁移、发布回滚脚本与 GitHub Actions 流水线分别见 [Dockerfile](Dockerfile)、[scripts/migrate_sqlite_to_pg.py](scripts/migrate_sqlite_to_pg.py)、[scripts/deploy-guanshi.sh](scripts/deploy-guanshi.sh) 与 [.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml)。每晚 `20:30` 自动采集仅使用免费的 BaoStock 与中证指数，不调用任何外部大模型 API（0 token）。
-
-## 比较策略和简单持有
-
-从「历史回测」切换一周、一个月或半年。选择研究方法和截止日，可以查看入选理由、模拟投入、同期沪深 300 ETF、最大回撤与逐期记录。策略与基准各以 10 万元起步，策略至多持三只、每只 25%，基准把约 75% 投入 ETF 并保留现金。两边按费用扣减后在同一天收盘估值。首次自建研究库可运行：
-
-```sh
-.venv/bin/python guanshi.py research-history --start 2023-12-01 --end 2026-12-02
+# 建立独立三年历史研究库（支持断点续采）
+.venv/bin/python guanshi.py research-history --start 2023-12-01 --end 2026-12-04
 .venv/bin/python guanshi.py research-status
 ```
 
-研究库存于个人库同目录的 `research.sqlite3`，含每周当时的成分、预热日线、原始价格、复权因子及 ETF 日线。中断后以相同起止日期继续。定时服务会在新日报完成后尝试追加已收盘的交易日，手动追加可运行 `research-update --through YYYY-MM-DD`。周内临时调整、日线排队及实际税费仍有误差。复权价格用作公司行动后的连续估值近似。真实盘后归档、模拟订单与事后研究各自记录。
+常用运行参数：
+- `serve --after 19:30`：调整每日上海时间盘后检查起点（默认 `20:30`）。
+- `serve --no-schedule`：仅启动网页查看历史归档，不运行后台采集。
+- `--db /path/to/personal.sqlite3`：指定独立 SQLite 数据库路径。
+- `serve --local-model qwen2.5:7b`：命令行强制使用本机 Ollama 工具调用模型（仅限本机 `11434` 端口）。
 
-盘后日报中的研究助手与模型工具协议共用同一套日期窗口与只读证据查询契约：支持显式历史截止日/区间（用户显式指定历史日期或区间时无条件锁定，模型不得以任意其他日期覆盖）、自然月（上个月/本月双月对比）、跨轮策略追问继承历史截止日、收盘变化清单（`changes`）、候选历史成绩单（`scorecard`）、今日账户买得起/集中度/只读组合预演与相关性（`digest`）、只读研究库换手率与估值（附 BaoStock 修订口径说明）、滚动样本外折均与合计双成交率/止损/Rank IC 样本量及全计划连续账户状态、自选变化及决策日记与到期周复盘（`decisions`），回答附有工作台证据链接。默认使用内置离线研究工具；工作台顶栏提供**「模型配置」**（`#models`，对应 `/api/llm-config`、`/api/llm-config/providers`、`/api/llm-config/active`、`/api/llm-config/test`），支持在网页内添加、编辑、测试连接并热切换 **Google Gemini API**（可使用 Google AI Ultra 绑定的 AI Studio / Cloud Billing 赠金）、**OpenAI 兼容接口**（DeepSeek、OpenAI、通义千问 DashScope、OpenRouter 或任意自定义端点）与**本机 Ollama**，模型只负责挑选工具调用，页面直接展示工具取得的数字。密钥仅落盘于个人库同目录的 `llm_providers.json`（权限 `0600`），接口返回始终脱敏、不写入 SQLite 归档或代码仓库，也可留空密钥改读指定环境变量（如 `GEMINI_API_KEY`）。命令行仍兼容 `guanshi.py serve --local-model 模型名`（仅限本机 11434 端口）。[Ollama 工具调用文档](https://docs.ollama.com/capabilities/tool-calling)
+### 方式二：PostgreSQL 多用户生产部署（Docker + Nginx + CI/CD）
 
-## 从日报到复盘
-
-- **看日报。** 收盘后打开任一交易日，切换期限，顶部先展示一行健康状态条（前瞻/回填份数、名单核对、除权与自选缺报价核查、次日日历与 JSON 导出）、**收盘变化清单**（对比相邻冻结日报，最多展示 3 项：优先个人持仓/自选/已登记公司行动，其次名次变化与滚出窗口日线归因、新进前三与整手预算阻断、跨期限上升与递补候选；上一交易日缺日报时明确提示无法比较）及三项盘后摘要。前三候选标出按真实账户容量与板块步长（主板/创业板 100 股、科创板 200 股起 1 股递增）计算的最多可买股数，并可展开对照「原前三 vs 收盘静态可买递补」、60 日收益两两相关性与板块/行业集中度（行业仅展示已导入分类，绝不按板块代码猜测）。日报下方附**候选历史成绩单**（`GET /api/research/scorecard`，按信号日原始动量排名分组展示第 1–3 / 4–10 / 11–30 名已到期样本表现、超额中位数、下四分位 Q25、10 万元账户可执行笔数与可展开逐期明细，附非上涨概率声明）。个股详情内嵌严格只读的**小账户组合预演**（`GET /api/portfolio-preview`，估算单股买入占用、费用、剩余现金、单股独立跌 5% 税费前亏损及最同涨跌持仓/同榜）和一行**决策日记**记录表单（绑定冻结日报哈希，区分当晚实时与事后回填）。自选回撤按连续后复权序列核算，并在复权因子未同步时标记「除权待核对」而不误报暴跌。普通历史补算标为「历史回填」。成功归档后同日重跑沿用已保存结果。
-- **看个人提醒与周复盘。** 工作台优先显示自选和模拟持仓的判断变化、自选观察期到期、连续后复权自选回撤及当日模拟委托成交/失效提醒；「我的自选」页同时提供**决策日记与到期周复盘**（`GET/POST /api/decisions`、`POST /api/decisions/<id>/ack`），按观察期满自动对照到期个股/ETF 复权收益、当时 10 万可买性与手动模拟真实成交/费用，支持标记已复盘归档，且记录「跳过」或「观察」严格不改动模拟账本现金或盈亏。可以主动订阅某份名单的新晋前三，提醒显示在工作台内。
-- **看证据。** 默认规则按各期限过去的复权涨幅排序。价格动量描述相对表现。历史回测页支持逐日收益曲线一键跳转到当期持仓与成交明细（支持键盘焦点直达与 `Escape` 返回），并可展开「滚动样本外与因子消融」面板核对 252 日锚定前缀不变分折表现（每折所有方案与止损对照共用同一共同估值终点与 510300 基准；同时列出折均成交率与合计成交率、Rank IC 样本量，并在存在缺报价未完成折时并列披露「完整折条件口径」与「全计划连续账户未完成截断日」，含 `rank_ridge_6f` 预登记挑战、`affordable_6f` 收盘可买递补对照、本地等权对照、事前截面 PE 三分位以及同信号固定到期 vs 收盘回撤 10% 次日开盘止损对照）。六因子、10% 止损与收盘递补均保持研究对照，不自动升级为默认选股规则。研究库回查历史复权因子修订（`reconcile_recent_factors`）时，任一标的在回查窗命中修订即按该股全历史重算并校验左边界连续性，防止窗口截断产生伪跳空。买入候选还需同一策略、期限、名次及相近环境有足够的独立扣费记录。证据不足时保留观察名单。没有买入候选是正常结果。
-- **看三个模拟结果。** 历史回测可以假设买入排名靠前的股票。自动模拟只根据当晚已冻结的买入信号运行；手动模拟则由本人基于最新前瞻日报提交下一开市日开盘委托，独立记账（`GET /api/account` 仅返回最新日状态并标注 `截至 YYYY-MM-DD`，拒绝历史日期混查）；持仓表同步显示成本、收盘实际仓位占比及收益拆分（未实现价差、已到账红利、净应收红利、已扣红利税、累计手续费；净应收红利按账户级计入总资产），并支持在「公司行动对账」面板（`GET`/`POST /api/corporate-actions`）按发行人公告幂等录入现金分红、送转股与账户级代扣税额（连续多日除权按日逐笔核销，不因单日公告误解冻；同一除权日多批持仓税单只扣一次，并支持清仓卖出后补登差别化红利税）。委托截止时间按本地缓存的交易所日历计算至下一开市日 09:15（跨法定长假保持开放；若日历尚未覆盖到下一开市日则显示待确认并暂不开放下单）。历史补算不补记这两本账的成交。开盘撮合采用「日线开盘价保守模拟」口径（使用停牌、成交量、个股 ST 与按板块/历史生效日期计算的涨跌停价，含 2026-07-06 起沪深主板 ST 涨跌幅调整为 ±10%，不读取日内最高/最低价）。费用是统一的研究估算，日线不能还原涨跌停排队先后。持仓的公司行动或价格无法可靠还原时，账本会标记估值缺口。
-- **训练自己的模型。** 日报提供单日个股价格导出。研究实验另有逐日截面训练 CSV、[Colab 笔记本](live_colab.ipynb) 和[训练代码](live_model.py)。使用可信的个人环境运行，导回结果按归档日和期限比较排序。真实训练数据只保存在自己的工作区。实验模型不直接生成委托。
-- **区分数据来源。** BaoStock 提供免费日线、复权因子等数据。个人实时日报会校验中证发布的当日沪深 300 名单。普通历史回填采用 BaoStock 当时的周快照，周内临时调样可能有误差。持有准确的逐日成分表时，可向 `backfill` 传 `--members-dir`，文件使用中证 XLS 格式并按 `YYYY-MM-DD.xls` 命名。研究页展示的财报另列报告期、披露日及抓取时间。供应商目前保存的修订版不能直接充当历史时点的原版财报。[BaoStock](https://www.baostock.com/) · [中证指数](https://www.csindex.com.cn/)
-- **登记独立验证。** 在读取测试区间之前运行 `register-holdout --start YYYY-MM-DD --end YYYY-MM-DD`，锁定当前策略代码摘要。已采集、尝试采集或已登记的区间不能追认。候选证据只接受版本一致、名单已核对、从供应商取得的合格区间。手工导入、普通历史试算及模型自报成绩均不进入该门槛。这是本地研究约束，无法证明研究者在其他平台未接触过同一段历史。
-
-## 扩展名单与仓位实验
-
-在日报中展开名单设置，上传 UTF-8 CSV，列为 `date,code,name`。例如 `2026-12-03,sh.600000,浦发银行`。整份名单从指定日生效，之后保持至下一个版本。到当日收盘，主名单和扩展名单分别排名。缺少池外股票行情时会尝试获取，覆盖不全时保留上次报告。若要研究有准确成分文件的历史单日，可使用 `publish-pool --date YYYY-MM-DD --name 名单名 --members 名单.csv`；可同时提供有权使用的 `--extra-quotes` 历史行情 CSV。
-
-资金比较以相同信号、费用和仓位约束衡量扣费收益与回撤。默认模拟账户沿用等额规则，每只上限 25%。在产生首份前瞻日报之前，可运行 `configure-auto --budget 0.40`，将一期合计投入上限定为可用资金的 40%。这是可选的个人策略设置。只有同一批已通过买入门槛的信号在独立验证中支持风险配仓时，下一期才采用对应权重；当晚的计划随后冻结。
-
-## 演示与验证
-
-[原交互演示](index.html) 含 12 只虚构股票和独立浏览器账本，可在没有数据源或服务时使用。真实工作台通过后端读取私人数据库。开源仓库只包含代码、实验笔记本和演示数据；朋友共享真实结果的权限需按供应商具体约定确认。
+当配置 `DATABASE_URL`（例如 `postgresql://guanshi_app:<password>@postgres_prod:5432/guanshi_prod`）时，服务自动启用 PostgreSQL 多用户模式：
 
 ```sh
-.venv/bin/python -m unittest discover -v
-node --test quant.test.cjs paper.test.cjs watch.test.cjs
+# 1. 从现有 SQLite 归档、三年研究库与 llm_providers.json 幂等迁入 PostgreSQL 并初始化管理员
+DATABASE_URL="postgresql://guanshi_app:<password>@127.0.0.1:5432/guanshi_prod" \
+  .venv/bin/python scripts/migrate_sqlite_to_pg.py \
+    --sqlite-dir /opt/guanshi/data \
+    --admin-email admin@example.com \
+    --admin-name 管理员 \
+    --password-stdin
+
+# 2. 启动带反向代理来源校验与会话认证的服务
+DATABASE_URL="postgresql://..." \
+GUANSHI_AUTH_REQUIRED=1 \
+GUANSHI_PUBLIC_ORIGIN="https://stock.wangjinkun333.me" \
+  .venv/bin/python guanshi.py serve --host 0.0.0.0 --port 8765 --after 20:30
 ```
 
-产品决定、研发顺序与验收证据见[产品记录](PRODUCT.md)。
+生产交付与自动化流水线文件一览：
+- 容器镜像：[Dockerfile](Dockerfile)（Python 3.12 Slim 非 root 用户运行，内置 `/api/livez` 健康探活）
+- 迁移脚本：[scripts/migrate_sqlite_to_pg.py](scripts/migrate_sqlite_to_pg.py)（基于 `COPY FROM STDIN`，32 万行日线十余秒内幂等迁入并核验行数与版本指纹）
+- 原子发布与热备：[scripts/deploy-guanshi.sh](scripts/deploy-guanshi.sh)（发版前自动 `pg_dump -Fc` 热备、探活失败自动回滚旧镜像）
+- 反向代理模板：[deploy/nginx-stock.wangjinkun333.me.conf](deploy/nginx-stock.wangjinkun333.me.conf)（HTTPS 终止与安全响应头，由应用层统一接管会话认证）
+- CI/CD 流水线：[.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml)（内置 `postgres:15-alpine` 实库集成测试、`linux/amd64` 镜像离线冒烟测试与一键发布）
 
-本项目代码、文档与随附的虚构演示按 [MIT 许可证](LICENSE) 提供。原始行情、第三方财务数据及其展示权另依数据来源约定。
+---
+
+## 核心研究边界与方法约定
+
+- **保守开盘撮合**：回测、自动模拟与手动模拟统一采用 `live_ledger.open_trade_block` 日线开盘价保守模拟（校验停牌、零成交量、个股 ST 与按板块/历史生效日计算的涨跌停，含 `2026-07-06` 起沪深主板 ST `±10%` 调整，绝不偷看日内最高/最低价；科创板按 `200` 股起 `1` 股递增，其余板块 `100` 股整手）。
+- **严格防回看与不可变归档**：`archives`、`holdouts`、`ledger_days`、`pool_archives` 均配置数据库级防修改/防删除触发器；普通历史补算标为「历史回填」，绝不补记模拟成交。
+- **公司行动与红利税**：支持按发行人公告幂等录入现金分红、送转股与账户级红利税；连续除权按批次逐日核销，绝不从后复权因子反推个人税后现金。
+- **独立验证与扩展名单**：运行 `register-holdout --start YYYY-MM-DD --end YYYY-MM-DD` 可在观测前锁定策略代码指纹；支持上传 UTF-8 CSV（`date,code,name`）启用扩展名单独立排名，以及在首份前瞻日报前通过 `configure-auto --budget 0.40` 设定自动策略总仓位上限；同时提供 [live_colab.ipynb](live_colab.ipynb)、[research_colab.ipynb](research_colab.ipynb) 与 [live_model.py](live_model.py) 用于外部自训模型回传核验。
+- **数据来源与虚构演示**：默认行情与日历来自 [BaoStock](https://www.baostock.com/)，当日实时成分来自 [中证指数](https://www.csindex.com.cn/)（周内临时调样、日线排队与财报修订口径局限均在页面明示）。免后端交互演示入口见 [index.html](index.html)（含 12 只虚构股票与纯浏览器账本）。
+
+---
+
+## 本地测试与验证
+
+```sh
+# 1. 运行全部 Python 单元测试（SQLite 模式；设置 TEST_DATABASE_URL 同步运行 PostgreSQL 15 实库回归）
+.venv/bin/python -m unittest discover -v
+
+# 2. 运行前端语法校验与量化/账本/自选 JavaScript 回归
+node --check live.js && node --check auth.js
+node --test quant.test.cjs paper.test.cjs watch.test.cjs
+
+# 3. 校验发布脚本语法
+bash -n scripts/deploy-guanshi.sh
+```
+
+完整产品决定、审计整改记录与阶段实测证据见 [PRODUCT.md](PRODUCT.md)，界面设计规范见 [DESIGN.md](DESIGN.md)。
+
+---
+
+## 许可证
+
+本项目代码、文档与随附的虚构演示按 [MIT 许可证](LICENSE) 开源提供。原始行情、第三方财务数据及其展示权另依对应数据来源协议约定。
