@@ -719,9 +719,11 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
     pct_raw = item.get("pct_change")
     pct = float(pct_raw) if pct_raw is not None else 0.0
     c5_raw = item.get("chg_5d")
-    chg5 = float(c5_raw) if c5_raw is not None else pct * 1.6
+    has_c5 = c5_raw is not None and isfinite(float(c5_raw))
+    chg5 = float(c5_raw) if has_c5 else None
     c60_raw = item.get("chg_60d")
-    chg60 = float(c60_raw) if c60_raw is not None else chg5 * 2.0
+    has_c60 = c60_raw is not None and isfinite(float(c60_raw))
+    chg60 = float(c60_raw) if has_c60 else None
     vr_raw = item.get("volume_ratio")
     vr = float(vr_raw) if vr_raw is not None else 1.0
     tr_raw = item.get("turnover_rate")
@@ -731,23 +733,32 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
     l_raw = item.get("low")
     low_p = float(l_raw) if l_raw is not None else price
 
-    # 1. 趋势分
-    t_c60 = chg60 * 0.65
-    t_c5 = chg5 * 1.25
-    trend = (
-        50.0
-        + (-24.0 if t_c60 < -24.0 else (26.0 if t_c60 > 26.0 else t_c60))
-        + (-16.0 if t_c5 < -16.0 else (18.0 if t_c5 > 18.0 else t_c5))
-    )
-    if pct > 0.0 and chg5 > 0.0 and chg60 > 0.0:
-        trend += 6.0
+    # 1. 趋势分（仅使用真实多日涨幅，缺失时按当日强弱温和估算，不造假多日收益字段）
+    if chg60 is not None and chg5 is not None:
+        t_c60 = chg60 * 0.65
+        t_c5 = chg5 * 1.25
+        trend = (
+            50.0
+            + (-24.0 if t_c60 < -24.0 else (26.0 if t_c60 > 26.0 else t_c60))
+            + (-16.0 if t_c5 < -16.0 else (18.0 if t_c5 > 18.0 else t_c5))
+        )
+        if pct > 0.0 and chg5 > 0.0 and chg60 > 0.0:
+            trend += 6.0
+    elif chg5 is not None:
+        t_c5 = chg5 * 1.35
+        trend = 50.0 + (-18.0 if t_c5 < -18.0 else (20.0 if t_c5 > 20.0 else t_c5))
+        if pct > 0.0 and chg5 > 0.0:
+            trend += 4.0
+    else:
+        t_pct = pct * 2.2
+        trend = 50.0 + (-14.0 if t_pct < -14.0 else (16.0 if t_pct > 16.0 else t_pct))
     trend_score = _round(0.0 if trend < 0.0 else (100.0 if trend > 100.0 else trend))
 
     # 2. 量价分
     vol = 52.0
     if pct >= 1.5 and vr >= 1.2:
         vol += 20.0
-    elif -2.0 <= pct <= 0.8 and vr <= 0.85 and chg60 > 0.0:
+    elif -2.0 <= pct <= 0.8 and vr <= 0.85 and (chg60 is None or chg60 > 0.0):
         vol += 13.0
     elif pct <= -2.5 and vr >= 1.3:
         vol -= 18.0
@@ -762,15 +773,18 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
     volume_score = _round(0.0 if vol < 0.0 else (100.0 if vol > 100.0 else vol))
 
     # 3. 动量分
-    m_c5 = chg5 * 1.8
     m_pct = pct * 2.0
-    mom = (
-        50.0
-        + (-22.0 if m_c5 < -22.0 else (24.0 if m_c5 > 24.0 else m_c5))
-        + (-14.0 if m_pct < -14.0 else (16.0 if m_pct > 16.0 else m_pct))
-    )
-    if chg5 > 18.0 and pct > 6.0:
-        mom -= 8.0
+    if chg5 is not None:
+        m_c5 = chg5 * 1.8
+        mom = (
+            50.0
+            + (-22.0 if m_c5 < -22.0 else (24.0 if m_c5 > 24.0 else m_c5))
+            + (-14.0 if m_pct < -14.0 else (16.0 if m_pct > 16.0 else m_pct))
+        )
+        if chg5 > 18.0 and pct > 6.0:
+            mom -= 8.0
+    else:
+        mom = 50.0 + (-16.0 if m_pct < -16.0 else (18.0 if m_pct > 18.0 else m_pct))
     momentum_score = _round(0.0 if mom < 0.0 else (100.0 if mom > 100.0 else mom))
 
     # 4. 基本面分
@@ -811,9 +825,9 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
         stop_loss = _round(max(support - 1.1 * est_atr, price * 0.82), 2)
         resistance = _round(min(price + 3.6 * est_atr, price * 1.38), 2)
 
-    if chg5 >= 3.0 and vr >= 1.15:
+    if chg5 is not None and chg5 >= 3.0 and vr >= 1.15:
         bulls.insert(0, f"近5日累涨 {chg5:+.2f}% 且量比 {vr:.2f}，波段资金活跃")
-    elif chg60 >= 8.0:
+    elif chg60 is not None and chg60 >= 8.0:
         bulls.insert(0, f"近60日涨幅 {chg60:+.2f}%，中期上升趋势明确")
     if not bulls:
         bulls.append(f"当日涨跌 {pct:+.2f}%，换手率 {tr:.2f}%")
@@ -836,8 +850,8 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
         "industry": ind_val if ind_val not in (None, "") else "—",
         "price": _round(price, 2) if isfinite(price) else None,
         "pct_change": _round(pct, 2) if isfinite(pct) else None,
-        "chg_5d": _round(chg5, 2) if isfinite(chg5) else None,
-        "chg_60d": _round(chg60, 2) if isfinite(chg60) else None,
+        "chg_5d": _round(chg5, 2) if chg5 is not None else None,
+        "chg_60d": _round(chg60, 2) if chg60 is not None else None,
         "turnover_rate": _round(tr, 2) if isfinite(tr) else None,
         "volume_ratio": _round(vr, 2) if isfinite(vr) else None,
         "pe_dynamic": _round(float(pe_val), 2) if (pe_val is not None and isfinite(float(pe_val))) else None,

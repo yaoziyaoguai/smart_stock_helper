@@ -257,11 +257,21 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
     if path == "/api/v2/watchlist" and method == "DELETE":
         return workbench_v2.remove_watchlist(db, string_field(query, "code"), feed=feed)
     if path == "/api/v2/screener" and method == "GET":
+        raw_limit = query.get("limit", "120")
+        raw_offset = query.get("offset", "0")
+        try:
+            limit_val = int(raw_limit)
+            offset_val = int(raw_offset)
+        except ValueError as exc:
+            raise ValueError("limit 和 offset 须为整数") from exc
         return workbench_v2.screen_pool(
             db,
             pool=query.get("pool", "hs300"),
             mode=query.get("mode", "swing"),
             rating_filter=query.get("rating", "all"),
+            q=query.get("q", ""),
+            limit=limit_val,
+            offset=offset_val,
             feed=feed,
         )
     if path == "/api/v2/account" and method == "GET":

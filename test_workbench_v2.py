@@ -444,6 +444,52 @@ class WorkbenchV2Tests(unittest.TestCase):
                 self.assertEqual(matched_plan["outcome_status"], "triggered")
                 self.assertEqual(matched_plan["linked_order_id"], ord_res["order"]["id"])
 
+    def test_cross_view_score_consistency_honest_screener_and_day1_benchmark(self):
+        # 1. score_pool_item 不再伪造 chg_5d = pct * 1.6 或 chg_60d = chg5 * 2.0
+        scored_missing_ret = quant_v2.score_pool_item(
+            {"code": "sh.688256", "name": "寒武纪", "price": 1010.0, "pct_change": -2.4, "pe_dynamic": 128.4},
+            mode="swing",
+        )
+        self.assertIsNone(scored_missing_ret["chg_5d"])
+        self.assertIsNone(scored_missing_ret["chg_60d"])
+
+        # 2. 看盘中心、左栏自选列表与每日复盘 Step2 对同一股票给出完全一致的分数与点位
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "v2_align.sqlite3"
+            guanshi.initialize(db_path)
+            feed = FakeMarketFeed(datetime(2026, 12, 4, 20, 0, tzinfo=SHANGHAI), "2026-12-04")
+            with guanshi.connect(db_path) as db:
+                ws = workbench_v2.inspect_stock_workspace(db, "sh.688256", period="day", mode="swing", feed=feed)
+                wl = live_http.dispatch(db, "GET", "/api/v2/watchlist", {"mode": "swing"}, {}, feed=feed)["items"]
+                wl_hwj = next(x for x in wl if x["code"] == "sh.688256")
+                rev = live_http.dispatch(db, "GET", "/api/v2/review", {"mode": "swing"}, {}, feed=feed)
+                rev_hwj = next(x for x in rev["checkup"] if x["code"] == "sh.688256")
+
+                self.assertTrue(wl_hwj["bar_scored"])
+                self.assertEqual(wl_hwj["score"], ws["score"]["total_score"])
+                self.assertEqual(rev_hwj["total_score"], ws["score"]["total_score"])
+                self.assertEqual(rev_hwj["rating"], ws["score"]["rating"])
+                self.assertEqual(rev_hwj["levels"], ws["score"]["levels"])
+
+                # 3. 建户首日沪深300基准相对上一交易日有真实涨跌幅，不再与账户0%重叠
+                acc = live_http.dispatch(db, "GET", "/api/v2/account", {}, {}, feed=feed)
+                self.assertEqual(len(acc["equity_curve"]), 2)
+                self.assertEqual(acc["equity_curve"][0]["benchmark_return_pct"], 0.0)
+                self.assertNotEqual(acc["equity_curve"][1]["benchmark_return_pct"], 0.0)
+
+                # 4. 选股池支持关键词过滤与 >120 条分页展开
+                filtered = live_http.dispatch(
+                    db,
+                    "GET",
+                    "/api/v2/screener",
+                    {"pool": "hs300", "mode": "swing", "q": "寒武", "limit": "50"},
+                    {},
+                    feed=feed,
+                )
+                self.assertEqual(filtered["matched_count"], 1)
+                self.assertEqual(filtered["rows"][0]["code"], "sh.688256")
+                self.assertFalse(filtered["has_more"])
+
 
 if __name__ == "__main__":
     unittest.main()

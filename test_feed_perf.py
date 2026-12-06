@@ -816,6 +816,70 @@ class FeedPerfTests(unittest.TestCase):
         finally:
             mem_db.close()
 
+    def test_datacenter_fundamentals_and_qq_pe52_during_em_cooldown(self):
+        em_push2_calls: list[str] = []
+        dc_calls: list[str] = []
+
+        def stub_http(url: str, timeout: float = 6.5) -> bytes:
+            if "push2.eastmoney.com" in url or "push2his.eastmoney.com" in url:
+                em_push2_calls.append(url)
+                raise market_feed.MarketDataError("push2 reset")
+            if "datacenter-web.eastmoney.com" in url:
+                dc_calls.append(url)
+                return json.dumps(
+                    {
+                        "result": {
+                            "data": [
+                                {
+                                    "SECUCODE": "688256.SH",
+                                    "BOARD_NAME": "半导体",
+                                    "WEIGHTAVG_ROE": 27.73,
+                                    "XSMLL": 56.53,
+                                    "YSTZ": 106.76,
+                                    "SJLTZ": 131.49,
+                                }
+                            ]
+                        }
+                    }
+                ).encode("utf-8")
+            if "qt.gtimg.cn/q=sh688256" in url:
+                fields = ["1", "寒武纪", "688256", "1010.99", "1035.90", "1045.00", "11686817"]
+                fields.extend(["0"] * 23)
+                fields.extend([
+                    "20261204161453", "-24.91", "-2.40", "1060.00", "1009.01",
+                    "1010.99/11686817/12052417419", "11686817", "1205242", "1.86", "152.49",
+                    "", "1060.00", "1009.01", "4.92", "6357.65", "6357.65", "42.04",
+                    "1243.08", "828.72", "0.79", "-497", "1031.28", "128.37",
+                ])
+                return f'v_sh688256="{"~".join(fields)}";'.encode("gbk")
+            if "web.ifzq.gtimg.cn/appstock/app/fqkline/get" in url:
+                bars = [[f"2026-09-{i:02d}", "900.0", f"{900.0 + i * 2:.2f}", "960.0", "890.0", "1000"] for i in range(1, 10)]
+                return json.dumps({"code": 0, "data": {"sh688256": {"qfqday": bars}}}).encode("utf-8")
+            raise AssertionError(f"未预期 URL: {url}")
+
+        feed = market_feed.MarketFeed(
+            http_get=stub_http,
+            clock=lambda: datetime(2026, 12, 4, 15, 5, tzinfo=market_feed.SHANGHAI),
+            enable_datacenter_funda=True,
+        )
+        det = feed.stock_detail("sh.688256")
+        self.assertTrue(feed._is_em_in_cooldown())
+        self.assertAlmostEqual(det["pe_dynamic"], 128.37)
+        self.assertEqual(det["industry"], "半导体")
+        self.assertAlmostEqual(det["roe"], 27.73)
+        self.assertAlmostEqual(det["gross_margin"], 56.53)
+        self.assertAlmostEqual(det["revenue_yoy"], 106.76)
+        self.assertAlmostEqual(det["net_profit_yoy"], 131.49)
+        self.assertEqual(len(em_push2_calls), 1)
+        self.assertEqual(len(dc_calls), 1)
+
+        # 日线拉取后自动写入多日涨幅缓存，供同实例报价复用
+        feed.stock_chart("sh.688256", "day", 60)
+        cached_item = {"code": "sh.688256"}
+        feed._enrich_items_meta([cached_item], fetch_funda=True)
+        self.assertIn("chg_5d", cached_item)
+        self.assertEqual(len(dc_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

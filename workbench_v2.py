@@ -504,6 +504,58 @@ def match_pending_orders(
     return _match_pending_rows(db, pending, quotes, feed=feed)
 
 
+def _parallel_day_charts(
+    codes: list[str],
+    *,
+    feed: market_feed.MarketFeed,
+    allow_fetch: bool = True,
+    prefetched: dict[str, dict] | None = None,
+) -> dict[str, list[dict]]:
+    """并发读取/复用多只股票的 160 日前复权日K序列，供自选列表与盘后体检复用统一四维打分。"""
+    bars_map: dict[str, list[dict]] = {}
+    missing: list[str] = []
+    is_real_feed = type(feed) is market_feed.MarketFeed
+    for c in codes:
+        if prefetched is not None and c in prefetched:
+            b = prefetched[c].get("bars")
+            if isinstance(b, list) and b:
+                bars_map[c] = b
+                continue
+        if is_real_feed:
+            cached = feed.cached_day_chart(c, 160)
+            if cached is not None:
+                b = cached.get("bars")
+                if isinstance(b, list) and b:
+                    bars_map[c] = b
+                    continue
+        if allow_fetch:
+            missing.append(c)
+
+    if not missing:
+        return bars_map
+
+    def _one(code: str) -> list[dict] | None:
+        try:
+            chart = feed.stock_chart(code, "day", 160)
+        except market_feed.MarketDataError:
+            return None
+        b = chart.get("bars")
+        return b if isinstance(b, list) and b else None
+
+    if len(missing) == 1:
+        b0 = _one(missing[0])
+        if b0 is not None:
+            bars_map[missing[0]] = b0
+        return bars_map
+
+    futs = {c: _EXEC.submit(_one, c) for c in missing[:25]}
+    for c, fut in futs.items():
+        b = fut.result()
+        if b is not None:
+            bars_map[c] = b
+    return bars_map
+
+
 def get_watchlist(
     db,
     *,
@@ -511,6 +563,9 @@ def get_watchlist(
     feed: market_feed.MarketFeed | None = None,
     prefetched_quotes: dict[str, dict] | None = None,
     _watch_rows: list | None = None,
+    prefetched_charts: dict[str, dict] | None = None,
+    prefetched_scores: dict[str, dict] | None = None,
+    allow_chart_fetch: bool = True,
 ) -> list[dict]:
     feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
@@ -525,6 +580,14 @@ def get_watchlist(
         return []
     codes = [str(r["code"]) for r in rows]
     quotes: dict[str, dict] = {}
+    f_charts = _EXEC.submit(
+        _parallel_day_charts,
+        codes,
+        feed=feed,
+        allow_fetch=allow_chart_fetch,
+        prefetched=prefetched_charts,
+    ) if (prefetched_quotes is None and allow_chart_fetch) else None
+
     if prefetched_quotes is not None:
         quotes = {c: prefetched_quotes[c] for c in codes if c in prefetched_quotes}
     else:
@@ -533,12 +596,30 @@ def get_watchlist(
         except market_feed.MarketDataError:
             quotes = {}
 
+    bars_by_code = (
+        f_charts.result()
+        if f_charts is not None
+        else _parallel_day_charts(codes, feed=feed, allow_fetch=allow_chart_fetch, prefetched=prefetched_charts)
+    )
+
     items: list[dict] = []
     for r in rows:
         code = str(r["code"])
         q = quotes.get(code)
-        if q is not None:
-            scored = quant_v2.score_pool_item(q, mode=mode)
+        bar_scored = False
+        if prefetched_scores is not None and code in prefetched_scores:
+            scored = prefetched_scores[code]
+            bar_scored = True
+            price = q["price"] if q is not None else r["added_price"]
+            pct = q["pct_change"] if q is not None else None
+            name = (q["name"] or str(r["name"])) if q is not None else str(r["name"])
+        elif q is not None:
+            bars = bars_by_code.get(code)
+            if bars:
+                scored = quant_v2.score_stock_with_bars(q, bars, mode=mode)
+                bar_scored = True
+            else:
+                scored = quant_v2.score_pool_item(q, mode=mode)
             price = q["price"]
             pct = q["pct_change"]
             name = q["name"] or str(r["name"])
@@ -565,6 +646,7 @@ def get_watchlist(
                 "rating_label": scored["rating_label"] if scored else "待刷新",
                 "rating_tone": scored["rating_tone"] if scored else "neutral",
                 "levels": scored["levels"] if scored else None,
+                "bar_scored": bar_scored,
             }
         )
     return items
@@ -795,11 +877,13 @@ def get_account_overview(
                 if eq_rows
                 else db.execute("SELECT benchmark_close FROM v2_equity_curve ORDER BY day ASC LIMIT 1").fetchone()
             )
-            base_bench = (
-                float(first_eq["benchmark_close"])
-                if (first_eq is not None and first_eq["benchmark_close"] is not None)
-                else bench_close
-            )
+            if first_eq is not None and first_eq["benchmark_close"] is not None:
+                base_bench = float(first_eq["benchmark_close"])
+            elif b_bars and len(b_bars) >= 2 and float(b_bars[-2]["close"]) > 0:
+                # 建户首日以上一交易日沪深300收盘作基准原点，避免与零收益基线完全重合
+                base_bench = float(b_bars[-2]["close"])
+            else:
+                base_bench = bench_close
             bench_nav = (
                 round(bench_close / base_bench, 4)
                 if (bench_close is not None and base_bench is not None and base_bench > 0)
@@ -1121,13 +1205,19 @@ def screen_pool(
     pool: str = "hs300",
     mode: str = "swing",
     rating_filter: str = "all",
+    q: str = "",
+    limit: int = 120,
+    offset: int = 0,
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
-    """运行 0-100 多维量化选股雷达，按综合得分排序并统计信号分布。"""
+    """运行 0-100 多维量化选股雷达，按综合得分排序并支持关键字过滤与全池分页。"""
     feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
     if mode not in quant_v2.MODES:
         raise ValueError("评分模式须为 swing 或 trend")
+    safe_limit = max(1, min(500, int(limit)))
+    safe_offset = max(0, int(offset))
+    q_norm = q.strip().lower()
     watch_codes = [
         str(r["code"]) for r in db.execute("SELECT code FROM v2_watchlist ORDER BY sort_order ASC").fetchall()
     ]
@@ -1161,15 +1251,23 @@ def screen_pool(
         cached_scored = base_scored
         counts = dict(computed_counts)
 
-    rows: list[dict] = []
+    filtered: list[dict] = []
     for s in cached_scored:
         if rating_filter != "all" and s["rating"] != rating_filter:
             continue
+        if q_norm:
+            hay = f"{s['code']} {s['name']} {s['industry']}".lower()
+            if q_norm not in hay:
+                continue
+        filtered.append(s)
+
+    matched_count = len(filtered)
+    sliced = filtered[safe_offset : safe_offset + safe_limit]
+    rows = []
+    for s in sliced:
         row = dict(s)
         row["in_watchlist"] = s["code"] in watch_set
         rows.append(row)
-        if len(rows) >= 120:
-            break
 
     return {
         "pool": pool,
@@ -1178,6 +1276,10 @@ def screen_pool(
         "mode": mode,
         "mode_label": "短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
         "total_count": len(cached_scored),
+        "matched_count": matched_count,
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(rows)) < matched_count,
         "counts": counts,
         "rows": rows,
     }
@@ -1327,12 +1429,35 @@ def bootstrap_workspace(
         except market_feed.MarketDataError:
             bench_bars = []
 
+    stock_ws = None
+    prefetched_charts: dict[str, dict] | None = None
+    prefetched_scores: dict[str, dict] | None = None
+    if canon_stock is not None and f_detail is not None and f_day_chart is not None:
+        detail = f_detail.result()
+        day_chart = f_day_chart.result()
+        target_chart = day_chart if f_target_chart is None else f_target_chart.result()
+        stock_ws = inspect_stock_workspace(
+            db,
+            canon_stock,
+            period=period,
+            mode=mode,
+            include_backtest=include_backtest,
+            feed=feed,
+            prefetched=(detail, day_chart, target_chart),
+            prefetched_bench=bench_bars,
+        )
+        prefetched_charts = {canon_stock: day_chart}
+        prefetched_scores = {canon_stock: stock_ws["score"]}
+
     watch = get_watchlist(
         db,
         mode=mode,
         feed=feed,
         prefetched_quotes=prefetched_quotes,
         _watch_rows=watch_rows,
+        prefetched_charts=prefetched_charts,
+        prefetched_scores=prefetched_scores,
+        allow_chart_fetch=False,
     )
     acc = get_account_overview(
         db,
@@ -1346,20 +1471,8 @@ def bootstrap_workspace(
         "watchlist": watch,
         "account": acc,
     }
-    if canon_stock is not None and f_detail is not None and f_day_chart is not None:
-        detail = f_detail.result()
-        day_chart = f_day_chart.result()
-        target_chart = day_chart if f_target_chart is None else f_target_chart.result()
-        result["stock"] = inspect_stock_workspace(
-            db,
-            canon_stock,
-            period=period,
-            mode=mode,
-            include_backtest=include_backtest,
-            feed=feed,
-            prefetched=(detail, day_chart, target_chart),
-            prefetched_bench=bench_bars,
-        )
+    if stock_ws is not None:
+        result["stock"] = stock_ws
     return result
 
 
@@ -1453,25 +1566,30 @@ def get_daily_review(db, *, mode: str = "swing", feed: market_feed.MarketFeed | 
 
     held_map = {str(r["code"]): r for r in pos_rows}
     watch_map = {str(r["code"]): r for r in watch_rows}
-    all_codes = list(dict.fromkeys([*held_map.keys(), *watch_map.keys(), *(str(r["code"]) for r in plan_rows)]))
+    checkup_codes = list(dict.fromkeys([*held_map.keys(), *watch_map.keys()]))
+    all_codes = list(dict.fromkeys([*checkup_codes, *(str(r["code"]) for r in plan_rows)]))
     if all_codes:
         f_ov = _EXEC.submit(feed.market_overview)
         f_q = _EXEC.submit(feed.batch_quotes, all_codes)
+        f_charts = _EXEC.submit(_parallel_day_charts, checkup_codes[:25], feed=feed, allow_fetch=True)
         overview = f_ov.result()
         quotes = f_q.result()
+        bars_by_code = f_charts.result()
     else:
         overview = feed.market_overview()
         quotes = {}
+        bars_by_code = {}
     trade_date = overview["trade_date"]
 
     _evaluate_pending_plans(db, quotes, trade_date)
 
     checkup_items: list[dict] = []
-    for code in list(dict.fromkeys([*held_map.keys(), *watch_map.keys()])):
+    for code in checkup_codes:
         q = quotes.get(code)
         if q is None or q["price"] is None:
             continue
-        scored = quant_v2.score_pool_item(q, mode=mode)
+        bars = bars_by_code.get(code)
+        scored = quant_v2.score_stock_with_bars(q, bars, mode=mode) if bars else quant_v2.score_pool_item(q, mode=mode)
         price = float(q["price"])
         pct = float(q["pct_change"]) if q["pct_change"] is not None else 0.0
         vr = float(q["volume_ratio"]) if q["volume_ratio"] is not None else 1.0
@@ -1485,7 +1603,8 @@ def get_daily_review(db, *, mode: str = "swing", feed: market_feed.MarketFeed | 
         else:
             tags.append({"label": "自选跟踪", "tone": "neutral"})
 
-        action_note = scored["highlight"]
+        hl_list = scored.get("highlights")
+        action_note = str(hl_list[0]) if isinstance(hl_list, list) and hl_list else str(scored["highlight"])
         alert_level = 0
         if lv["stop_loss_price"] is not None and price <= float(lv["stop_loss_price"]) * 1.005:
             tags.append({"label": "触及止损警戒", "tone": "bear"})
@@ -1765,11 +1884,11 @@ def diagnose_stock_ai(
     if adapter is not None:
         sys_prompt = (
             "你是观市 2.0 资深 A 股量化与基本面投研顾问。请严格基于提供的真实盘口、K线指标和四维评分，用干练、专业、大白话的中文给出可执行分析。"
-            "禁止编造未提供的财务或公告数字，禁止使用空洞免责套话刷屏。使用清晰的小标题分段：\n"
-            "1. 【核心结论】（一句话亮明当前周期态度）\n"
-            "2. 【趋势与量价拆解】（结合均线、MACD/RSI、近5日走势）\n"
-            "3. 【基本面与估值底色】\n"
-            "4. 【操作计划与风控点位】（明确低吸/介入参考位、上方压力位、破位止损位及仓位应对）"
+            "禁止编造未提供的财务或公告数字，禁止使用空洞免责套话刷屏。小标题请严格使用标准 Markdown `### `（禁止写【...**】或混杂半边星号）：\n"
+            "### 1. 核心结论\n"
+            "### 2. 趋势与量价拆解\n"
+            "### 3. 基本面与估值底色\n"
+            "### 4. 操作计划与风控点位"
         )
         user_prompt = (
             f"标的：{detail['name']}（{detail['code']}，{detail['board']} / {detail['industry']}），交易日：{trade_date}\n"

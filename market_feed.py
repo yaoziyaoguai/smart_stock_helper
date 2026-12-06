@@ -145,6 +145,20 @@ def _to_qq_symbol(code: str) -> str:
     return f"{market}{digits}"
 
 
+def _to_em_secucode(code: str) -> str:
+    market, digits = code.split(".")
+    suffix = "SH" if market == "sh" else ("SZ" if market == "sz" else "BJ")
+    return f"{digits}.{suffix}"
+
+
+def _from_em_secucode(secucode: str) -> str | None:
+    parts = str(secucode).strip().upper().split(".")
+    if len(parts) != 2 or not BARE_RE.fullmatch(parts[0]):
+        return None
+    mkt = {"SH": "sh", "SZ": "sz", "BJ": "bj"}.get(parts[1])
+    return f"{mkt}.{parts[0]}" if mkt is not None else None
+
+
 def _num(val) -> float | None:
     if val is None or val == "" or val == "-":
         return None
@@ -282,6 +296,10 @@ class _TTLCache:
         stale_exp = (now_t + max(ttl, stale_ttl)) if (stale_ttl is not None and stale_ttl > 0.0) else fresh_exp
         with self._lock:
             self._data[key] = (fresh_exp, stale_exp, value)
+
+    def delete(self, key: str) -> None:
+        with self._lock:
+            self._data.pop(key, None)
 
     def clear(self) -> None:
         with self._lock:
@@ -899,6 +917,29 @@ def _build_qq_sectors(qq_lines: dict[str, str]) -> tuple[list[dict], list[dict]]
 _EM_CB_LOCK = threading.Lock()
 _DEFAULT_EM_COOLDOWN_UNTIL: float = 0.0
 _SHARED_CONS_CACHE = _TTLCache()
+_SHARED_FUNDA_CACHE = _TTLCache()
+_SHARED_RET_CACHE = _TTLCache()
+
+_FUNDA_FIELDS = ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy")
+
+
+def _compute_bar_returns(bars: list[dict]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    n = len(bars)
+    if n < 2:
+        return out
+    last_c = bars[-1].get("close")
+    if last_c is None or last_c <= 0.0:
+        return out
+    if n >= 6:
+        c5 = bars[-6].get("close")
+        if c5 is not None and c5 > 0.0:
+            out["chg_5d"] = round((float(last_c) / float(c5) - 1.0) * 100.0, 2)
+    if n >= 61:
+        c60 = bars[-61].get("close")
+        if c60 is not None and c60 > 0.0:
+            out["chg_60d"] = round((float(last_c) / float(c60) - 1.0) * 100.0, 2)
+    return out
 
 
 class MarketFeed:
@@ -911,6 +952,7 @@ class MarketFeed:
         clock=None,
         time_fn=time.monotonic,
         em_cooldown_seconds: float = EM_COOLDOWN_SECONDS,
+        enable_datacenter_funda: bool | None = None,
     ):
         self._uses_default_http = http_get is None
         self._http_get = http_get if http_get is not None else _default_http_get
@@ -919,6 +961,11 @@ class MarketFeed:
         self._em_cooldown_seconds = float(em_cooldown_seconds)
         self._em_cooldown_until: float = 0.0
         self._cache = _TTLCache(time_fn=time_fn)
+        self._enable_datacenter_funda = self._uses_default_http if enable_datacenter_funda is None else bool(enable_datacenter_funda)
+        self._funda_cache = _SHARED_FUNDA_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
+        self._ret_cache = _SHARED_RET_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
+        self._ret_warm_lock = threading.Lock()
+        self._ret_warming: set[str] = set()
 
     def _now(self) -> datetime:
         return self._clock() if self._clock is not None else datetime.now(SHANGHAI)
@@ -1009,7 +1056,9 @@ class MarketFeed:
         vol_raw = _num(parts[6])
         volume_lots = round(vol_raw / 100.0) if (vol_raw is not None and code.startswith("sh.68")) else (round(vol_raw) if vol_raw is not None else 0)
         turnover_rate = _num(parts[38]) if len(parts) > 38 else None
-        pe_dyn = _num(parts[39]) if len(parts) > 39 else None
+        # 腾讯行情第 52 位为与东财一致的动态市盈率，短格式样本回退第 39 位
+        pe_52 = _num(parts[52]) if len(parts) > 52 else None
+        pe_dyn = pe_52 if pe_52 is not None else (_num(parts[39]) if len(parts) > 39 else None)
         float_mv_yi = _num(parts[44]) if len(parts) > 44 else None
         total_mv_yi = _num(parts[45]) if len(parts) > 45 else None
         pb = _num(parts[46]) if len(parts) > 46 else None
@@ -1114,7 +1163,7 @@ class MarketFeed:
                     "volume_ratio": _num(r.get("f10")),
                     "limit_up": lim_up,
                     "limit_down": lim_dn,
-                    "pe_dynamic": pe_ttm if pe_ttm is not None else pe_dyn,
+                    "pe_dynamic": pe_dyn if pe_dyn is not None else pe_ttm,
                     "pb": _num(r.get("f23")),
                     "roe": _num(r.get("f37")),
                     "gross_margin": None,
@@ -1151,8 +1200,11 @@ class MarketFeed:
                 continue
             parsed = self._parse_qq_line(canon, body, is_index=False)
             if parsed is not None:
-                self._cache.set(f"q:{canon}", parsed, ttl=4.0, stale_ttl=30.0)
                 chunk_out[canon] = parsed
+        if chunk_out:
+            self._enrich_items_meta(list(chunk_out.values()), fetch_funda=self._enable_datacenter_funda)
+            for canon, parsed in chunk_out.items():
+                self._cache.set(f"q:{canon}", parsed, ttl=4.0, stale_ttl=30.0)
         return chunk_out
 
     def batch_quotes(self, codes: list[str]) -> dict[str, dict]:
@@ -1449,6 +1501,180 @@ class MarketFeed:
         res = self._cache.get_or_load(cache_key, _load, fresh_ttl=300.0, stale_ttl=1800.0)
         return list(res)
 
+    def _fetch_funda_chunk(self, chunk: list[str]) -> dict[str, dict]:
+        if not chunk:
+            return {}
+        in_list = ",".join(f'"{_to_em_secucode(c)}"' for c in chunk)
+        filter_expr = f'(SECUCODE in ({in_list}))(ISNEW="1")'
+        url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+            "reportName=RPT_LICO_FN_CPD"
+            "&columns=SECUCODE,WEIGHTAVG_ROE,XSMLL,YSTZ,SJLTZ,BOARD_NAME"
+            f"&filter={quote(filter_expr, safe='()=')}"
+            f"&pageSize={max(80, len(chunk) + 10)}"
+        )
+        try:
+            payload = self._get_json(url, timeout=5.5)
+        except MarketDataError:
+            return {}
+        rows = _list_node(_dict_node(payload, "result"), "data")
+        out: dict[str, dict] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            canon = _from_em_secucode(r.get("SECUCODE", ""))
+            if canon is None:
+                continue
+            raw_b = r.get("BOARD_NAME")
+            rec = {
+                "industry": str(raw_b).strip() if raw_b not in (None, "", "-") else None,
+                "roe": _num(r.get("WEIGHTAVG_ROE")),
+                "gross_margin": _num(r.get("XSMLL")),
+                "revenue_yoy": _num(r.get("YSTZ")),
+                "net_profit_yoy": _num(r.get("SJLTZ")),
+            }
+            out[canon] = rec
+            self._funda_cache.set(f"funda:{canon}", rec, ttl=21600.0, stale_ttl=86400.0)
+        for canon in chunk:
+            if canon not in out:
+                self._funda_cache.set(f"funda:{canon}", {}, ttl=3600.0, stale_ttl=7200.0)
+        return out
+
+    def batch_fundamentals(self, codes: list[str]) -> dict[str, dict]:
+        """从东财数据中心批量拉取所属行业与核心盈利/增速指标（6小时缓存，独立于 push2 熔断）。"""
+        if not self._enable_datacenter_funda:
+            return {}
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in codes:
+            sym = normalize_symbol(raw)
+            if sym not in seen:
+                seen.add(sym)
+                normalized.append(sym)
+        if not normalized:
+            return {}
+
+        results: dict[str, dict] = {}
+        missing: list[str] = []
+        for sym in normalized:
+            state, cached = self._funda_cache.inspect(f"funda:{sym}")
+            if state in ("fresh", "stale"):
+                assert isinstance(cached, dict)
+                results[sym] = dict(cached)
+            else:
+                missing.append(sym)
+        if not missing:
+            return results
+
+        chunks = [missing[i : i + 80] for i in range(0, len(missing), 80)]
+        if len(chunks) == 1:
+            results.update(self._fetch_funda_chunk(chunks[0]))
+            return results
+
+        futs = [_IO_EXECUTOR.submit(self._fetch_funda_chunk, ch) for ch in chunks[1:]]
+        results.update(self._fetch_funda_chunk(chunks[0]))
+        for fut in futs:
+            results.update(fut.result())
+        return results
+
+    def _enrich_items_meta(self, items: list[dict], *, fetch_funda: bool = True) -> None:
+        if not items:
+            return
+        for item in items:
+            canon = item.get("code")
+            if not canon:
+                continue
+            ret_hit = self._ret_cache.get(f"ret:{canon}")
+            if isinstance(ret_hit, dict):
+                if item.get("chg_5d") is None and ret_hit.get("chg_5d") is not None:
+                    item["chg_5d"] = ret_hit["chg_5d"]
+                if item.get("chg_60d") is None and ret_hit.get("chg_60d") is not None:
+                    item["chg_60d"] = ret_hit["chg_60d"]
+
+        if not (fetch_funda and self._enable_datacenter_funda):
+            return
+        need_codes = [
+            str(it["code"])
+            for it in items
+            if it.get("code")
+            and (
+                it.get("industry") in (None, "", "—")
+                or any(it.get(k) is None for k in _FUNDA_FIELDS)
+            )
+        ]
+        if not need_codes:
+            return
+        funda_map = self.batch_fundamentals(need_codes)
+        for item in items:
+            funda = funda_map.get(str(item.get("code", "")))
+            if not funda:
+                continue
+            if item.get("industry") in (None, "", "—") and funda.get("industry"):
+                item["industry"] = funda["industry"]
+            for key in _FUNDA_FIELDS:
+                if item.get(key) is None and funda.get(key) is not None:
+                    item[key] = funda[key]
+
+    def _warm_ret_cache_bg(self, codes: list[str], *, pool_to_refresh: str | None = None) -> None:
+        if not self._uses_default_http or not codes:
+            return
+        to_fetch: list[str] = []
+        with self._ret_warm_lock:
+            for c in codes:
+                state, _ = self._ret_cache.inspect(f"ret:{c}")
+                if state in ("fresh", "stale") or c in self._ret_warming:
+                    continue
+                self._ret_warming.add(c)
+                to_fetch.append(c)
+        if not to_fetch:
+            return
+
+        def _fetch_one_ret(c: str) -> bool:
+            qq_sym = _to_qq_symbol(c)
+            url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={qq_sym},day,,,65,qfq"
+            try:
+                d = _dict_node(self._get_json(url, timeout=5.0), "data")
+                node = _dict_node(d, qq_sym)
+                rows = _list_node(node, "qfqday") or _list_node(node, "day")
+                bars = []
+                for r in rows:
+                    if len(r) < 5:
+                        continue
+                    cp = _num(r[2])
+                    if cp is not None:
+                        bars.append({"close": cp})
+                rets = _compute_bar_returns(bars)
+                if rets:
+                    self._ret_cache.set(f"ret:{c}", rets, ttl=1800.0, stale_ttl=21600.0)
+                    return True
+                return False
+            except MarketDataError:
+                return False
+
+        def _worker() -> None:
+            updated = 0
+            try:
+                with ThreadPoolExecutor(max_workers=16, thread_name_prefix="guanshi-ret") as ex:
+                    for ok in ex.map(_fetch_one_ret, to_fetch):
+                        if ok:
+                            updated += 1
+            finally:
+                with self._ret_warm_lock:
+                    for c in to_fetch:
+                        self._ret_warming.discard(c)
+            if updated > 0 and pool_to_refresh is not None:
+                self._cache.delete(f"pool:{pool_to_refresh}")
+
+        _SWR_EXECUTOR.submit_bg(_worker)
+
+    def cached_day_chart(self, code: str, limit: int = 160) -> dict | None:
+        canon = normalize_symbol(code)
+        state, cached = self._cache.inspect(f"chart:{canon}:day:{limit}")
+        if state in ("fresh", "stale"):
+            assert isinstance(cached, dict)
+            return dict(cached)
+        return None
+
     def stock_detail(self, code: str) -> dict:
         """获取单只 A 股实时报价、涨跌停价与核心估值/财务增长指标。"""
         canon = normalize_symbol(code)
@@ -1521,9 +1747,16 @@ class MarketFeed:
                 batch = self.batch_quotes([canon])
                 if canon not in batch:
                     raise MarketDataError(f"无法获取 {canon} 的实时行情，请检查代码是否正确")
-                return batch[canon]
+                fallback = dict(batch[canon])
+                self._enrich_items_meta([fallback], fetch_funda=self._enable_datacenter_funda)
+                return fallback
 
-        res = self._cache.get_or_load(f"detail:{canon}", _load, fresh_ttl=5.0, stale_ttl=45.0)
+        def _load_and_enrich() -> dict:
+            detail = _load()
+            self._enrich_items_meta([detail], fetch_funda=self._enable_datacenter_funda)
+            return detail
+
+        res = self._cache.get_or_load(f"detail:{canon}", _load_and_enrich, fresh_ttl=5.0, stale_ttl=45.0)
         return dict(res)
 
     def _fetch_raw_kline(self, canon: str, period: str, limit: int, *, is_index: bool = False) -> list[dict]:
@@ -1606,6 +1839,10 @@ class MarketFeed:
                     )
             if not bars:
                 raise MarketDataError(f"未查到 {canon} 的历史 K 线")
+            if not is_index and period == "day":
+                rets = _compute_bar_returns(bars)
+                if rets:
+                    self._ret_cache.set(f"ret:{canon}", rets, ttl=1800.0, stale_ttl=21600.0)
             return bars
 
         res = self._cache.get_or_load(cache_key, _load, fresh_ttl=15.0, stale_ttl=120.0)
@@ -1755,7 +1992,7 @@ class MarketFeed:
                 pass
 
     def warm_background(self) -> None:
-        """后台守护预热：探测东财连通性/触发熔断、预载中证成份股名单并预热腾讯 TLS 长连接池。"""
+        """后台守护预热：探测东财连通性/触发熔断、预载中证成份股名单、基本面与多日涨幅缓存。"""
         def _task() -> None:
             try:
                 self.market_overview()
@@ -1763,7 +2000,7 @@ class MarketFeed:
                 pass
             if self._is_em_in_cooldown():
                 self._prefetch_all_constituents()
-                for p in ("zz500", "hs300", "kccy"):
+                for p in ("hs300", "kccy", "zz500"):
                     try:
                         self.pool_snapshot(p)
                     except MarketDataError:
@@ -1927,7 +2164,7 @@ class MarketFeed:
                         "ytd_chg": _num(r.get("f25")),
                         "turnover_rate": _num(r.get("f8")),
                         "volume_ratio": _num(r.get("f10")),
-                        "pe_dynamic": pe_ttm if pe_ttm is not None else pe_dyn,
+                        "pe_dynamic": pe_dyn if pe_dyn is not None else pe_ttm,
                         "pb": _num(r.get("f23")),
                         "roe": _num(r.get("f37")),
                         "revenue_yoy": None,
@@ -1941,7 +2178,16 @@ class MarketFeed:
                 return self._load_pool_tencent(pool)
             return parsed
 
-        res = self._cache.get_or_load(f"pool:{pool}", _load_pool, fresh_ttl=12.0, stale_ttl=90.0)
+        def _load_pool_enriched() -> list[dict]:
+            pool_rows = _load_pool()
+            self._enrich_items_meta(pool_rows, fetch_funda=self._enable_datacenter_funda)
+            return pool_rows
+
+        res = self._cache.get_or_load(f"pool:{pool}", _load_pool_enriched, fresh_ttl=12.0, stale_ttl=90.0)
+        if self._uses_default_http:
+            missing_rets = [str(it["code"]) for it in res if it.get("chg_5d") is None or it.get("chg_60d") is None]
+            if missing_rets:
+                self._warm_ret_cache_bg(missing_rets, pool_to_refresh=pool)
         return list(res)
 
 

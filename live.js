@@ -12,14 +12,16 @@ function renderRichText(raw) {
     .map(line => {
       const trimmed = line.trim();
       if (!trimmed) return '<div style="height:6px"></div>';
-      const bolded = trimmed.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+      const bolded = trimmed
+        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*\*/g, '');
       if (bolded.startsWith('### ')) {
         return `<div style="font-weight:780;margin:8px 0 3px;color:var(--text)">${bolded.slice(4)}</div>`;
       }
       if (bolded.startsWith('## ')) {
         return `<div style="font-weight:800;margin:10px 0 4px;color:var(--text)">${bolded.slice(3)}</div>`;
       }
-      if (bolded.startsWith('- ')) {
+      if (bolded.startsWith('- ') || bolded.startsWith('* ')) {
         return `<div style="padding-left:12px;position:relative"><span style="position:absolute;left:0;color:var(--brand-c)">•</span>${bolded.slice(2)}</div>`;
       }
       return `<div>${bolded}</div>`;
@@ -52,6 +54,9 @@ let klineZoomCount = 75;
 let railTab = 'watch';
 let screenerPool = 'hs300';
 let screenerRating = 'all';
+let screenerQuery = '';
+let screenerLimit = 120;
+let restoreScreenerFocus = false;
 let cachedHotPool = null;
 let cachedBootstrap = null;
 const chatThreads = new Map();
@@ -67,7 +72,7 @@ let cacheEpoch = 0;
 
 const bootCacheKey = mode => `bootstrap:${mode}`;
 const stockCacheKey = (code, period, mode) => `stock:${code}:${period}:${mode}`;
-const screenerCacheKey = (pool, mode, rating) => `screener:${pool}:${mode}:${rating}`;
+const screenerCacheKey = (pool, mode, rating, q = '', limit = 120) => `screener:${pool}:${mode}:${rating}:${q}:${limit}`;
 const reviewCacheKey = mode => `review:${mode}`;
 
 function readCache(key) {
@@ -422,6 +427,8 @@ function initGlobalSearch() {
   let items = [];
   let activeIdx = -1;
   let reqSeq = 0;
+  let lastFetchedQ = '';
+  let inflightPromise = null;
 
   function closeBox() {
     box.hidden = true;
@@ -433,10 +440,11 @@ function initGlobalSearch() {
   function selectStock(item) {
     closeBox();
     input.value = '';
+    lastFetchedQ = '';
     currentCode = item.code;
     const {route} = parseRoute();
     if (route === 'watch') {
-      history.replaceState(null, '', `#watch?code=${encodeURIComponent(item.code)}`);
+      window.history.replaceState(null, '', `#watch?code=${encodeURIComponent(item.code)}`);
       renderRoute(false);
     } else {
       navigateTo('watch', {code: item.code});
@@ -456,6 +464,8 @@ function initGlobalSearch() {
       </button>
     `).join('');
     box.hidden = false;
+    const activeEl = box.querySelector('.search-opt.active');
+    if (activeEl && activeEl.scrollIntoView) activeEl.scrollIntoView({block: 'nearest'});
     for (const el of box.querySelectorAll('.search-opt')) {
       el.onclick = () => {
         const picked = items[Number(el.dataset.idx)];
@@ -464,45 +474,87 @@ function initGlobalSearch() {
     }
   }
 
+  function runSearchNow(q) {
+    const clean = q.trim();
+    if (!clean) {
+      closeBox();
+      lastFetchedQ = '';
+      inflightPromise = null;
+      return Promise.resolve([]);
+    }
+    if (clean === lastFetchedQ && !box.hidden) {
+      return Promise.resolve(items);
+    }
+    const mySeq = ++reqSeq;
+    const p = api('/api/v2/search?' + new URLSearchParams({q: clean}))
+      .then(res => {
+        if (mySeq !== reqSeq) return items;
+        lastFetchedQ = clean;
+        items = res.items || [];
+        activeIdx = items.length ? 0 : -1;
+        paintList();
+        return items;
+      })
+      .catch(() => {
+        if (mySeq === reqSeq) closeBox();
+        return [];
+      })
+      .finally(() => {
+        if (mySeq === reqSeq) inflightPromise = null;
+      });
+    inflightPromise = p;
+    return p;
+  }
+
   input.addEventListener('input', () => {
     clearTimeout(timer);
     const q = input.value.trim();
     if (!q) {
       closeBox();
+      lastFetchedQ = '';
       return;
     }
-    const mySeq = ++reqSeq;
-    timer = setTimeout(async () => {
-      try {
-        const res = await api('/api/v2/search?' + new URLSearchParams({q}));
-        if (mySeq !== reqSeq) return;
-        items = res.items || [];
-        activeIdx = items.length ? 0 : -1;
-        paintList();
-      } catch (_) {
-        if (mySeq === reqSeq) closeBox();
-      }
-    }, 150);
+    timer = setTimeout(() => {
+      runSearchNow(q);
+    }, 110);
   });
 
-  input.addEventListener('keydown', ev => {
-    if (box.hidden || !items.length) {
-      if (ev.key === 'Escape') { closeBox(); input.blur(); }
+  input.addEventListener('keydown', async ev => {
+    if (ev.key === 'Escape') {
+      clearTimeout(timer);
+      closeBox();
+      input.blur();
       return;
     }
-    if (ev.key === 'ArrowDown') {
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
       ev.preventDefault();
-      activeIdx = (activeIdx + 1) % items.length;
+      const q = input.value.trim();
+      if (!q) return;
+      if (box.hidden || q !== lastFetchedQ) {
+        clearTimeout(timer);
+        await runSearchNow(q);
+        return;
+      }
+      if (!items.length) return;
+      activeIdx = ev.key === 'ArrowDown'
+        ? (activeIdx + 1) % items.length
+        : (activeIdx - 1 + items.length) % items.length;
       paintList();
-    } else if (ev.key === 'ArrowUp') {
+      return;
+    }
+    if (ev.key === 'Enter') {
+      const q = input.value.trim();
+      if (!q) return;
       ev.preventDefault();
-      activeIdx = (activeIdx - 1 + items.length) % items.length;
-      paintList();
-    } else if (ev.key === 'Enter') {
-      ev.preventDefault();
-      if (items[activeIdx]) selectStock(items[activeIdx]);
-    } else if (ev.key === 'Escape') {
-      closeBox();
+      clearTimeout(timer);
+      if (inflightPromise) {
+        await inflightPromise;
+      }
+      if (q !== lastFetchedQ || box.hidden) {
+        await runSearchNow(q);
+      }
+      const picked = items[activeIdx >= 0 ? activeIdx : 0];
+      if (picked) selectStock(picked);
     }
   });
 
@@ -646,7 +698,7 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
       return {mode: 'intraday', empty: true, W, H, dpr, pal, plotW: 0};
     }
 
-    const padL = 54, padR = 56, padT = 16, padB = 24;
+    const padL = 54, padR = 64, padT = 16, padB = 24;
     const mainH = Math.round((H - padT - padB) * 0.72);
     const gapH = 14;
     const subTop = padT + mainH + gapH;
@@ -773,7 +825,7 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
 
     const count = Math.min(allBars.length, Math.max(30, klineZoomCount));
     const bars = allBars.slice(-count);
-    const padL = 56, padR = 66, padT = 14, padB = 24;
+    const padL = 56, padR = 86, padT = 14, padB = 24;
     const mainH = Math.round((H - padT - padB) * 0.66);
     const gapH = 22;
     const subTop = padT + mainH + gapH;
@@ -1228,33 +1280,45 @@ function renderDualCurveSvg(points, stratKey, benchKey, stratLabel, benchLabel) 
   if (!points || points.length < 2) {
     return '<div style="padding:24px;text-align:center;color:var(--text-sub);font-size:12.5px">净值记录建立中，完成首个交易日结算后自动绘制对比曲线</div>';
   }
-  const W = 680, H = 180, padX = 44, padY = 18;
+  const W = 680, H = 180, padX = 48, padY = 18;
   const vals = points.flatMap(p => [Number(p[stratKey] || 0), Number(p[benchKey] || 0)]);
   let minV = Math.min(0, ...vals);
-  let maxV = Math.max(1, ...vals);
+  let maxV = Math.max(0.5, ...vals);
   const span = Math.max(0.5, maxV - minV);
-  minV -= span * 0.1;
-  maxV += span * 0.1;
-  const xOf = i => padX + (i / (points.length - 1)) * (W - padX - 16);
-  const yOf = v => padY + (1 - (v - minV) / (maxV - minV)) * (H - padY - 24);
+  minV -= span * 0.14;
+  maxV += span * 0.14;
+  const xOf = i => padX + (i / (points.length - 1)) * (W - padX - 20);
+  const yOf = v => padY + (1 - (v - minV) / (maxV - minV)) * (H - padY - 26);
 
   const stratPts = points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(Number(p[stratKey] || 0)).toFixed(1)}`).join(' ');
   const benchPts = points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(Number(p[benchKey] || 0)).toFixed(1)}`).join(' ');
   const zeroY = yOf(0).toFixed(1);
+  const midY = yOf((maxV + minV) / 2).toFixed(1);
+  const lastPt = points[points.length - 1];
+  const lastStrat = Number(lastPt[stratKey] || 0);
+  const lastBench = Number(lastPt[benchKey] || 0);
+  const dotsSvg = points.length <= 24
+    ? points.map((p, i) => {
+        const cx = xOf(i).toFixed(1);
+        return `<circle cx="${cx}" cy="${yOf(Number(p[benchKey] || 0)).toFixed(1)}" r="3.2" fill="#e67e22"/><circle cx="${cx}" cy="${yOf(Number(p[stratKey] || 0)).toFixed(1)}" r="3.6" fill="var(--brand-c)"/>`;
+      }).join('')
+    : '';
 
   return `
-    <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-sub);margin-bottom:4px">
-      <span>${escapeHtml(points[0].date)} 至 ${escapeHtml(points[points.length - 1].date)}</span>
-      <span><b style="color:var(--brand-c)">● ${escapeHtml(stratLabel)}</b> &nbsp; <b style="color:#e67e22">● ${escapeHtml(benchLabel)}</b></span>
+    <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--text-sub);margin-bottom:4px">
+      <span>${escapeHtml(points[0].date)} 至 ${escapeHtml(lastPt.date)}</span>
+      <span><b style="color:var(--brand-c)">● ${escapeHtml(stratLabel)} ${fmtPct(lastStrat)}</b> &nbsp; <b style="color:#e67e22">● ${escapeHtml(benchLabel)} ${fmtPct(lastBench)}</b></span>
     </div>
     <div class="nav-svg-wrap">
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-        <line x1="${padX}" y1="${zeroY}" x2="${W - 16}" y2="${zeroY}" stroke="var(--border-strong)" stroke-dasharray="4 3"/>
+        <line x1="${padX}" y1="${midY}" x2="${W - 20}" y2="${midY}" stroke="var(--border)" stroke-dasharray="2 3"/>
+        <line x1="${padX}" y1="${zeroY}" x2="${W - 20}" y2="${zeroY}" stroke="var(--border-strong)" stroke-dasharray="4 3"/>
         <text x="${padX - 6}" y="${Number(zeroY) + 4}" text-anchor="end" fill="var(--text-sub)" font-size="10">0%</text>
         <text x="${padX - 6}" y="${padY + 6}" text-anchor="end" fill="var(--text-sub)" font-size="10">${maxV.toFixed(1)}%</text>
         <text x="${padX - 6}" y="${H - 22}" text-anchor="end" fill="var(--text-sub)" font-size="10">${minV.toFixed(1)}%</text>
-        <polyline fill="none" stroke="#e67e22" stroke-width="1.8" points="${benchPts}"/>
-        <polyline fill="none" stroke="var(--brand-c)" stroke-width="2.4" points="${stratPts}"/>
+        <polyline fill="none" stroke="#e67e22" stroke-width="2" points="${benchPts}"/>
+        <polyline fill="none" stroke="var(--brand-c)" stroke-width="2.5" points="${stratPts}"/>
+        ${dotsSvg}
       </svg>
     </div>
   `;
@@ -1386,7 +1450,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
             <div><span>最高 / 最低</span><b><em style="font-style:normal" class="up">${fmtNum(detail.high)}</em> / <em style="font-style:normal" class="down">${fmtNum(detail.low)}</em></b></div>
             <div><span>换手率 / 量比</span><b>${fmtNum(detail.turnover_rate)}% / ${fmtNum(detail.volume_ratio)}</b></div>
             <div><span>成交额</span><b>${detail.amount_yuan ? fmtNum(detail.amount_yuan / 1e8, 2) + '亿' : '—'}</b></div>
-            <div><span>总市值 / 流通</span><b>${detail.total_mv_yi ? fmtNum(detail.total_mv_yi, 0) + '亿' : '—'}</b></div>
+            <div><span>总市值 / 流通</span><b>${detail.total_mv_yi ? fmtNum(detail.total_mv_yi, 0) + '亿' : '—'} / ${detail.float_mv_yi ? fmtNum(detail.float_mv_yi, 0) + '亿' : '—'}</b></div>
             <div><span>涨停 / 跌停价</span><b>${fmtNum(detail.limit_up)} / ${fmtNum(detail.limit_down)}</b></div>
           </div>
         </div>
@@ -1485,6 +1549,10 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
               <label class="v2-field" id="qo-price-wrap">
                 <span>委托价 <button type="button" id="fill-sup-btn" style="border:0;background:none;color:var(--brand-c);padding:0;font-size:11px">填支撑价</button></span>
                 <input type="number" name="limit_price" id="qo-price" step="0.01" min="0.01" value="${fmtNum(detail.price)}">
+              </label>
+              <label class="v2-field" id="qo-market-wrap" hidden>
+                <span>委托价</span>
+                <input type="text" id="qo-market-hint" value="实时市价" disabled aria-label="市价委托按实时盘口成交">
               </label>
             </div>
             <label class="v2-field">
@@ -1586,12 +1654,26 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
     for (const b of listEl.querySelectorAll('[data-pick-code]')) {
       b.onclick = () => {
         currentCode = b.dataset.pickCode;
-        history.replaceState(null, '', `#watch?code=${encodeURIComponent(currentCode)}`);
+        window.history.replaceState(null, '', `#watch?code=${encodeURIComponent(currentCode)}`);
         renderRoute(false);
       };
     }
   }
   paintRail();
+
+  // 若首屏左栏含未带日K评分的快速快照，后台单次同步为 160 日 K 线全指标评分以消除跨视图分差
+  if (Array.isArray(boot.watchlist) && boot.watchlist.some(w => !w.bar_scored)) {
+    const syncMode = currentMode;
+    api('/api/v2/watchlist?' + new URLSearchParams({mode: syncMode}))
+      .then(res => {
+        if (seq !== navGeneration || redirectingToAuth || currentMode !== syncMode || !Array.isArray(res.items)) return;
+        boot.watchlist = res.items;
+        const bootHit = readCache(bootCacheKey(syncMode));
+        if (bootHit) writeCache(bootCacheKey(syncMode), {...bootHit.data, watchlist: res.items});
+        paintRail();
+      })
+      .catch(logBackgroundWarning);
+  }
 
   for (const tb of screen.querySelectorAll('[data-rail]')) {
     tb.onclick = () => {
@@ -1722,6 +1804,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
   const qoType = byId('qo-type');
   const qoPrice = byId('qo-price');
   const qoPriceWrap = byId('qo-price-wrap');
+  const qoMarketWrap = byId('qo-market-wrap');
   const qoQty = byId('qo-qty');
   const qoSubmit = byId('qo-submit');
   const qoHint = byId('qo-cap-hint');
@@ -1731,7 +1814,10 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
       const s = sb.dataset.side;
       sb.className = s === qSide ? (qSide === 'buy' ? 'active-buy' : 'active-sell') : '';
     }
-    qoPriceWrap.hidden = qoType.value === 'market';
+    const isMarket = qoType.value === 'market';
+    qoPrice.disabled = isMarket;
+    qoPriceWrap.hidden = isMarket;
+    if (qoMarketWrap) qoMarketWrap.hidden = !isMarket;
     qoSubmit.className = `v2-btn ${qSide === 'buy' ? 'buy-btn' : 'sell-btn'}`;
     qoSubmit.textContent = qSide === 'buy' ? '提交模拟买入' : '提交模拟卖出';
     if (qSide === 'buy') {
@@ -1741,6 +1827,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
       qoHint.textContent = `可卖 ${sellable} 股`;
     }
   }
+  syncQuickTicket();
 
   for (const sb of qoForm.querySelectorAll('[data-side]')) {
     sb.onclick = () => { qSide = sb.dataset.side; syncQuickTicket(); };
@@ -1816,13 +1903,15 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
   };
 
   const threadKey = `${detail.code}:${currentMode}`;
-  const history = chatThreads.get(threadKey) || [];
+  const threadHistory = chatThreads.get(threadKey) || [];
   const threadEl = byId('ai-chat-thread');
 
   function paintChat() {
-    threadEl.innerHTML = history.map(m => `
-      <div class="chat-msg ${m.role}">${escapeHtml(m.content)}</div>
-    `).join('');
+    threadEl.innerHTML = threadHistory.map(m => (
+      m.role === 'assistant'
+        ? `<div class="chat-msg assistant ai-body">${renderRichText(m.content)}</div>`
+        : `<div class="chat-msg user">${escapeHtml(m.content)}</div>`
+    )).join('');
     threadEl.scrollTop = threadEl.scrollHeight;
   }
   paintChat();
@@ -1833,21 +1922,21 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
     const q = inp.value.trim();
     if (!q) return;
     inp.value = '';
-    history.push({role: 'user', content: q});
-    chatThreads.set(threadKey, history);
+    threadHistory.push({role: 'user', content: q});
+    chatThreads.set(threadKey, threadHistory);
     paintChat();
     try {
       const res = await api('/api/v2/ai/chat', 'POST', {
         code: detail.code,
         mode: currentMode,
         question: q,
-        history: history.slice(0, -1),
+        history: threadHistory.slice(0, -1),
       });
-      history.push({role: 'assistant', content: res.answer});
-      chatThreads.set(threadKey, history);
+      threadHistory.push({role: 'assistant', content: res.answer});
+      chatThreads.set(threadKey, threadHistory);
       paintChat();
     } catch (err) {
-      history.push({role: 'assistant', content: `提问失败：${displayError(err)}`});
+      threadHistory.push({role: 'assistant', content: `提问失败：${displayError(err)}`});
       paintChat();
     }
   };
@@ -1863,9 +1952,12 @@ function bindSectorJumps(root) {
 }
 
 /* ==================== 页面 2：选股 · 预测（0-100 多维量化雷达） ==================== */
-function fetchScreenerData(pool, mode, rating) {
-  const key = screenerCacheKey(pool, mode, rating);
-  const url = '/api/v2/screener?' + new URLSearchParams({pool, mode, rating});
+function fetchScreenerData(pool, mode, rating, q = '', limit = 120) {
+  const key = screenerCacheKey(pool, mode, rating, q, limit);
+  const qs = new URLSearchParams({pool, mode, rating});
+  if (q) qs.set('q', q);
+  if (limit !== 120) qs.set('limit', String(limit));
+  const url = '/api/v2/screener?' + qs;
   return fetchCached(key, url);
 }
 
@@ -1930,7 +2022,10 @@ function mountScreenerDom(screen, seq, data) {
         <div class="seg-group" id="pool-switcher">
           ${data.pools.map(p => `<button type="button" data-pool="${escapeHtml(p.id)}" class="${p.id === screenerPool ? 'active' : ''}">${escapeHtml(p.label)}</button>`).join('')}
         </div>
-        <span style="font-size:12.5px;color:var(--text-sub)">当前算法：<b>${escapeHtml(data.mode_label)}</b>（点击右上角可切换短线/中线权重与点位）</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto">
+          <input type="search" id="screener-filter-q" value="${escapeHtml(screenerQuery)}" placeholder="池内搜索代码 / 简称 / 行业…" aria-label="池内筛选" style="min-height:32px;padding:4px 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);font-size:12.5px;min-width:210px">
+          <span style="font-size:12.5px;color:var(--text-sub)">当前算法：<b>${escapeHtml(data.mode_label)}</b>（右上角切换短线/中线）</span>
+        </div>
       </div>
 
       <div class="rating-cards">
@@ -1965,19 +2060,61 @@ function mountScreenerDom(screen, seq, data) {
           </tbody>
         </table>
       </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--border);font-size:12.5px;color:var(--text-sub)">
+        <span>当前显示 <b>${data.rows.length}</b> / 匹配 <b>${data.matched_count ?? data.total_count}</b> 只（全池共 ${data.total_count} 只）</span>
+        ${data.has_more ? `<button type="button" class="v2-btn sm primary" id="screener-show-all">展开全部 ${data.matched_count ?? data.total_count} 只标的</button>` : ''}
+      </div>
     </section>
   `;
 
   for (const pb of screen.querySelectorAll('#pool-switcher button')) {
     pb.onclick = () => {
       screenerPool = pb.dataset.pool;
+      screenerLimit = 120;
       renderRoute(true);
     };
   }
   for (const rb of screen.querySelectorAll('[data-rating]')) {
     rb.onclick = () => {
       screenerRating = rb.dataset.rating;
+      screenerLimit = 120;
       renderRoute(true);
+    };
+  }
+  const sqInput = byId('screener-filter-q');
+  if (sqInput) {
+    if (restoreScreenerFocus) {
+      restoreScreenerFocus = false;
+      sqInput.focus();
+      const len = sqInput.value.length;
+      if (sqInput.setSelectionRange) sqInput.setSelectionRange(len, len);
+    }
+    let sqTimer = null;
+    sqInput.addEventListener('input', () => {
+      clearTimeout(sqTimer);
+      sqTimer = setTimeout(() => {
+        screenerQuery = sqInput.value.trim();
+        screenerLimit = screenerQuery ? 500 : 120;
+        restoreScreenerFocus = true;
+        renderRoute(false);
+      }, 220);
+    });
+    sqInput.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        clearTimeout(sqTimer);
+        screenerQuery = sqInput.value.trim();
+        screenerLimit = screenerQuery ? 500 : 120;
+        restoreScreenerFocus = true;
+        renderRoute(false);
+      }
+    });
+  }
+  const showAllBtn = byId('screener-show-all');
+  if (showAllBtn) {
+    showAllBtn.onclick = () => {
+      screenerLimit = 500;
+      renderRoute(false);
     };
   }
   for (const wb of screen.querySelectorAll('[data-watch-toggle]')) {
@@ -2292,7 +2429,7 @@ async function fetchTradeData(params, mode, forceAccount = false, forceQuote = f
     quoteHit ? Promise.resolve(quoteHit.data) : fetchOptionalStock(specCode, mode),
   ]);
 
-  const initCode = params.get('code') || (acc.positions[0] ? acc.positions[0].code : (currentCode || 'sh.688256'));
+  const initCode = params.get('code') || currentCode || (acc.positions[0] ? acc.positions[0].code : 'sh.688256');
   let finalWs = specWs;
   if (initCode !== specCode) {
     const matchedHit = !forceQuote ? readCache(stockCacheKey(initCode, 'day', mode)) : null;
@@ -2307,7 +2444,7 @@ async function fetchTradeData(params, mode, forceAccount = false, forceQuote = f
 
 function mountTradeDom(screen, seq, acc, quoteInfo, params) {
   const s = acc.summary;
-  const initCode = params.get('code') || (acc.positions[0] ? acc.positions[0].code : currentCode || 'sh.688256');
+  const initCode = params.get('code') || currentCode || (acc.positions[0] ? acc.positions[0].code : 'sh.688256');
   const initSide = params.get('side') === 'sell' ? 'sell' : 'buy';
 
   const posRows = acc.positions.map(p => `
@@ -2440,6 +2577,10 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
               <span>委托价格（元）</span>
               <input type="number" id="tt-price" step="0.01" min="0.01" value="${quoteInfo && quoteInfo.price ? fmtNum(quoteInfo.price) : '10.00'}">
             </label>
+            <label class="v2-field" id="tt-market-wrap" hidden>
+              <span>委托价格</span>
+              <input type="text" id="tt-market-hint" value="按实时市价成交" disabled aria-label="市价单按实时盘口成交">
+            </label>
           </div>
           <label class="v2-field">
             <span>委托数量（股） <small id="tt-max-hint"></small></span>
@@ -2546,6 +2687,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
   const ttType = byId('tt-type');
   const ttPrice = byId('tt-price');
   const ttPriceWrap = byId('tt-price-wrap');
+  const ttMarketWrap = byId('tt-market-wrap');
   const ttQty = byId('tt-qty');
   const ttQuoteBox = byId('tt-quote-box');
   const ttEst = byId('tt-est-fee');
@@ -2572,8 +2714,11 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
     const isStar = codeStr.includes('688') || codeStr.includes('689');
     ttQty.min = isStar ? '200' : '100';
     ttQty.step = isStar ? '1' : '100';
-    ttPriceWrap.hidden = ttType.value === 'market';
-    const refP = ttType.value === 'limit' ? Number(ttPrice.value || 0) : Number(activeQuote && activeQuote.price ? activeQuote.price : 0);
+    const isMarket = ttType.value === 'market';
+    ttPrice.disabled = isMarket;
+    ttPriceWrap.hidden = isMarket;
+    if (ttMarketWrap) ttMarketWrap.hidden = !isMarket;
+    const refP = !isMarket ? Number(ttPrice.value || 0) : Number(activeQuote && activeQuote.price ? activeQuote.price : 0);
     const qty = Number(ttQty.value || 0);
     const amt = refP * qty;
     const estFee = amt > 0 ? Math.max(5, amt * 0.00025) + (tSide === 'sell' ? amt * 0.0005 : 0) : 0;
@@ -2595,10 +2740,14 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
     try {
       const ws = await fetchStockWorkspace(codeRaw, 'day', currentMode);
       activeQuote = ws.detail;
+      currentCode = activeQuote.code;
       ttCode.value = activeQuote.code;
       if (activeQuote.price) ttPrice.value = Number(activeQuote.price).toFixed(2);
       const isStar = activeQuote.code.startsWith('sh.688') || activeQuote.code.startsWith('sh.689');
       ttQty.value = isStar ? '200' : '100';
+      if (parseRoute().route === 'trade') {
+        window.history.replaceState(null, '', `#trade?code=${encodeURIComponent(currentCode)}&side=${tSide}`);
+      }
       paintQuoteBox();
       updateEst();
     } catch (err) {
@@ -2611,6 +2760,12 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
 
   byId('tt-quote-btn').onclick = () => refreshQuote(ttCode.value.trim());
   ttCode.onchange = () => refreshQuote(ttCode.value.trim());
+  ttCode.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      refreshQuote(ttCode.value.trim());
+    }
+  });
   ttType.onchange = updateEst;
   ttPrice.oninput = updateEst;
   ttQty.oninput = updateEst;
@@ -2804,7 +2959,7 @@ function mountSettingsDom(screen, llmData, adminData) {
             </div>
             <label class="v2-field"><span>Base URL</span><input id="lf-url" required maxlength="240"></label>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-              <label class="v2-field"><span>API Key（加密落库，编辑留空不改）</span><input id="lf-key" type="password" autocomplete="new-password"></label>
+              <label class="v2-field"><span>API Key（留空保留原密钥）</span><input id="lf-key" type="password" autocomplete="new-password"></label>
               <label class="v2-field"><span>或环境变量名</span><input id="lf-env" maxlength="64"></label>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -3013,20 +3168,24 @@ function tryPaintRouteFromCache(route, params, screen, seq) {
     const poolSnap = screenerPool;
     const modeSnap = currentMode;
     const ratingSnap = screenerRating;
-    const scHit = readCache(screenerCacheKey(poolSnap, modeSnap, ratingSnap));
+    const qSnap = screenerQuery;
+    const limitSnap = screenerLimit;
+    const scHit = readCache(screenerCacheKey(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap));
     if (!scHit) return false;
 
     mountScreenerDom(screen, seq, scHit.data);
     screen.setAttribute('aria-busy', 'false');
 
     if (!scHit.fresh) {
-      fetchScreenerData(poolSnap, modeSnap, ratingSnap)
+      fetchScreenerData(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap)
         .then(fresh => {
           if (
             canBackgroundRefreshDom(screen, seq)
             && screenerPool === poolSnap
             && currentMode === modeSnap
             && screenerRating === ratingSnap
+            && screenerQuery === qSnap
+            && screenerLimit === limitSnap
           ) {
             mountScreenerDom(screen, seq, fresh);
           }
@@ -3136,7 +3295,7 @@ async function renderRoute(showSkeleton = true) {
     } else if (route === 'screener') {
       const [authed, data] = await Promise.all([
         sessionTask,
-        fetchScreenerData(screenerPool, currentMode, screenerRating),
+        fetchScreenerData(screenerPool, currentMode, screenerRating, screenerQuery, screenerLimit),
       ]);
       if (!authed || seq !== navGeneration) return;
       mountScreenerDom(screen, seq, data);
