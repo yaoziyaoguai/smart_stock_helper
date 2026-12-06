@@ -617,8 +617,8 @@ html[data-theme="dark"] {
 }
 .quote-metrics {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 8px 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 16px;
   margin-top: 12px;
   padding-top: 11px;
   border-top: 1px solid var(--border);

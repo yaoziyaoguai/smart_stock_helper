@@ -2593,7 +2593,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
             <button type="button" data-tfrac="0.98">全仓</button>
           </div>
           <div id="tt-est-fee" style="font-size:12px;color:var(--text-sub)"></div>
-          <button type="submit" class="v2-btn ${initSide === 'buy' ? 'buy-btn' : 'sell-btn'}" id="tt-submit">
+          <button type="button" class="v2-btn ${initSide === 'buy' ? 'buy-btn' : 'sell-btn'}" id="tt-submit">
             ${initSide === 'buy' ? '提交买入委托' : '提交卖出委托'}
           </button>
         </form>
@@ -2818,8 +2818,9 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
     };
   }
 
-  byId('trade-ticket-form').onsubmit = async ev => {
-    ev.preventDefault();
+  async function submitTradeTicket() {
+    if (ttSubmit.disabled) return;
+    if (!tradeForm.reportValidity()) return;
     ttSubmit.disabled = true;
     try {
       const res = await api('/api/v2/orders', 'POST', {
@@ -2835,7 +2836,12 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
       showToast(displayError(err));
       ttSubmit.disabled = false;
     }
+  }
+
+  tradeForm.onsubmit = ev => {
+    ev.preventDefault();
   };
+  ttSubmit.onclick = submitTradeTicket;
 
   for (const cb of screen.querySelectorAll('[data-cancel-order]')) {
     cb.onclick = async () => {
