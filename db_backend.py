@@ -548,6 +548,9 @@ def _create_personal_tables_pg(db: PgConnection, schema: str) -> None:
     db.execute(
         f"INSERT INTO {s}.manual_account(id, cash_cents, position_cap_pct) VALUES(1, 10000000, 25) ON CONFLICT(id) DO NOTHING"
     )
+    import workbench_v2
+    for v2_sql in workbench_v2.v2_personal_ddl(s, pg=True):
+        db.execute(v2_sql)
 
 
 def init_pg_core(db: PgConnection) -> None:
@@ -829,6 +832,13 @@ def init_pg_core(db: PgConnection) -> None:
                 (horizon,),
             )
         _create_personal_tables_pg(db, "public")
+        existing_schemas = db.execute(
+            "SELECT schema_name FROM public.auth_users WHERE schema_name IS NOT NULL"
+        ).fetchall()
+        for r in existing_schemas:
+            u_schema = validate_schema_name(str(r[0]), user_only=True)
+            db.execute(f"CREATE SCHEMA IF NOT EXISTS {u_schema}")
+            _create_personal_tables_pg(db, u_schema)
 
 
 def init_pg_user_schema(db: PgConnection, schema_name: str, *, sync_ledger_days: bool = True) -> None:

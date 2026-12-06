@@ -33,6 +33,9 @@ COPY --chown=guanshi:guanshi \
     live_universe.py \
     llm_provider.py \
     local_planner.py \
+    market_feed.py \
+    quant_v2.py \
+    workbench_v2.py \
     provider_baostock.py \
     research_history.py \
     research_model.py \

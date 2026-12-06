@@ -17,6 +17,8 @@ import live_pools
 import live_research
 import llm_provider
 import local_planner
+import market_feed
+import workbench_v2
 
 SYMBOL = re.compile(r"(?:sh|sz)\.[0-9]{6}")
 ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js auth.html auth.css auth.js""".split())
@@ -48,7 +50,104 @@ def _require_admin(user):
         raise PermissionError("仅管理员可执行此全局配置操作")
 
 
-def dispatch(db, method, path, query, body, *, model=None, user=None):
+def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=None):
+    feed = feed or market_feed.default_feed()
+    if path == "/api/v2/bootstrap" and method == "GET":
+        mode = query.get("mode", "swing")
+        cfg_info = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
+        overview = feed.market_overview()
+        watch = workbench_v2.get_watchlist(db, mode=mode, feed=feed)
+        acc = workbench_v2.get_account_overview(db, feed=feed)
+        return {
+            "overview": overview,
+            "watchlist": watch,
+            "account": acc,
+            "llm": {
+                "active_mode": cfg_info["active_mode"],
+                "active_id": cfg_info["active_id"],
+                "can_manage": user is None or user["role"] == "admin",
+            },
+        }
+    if path == "/api/v2/overview" and method == "GET":
+        return feed.market_overview()
+    if path == "/api/v2/search" and method == "GET":
+        q = query.get("q", "").strip()
+        return {"items": feed.search_stocks(q, limit=12) if q else []}
+    if path == "/api/v2/stock" and method == "GET":
+        code = string_field(query, "code")
+        period = query.get("period", "day")
+        mode = query.get("mode", "swing")
+        inc_bt = query.get("backtest") == "1"
+        return workbench_v2.inspect_stock_workspace(
+            db, code, period=period, mode=mode, include_backtest=inc_bt, feed=feed
+        )
+    if path == "/api/v2/watchlist" and method == "GET":
+        return {"items": workbench_v2.get_watchlist(db, mode=query.get("mode", "swing"), feed=feed)}
+    if path == "/api/v2/watchlist" and method == "POST":
+        return workbench_v2.add_watchlist(
+            db, string_field(body, "code"), note=str(body.get("note") or ""), feed=feed
+        )
+    if path == "/api/v2/watchlist" and method == "DELETE":
+        return workbench_v2.remove_watchlist(db, string_field(query, "code"), feed=feed)
+    if path == "/api/v2/screener" and method == "GET":
+        return workbench_v2.screen_pool(
+            db,
+            pool=query.get("pool", "hs300"),
+            mode=query.get("mode", "swing"),
+            rating_filter=query.get("rating", "all"),
+            feed=feed,
+        )
+    if path == "/api/v2/account" and method == "GET":
+        return workbench_v2.get_account_overview(db, feed=feed)
+    if path == "/api/v2/orders" and method == "POST":
+        return workbench_v2.submit_order(db, body, feed=feed)
+    if path == "/api/v2/orders/cancel" and method == "POST":
+        raw_id = body.get("order_id")
+        if type(raw_id) is not int or raw_id <= 0:
+            raise ValueError("请提供有效的委托编号")
+        try:
+            return workbench_v2.cancel_order(db, raw_id, feed=feed)
+        except KeyError as exc:
+            raise app.NotFound(str(exc)) from exc
+    if path == "/api/v2/account/reset" and method == "POST":
+        return workbench_v2.reset_account(
+            db, initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH), feed=feed
+        )
+    if path == "/api/v2/review" and method == "GET":
+        return workbench_v2.get_daily_review(db, mode=query.get("mode", "swing"), feed=feed)
+    if path == "/api/v2/plans" and method == "POST":
+        return workbench_v2.save_trade_plan(db, body, feed=feed)
+    if path == "/api/v2/plans" and method == "DELETE":
+        raw_id = query.get("id", "")
+        if not raw_id.isdigit():
+            raise ValueError("请提供有效的计划编号")
+        return workbench_v2.delete_trade_plan(db, int(raw_id), feed=feed)
+    if path == "/api/v2/plans/order" and method == "POST":
+        raw_id = body.get("plan_id")
+        if type(raw_id) is not int or raw_id <= 0:
+            raise ValueError("请提供有效的计划编号")
+        try:
+            return workbench_v2.convert_plan_to_order(db, raw_id, body, feed=feed)
+        except KeyError as exc:
+            raise app.NotFound(str(exc)) from exc
+    if path == "/api/v2/ai/stock" and method == "POST":
+        return workbench_v2.diagnose_stock_ai(
+            db,
+            string_field(body, "code"),
+            mode=str(body.get("mode") or "swing"),
+            force=bool(body.get("force")),
+            feed=feed,
+        )
+    if path == "/api/v2/ai/review" and method == "POST":
+        return workbench_v2.generate_review_ai(db, force=bool(body.get("force")), feed=feed)
+    if path == "/api/v2/ai/chat" and method == "POST":
+        return workbench_v2.chat_stock_ai(db, body, feed=feed)
+    raise app.NotFound("没有这个 v2 接口")
+
+
+def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None):
+    if path.startswith("/api/v2/"):
+        return _dispatch_v2(db, method, path, query, body, model=model, user=user, feed=feed)
     if path == "/api/status" and method == "GET":
         cfg_info = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
         return dict(app.status(db), assistant_mode=cfg_info["active_mode"], active_provider_id=cfg_info["active_id"])
@@ -550,7 +649,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                             raise ValueError("提交内容须为 JSON")
                         size = int(self.headers.get("Content-Length", "0"))
                         max_bytes = {"/api/model": 512_000, "/api/pools": 512_000,
-                                     "/api/research/model": 4_000_000}.get(url.path, 8192)
+                                     "/api/research/model": 4_000_000, "/api/v2/ai/chat": 32_768}.get(url.path, 8192)
                         if not 0 < size <= max_bytes:
                             raise ValueError("提交内容长度无效")
                         body = json.loads(self.rfile.read(size))
@@ -585,7 +684,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 self.as_json(403, {"error": str(exc)})
             except app.NotFound as exc:
                 self.as_json(404, {"error": str(exc)})
-            except (local_planner.LocalModelError, llm_provider.ProviderError) as exc:
+            except (local_planner.LocalModelError, llm_provider.ProviderError, market_feed.MarketDataError) as exc:
                 self.as_json(503, {"error": str(exc)})
             except ValueError as exc:
                 self.as_json(400, {"error": str(exc)})

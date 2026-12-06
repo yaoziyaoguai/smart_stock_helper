@@ -486,6 +486,9 @@ class ProviderAdapter:
     def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
         raise NotImplementedError
 
+    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+        raise NotImplementedError
+
     def test_connection(self) -> dict:
         raise NotImplementedError
 
@@ -555,6 +558,35 @@ class GeminiAdapter(ProviderAdapter):
 
     def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
         return _GeminiSession(self, system_prompt, user_text, tools)
+
+    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+        api_key = self.require_key()
+        endpoint = f"{self.config.base_url}/models/{quote(self.config.model, safe='')}:generateContent"
+        contents = [
+            {
+                "role": "model" if m["role"] == "assistant" else "user",
+                "parts": [{"text": str(m["content"])}],
+            }
+            for m in messages
+        ]
+        data = self.http_post(
+            endpoint,
+            {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": contents,
+                "generationConfig": {"temperature": temperature, "maxOutputTokens": 1200},
+            },
+            {"x-goog-api-key": api_key},
+            timeout=45,
+        )
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            raise ProviderError("Gemini 未返回有效文本响应")
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and "text" in p).strip()
+        if not text:
+            raise ProviderError("Gemini 返回了空文本")
+        return text
 
     def test_connection(self) -> dict:
         api_key = self.require_key()
@@ -661,6 +693,25 @@ class OpenAICompatAdapter(ProviderAdapter):
     def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
         return _OpenAICompatSession(self, system_prompt, user_text, tools)
 
+    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+        headers = self.auth_headers()
+        endpoint = f"{self.config.base_url}/chat/completions"
+        full_msgs = [{"role": "system", "content": system_prompt}, *messages]
+        data = self.http_post(
+            endpoint,
+            {"model": self.config.model, "messages": full_msgs, "temperature": temperature, "max_tokens": 1200},
+            headers,
+            timeout=45,
+        )
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ProviderError("模型服务返回了空响应")
+        msg = choices[0].get("message")
+        text = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
+        if not text:
+            raise ProviderError("模型服务返回了空文本")
+        return text
+
     def test_connection(self) -> dict:
         headers = self.auth_headers()
         endpoint = f"{self.config.base_url}/chat/completions"
@@ -759,6 +810,21 @@ class _OllamaSession(ChatSession):
 class OllamaAdapter(ProviderAdapter):
     def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
         return _OllamaSession(self, system_prompt, user_text, tools)
+
+    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+        endpoint = f"{self.config.base_url}/api/chat"
+        full_msgs = [{"role": "system", "content": system_prompt}, *messages]
+        data = self.http_post(
+            endpoint,
+            {"model": self.config.model, "messages": full_msgs, "stream": False, "options": {"temperature": temperature}},
+            {},
+            timeout=45,
+        )
+        msg = data.get("message") if isinstance(data, dict) else None
+        text = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
+        if not text:
+            raise ProviderError("本机模型返回了空文本")
+        return text
 
     def test_connection(self) -> dict:
         t0 = time.monotonic()

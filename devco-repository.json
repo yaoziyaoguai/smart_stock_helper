@@ -45,6 +45,10 @@
     "live_pools.py": "扩展名单的独立排名",
     "test_live_pools.py": "整份名单验证",
     "test_postgres_auth.py": "认证会话、邀请码注册与 PostgreSQL 多用户隔离/迁移回归",
+    "market_feed.py": "全 A 股双源准实时盘口、分时、前复权 K 线与拼音快搜网关",
+    "quant_v2.py": "0-100 四维双周期量化评分、技术指标、买卖点位与单股回测引擎",
+    "workbench_v2.py": "观市 2.0 自选体检、选股池、每日复盘计划、7x24 模拟撮合与 AI 诊断服务",
+    "test_workbench_v2.py": "观市 2.0 行情容灾、四维双周期评分、7x24 模拟撮合与复盘路由回归测试",
     "Dockerfile": "生产 Python 3.12 容器镜像定义",
     ".dockerignore": "容器构建上下文排除规则",
     "scripts/deploy-guanshi.sh": "阿里云 ECS 单容器发布、热备与失败自动回滚脚本",
@@ -56,11 +60,12 @@
     "docs/images/ui-auth-login.png": "README 桌面端登录界面实机截图",
     "docs/images/ui-auth-register.png": "README 桌面端受邀注册界面实机截图",
     "docs/images/ui-auth-mobile.png": "README 手机端登录界面实机截图",
-    "docs/images/ui-report.png": "README 盘后日报与收盘变化清单脱敏截图",
-    "docs/images/ui-assistant.png": "README 多模型研究助手问答与证据链脱敏截图",
-    "docs/images/ui-backtest.png": "README 三年历史回测对照曲线脱敏截图",
-    "docs/images/ui-account.png": "README 独立十万模拟账户脱敏截图",
-    "docs/images/ui-models.png": "README 模型配置与成员邀请码管理脱敏截图",
+    "docs/images/ui-watch-light.png": "README 观市 2.0 看盘终端浅色模式实机截图",
+    "docs/images/ui-watch-dark.png": "README 观市 2.0 看盘终端深色模式与 MACD 实机截图",
+    "docs/images/ui-watch-mobile.png": "README 观市 2.0 手机端看盘自适应实机截图",
+    "docs/images/ui-screener.png": "README 观市 2.0 四维量化选股雷达实机截图",
+    "docs/images/ui-review.png": "README 观市 2.0 每日复盘三步闭环实机截图",
+    "docs/images/ui-trade.png": "README 观市 2.0 仿真实券商模拟账户实机截图",
     "LICENSE": "开源代码许可"
   },
   "required": [
@@ -85,6 +90,7 @@
   ],
   "ignore": [
     ".guanshi/",
+    ".playwright-cli/",
     ".project-workflow/",
     "__pycache__/"
   ]

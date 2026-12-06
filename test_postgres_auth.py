@@ -528,6 +528,18 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                 rstatus = live_research.status(live_research.research_path(u1))
                 self.assertEqual(rstatus["status"], "ready")
                 self.assertEqual(rstatus["rows"], 4)
+                from test_workbench_v2 import FakeMarketFeed
+                import workbench_v2
+                from zoneinfo import ZoneInfo
+                feed = FakeMarketFeed(datetime(2026, 12, 4, 21, 0, tzinfo=ZoneInfo("Asia/Shanghai")), "2026-12-04")
+                plan_res = workbench_v2.save_trade_plan(
+                    u1,
+                    {"code": "sh.688256", "direction": "buy_dip", "target_date": "2026-12-07", "trigger_price": 590.0, "quantity": 200},
+                    feed=feed,
+                )
+                ord_res = workbench_v2.convert_plan_to_order(u1, plan_res["plan_id"], {}, feed=feed)
+                self.assertEqual(ord_res["order"]["status"], "pending")
+                self.assertEqual(ord_res["account"]["summary"]["pending_count"], 1)
             with closing(research_history.open_research(self.dsn)) as pg_res:
                 sessions = list(research_history.iter_sessions(pg_res))
                 self.assertEqual(len(sessions), 2)
