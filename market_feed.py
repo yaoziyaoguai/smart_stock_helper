@@ -55,6 +55,45 @@ POOL_DEFS = {
     "watchlist": {"label": "我的自选", "fs": "", "pages": 0},
 }
 
+EM_COOLDOWN_SECONDS = 180.0
+
+CSINDEX_URLS = {
+    "000300": "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/cons/000300cons.xls",
+    "000905": "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/cons/000905cons.xls",
+    "000688": "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/cons/000688cons.xls",
+    "931643": "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/cons/931643cons.xls",
+}
+
+# 东财行业接口不可达时，通过腾讯单次批量拉取 12 个核心一级行业 ETF 与对应龙头股实时涨跌计算板块冷热
+_QQ_SECTOR_PROXIES = (
+    ("BK1036", "半导体", "sh512480", "sh.688981", "sh688981", "中芯国际"),
+    ("BK0475", "银行", "sh512800", "sh.600036", "sh600036", "招商银行"),
+    ("BK0473", "证券", "sh512880", "sh.600030", "sh600030", "中信证券"),
+    ("BK0477", "酿酒食品", "sh512690", "sh.600519", "sh600519", "贵州茅台"),
+    ("BK0465", "医药生物", "sh512010", "sh.600276", "sh600276", "恒瑞医药"),
+    ("BK1031", "光伏设备", "sh515790", "sh.601012", "sh601012", "隆基绿能"),
+    ("BK0910", "新能源车", "sh515030", "sz.002594", "sz002594", "比亚迪"),
+    ("BK0480", "国防军工", "sh512660", "sh.600893", "sh600893", "航发动力"),
+    ("BK0478", "有色金属", "sh512400", "sh.601899", "sh601899", "紫金矿业"),
+    ("BK0437", "煤炭能源", "sh515220", "sh.601088", "sh601088", "中国神华"),
+    ("BK0451", "房地产", "sh512200", "sh.600048", "sh600048", "保利发展"),
+    ("BK0448", "通信算力", "sh515880", "sz.300308", "sz300308", "中际旭创"),
+)
+
+# 科创创业官方成分文件异常时的 80 只高流动性双创龙头兜底名单
+_KCCY_FALLBACK_CODES = (
+    "sh.688981", "sh.688256", "sh.688041", "sh.688111", "sh.688012", "sh.688008", "sh.688036", "sh.688271",
+    "sh.688169", "sh.688223", "sh.688599", "sh.688303", "sh.688187", "sh.688396", "sh.688009", "sh.688126",
+    "sh.688082", "sh.688072", "sh.688521", "sh.688469", "sh.688099", "sh.688180", "sh.688235", "sh.688506",
+    "sh.688363", "sh.688561", "sh.688002", "sh.688065", "sh.688188", "sh.688249", "sh.688389", "sh.688472",
+    "sh.688516", "sh.688536", "sh.688578", "sh.688608", "sh.688728", "sh.688772", "sh.688777", "sh.688819",
+    "sz.300750", "sz.300059", "sz.300760", "sz.300308", "sz.300274", "sz.300124", "sz.300502", "sz.300394",
+    "sz.300015", "sz.300014", "sz.300122", "sz.300498", "sz.300433", "sz.300408", "sz.300782", "sz.300661",
+    "sz.300628", "sz.300418", "sz.300450", "sz.300454", "sz.300474", "sz.300033", "sz.300347", "sz.300207",
+    "sz.300223", "sz.300316", "sz.300364", "sz.300442", "sz.300496", "sz.300601", "sz.300676", "sz.300677",
+    "sz.300751", "sz.300759", "sz.300832", "sz.300866", "sz.300896", "sz.300919", "sz.300957", "sz.300979",
+)
+
 
 class MarketDataError(RuntimeError):
     """上游实时或历史行情服务暂不可用。"""
@@ -770,22 +809,165 @@ def _fmt_sector(r: dict) -> dict:
     }
 
 
+def _parse_csindex_xls(raw: bytes) -> list[str]:
+    """解析中证指数官方 .xls 成份股列表，返回去重保序的标准化股票代码。"""
+    import xlrd
+
+    try:
+        book = xlrd.open_workbook(file_contents=raw)
+        sheet = book.sheet_by_index(0)
+        if sheet.nrows < 2:
+            raise MarketDataError("中证指数成份股文件为空")
+        headers = [str(name).replace(" ", "") for name in sheet.row_values(0)]
+        headers = [re.split(r"[^\u4e00-\u9fff]", field, maxsplit=1)[0] for field in headers]
+        code_matches = [i for i, field in enumerate(headers) if field == "成份券代码"]
+        exch_matches = [i for i, field in enumerate(headers) if field == "交易所"]
+        if len(code_matches) != 1 or len(exch_matches) != 1:
+            raise MarketDataError("中证指数成份股文件表头缺失")
+        code_col, exch_col = code_matches[0], exch_matches[0]
+        codes: list[str] = []
+        seen: set[str] = set()
+        for idx in range(1, sheet.nrows):
+            raw_ticker = sheet.cell_value(idx, code_col)
+            if isinstance(raw_ticker, (int, float)):
+                c6 = f"{int(raw_ticker):06d}"
+            else:
+                c6 = str(raw_ticker).strip().split(".")[0].zfill(6)
+            if not BARE_RE.fullmatch(c6):
+                continue
+            exch = str(sheet.cell_value(idx, exch_col)).strip()
+            exch_up = exch.upper()
+            if "上海" in exch or exch_up in ("SH", "SSE", "SHH"):
+                canon = f"sh.{c6}"
+            elif "深圳" in exch or exch_up in ("SZ", "SZSE", "SZH"):
+                canon = f"sz.{c6}"
+            elif "北京" in exch or exch_up in ("BJ", "BSE"):
+                canon = f"bj.{c6}"
+            else:
+                canon = normalize_symbol(c6)
+            if canon not in seen:
+                seen.add(canon)
+                codes.append(canon)
+    except MarketDataError:
+        raise
+    except (xlrd.biffh.XLRDError, ValueError, IndexError) as exc:
+        raise MarketDataError(f"中证指数成份股文件解析失败：{exc}") from exc
+
+    if not codes:
+        raise MarketDataError("中证指数成份股文件未解析出有效股票代码")
+    return codes
+
+
+def _build_qq_sectors(qq_lines: dict[str, str]) -> tuple[list[dict], list[dict]]:
+    """根据腾讯批量报价字典构建领涨前 6 与领跌前 4 行业板块冷热列表。"""
+    sectors: list[dict] = []
+    for board_code, sec_name, etf_qq, lead_canon, lead_qq, default_lead_name in _QQ_SECTOR_PROXIES:
+        etf_pct: float | None = None
+        etf_body = qq_lines.get(etf_qq)
+        if etf_body is not None:
+            etf_parts = etf_body.split("~")
+            if len(etf_parts) > 32:
+                etf_pct = _num(etf_parts[32])
+        lead_pct: float | None = None
+        lead_name = default_lead_name
+        lead_body = qq_lines.get(lead_qq)
+        if lead_body is not None:
+            lead_parts = lead_body.split("~")
+            if len(lead_parts) > 1 and lead_parts[1].strip():
+                lead_name = lead_parts[1].strip()
+            if len(lead_parts) > 32:
+                lead_pct = _num(lead_parts[32])
+        sec_pct = etf_pct if etf_pct is not None else lead_pct
+        if sec_pct is None:
+            continue
+        sectors.append(
+            {
+                "board_code": board_code,
+                "name": sec_name,
+                "pct_change": sec_pct,
+                "leader_name": lead_name,
+                "leader_code": lead_canon,
+                "leader_pct": lead_pct,
+            }
+        )
+    sectors.sort(key=lambda s: float(s["pct_change"]), reverse=True)
+    leading = sectors[:6]
+    lagging = list(reversed(sectors[-4:])) if len(sectors) >= 4 else list(reversed(sectors))
+    return leading, lagging
+
+
+_EM_CB_LOCK = threading.Lock()
+_DEFAULT_EM_COOLDOWN_UNTIL: float = 0.0
+_SHARED_CONS_CACHE = _TTLCache()
+
+
 class MarketFeed:
     """统一封装全 A 实时盘口、指数温度、行业板块、K 线与筛选池读取。"""
 
-    def __init__(self, *, http_get=None, clock=None):
+    def __init__(
+        self,
+        *,
+        http_get=None,
+        clock=None,
+        time_fn=time.monotonic,
+        em_cooldown_seconds: float = EM_COOLDOWN_SECONDS,
+    ):
+        self._uses_default_http = http_get is None
         self._http_get = http_get if http_get is not None else _default_http_get
         self._clock = clock
-        self._cache = _TTLCache()
+        self._time = time_fn
+        self._em_cooldown_seconds = float(em_cooldown_seconds)
+        self._em_cooldown_until: float = 0.0
+        self._cache = _TTLCache(time_fn=time_fn)
 
     def _now(self) -> datetime:
         return self._clock() if self._clock is not None else datetime.now(SHANGHAI)
+
+    def _is_em_in_cooldown(self) -> bool:
+        now_m = self._time()
+        if now_m < self._em_cooldown_until:
+            return True
+        if self._uses_default_http:
+            with _EM_CB_LOCK:
+                if now_m < _DEFAULT_EM_COOLDOWN_UNTIL:
+                    self._em_cooldown_until = _DEFAULT_EM_COOLDOWN_UNTIL
+                    return True
+        return False
+
+    def _trip_em_cooldown(self) -> None:
+        if self._em_cooldown_seconds <= 0.0:
+            return
+        until = self._time() + self._em_cooldown_seconds
+        self._em_cooldown_until = until
+        if self._uses_default_http:
+            global _DEFAULT_EM_COOLDOWN_UNTIL
+            with _EM_CB_LOCK:
+                if until > _DEFAULT_EM_COOLDOWN_UNTIL:
+                    _DEFAULT_EM_COOLDOWN_UNTIL = until
+            _SWR_EXECUTOR.submit_bg(self._prefetch_all_constituents)
 
     def _get_json(self, url: str, timeout: float = 6.5) -> dict:
         raw = self._http_get(url, timeout=timeout)
         try:
             parsed = json.loads(raw.decode("utf-8", errors="replace"))
         except json.JSONDecodeError as exc:
+            raise MarketDataError("上游行情返回了无效 JSON") from exc
+        if not isinstance(parsed, dict):
+            raise MarketDataError("上游行情响应格式异常")
+        return parsed
+
+    def _get_em_json(self, url: str, timeout: float = 6.5) -> dict:
+        if self._is_em_in_cooldown():
+            raise MarketDataError("东方财富主源处于熔断冷却期")
+        try:
+            raw = self._http_get(url, timeout=timeout)
+        except MarketDataError:
+            self._trip_em_cooldown()
+            raise
+        try:
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            self._trip_em_cooldown()
             raise MarketDataError("上游行情返回了无效 JSON") from exc
         if not isinstance(parsed, dict):
             raise MarketDataError("上游行情响应格式异常")
@@ -878,7 +1060,7 @@ class MarketFeed:
                 f"&secids={secids}"
                 "&fields=f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115,f124"
             )
-            diff = _list_node(_dict_node(self._get_json(em_url, timeout=5.5), "data"), "diff")
+            diff = _list_node(_dict_node(self._get_em_json(em_url, timeout=5.5), "data"), "diff")
             by_secid = {_to_em_secid(c): c for c in chunk}
             for r in diff:
                 c6 = str(r.get("f12", "")).strip()
@@ -1026,26 +1208,55 @@ class MarketFeed:
                 results[canon] = dict(parsed)
         return results
 
+    def _parse_qq_raw_map(self, raw: bytes) -> dict[str, str]:
+        text = raw.decode("gbk", errors="replace")
+        out: dict[str, str] = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("v_") or '="' not in line:
+                continue
+            head, rest = line.split('="', 1)
+            out[head[2:]] = rest.rsplit('"', 1)[0]
+        return out
+
+    def _fetch_qq_sectors(self) -> tuple[list[dict], list[dict]]:
+        syms: list[str] = []
+        for _, _, etf_qq, _, lead_qq, _ in _QQ_SECTOR_PROXIES:
+            syms.append(etf_qq)
+            syms.append(lead_qq)
+        try:
+            raw = self._http_get(f"https://qt.gtimg.cn/q={','.join(syms)}", timeout=5.5)
+        except MarketDataError:
+            return [], []
+        return _build_qq_sectors(self._parse_qq_raw_map(raw))
+
+    def _fetch_qq_overview_bundle(self) -> tuple[list[dict], float, str | None, list[dict], list[dict]]:
+        """东财熔断期内单次请求拉取腾讯四大核心指数 + 12 大行业 ETF 及龙头股。"""
+        syms = [item[2] for item in CORE_INDICES]
+        for _, _, etf_qq, _, lead_qq, _ in _QQ_SECTOR_PROXIES:
+            syms.append(etf_qq)
+            syms.append(lead_qq)
+        raw = self._http_get(f"https://qt.gtimg.cn/q={','.join(syms)}", timeout=5.5)
+        qq_lines = self._parse_qq_raw_map(raw)
+
+        indices: list[dict] = []
+        total_turnover_yi = 0.0
+        trade_date: str | None = None
+        for canon, _, qq_sym, _ in CORE_INDICES:
+            body = qq_lines.get(qq_sym)
+            if body is None:
+                continue
+            parsed = self._parse_qq_line(canon, body, is_index=True)
+            if parsed is not None:
+                trade_date = parsed["trade_date"]
+                if canon in ("sh.000001", "sz.399001") and parsed["turnover_yi"] is not None:
+                    total_turnover_yi += parsed["turnover_yi"]
+                indices.append(parsed)
+
+        leading_sectors, lagging_sectors = _build_qq_sectors(qq_lines)
+        return indices, total_turnover_yi, trade_date, leading_sectors, lagging_sectors
+
     def _load_overview(self) -> dict:
-        def _fetch_sectors() -> tuple[list[dict], list[dict]]:
-            try:
-                # 一次拉取全部一级行业（按涨跌幅降序），前 6 为领涨行业，末 4 逆序为领跌行业
-                sectors_url = (
-                    "https://push2.eastmoney.com/api/qt/clist/get?"
-                    "pn=1&pz=128&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
-                    "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
-                )
-                rows = _list_node(_dict_node(self._get_json(sectors_url, timeout=5.0), "data"), "diff")
-                valid = [r for r in rows if isinstance(r, dict) and _num(r.get("f3")) is not None]
-                ordered = valid if valid else [r for r in rows if isinstance(r, dict)]
-                leading = [_fmt_sector(r) for r in ordered[:6]]
-                lagging = [_fmt_sector(r) for r in reversed(ordered[-4:])] if ordered else []
-                return leading, lagging
-            except MarketDataError:
-                return [], []
-
-        sec_fut = _IO_EXECUTOR.submit(_fetch_sectors)
-
         indices: list[dict] = []
         up_count = 0
         down_count = 0
@@ -1053,61 +1264,81 @@ class MarketFeed:
         total_turnover_yi = 0.0
         trade_date: str | None = None
 
-        try:
-            idx_url = (
-                "https://push2.eastmoney.com/api/qt/ulist.np/get?"
-                "fltt=2&secids=1.000001,0.399001,0.399006,1.000688"
-                "&fields=f12,f13,f14,f2,f3,f4,f6,f104,f105,f106,f124"
-            )
-            data = self._get_json(idx_url, timeout=5.5)
-            diff = _list_node(_dict_node(data, "data"), "diff")
-            code_map = {"000001": "sh.000001", "399001": "sz.399001", "399006": "sz.399006", "000688": "sh.000688"}
-            for row in diff:
-                c6 = str(row.get("f12", ""))
-                canon = code_map.get(c6)
-                if canon is None:
-                    continue
-                amt = _num(row.get("f6"))
-                amt_yi = round(amt / 1e8, 2) if amt is not None else 0.0
-                if c6 in ("000001", "399001"):
-                    up_count += int(_num_or(row.get("f104"), 0.0))
-                    down_count += int(_num_or(row.get("f105"), 0.0))
-                    flat_count += int(_num_or(row.get("f106"), 0.0))
-                    total_turnover_yi += amt_yi
-                ts = _num(row.get("f124"))
-                if ts is not None and ts > 1_000_000_000:
-                    trade_date = datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
-                indices.append(
-                    {
-                        "code": canon,
-                        "name": str(row.get("f14", canon)),
-                        "price": _num(row.get("f2")),
-                        "change": _num(row.get("f4")),
-                        "pct_change": _num(row.get("f3")),
-                        "turnover_yi": amt_yi,
-                    }
-                )
-        except MarketDataError:
-            # 东财超时时回退腾讯四大指数实时报价
-            q_str = ",".join(item[2] for item in CORE_INDICES)
-            raw = self._http_get(f"https://qt.gtimg.cn/q={q_str}", timeout=5.5)
-            text = raw.decode("gbk", errors="replace")
-            qq_map = {item[2]: item[0] for item in CORE_INDICES}
-            for line in text.splitlines():
-                if not line.startswith("v_") or '="' not in line:
-                    continue
-                head, rest = line.split('="', 1)
-                canon = qq_map.get(head[2:])
-                if canon is None:
-                    continue
-                parsed = self._parse_qq_line(canon, rest.rsplit('"', 1)[0], is_index=True)
-                if parsed is not None:
-                    trade_date = parsed["trade_date"]
-                    if canon in ("sh.000001", "sz.399001") and parsed["turnover_yi"] is not None:
-                        total_turnover_yi += parsed["turnover_yi"]
-                    indices.append(parsed)
+        if self._is_em_in_cooldown():
+            indices, total_turnover_yi, trade_date, leading_sectors, lagging_sectors = self._fetch_qq_overview_bundle()
+        else:
+            def _fetch_sectors() -> tuple[list[dict], list[dict]]:
+                try:
+                    # 一次拉取全部一级行业（按涨跌幅降序），前 6 为领涨行业，末 4 逆序为领跌行业
+                    sectors_url = (
+                        "https://push2.eastmoney.com/api/qt/clist/get?"
+                        "pn=1&pz=128&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
+                        "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
+                    )
+                    rows = _list_node(_dict_node(self._get_em_json(sectors_url, timeout=5.0), "data"), "diff")
+                    valid = [r for r in rows if isinstance(r, dict) and _num(r.get("f3")) is not None]
+                    ordered = valid if valid else [r for r in rows if isinstance(r, dict)]
+                    leading = [_fmt_sector(r) for r in ordered[:6]]
+                    lagging = [_fmt_sector(r) for r in reversed(ordered[-4:])] if ordered else []
+                    if leading or lagging:
+                        return leading, lagging
+                except MarketDataError:
+                    pass
+                return self._fetch_qq_sectors()
 
-        leading_sectors, lagging_sectors = sec_fut.result()
+            sec_fut = _IO_EXECUTOR.submit(_fetch_sectors)
+
+            try:
+                idx_url = (
+                    "https://push2.eastmoney.com/api/qt/ulist.np/get?"
+                    "fltt=2&secids=1.000001,0.399001,0.399006,1.000688"
+                    "&fields=f12,f13,f14,f2,f3,f4,f6,f104,f105,f106,f124"
+                )
+                data = self._get_em_json(idx_url, timeout=5.5)
+                diff = _list_node(_dict_node(data, "data"), "diff")
+                code_map = {"000001": "sh.000001", "399001": "sz.399001", "399006": "sz.399006", "000688": "sh.000688"}
+                for row in diff:
+                    c6 = str(row.get("f12", ""))
+                    canon = code_map.get(c6)
+                    if canon is None:
+                        continue
+                    amt = _num(row.get("f6"))
+                    amt_yi = round(amt / 1e8, 2) if amt is not None else 0.0
+                    if c6 in ("000001", "399001"):
+                        up_count += int(_num_or(row.get("f104"), 0.0))
+                        down_count += int(_num_or(row.get("f105"), 0.0))
+                        flat_count += int(_num_or(row.get("f106"), 0.0))
+                        total_turnover_yi += amt_yi
+                    ts = _num(row.get("f124"))
+                    if ts is not None and ts > 1_000_000_000:
+                        trade_date = datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
+                    indices.append(
+                        {
+                            "code": canon,
+                            "name": str(row.get("f14", canon)),
+                            "price": _num(row.get("f2")),
+                            "change": _num(row.get("f4")),
+                            "pct_change": _num(row.get("f3")),
+                            "turnover_yi": amt_yi,
+                        }
+                    )
+            except MarketDataError:
+                # 东财异常时回退腾讯四大指数实时报价
+                q_str = ",".join(item[2] for item in CORE_INDICES)
+                raw = self._http_get(f"https://qt.gtimg.cn/q={q_str}", timeout=5.5)
+                qq_lines = self._parse_qq_raw_map(raw)
+                for canon, _, qq_sym, _ in CORE_INDICES:
+                    body = qq_lines.get(qq_sym)
+                    if body is None:
+                        continue
+                    parsed = self._parse_qq_line(canon, body, is_index=True)
+                    if parsed is not None:
+                        trade_date = parsed["trade_date"]
+                        if canon in ("sh.000001", "sz.399001") and parsed["turnover_yi"] is not None:
+                            total_turnover_yi += parsed["turnover_yi"]
+                        indices.append(parsed)
+
+            leading_sectors, lagging_sectors = sec_fut.result()
 
         pcts = [float(i["pct_change"]) for i in indices if i.get("pct_change") is not None]
         avg_pct = (sum(pcts) / len(pcts)) if pcts else 0.0
@@ -1158,7 +1389,7 @@ class MarketFeed:
             seen: set[str] = set()
             try:
                 url = f"https://searchapi.eastmoney.com/api/suggest/get?input={quote(q)}&type=14&count={max(limit * 2, 16)}"
-                data = self._get_json(url, timeout=5.0)
+                data = self._get_em_json(url, timeout=5.0)
                 rows = _list_node(_dict_node(data, "QuotationCodeTable"), "Data")
                 for r in rows:
                     c6 = str(r.get("Code", "")).strip()
@@ -1231,7 +1462,7 @@ class MarketFeed:
                     "&fields=f43,f44,f45,f46,f47,f48,f50,f51,f52,f57,f58,f60,f86,"
                     "f116,f117,f127,f162,f167,f168,f169,f170,f173,f183,f184,f185,f186"
                 )
-                d = (self._get_json(url, timeout=5.5)).get("data")
+                d = (self._get_em_json(url, timeout=5.5)).get("data")
                 if not isinstance(d, dict) or not d.get("f58"):
                     raise MarketDataError(f"未查到股票 {canon} 的实时行情")
                 name = str(d["f58"]).strip()
@@ -1312,7 +1543,7 @@ class MarketFeed:
                     "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
                     f"&klt={klt_map[period]}&fqt={fqt}&end=20500101&lmt={limit}"
                 )
-                d = _dict_node(self._get_json(url, timeout=6.5), "data")
+                d = _dict_node(self._get_em_json(url, timeout=6.5), "data")
                 lines = _list_node(d, "klines")
                 if not lines:
                     raise MarketDataError(f"未查到 {canon} 的 K 线记录")
@@ -1397,7 +1628,7 @@ class MarketFeed:
                         f"secid={secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13"
                         "&fields2=f51,f52,f53,f54,f55,f56,f57,f58&iscr=0&ndays=1"
                     )
-                    d = _dict_node(self._get_json(url, timeout=6.0), "data")
+                    d = _dict_node(self._get_em_json(url, timeout=6.0), "data")
                     prev_close = _num(d.get("prePrice"))
                     for row in _list_node(d, "trends"):
                         seg = str(row).split(",")
@@ -1504,8 +1735,112 @@ class MarketFeed:
         """获取沪深 300 指数 (sh.000300) 日线序列作为策略回测与模拟账户净值对比基准。"""
         return self._fetch_raw_kline("sh.000300", "day", limit, is_index=True)
 
+    def _get_csindex_codes(self, index_code: str) -> list[str]:
+        url = CSINDEX_URLS[index_code]
+        cache_store = _SHARED_CONS_CACHE if self._uses_default_http else self._cache
+
+        def _load_cons() -> tuple[str, ...]:
+            raw = self._http_get(url, timeout=8.0)
+            return tuple(_parse_csindex_xls(raw))
+
+        res = cache_store.get_or_load(f"cons:{index_code}", _load_cons, fresh_ttl=43200.0, stale_ttl=86400.0)
+        return list(res)
+
+    def _prefetch_all_constituents(self) -> None:
+        futs = [_IO_EXECUTOR.submit(self._get_csindex_codes, idx_code) for idx_code in CSINDEX_URLS]
+        for fut in futs:
+            try:
+                fut.result()
+            except MarketDataError:
+                pass
+
+    def warm_background(self) -> None:
+        """后台守护预热：探测东财连通性/触发熔断、预载中证成份股名单并预热腾讯 TLS 长连接池。"""
+        def _task() -> None:
+            try:
+                self.market_overview()
+            except MarketDataError:
+                pass
+            if self._is_em_in_cooldown():
+                self._prefetch_all_constituents()
+                for p in ("zz500", "hs300", "kccy"):
+                    try:
+                        self.pool_snapshot(p)
+                    except MarketDataError:
+                        pass
+
+        _SWR_EXECUTOR.submit_bg(_task)
+
+    def _load_pool_tencent(self, pool: str) -> list[dict]:
+        """东财不可达时，通过中证官方成份股名单 + 腾讯 55 股并发分片批量盘口完成选股池容灾。"""
+        codes: list[str] = []
+        seen: set[str] = set()
+
+        def _extend_unique(seq) -> None:
+            for c in seq:
+                if c not in seen:
+                    seen.add(c)
+                    codes.append(c)
+
+        if pool == "hs300":
+            _extend_unique(self._get_csindex_codes("000300"))
+        elif pool == "zz500":
+            _extend_unique(self._get_csindex_codes("000905"))
+        elif pool == "kccy":
+            fut_931 = _IO_EXECUTOR.submit(self._get_csindex_codes, "931643")
+            got_any = False
+            try:
+                _extend_unique(self._get_csindex_codes("000688"))
+                got_any = True
+            except MarketDataError:
+                pass
+            try:
+                _extend_unique(fut_931.result())
+                got_any = True
+            except MarketDataError:
+                if not got_any:
+                    _extend_unique(_KCCY_FALLBACK_CODES)
+                else:
+                    _extend_unique(_KCCY_FALLBACK_CODES[:40])
+        elif pool == "active":
+            fut_688 = _IO_EXECUTOR.submit(self._get_csindex_codes, "000688")
+            _extend_unique(self._get_csindex_codes("000300"))
+            try:
+                _extend_unique(fut_688.result())
+            except MarketDataError:
+                pass
+        else:
+            raise ValueError(f"不支持的股票池：{pool}")
+
+        quotes = self.batch_quotes(codes)
+        items: list[dict] = []
+        for c in codes:
+            q = quotes.get(c)
+            if q is None:
+                continue
+            price = q["price"]
+            prev_c = q["prev_close"]
+            if (price is None or price <= 0.0) and (prev_c is None or prev_c <= 0.0):
+                continue
+            if (price is None or price <= 0.0) and prev_c is not None and prev_c > 0.0:
+                q = dict(q)
+                q["price"] = prev_c
+                q["tradable"] = False
+            items.append(q)
+
+        if not items:
+            raise MarketDataError(f"无法获取股票池 {pool} 的实时行情")
+
+        if pool == "active":
+            items.sort(
+                key=lambda x: float(x["amount_yuan"]) if x.get("amount_yuan") is not None else 0.0,
+                reverse=True,
+            )
+            return items[:150]
+        return items
+
     def pool_snapshot(self, pool: str = "hs300", *, watch_codes: list[str] | None = None) -> list[dict]:
-        """拉取指定选股池截面行情与财务指标（每页 100 条并发分页，毫秒级返回全池供四维打分）。"""
+        """拉取指定选股池截面行情与财务指标（每页 100 条并发分页，东财熔断时自动切中证+腾讯容灾）。"""
         if pool not in POOL_DEFS:
             raise ValueError(f"不支持的股票池：{pool}")
         if pool == "watchlist":
@@ -1516,6 +1851,9 @@ class MarketFeed:
             return [quotes[c] for c in codes if c in quotes]
 
         def _load_pool() -> list[dict]:
+            if self._is_em_in_cooldown():
+                return self._load_pool_tencent(pool)
+
             spec = POOL_DEFS[pool]
             fs = spec["fs"]
             pages = int(spec["pages"])
@@ -1526,17 +1864,25 @@ class MarketFeed:
                     "https://push2.eastmoney.com/api/qt/clist/get?"
                     f"pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f6&fs={fs}&fields={fields}"
                 )
-                d = self._get_json(url, timeout=6.5)
+                d = self._get_em_json(url, timeout=6.5)
                 return _list_node(_dict_node(d, "data"), "diff")
 
             raw_rows: list[dict] = []
-            if pages <= 1:
-                raw_rows = _fetch_page(1)
-            else:
-                tail_futs = [_IO_EXECUTOR.submit(_fetch_page, pn) for pn in range(2, pages + 1)]
-                raw_rows.extend(_fetch_page(1))
-                for fut in tail_futs:
-                    raw_rows.extend(fut.result())
+            try:
+                if pages <= 1:
+                    raw_rows = _fetch_page(1)
+                else:
+                    tail_futs = [_IO_EXECUTOR.submit(_fetch_page, pn) for pn in range(2, pages + 1)]
+                    try:
+                        raw_rows.extend(_fetch_page(1))
+                        for fut in tail_futs:
+                            raw_rows.extend(fut.result())
+                    except MarketDataError:
+                        for fut in tail_futs:
+                            fut.cancel()
+                        raise
+            except MarketDataError:
+                return self._load_pool_tencent(pool)
 
             parsed: list[dict] = []
             seen: set[str] = set()
@@ -1591,6 +1937,8 @@ class MarketFeed:
                         "tradable": tradable,
                     }
                 )
+            if not parsed:
+                return self._load_pool_tencent(pool)
             return parsed
 
         res = self._cache.get_or_load(f"pool:{pool}", _load_pool, fresh_ttl=12.0, stale_ttl=90.0)
@@ -1598,6 +1946,14 @@ class MarketFeed:
 
 
 _DEFAULT_FEED = MarketFeed()
+
+
+def reset_em_circuit_breaker() -> None:
+    """重置全局及默认实例的东方财富熔断状态（供测试隔离使用）。"""
+    global _DEFAULT_EM_COOLDOWN_UNTIL
+    with _EM_CB_LOCK:
+        _DEFAULT_EM_COOLDOWN_UNTIL = 0.0
+    _DEFAULT_FEED._em_cooldown_until = 0.0
 
 
 def default_feed() -> MarketFeed:

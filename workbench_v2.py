@@ -1111,6 +1111,10 @@ def reset_account(db, *, initial_cash: float = DEFAULT_INITIAL_CASH, feed: marke
     return {"ok": True, "account": get_account_overview(db, feed=feed)}
 
 
+_SCORED_POOL_LOCK = threading.Lock()
+_SCORED_POOL_CACHE: dict[tuple[int, str, str], tuple[object, list[dict], dict[str, int]]] = {}
+
+
 def screen_pool(
     db,
     *,
@@ -1120,7 +1124,7 @@ def screen_pool(
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
     """运行 0-100 多维量化选股雷达，按综合得分排序并统计信号分布。"""
-    feed = feed or market_feed.default_feed()
+    feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
     if mode not in quant_v2.MODES:
         raise ValueError("评分模式须为 swing 或 trend")
@@ -1129,25 +1133,53 @@ def screen_pool(
     ]
     watch_set = set(watch_codes)
     raw_items = feed.pool_snapshot(pool, watch_codes=watch_codes)
-    scored = [quant_v2.score_pool_item(item, mode=mode) for item in raw_items]
-    for s in scored:
-        s["in_watchlist"] = s["code"] in watch_set
-    scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] if x["pct_change"] is not None else 0.0), x["code"]))
 
-    counts = {"strong_bull": 0, "pullback_watch": 0, "neutral": 0, "avoid": 0}
-    for s in scored:
-        counts[s["rating"]] += 1
+    # 对真实 MarketFeed 的同一批 SWR 缓存快照复用四维打分与排序结果，避免 500 股热请求重复打分
+    can_cache = pool != "watchlist" and type(feed) is market_feed.MarketFeed and len(raw_items) > 0
+    cache_key = (id(feed), pool, mode)
+    cached_scored: list[dict] | None = None
+    counts: dict[str, int] | None = None
+    if can_cache:
+        anchor = raw_items[0]
+        with _SCORED_POOL_LOCK:
+            hit = _SCORED_POOL_CACHE.get(cache_key)
+            if hit is not None and hit[0] is anchor:
+                cached_scored = hit[1]
+                counts = dict(hit[2])
 
-    filtered = [s for s in scored if rating_filter == "all" or s["rating"] == rating_filter]
+    if cached_scored is None or counts is None:
+        base_scored = [quant_v2.score_pool_item(item, mode=mode) for item in raw_items]
+        base_scored.sort(
+            key=lambda x: (-x["total_score"], -(x["pct_change"] if x["pct_change"] is not None else 0.0), x["code"])
+        )
+        computed_counts = {"strong_bull": 0, "pullback_watch": 0, "neutral": 0, "avoid": 0}
+        for s in base_scored:
+            computed_counts[s["rating"]] += 1
+        if can_cache:
+            with _SCORED_POOL_LOCK:
+                _SCORED_POOL_CACHE[cache_key] = (raw_items[0], base_scored, computed_counts)
+        cached_scored = base_scored
+        counts = dict(computed_counts)
+
+    rows: list[dict] = []
+    for s in cached_scored:
+        if rating_filter != "all" and s["rating"] != rating_filter:
+            continue
+        row = dict(s)
+        row["in_watchlist"] = s["code"] in watch_set
+        rows.append(row)
+        if len(rows) >= 120:
+            break
+
     return {
         "pool": pool,
         "pool_label": market_feed.POOL_DEFS[pool]["label"],
         "pools": [{"id": k, "label": v["label"]} for k, v in market_feed.POOL_DEFS.items()],
         "mode": mode,
         "mode_label": "短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
-        "total_count": len(scored),
+        "total_count": len(cached_scored),
         "counts": counts,
-        "rows": filtered[:120],
+        "rows": rows,
     }
 
 

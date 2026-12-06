@@ -584,6 +584,238 @@ class FeedPerfTests(unittest.TestCase):
                 item["open"], item["close"], item["high"], item["low"] = o, c, h, l
             self.assertEqual(quant_v2.enrich_bars(series), _reference_enrich_bars(series))
 
+    def test_eastmoney_circuit_breaker_skips_em_and_populates_qq_sectors(self):
+        mono = [1000.0]
+        em_healthy = [False]
+        em_calls: list[str] = []
+        qq_calls: list[str] = []
+        lock = threading.Lock()
+
+        def _qq_quote_line(qq_sym: str, name: str, price: float, pct: float, amt_yuan: float = 5.6e9) -> str:
+            prev_c = round(price / (1.0 + pct / 100.0), 2)
+            chg = round(price - prev_c, 2)
+            high_p = round(max(price, prev_c) * 1.015, 2)
+            low_p = round(min(price, prev_c) * 0.985, 2)
+            code6 = qq_sym[2:]
+            return (
+                f'v_{qq_sym}="1~{name}~{code6}~{price:.2f}~{prev_c:.2f}~{prev_c:.2f}~120000~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~'
+                f'20261204150000~{chg:.2f}~{pct:.2f}~{high_p:.2f}~{low_p:.2f}~{price:.2f}/120000/{amt_yuan:.0f}~120000~{amt_yuan / 10000:.0f}~2.35~24.5~~{high_p:.2f}~{low_p:.2f}~3.1~820.0~820.0~3.2~{round(prev_c * 1.1, 2):.2f}~{round(prev_c * 0.9, 2):.2f}~1.38";'
+            )
+
+        def stub_http(url: str, timeout: float = 6.5) -> bytes:
+            if "eastmoney.com" in url:
+                with lock:
+                    em_calls.append(url)
+                if not em_healthy[0]:
+                    raise market_feed.MarketDataError("Remote end closed connection without response")
+                if "qt/stock/get" in url:
+                    return json.dumps(
+                        {
+                            "data": {
+                                "f58": "贵州茅台",
+                                "f43": 1520.0,
+                                "f60": 1500.0,
+                                "f46": 1505.0,
+                                "f44": 1530.0,
+                                "f45": 1498.0,
+                                "f47": 35000,
+                                "f48": 5.3e9,
+                                "f50": 1.25,
+                                "f51": 1650.0,
+                                "f52": 1350.0,
+                                "f86": 1764831600,
+                                "f116": 1.9e12,
+                                "f117": 1.9e12,
+                                "f127": "酿酒行业",
+                                "f162": 22.0,
+                                "f167": 7.5,
+                                "f168": 0.35,
+                                "f169": 20.0,
+                                "f170": 1.33,
+                                "f173": 30.2,
+                            }
+                        }
+                    ).encode("utf-8")
+                raise AssertionError(f"未预期东财 URL: {url}")
+
+            with lock:
+                qq_calls.append(url)
+            if "qt.gtimg.cn/q=" in url:
+                q_syms = url.split("q=", 1)[1].split(",")
+                lines = []
+                for idx, sym in enumerate(q_syms):
+                    pct = round(3.8 - idx * 0.45, 2)
+                    lines.append(_qq_quote_line(sym, f"标的{sym}", 100.0 + idx, pct, (300 - idx) * 1e8))
+                return "\n".join(lines).encode("gbk")
+            if "web.ifzq.gtimg.cn/appstock/app/fqkline/get" in url:
+                rows = [
+                    [f"2026-11-{(i % 28) + 1:02d}", "1480.0", f"{1485.0 + i:.2f}", f"{1492.0 + i:.2f}", f"{1475.0 + i:.2f}", "32000"]
+                    for i in range(40)
+                ]
+                return json.dumps({"data": {"sh600519": {"qfqday": rows}}}).encode("utf-8")
+            if "web.ifzq.gtimg.cn/appstock/app/minute/query" in url:
+                return json.dumps(
+                    {
+                        "data": {
+                            "sh600519": {
+                                "qt": {"sh600519": ["1", "贵州茅台", "600519", "1510.0", "1500.0"]},
+                                "data": {"data": ["0930 1502.0 1200 180240000", "0931 1510.0 2600 391640000"]},
+                            }
+                        }
+                    }
+                ).encode("utf-8")
+            if "smartbox.gtimg.cn" in url:
+                return b'v_hint="sh~600519~\\u8d35\\u5dde\\u8305\\u53f0~gzmt~GP-A^sz~000858~\\u4e94\\u7cae\\u6db2~wly~GP-A"'
+            if "000300cons.xls" in url:
+                return b"XLS_300"
+            raise AssertionError(f"未预期备用 URL: {url}")
+
+        sheet_300 = mock.Mock(nrows=6)
+        sheet_300.row_values.return_value = ["日期Date", "成份券代码Constituent Code", "交易所Exchange"]
+        sheet_300.cell_value.side_effect = lambda r, c: [
+            "20261204",
+            f"{600000 + r:06d}",
+            "上海证券交易所",
+        ][c]
+
+        feed = market_feed.MarketFeed(
+            http_get=stub_http,
+            clock=lambda: datetime(2026, 12, 4, 14, 30, tzinfo=market_feed.SHANGHAI),
+            time_fn=lambda: mono[0],
+            em_cooldown_seconds=180.0,
+        )
+
+        with mock.patch("xlrd.open_workbook") as mock_xlrd:
+            mock_xlrd.return_value.sheet_by_index.return_value = sheet_300
+
+            # 1. 首次 stock_detail 触发东财异常并立即开启 180s 熔断，回退 batch_quotes 时已不再二次请求东财
+            det = feed.stock_detail("sh.600519")
+            self.assertEqual(det["code"], "sh.600519")
+            self.assertTrue(feed._is_em_in_cooldown())
+            em_count_after_trip = len(em_calls)
+            self.assertEqual(em_count_after_trip, 1)
+
+            # 2. 熔断冷却期内，overview / stock_chart(day+intraday) / batch_quotes / search_stocks / pool_snapshot 零东财请求
+            mono[0] = 1050.0
+            qq_before_ov = len(qq_calls)
+            ov = feed.market_overview()
+            self.assertEqual(len(em_calls), em_count_after_trip)
+            # 熔断期内 overview 单次批量请求同时拉回 4 大指数 + 领涨/领跌行业
+            self.assertEqual(len(qq_calls) - qq_before_ov, 1)
+            self.assertEqual(len(ov["indices"]), 4)
+            self.assertEqual(len(ov["leading_sectors"]), 6)
+            self.assertEqual(len(ov["lagging_sectors"]), 4)
+            self.assertGreater(ov["leading_sectors"][0]["pct_change"], ov["lagging_sectors"][0]["pct_change"])
+            self.assertTrue(all(s["leader_code"] is not None for s in ov["leading_sectors"]))
+
+            day_chart = feed.stock_chart("sh.600519", period="day", limit=40)
+            self.assertEqual(len(day_chart["bars"]), 40)
+            intra_chart = feed.stock_chart("sh.600519", period="intraday")
+            self.assertEqual(len(intra_chart["points"]), 2)
+            bq = feed.batch_quotes(["sh.600036", "sz.002594"])
+            self.assertEqual(set(bq.keys()), {"sh.600036", "sz.002594"})
+            found = feed.search_stocks("600519", limit=5)
+            self.assertEqual(found[0]["code"], "sh.600519")
+            self.assertEqual(found[0]["name"], "贵州茅台")
+            pool_rows = feed.pool_snapshot("hs300")
+            self.assertEqual(len(pool_rows), 5)
+            # 全程 0 次额外东财请求
+            self.assertEqual(len(em_calls), em_count_after_trip)
+
+            # 3. 超过 180s 熔断窗口后东财恢复，自动切回主源
+            mono[0] = 1200.0
+            em_healthy[0] = True
+            self.assertFalse(feed._is_em_in_cooldown())
+            det_recovered = feed.stock_detail("sh.600519")
+            self.assertEqual(det_recovered["industry"], "酿酒行业")
+            self.assertGreater(len(em_calls), em_count_after_trip)
+
+    def test_pool_snapshot_csindex_and_tencent_failover_all_pools(self):
+        qq_batches: list[int] = []
+        lock = threading.Lock()
+
+        def stub_failover(url: str, timeout: float = 6.5) -> bytes:
+            if "eastmoney.com" in url:
+                raise market_feed.MarketDataError("Eastmoney connection reset")
+            if "000300cons.xls" in url:
+                return b"CONS_300"
+            if "000905cons.xls" in url:
+                return b"CONS_500"
+            if "000688cons.xls" in url:
+                return b"CONS_688"
+            if "931643cons.xls" in url:
+                raise market_feed.MarketDataError("931643 CDN temporary 404")
+            if "qt.gtimg.cn/q=" in url:
+                syms = url.split("q=", 1)[1].split(",")
+                with lock:
+                    qq_batches.append(len(syms))
+                lines = []
+                for sym in syms:
+                    c6 = sym[2:]
+                    rank_num = int(c6[-3:])
+                    price = 20.0 + (rank_num % 80) * 0.5
+                    prev_c = round(price / 1.02, 2)
+                    amt = float((1000 - rank_num) * 10_000_000)
+                    lines.append(
+                        f'v_{sym}="1~样本{c6}~{c6}~{price:.2f}~{prev_c:.2f}~{prev_c:.2f}~80000~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~~'
+                        f'20261204150000~{price - prev_c:.2f}~2.00~{price * 1.01:.2f}~{prev_c * 0.99:.2f}~{price:.2f}/80000/{amt:.0f}~80000~{amt / 10000:.0f}~2.5~18.5~~0~0~2.0~320.0~320.0~2.1~{prev_c * 1.1:.2f}~{prev_c * 0.9:.2f}~1.45";'
+                    )
+                return "\n".join(lines).encode("gbk")
+            raise AssertionError(f"未预期 URL: {url}")
+
+        def _make_sheet(prefix_num: int, count: int, exch: str):
+            sh = mock.Mock(nrows=count + 1)
+            sh.row_values.return_value = ["日期Date", "成份券代码Constituent Code", "交易所Exchange"]
+            sh.cell_value.side_effect = lambda r, c: ["20261204", f"{prefix_num + r:06d}", exch][c]
+            return sh
+
+        sheets = {
+            b"CONS_300": _make_sheet(600000, 130, "上海证券交易所"),
+            b"CONS_500": _make_sheet(500, 120, "深圳证券交易所"),
+            b"CONS_688": _make_sheet(688000, 50, "上海证券交易所"),
+        }
+
+        def fake_open_wb(*, file_contents: bytes):
+            wb = mock.Mock()
+            wb.sheet_by_index.return_value = sheets[file_contents]
+            return wb
+
+        feed = market_feed.MarketFeed(
+            http_get=stub_failover,
+            clock=lambda: datetime(2026, 12, 4, 15, 5, tzinfo=market_feed.SHANGHAI),
+        )
+        import db_backend
+        import workbench_v2
+
+        mem_db = db_backend.connect_sqlite(":memory:")
+        try:
+            with mock.patch("xlrd.open_workbook", side_effect=fake_open_wb):
+                hs = workbench_v2.screen_pool(mem_db, pool="hs300", mode="swing", feed=feed)
+                self.assertEqual(hs["total_count"], 130)
+                self.assertEqual(len(hs["rows"]), 120)
+                # 130 只股票按 55 股/批切分为 [55, 55, 20] 并发请求
+                self.assertTrue(all(sz <= 55 for sz in qq_batches))
+
+                zz = workbench_v2.screen_pool(mem_db, pool="zz500", mode="trend", feed=feed)
+                self.assertEqual(zz["total_count"], 120)
+
+                # kccy 在 931643 异常时合并 000688(50只) + 双创龙头兜底名单
+                kc = workbench_v2.screen_pool(mem_db, pool="kccy", mode="swing", feed=feed)
+                self.assertGreaterEqual(kc["total_count"], 75)
+
+                # active 合并 000300 + 000688 并按成交额降序截取前 150 只
+                ac = workbench_v2.screen_pool(mem_db, pool="active", mode="swing", feed=feed)
+                self.assertEqual(ac["total_count"], 150)
+
+                # 热缓存二次 screen_pool 复用已打分快照 (<1ms)
+                t0 = time.perf_counter()
+                hs_warm = workbench_v2.screen_pool(mem_db, pool="hs300", mode="swing", feed=feed)
+                warm_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(hs_warm["total_count"], 130)
+                self.assertLess(warm_ms, 2.0)
+        finally:
+            mem_db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

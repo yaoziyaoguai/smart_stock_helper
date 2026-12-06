@@ -970,6 +970,8 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 threading.Thread(target=server.shutdown, daemon=True).start()
             signal.signal(signal.SIGTERM, _graceful_stop)
             signal.signal(signal.SIGINT, _graceful_stop)
+            if parsed_origin is not None:
+                market_feed.default_feed().warm_background()
         origin_hint = f"（公开来源 {parsed_origin[0]}://{parsed_origin[1]}）" if parsed_origin is not None else ""
         print(f"观市个人工作台 http://{host}:{server.server_port}/{origin_hint}", flush=True)
         server.serve_forever()
