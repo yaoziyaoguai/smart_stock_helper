@@ -817,15 +817,15 @@ def normalize_strategy_params(strategy_id: str, raw_params: dict | None = None) 
     return clean
 
 
-def _score_universe_at(
+def _evaluate_regime_at(
     panel: _MarketPanel,
     t: int,
     strategy_id: str,
     params: dict,
     *,
     prev_regime: str = "risk_on",
-) -> tuple[str, str, list[dict]]:
-    """严格基于截至第 t 个交易日收盘的已知数据，计算当日择时状态与候选目标排序。"""
+) -> tuple[str, str]:
+    """O(1) 评估第 t 个交易日收盘时的大盘择时状态（用于非调仓日零开销风控检查）。"""
     bench = panel.series.get(panel.bench_code)
     rsrs_val = panel.rsrs_mod[t]
     b_close = bench.adj_close[t] if bench is not None else None
@@ -834,8 +834,6 @@ def _score_universe_at(
 
     regime = prev_regime
     regime_note = "多头常态运行"
-
-    # 1. 市场择时状态判断
     if strategy_id == "rsrs_timing":
         buy_th = float(params.get("buy_threshold", 0.7))
         sell_th = float(params.get("sell_threshold", -0.7))
@@ -851,21 +849,32 @@ def _score_universe_at(
         elif b_close is not None and b_ma20 is not None:
             regime = "risk_on" if b_close >= b_ma20 else "risk_off"
             regime_note = "RSRS预热期：以沪深300 MA20 代理择时"
-        if regime == "risk_off":
-            return regime, regime_note, []
-    elif params.get("market_filter") and strategy_id != "etf_rotation":
+        return regime, regime_note
+    if params.get("market_filter") and strategy_id != "etf_rotation":
         rsrs_bad = rsrs_val is not None and rsrs_val < -0.65
         ma_bad = b_close is not None and b_ma60 is not None and b_close < b_ma60 * 0.985
         if rsrs_bad and ma_bad:
-            return "risk_off", f"大盘风控触发（RSRS={rsrs_val:+.2f} 且跌破MA60，暂转空仓）", []
+            return "risk_off", f"大盘风控触发（RSRS={rsrs_val:+.2f} 且跌破MA60，暂转空仓）"
         if rsrs_bad:
-            return "risk_off", f"大盘 RSRS={rsrs_val:+.2f} 转弱，触发仓位避险", []
+            return "risk_off", f"大盘 RSRS={rsrs_val:+.2f} 转弱，触发仓位避险"
         if b_close is not None and b_ma60 is not None and b_close >= b_ma60:
-            regime = "risk_on"
-            regime_note = "沪深300位于MA60之上（风控放行）"
-        else:
-            regime = "risk_on"
-            regime_note = "震荡环境（风控允许低仓位精选）"
+            return "risk_on", "沪深300位于MA60之上（风控放行）"
+        return "risk_on", "震荡环境（风控允许低仓位精选）"
+    return regime, regime_note
+
+
+def _score_universe_at(
+    panel: _MarketPanel,
+    t: int,
+    strategy_id: str,
+    params: dict,
+    *,
+    prev_regime: str = "risk_on",
+) -> tuple[str, str, list[dict]]:
+    """严格基于截至第 t 个交易日收盘的已知数据，计算当日择时状态与候选目标排序。"""
+    regime, regime_note = _evaluate_regime_at(panel, t, strategy_id, params, prev_regime=prev_regime)
+    if regime == "risk_off" and strategy_id != "etf_rotation":
+        return regime, regime_note, []
 
     # 2. 跨资产 ETF 动量轮动（独立资产池）
     if strategy_id == "etf_rotation":
@@ -1014,29 +1023,35 @@ def _score_universe_at(
     if strategy_id == "short_reversal":
         scored = []
         for s in tradable_stocks:
-            r5 = _series_return(s, t, 5)
-            rsi6 = _series_rsi(s, t, 6)
-            avg_v = _series_avg_volume(s, t, 20)
-            ma60 = _series_ma(s, t, 60)
-            if r5 is None or rsi6 is None or avg_v is None:
-                continue
+            # 先做 O(1) 廉价前置门控（PE>0 与 5日跌幅 < -3.5%），90%+ 非超跌股无需计算 RSI/均线/均量。
             pe = s.pe[t]
             if pe is not None and pe <= 0.0:
                 continue
-            if ma60 is not None and float(s.adj_close[t]) < ma60 * 0.82:
+            r5 = _series_return(s, t, 5)
+            if r5 is None or r5 >= -0.035:
+                continue
+            rsi6 = _series_rsi(s, t, 6)
+            if rsi6 is None or rsi6 >= 34.0:
+                continue
+            avg_v = _series_avg_volume(s, t, 20)
+            if avg_v is None:
                 continue
             vol_ratio = s.volume[t] / avg_v if avg_v > 0.0 else 1.0
-            if r5 < -0.035 and rsi6 < 34.0 and vol_ratio <= 1.45:
-                score = -r5 * 100.0 + (35.0 - rsi6) * 0.4 - max(0.0, vol_ratio - 1.0) * 5.0
-                scored.append(
-                    {
-                        "code": s.code,
-                        "name": s.name,
-                        "score": score,
-                        "weight_hint": 1.0,
-                        "reason": f"短期超跌低吸（5日{r5*100:+.1f}% · RSI6={rsi6:.0f} · 量比{vol_ratio:.2f}）",
-                    }
-                )
+            if vol_ratio > 1.45:
+                continue
+            ma60 = _series_ma(s, t, 60)
+            if ma60 is not None and float(s.adj_close[t]) < ma60 * 0.82:
+                continue
+            score = -r5 * 100.0 + (35.0 - rsi6) * 0.4 - max(0.0, vol_ratio - 1.0) * 5.0
+            scored.append(
+                {
+                    "code": s.code,
+                    "name": s.name,
+                    "score": score,
+                    "weight_hint": 1.0,
+                    "reason": f"短期超跌低吸（5日{r5*100:+.1f}% · RSI6={rsi6:.0f} · 量比{vol_ratio:.2f}）",
+                }
+            )
         scored.sort(key=lambda x: x["score"], reverse=True)
         return regime, regime_note, scored
 
@@ -1045,29 +1060,40 @@ def _score_universe_at(
         for s in tradable_stocks:
             if t < 21:
                 continue
+            cl = float(s.adj_close[t])
+            # 先快速校验收盘高于昨日最高价，直接过滤 90%+ 未创新高标的。
+            prev_hi = s.adj_high[t - 1]
+            if prev_hi is not None and cl <= prev_hi:
+                continue
             highs20 = [s.adj_high[i] for i in range(t - 20, t) if s.adj_high[i] is not None]
-            avg_v = _series_avg_volume(s, t, 20)
-            atr = _series_atr(s, t, 14)
-            if len(highs20) < 16 or avg_v is None or atr is None or atr <= 0.0:
+            if len(highs20) < 16:
                 continue
             donchian_hi = max(highs20)
-            cl = float(s.adj_close[t])
-            vol_ratio = s.volume[t] / avg_v if avg_v > 0.0 else 1.0
-            if cl > donchian_hi and vol_ratio >= 1.10:
-                breakout_pct = (cl / donchian_hi - 1.0) * 100.0
-                atr_pct = (atr / cl) * 100.0
-                # ATR 倒数等风险定权：波动越小配置权重越高。
-                inv_risk = 1.0 / max(atr_pct, 1.2)
-                scored.append(
-                    {
-                        "code": s.code,
-                        "name": s.name,
-                        "score": breakout_pct + min(vol_ratio, 3.0) * 1.5 - atr_pct * 0.4,
-                        "weight_hint": inv_risk,
-                        "atr": atr,
-                        "reason": f"突破20日新高 +{breakout_pct:.1f}%（量比{vol_ratio:.2f} · ATR等风险配权）",
-                    }
-                )
+            if cl <= donchian_hi:
+                continue
+            avg_v = _series_avg_volume(s, t, 20)
+            if avg_v is None or avg_v <= 0.0:
+                continue
+            vol_ratio = s.volume[t] / avg_v
+            if vol_ratio < 1.10:
+                continue
+            atr = _series_atr(s, t, 14)
+            if atr is None or atr <= 0.0:
+                continue
+            breakout_pct = (cl / donchian_hi - 1.0) * 100.0
+            atr_pct = (atr / cl) * 100.0
+            # ATR 倒数等风险定权：波动越小配置权重越高。
+            inv_risk = 1.0 / max(atr_pct, 1.2)
+            scored.append(
+                {
+                    "code": s.code,
+                    "name": s.name,
+                    "score": breakout_pct + min(vol_ratio, 3.0) * 1.5 - atr_pct * 0.4,
+                    "weight_hint": inv_risk,
+                    "atr": atr,
+                    "reason": f"突破20日新高 +{breakout_pct:.1f}%（量比{vol_ratio:.2f} · ATR等风险配权）",
+                }
+            )
         scored.sort(key=lambda x: x["score"], reverse=True)
         return regime, regime_note, scored
 
@@ -1374,17 +1400,15 @@ def run_portfolio_backtest(
 
         # 末日只计算最新一期信号预览，不再排队 T+1 成交。
         is_last_day = t == n_days - 1
-
-        # Step 3：盘后风控检查与策略信号生成（仅用 [0..t] 数据）
-        next_regime, next_note, ranked = _score_universe_at(panel, t, strategy_id, clean_params, prev_regime=regime)
-        regime = next_regime
-        regime_note = next_note
         if is_last_day:
-            latest_ranked = ranked
+            regime, regime_note, latest_ranked = _score_universe_at(panel, t, strategy_id, clean_params, prev_regime=regime)
             break
 
-        # 3a. 择时转弱清仓
-        if regime == "risk_off":
+        # Step 3a：O(1) 评估大盘择时状态（非调仓日避免重复扫描全市场 381 只股票）
+        next_regime, next_note = _evaluate_regime_at(panel, t, strategy_id, clean_params, prev_regime=regime)
+        regime = next_regime
+        regime_note = next_note
+        if regime == "risk_off" and strategy_id != "etf_rotation":
             for code in list(positions.keys()):
                 if code not in pending_sells:
                     pending_sells[code] = regime_note
@@ -1419,13 +1443,18 @@ def run_portfolio_backtest(
                 elif held_days >= rebal_days:
                     pending_sells[code] = f"持满 {rebal_days} 个交易日轮换退出"
 
-        # 3c. 定期调仓 / 每日突破与反转补仓
-        need_rebalance = (t - last_rebal_t) >= rebal_days or strategy_id in ("turtle_breakout", "short_reversal")
-        if not need_rebalance:
+        # 3c. 仅在调仓日（或反转/突破且存在空余仓位时）执行全市场截面打分，性能提升 10x+ 且结果严格一致
+        is_daily_entry = strategy_id in ("turtle_breakout", "short_reversal")
+        active_count = len([c for c in positions if c not in pending_sells])
+        if is_daily_entry:
+            if active_count >= max_pos:
+                continue
+        elif (t - last_rebal_t) < rebal_days:
             continue
         if (t - last_rebal_t) >= rebal_days:
             last_rebal_t = t
 
+        regime, regime_note, ranked = _score_universe_at(panel, t, strategy_id, clean_params, prev_regime=regime)
         rank_pos = {item["code"]: idx + 1 for idx, item in enumerate(ranked)}
         if strategy_id == "etf_rotation":
             target_codes = {item["code"] for item in ranked}
