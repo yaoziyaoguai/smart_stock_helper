@@ -1368,12 +1368,6 @@ html[data-theme="dark"] {
     white-space: normal;
     text-align: left;
   }
-  .bt-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .plan-form-row-3 {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 /* 新手 3 步上手条 */
@@ -1474,6 +1468,7 @@ html[data-theme="dark"] {
   width: min(620px, 100%);
   max-height: min(86vh, 720px);
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
@@ -1481,7 +1476,11 @@ html[data-theme="dark"] {
   box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
   padding: 18px 20px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
+}
+.v2-modal > * {
+  min-width: 0;
 }
 .v2-modal.wide {
   width: min(780px, 100%);
@@ -1665,5 +1664,28 @@ html[data-theme="dark"] {
   }
   .guide-flow {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .v2-modal-backdrop {
+    padding: 10px;
+  }
+  .v2-modal {
+    padding: 14px;
+    gap: 12px;
+  }
+  .v2-modal-head {
+    align-items: flex-start;
+  }
+  .v2-modal-head h2 {
+    font-size: 15px;
+    line-height: 1.35;
+  }
+  .bt-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .plan-form-row-3 {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
