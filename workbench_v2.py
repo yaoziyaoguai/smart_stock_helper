@@ -196,6 +196,80 @@ def v2_personal_ddl(schema_prefix: str = "", *, pg: bool = False) -> tuple[str, 
             created_at TEXT NOT NULL
         )
         """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {p}v2_quant_bots(
+            id {id_col},
+            name TEXT NOT NULL,
+            strategy_id TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('active', 'paused')),
+            pool TEXT NOT NULL,
+            initial_cash {num_t} NOT NULL CHECK (initial_cash > 0),
+            cash {num_t} NOT NULL CHECK (cash >= 0),
+            params_json TEXT NOT NULL,
+            started_date TEXT NOT NULL,
+            last_run_date TEXT,
+            last_rebalance_date TEXT,
+            last_synced_at TEXT NOT NULL,
+            regime_state TEXT NOT NULL DEFAULT 'risk_on',
+            regime_note TEXT NOT NULL DEFAULT '',
+            realized_pnl {num_t} NOT NULL DEFAULT 0.0,
+            peak_equity {num_t} NOT NULL CHECK (peak_equity > 0),
+            max_drawdown_pct {num_t} NOT NULL DEFAULT 0.0,
+            total_trades INTEGER NOT NULL DEFAULT 0,
+            win_trades INTEGER NOT NULL DEFAULT 0,
+            closed_trades INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {p}v2_quant_positions(
+            bot_id BIGINT NOT NULL REFERENCES {p}v2_quant_bots(id) ON DELETE CASCADE,
+            code TEXT NOT NULL,
+            name TEXT NOT NULL,
+            quantity INTEGER NOT NULL CHECK (quantity > 0),
+            avg_cost {num_t} NOT NULL,
+            opened_date TEXT NOT NULL,
+            last_buy_date TEXT NOT NULL,
+            highest_price {num_t} NOT NULL,
+            stop_price {num_t},
+            entry_reason TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(bot_id, code)
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {p}v2_quant_orders(
+            id {id_col},
+            bot_id BIGINT NOT NULL REFERENCES {p}v2_quant_bots(id) ON DELETE CASCADE,
+            trade_date TEXT NOT NULL,
+            signal_date TEXT NOT NULL,
+            code TEXT NOT NULL,
+            name TEXT NOT NULL,
+            side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+            quantity INTEGER NOT NULL CHECK (quantity >= 0),
+            exec_price {num_t} NOT NULL,
+            amount {num_t} NOT NULL,
+            fee {num_t} NOT NULL DEFAULT 0.0,
+            status TEXT NOT NULL CHECK (status IN ('filled', 'skipped')),
+            realized_pnl {num_t},
+            reason TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {p}v2_quant_nav(
+            bot_id BIGINT NOT NULL REFERENCES {p}v2_quant_bots(id) ON DELETE CASCADE,
+            day TEXT NOT NULL,
+            equity {num_t} NOT NULL,
+            cash {num_t} NOT NULL,
+            market_value {num_t} NOT NULL,
+            return_pct {num_t} NOT NULL,
+            benchmark_close {num_t},
+            benchmark_return_pct {num_t},
+            position_count INTEGER NOT NULL DEFAULT 0,
+            regime_note TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(bot_id, day)
+        )
+        """,
     )
 
 
@@ -207,7 +281,12 @@ def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
             if cache_key in _V2_SCHEMA_READY:
                 return
     is_pg = db_backend.is_postgres_conn(db)
-    if not db_backend.has_table(db, "v2_account") or not db_backend.has_table(db, "v2_ai_cache"):
+    if (
+        not db_backend.has_table(db, "v2_account")
+        or not db_backend.has_table(db, "v2_ai_cache")
+        or not db_backend.has_table(db, "v2_quant_bots")
+        or not db_backend.has_table(db, "v2_quant_nav")
+    ):
         with db_backend.transaction(db):
             for sql in v2_personal_ddl("", pg=is_pg):
                 db.execute(sql)
@@ -241,10 +320,12 @@ def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
 
 
 def calc_trade_fee(code: str, side: str, amount: float) -> float:
-    """真实 A 股交易税费核算：佣金万2.5（最低5元）+ 沪市过户费十万分之1 + 卖出印花税万5。"""
+    """真实 A 股交易税费核算：佣金万2.5（最低5元）；股票另计沪市过户费十万分之1与卖出印花税万5，场内 ETF 免印花税与过户费。"""
     if amount <= 0:
         return 0.0
     commission = max(round(amount * 0.00025, 2), 5.00)
+    if market_feed.is_etf_code(code):
+        return round(commission, 2)
     transfer = round(amount * 0.00001, 2) if code.startswith("sh.") else 0.0
     stamp_tax = round(amount * 0.0005, 2) if side == "sell" else 0.0
     return round(commission + transfer + stamp_tax, 2)

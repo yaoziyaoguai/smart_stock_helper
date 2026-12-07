@@ -99,8 +99,13 @@ class MarketDataError(RuntimeError):
     """上游实时或历史行情服务暂不可用。"""
 
 
+def is_etf_code(code: str) -> bool:
+    """判断标准代码是否属于 A 股场内 ETF（沪市 51/56/58、深市 15/16 开头）。"""
+    return code.startswith(("sh.51", "sh.56", "sh.58", "sz.15", "sz.16"))
+
+
 def normalize_symbol(raw: str) -> str:
-    """将各种股票代码输入标准化为 sh.600519 / sz.002594 / bj.430047 格式。"""
+    """将各种股票或 ETF 代码输入标准化为 sh.600519 / sz.002594 / sh.510300 格式。"""
     if not isinstance(raw, str):
         raise ValueError("股票代码须为字符串")
     text = raw.strip().lower()
@@ -111,9 +116,9 @@ def normalize_symbol(raw: str) -> str:
     if m2:
         return f"{m2.group(1).lower()}.{m2.group(2)}"
     if BARE_RE.fullmatch(text):
-        if text.startswith("6"):
+        if text.startswith(("6", "5")):
             return f"sh.{text}"
-        if text.startswith(("0", "3")):
+        if text.startswith(("0", "3", "1")):
             return f"sz.{text}"
         if text.startswith(("4", "8", "9")):
             return f"bj.{text}"
@@ -121,6 +126,8 @@ def normalize_symbol(raw: str) -> str:
 
 
 def board_name(code: str) -> str:
+    if is_etf_code(code):
+        return "ETF"
     market, digits = code.split(".")
     if market == "sh" and digits.startswith(("688", "689")):
         return "科创板"

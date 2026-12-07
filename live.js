@@ -53,6 +53,7 @@ let currentPeriod = 'day';
 let currentSubInd = 'vol';
 let klineZoomCount = 75;
 let railTab = 'watch';
+let tradeTab = 'manual';
 let screenerPool = 'hs300';
 let screenerRating = 'all';
 let screenerQuery = '';
@@ -557,18 +558,36 @@ function closeQuickPlanModal() {
   if (modal) modal.hidden = true;
 }
 
+function closeQuantBacktestModal() {
+  const modal = byId('quant-bt-modal');
+  if (modal) modal.hidden = true;
+}
+
+function closeQuantBotModal() {
+  const modal = byId('quant-bot-modal');
+  if (modal) modal.hidden = true;
+}
+
 function closeActionModals() {
   closeBacktestModal();
   closeQuickPlanModal();
+  closeQuantBacktestModal();
+  closeQuantBotModal();
 }
 
 function initActionModals() {
   const btModal = byId('bt-modal');
   const planModal = byId('plan-modal');
+  const qBtModal = byId('quant-bt-modal');
+  const qBotModal = byId('quant-bot-modal');
   const btClose = byId('bt-modal-close');
   const planClose = byId('plan-modal-close');
+  const qBtClose = byId('quant-bt-close');
+  const qBotClose = byId('quant-bot-close');
   if (btClose) btClose.onclick = closeBacktestModal;
   if (planClose) planClose.onclick = closeQuickPlanModal;
+  if (qBtClose) qBtClose.onclick = closeQuantBacktestModal;
+  if (qBotClose) qBotClose.onclick = closeQuantBotModal;
   if (btModal) {
     btModal.addEventListener('click', ev => {
       if (ev.target === btModal) closeBacktestModal();
@@ -579,9 +598,21 @@ function initActionModals() {
       if (ev.target === planModal) closeQuickPlanModal();
     });
   }
+  if (qBtModal) {
+    qBtModal.addEventListener('click', ev => {
+      if (ev.target === qBtModal) closeQuantBacktestModal();
+    });
+  }
+  if (qBotModal) {
+    qBotModal.addEventListener('click', ev => {
+      if (ev.target === qBotModal) closeQuantBotModal();
+    });
+  }
   document.addEventListener('keydown', ev => {
     if (ev.key !== 'Escape') return;
-    if (planModal && !planModal.hidden) closeQuickPlanModal();
+    if (qBotModal && !qBotModal.hidden) closeQuantBotModal();
+    else if (qBtModal && !qBtModal.hidden) closeQuantBacktestModal();
+    else if (planModal && !planModal.hidden) closeQuickPlanModal();
     else if (btModal && !btModal.hidden) closeBacktestModal();
   });
 }
@@ -1815,6 +1846,52 @@ function renderDualCurveSvg(points, stratKey, benchKey, stratLabel, benchLabel) 
   `;
 }
 
+function renderMultiCurveSvg(dates, seriesList) {
+  if (!dates || dates.length < 2 || !seriesList || !seriesList.length) {
+    return '<div style="padding:26px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">启动自动策略舱并经过 2 个以上交易日后，这里将实时绘制「手动账户 vs 自动量化策略 vs 沪深300」多线收益对比图</div>';
+  }
+  const W = 680, H = 200, padX = 48, padY = 18;
+  const allVals = seriesList.flatMap(s => s.values.map(v => Number(v || 0)));
+  let minV = Math.min(0, ...allVals);
+  let maxV = Math.max(0.5, ...allVals);
+  const span = Math.max(0.5, maxV - minV);
+  minV -= span * 0.14;
+  maxV += span * 0.14;
+  const xOf = i => padX + (i / (dates.length - 1)) * (W - padX - 20);
+  const yOf = v => padY + (1 - (v - minV) / (maxV - minV)) * (H - padY - 26);
+  const zeroY = yOf(0).toFixed(1);
+  const midY = yOf((maxV + minV) / 2).toFixed(1);
+
+  const linesSvg = seriesList.map(s => {
+    const pts = s.values.map((v, i) => `${xOf(i).toFixed(1)},${yOf(Number(v || 0)).toFixed(1)}`).join(' ');
+    const dash = s.dashed ? ' stroke-dasharray="5 3"' : '';
+    const w = s.dashed ? '1.8' : '2.3';
+    return `<polyline fill="none" stroke="${escapeHtml(s.color)}" stroke-width="${w}"${dash} points="${pts}"/>`;
+  }).join('');
+
+  const legendHtml = seriesList.map(s => {
+    const lastV = Number(s.values[s.values.length - 1] || 0);
+    return `<span class="q-legend-item" style="color:${escapeHtml(s.color)}">● ${escapeHtml(s.label)} ${fmtPct(lastV)}</span>`;
+  }).join('');
+
+  return `
+    <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--text-sub);margin-bottom:4px">
+      <span>${escapeHtml(dates[0])} 至 ${escapeHtml(dates[dates.length - 1])}</span>
+    </div>
+    <div class="q-legend-row">${legendHtml}</div>
+    <div class="nav-svg-wrap">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        <line x1="${padX}" y1="${midY}" x2="${W - 20}" y2="${midY}" stroke="var(--border)" stroke-dasharray="2 3"/>
+        <line x1="${padX}" y1="${zeroY}" x2="${W - 20}" y2="${zeroY}" stroke="var(--border-strong)" stroke-dasharray="4 3"/>
+        <text x="${padX - 6}" y="${Number(zeroY) + 4}" text-anchor="end" fill="var(--text-sub)" font-size="10">0%</text>
+        <text x="${padX - 6}" y="${padY + 6}" text-anchor="end" fill="var(--text-sub)" font-size="10">${maxV.toFixed(1)}%</text>
+        <text x="${padX - 6}" y="${H - 22}" text-anchor="end" fill="var(--text-sub)" font-size="10">${minV.toFixed(1)}%</text>
+        ${linesSvg}
+      </svg>
+    </div>
+  `;
+}
+
 /* ==================== 页面 1：看盘（一屏三栏联动终端） ==================== */
 async function fetchWatchNetwork(requestedCode, period, mode, needBoot, needStock) {
   if (needBoot && needStock) {
@@ -2966,7 +3043,613 @@ function mountReviewDom(screen, seq, rev, params) {
   }
 }
 
-/* ==================== 页面 4：模拟交易（7×24 仿真实券商账户） ==================== */
+/* ==================== 页面 4：模拟交易（手动实盘演练 + 量化自动模拟舱） ==================== */
+function renderTradeModeBarHtml(activeTab, rightHtml, activeBotCount = null) {
+  const quantTag = activeBotCount !== null && activeBotCount > 0
+    ? `<span class="pill bull" style="padding:0 6px;font-size:10.5px">${activeBotCount} 运行中</span>`
+    : '<span class="pill neutral" style="padding:0 6px;font-size:10.5px">7 策略</span>';
+  return `
+    <div class="trade-mode-bar">
+      <div class="trade-subnav" role="tablist" aria-label="模拟交易模式">
+        <button type="button" role="tab" aria-selected="${activeTab === 'manual'}" data-trade-tab="manual" class="${activeTab === 'manual' ? 'active' : ''}">手动模拟交易</button>
+        <button type="button" role="tab" aria-selected="${activeTab === 'quant'}" data-trade-tab="quant" class="${activeTab === 'quant' ? 'active' : ''}">量化自动模拟 ${quantTag}</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${rightHtml || ''}</div>
+    </div>
+  `;
+}
+
+function bindTradeModeBar(screen) {
+  for (const btn of screen.querySelectorAll('[data-trade-tab]')) {
+    btn.onclick = () => {
+      const next = btn.dataset.tradeTab === 'quant' ? 'quant' : 'manual';
+      if (next === tradeTab && parseRoute().params.get('tab') === next) return;
+      tradeTab = next;
+      navigateTo('trade', {tab: next});
+    };
+  }
+}
+
+async function fetchQuantOverview(force = false) {
+  if (!force) {
+    const hit = readCache('quant_overview');
+    if (hit && hit.fresh) return hit.data;
+  }
+  return fetchCached('quant_overview', '/api/v2/quant/overview');
+}
+
+function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
+  const modal = byId('quant-bt-modal');
+  const titleEl = byId('quant-bt-title');
+  const bodyEl = byId('quant-bt-body');
+  if (!modal || !titleEl || !bodyEl) return;
+
+  const isEtf = strategyCard.asset_class === 'etf';
+  const dp = strategyCard.default_params;
+  titleEl.textContent = `${strategyCard.name} · 历史组合回测与调参`;
+
+  const poolControlHtml = isEtf
+    ? `<label class="v2-field"><span>标的池</span><input type="text" value="6大跨资产ETF" disabled></label>`
+    : `
+      <label class="v2-field">
+        <span>股票池</span>
+        <select id="qbt-pool">
+          ${pools.map(p => `<option value="${escapeHtml(p.id)}"${p.id === strategyCard.default_pool ? ' selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}
+        </select>
+      </label>
+    `;
+
+  bodyEl.innerHTML = `
+    <div class="bt-rule-note">${escapeHtml(strategyCard.rules_summary)}</div>
+    <form id="qbt-form" class="q-param-grid" autocomplete="off">
+      ${poolControlHtml}
+      <label class="v2-field">
+        <span>初始资金 (万)</span>
+        <input type="number" id="qbt-cash" min="1" max="10000" step="10" value="100">
+      </label>
+      <label class="v2-field">
+        <span>持仓只数</span>
+        <input type="number" id="qbt-maxpos" min="1" max="${isEtf ? 5 : 15}" value="${dp.max_positions}">
+      </label>
+      <label class="v2-field">
+        <span>调仓周期 (交易日)</span>
+        <input type="number" id="qbt-rebal" min="1" max="60" value="${dp.rebalance_days}">
+      </label>
+      <label class="v2-field">
+        <span>单票仓位上限 (%)</span>
+        <input type="number" id="qbt-cap" min="10" max="100" step="1" value="${dp.single_cap_pct}">
+      </label>
+      <label class="v2-field">
+        <span>硬止损线 (%)</span>
+        <input type="number" id="qbt-stop" min="3" max="35" step="1" value="${dp.stop_loss_pct}">
+      </label>
+      ${strategyCard.id === 'steady_momentum' ? `
+        <label class="v2-field">
+          <span>动量窗口 (日)</span>
+          <input type="number" id="qbt-lb" min="10" max="120" step="5" value="${dp.lookback_days || 20}">
+        </label>
+      ` : ''}
+      ${strategyCard.id === 'rsrs_timing' ? `
+        <label class="v2-field">
+          <span>RSRS 买入阈值</span>
+          <input type="number" id="qbt-bth" min="0.2" max="1.5" step="0.1" value="${dp.buy_threshold}">
+        </label>
+        <label class="v2-field">
+          <span>RSRS 避险阈值</span>
+          <input type="number" id="qbt-sth" min="-1.5" max="-0.2" step="0.1" value="${dp.sell_threshold}">
+        </label>
+      ` : ''}
+      <label class="v2-field" style="justify-content:flex-end">
+        <span>大盘风控过滤</span>
+        <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
+          <input type="checkbox" id="qbt-mfilter" ${dp.market_filter ? 'checked' : ''} style="width:auto;min-height:auto">
+          <span>弱市自动避险</span>
+        </label>
+      </label>
+    </form>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="v2-btn sm" id="qbt-run-btn">运行历史回测</button>
+        <button type="button" class="v2-btn sm primary" id="qbt-launch-btn">以此参数启动自动模拟舱</button>
+      </div>
+      <span id="qbt-meta-hint" style="font-size:11.5px;color:var(--text-sub)">严格 T 日收盘出信号 → T+1 开盘撮合，扣真实税费与万5滑点</span>
+    </div>
+    <div id="qbt-result"></div>
+  `;
+
+  modal.hidden = false;
+  byId('quant-bt-close')?.focus();
+
+  function collectCfg() {
+    const params = {
+      max_positions: parseInt(byId('qbt-maxpos').value, 10),
+      rebalance_days: parseInt(byId('qbt-rebal').value, 10),
+      single_cap_pct: parseFloat(byId('qbt-cap').value),
+      stop_loss_pct: parseFloat(byId('qbt-stop').value),
+      market_filter: Boolean(byId('qbt-mfilter').checked),
+    };
+    const lbEl = byId('qbt-lb');
+    if (lbEl) params.lookback_days = parseInt(lbEl.value, 10);
+    const bthEl = byId('qbt-bth');
+    if (bthEl) params.buy_threshold = parseFloat(bthEl.value);
+    const sthEl = byId('qbt-sth');
+    if (sthEl) params.sell_threshold = parseFloat(sthEl.value);
+    return {
+      strategy_id: strategyCard.id,
+      pool: isEtf ? 'etf_core' : byId('qbt-pool').value,
+      initial_cash: Math.round(parseFloat(byId('qbt-cash').value || '100') * 10000),
+      params,
+    };
+  }
+
+  async function runBt() {
+    const resBox = byId('qbt-result');
+    const runBtn = byId('qbt-run-btn');
+    runBtn.disabled = true;
+    runBtn.textContent = '回测计算中…';
+    resBox.innerHTML = '<div style="padding:20px 0;text-align:center;color:var(--text-sub);font-size:13px">正在历史真实行情库上逐日撮合推演…</div>';
+    try {
+      const bt = await api('/api/v2/quant/backtest', 'POST', collectCfg());
+      const sigRows = (bt.current_signals || []).map(sig => `
+        <tr>
+          <td><a href="#watch?code=${encodeURIComponent(sig.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(sig.name)}</a> <small class="flat">${escapeHtml(sig.code)}</small></td>
+          <td>${fmtNum(sig.price, sig.code.startsWith('sh.51') || sig.code.startsWith('sz.15') ? 3 : 2)}</td>
+          <td><b>${fmtNum(sig.target_weight_pct, 1)}%</b></td>
+          <td style="font-size:12px;color:var(--text-sub)">${escapeHtml(sig.reason)}</td>
+          <td><button type="button" class="v2-btn sm" data-q-copy="${escapeHtml(sig.code)}" data-q-w="${sig.target_weight_pct}">抄单买入</button></td>
+        </tr>
+      `).join('');
+
+      const tradeRows = (bt.recent_trades || []).slice(0, 24).map(tr => `
+        <tr>
+          <td>${escapeHtml(tr.trade_date)}</td>
+          <td><b>${escapeHtml(tr.name)}</b> <small class="flat">${escapeHtml(tr.code)}</small></td>
+          <td><span class="pill ${tr.side === 'buy' ? 'bull' : 'bear'}">${tr.side === 'buy' ? '买入' : '卖出'}</span></td>
+          <td>${tr.quantity}</td>
+          <td>${fmtNum(tr.price, tr.code.startsWith('sh.51') || tr.code.startsWith('sz.15') ? 3 : 2)}</td>
+          <td class="${tr.pnl !== null ? signClass(tr.pnl) : ''}">${tr.pnl !== null ? (tr.pnl > 0 ? '+' : '') + fmtNum(tr.pnl) : '—'}</td>
+          <td style="font-size:11.5px;color:var(--text-sub)">${escapeHtml(tr.reason)}</td>
+        </tr>
+      `).join('');
+
+      resBox.innerHTML = `
+        <div class="q-kpi-6" style="margin-bottom:12px">
+          <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(bt.total_return_pct)}">${fmtPct(bt.total_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>年化收益</span><strong class="${signClass(bt.annual_return_pct)}">${fmtPct(bt.annual_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>跑赢沪深300</span><strong class="${signClass(bt.excess_return_pct)}">${fmtPct(bt.excess_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(bt.max_drawdown_pct)}%</strong></div>
+          <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(bt.sharpe_ratio, 2)}</strong></div>
+          <div class="q-kpi-cell"><span>胜率 / 笔数</span><strong>${fmtNum(bt.win_rate_pct, 1)}% · ${bt.trade_count}笔</strong></div>
+        </div>
+        <div class="q-regime-note" style="margin-bottom:10px">
+          回测区间：<b>${escapeHtml(bt.period_start)} 至 ${escapeHtml(bt.period_end)}</b>（${bt.trading_days} 个交易日 · 标的池 ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}%） · 当前状态：${escapeHtml(bt.regime_note)}
+        </div>
+        ${renderDualCurveSvg(bt.equity_curve, 'strategy_return_pct', 'benchmark_return_pct', bt.strategy_name, '沪深300基准')}
+        <div class="bt-section-h">最新一期量化目标信号（可一键抄单至手动模拟账户）</div>
+        <div class="v2-table-wrap">
+          <table class="v2-table">
+            <thead><tr><th>标的</th><th>参考价</th><th>目标权重</th><th>入选依据</th><th>跟单</th></tr></thead>
+            <tbody>${sigRows || '<tr><td colspan="5" style="text-align:center;color:var(--text-sub);padding:16px">当前处于择时避险空仓状态，暂无买入信号</td></tr>'}</tbody>
+          </table>
+        </div>
+        <div class="bt-section-h">历史调仓执行明细（展示最近 ${Math.min(24, (bt.recent_trades || []).length)} 笔，共 ${bt.trade_count} 笔）</div>
+        <div class="v2-table-wrap">
+          <table class="v2-table">
+            <thead><tr><th>成交日</th><th>标的</th><th>方向</th><th>股数</th><th>成交价</th><th>已实现盈亏</th><th>执行理由</th></tr></thead>
+            <tbody>${tradeRows || '<tr><td colspan="7" style="text-align:center;color:var(--text-sub);padding:16px">区间内暂无调仓成交记录</td></tr>'}</tbody>
+          </table>
+        </div>
+      `;
+
+      for (const cb of resBox.querySelectorAll('[data-q-copy]')) {
+        cb.onclick = async () => {
+          cb.disabled = true;
+          try {
+            const ordRes = await api('/api/v2/quant/copy-order', 'POST', {
+              code: cb.dataset.qCopy,
+              side: 'buy',
+              weight_pct: parseFloat(cb.dataset.qW || '18'),
+              strategy_name: strategyCard.name,
+            });
+            invalidateDataCache();
+            showToast(`已抄单到手动账户：${ordRes.order.name} ${ordRes.order.quantity}股（${ordRes.order.status_label}）`);
+          } catch (err) {
+            showToast(displayError(err));
+          } finally {
+            cb.disabled = false;
+          }
+        };
+      }
+    } catch (err) {
+      resBox.innerHTML = `<p style="color:var(--up-c);font-size:13px">${escapeHtml(displayError(err))}</p>`;
+    } finally {
+      runBtn.disabled = false;
+      runBtn.textContent = '运行历史回测';
+    }
+  }
+
+  byId('qbt-run-btn').onclick = runBt;
+  byId('qbt-launch-btn').onclick = async () => {
+    const btn = byId('qbt-launch-btn');
+    btn.disabled = true;
+    btn.textContent = '正在建仓启动…';
+    try {
+      const bot = await api('/api/v2/quant/bots', 'POST', collectCfg());
+      invalidateDataCache();
+      markOnboardStep('plan_or_trade');
+      closeQuantBacktestModal();
+      showToast(`已启动自动策略舱「${bot.name}」（初始持仓 ${bot.position_count} 只）`);
+      if (onBotCreated) onBotCreated(bot);
+    } catch (err) {
+      showToast(displayError(err));
+      btn.disabled = false;
+      btn.textContent = '以此参数启动自动模拟舱';
+    }
+  };
+
+  runBt();
+}
+
+function openQuantBotModal(bot, onChanged) {
+  const modal = byId('quant-bot-modal');
+  const titleEl = byId('quant-bot-title');
+  const bodyEl = byId('quant-bot-body');
+  if (!modal || !titleEl || !bodyEl) return;
+
+  titleEl.textContent = `${bot.name}（${bot.pool_label}）`;
+  const posRows = (bot.positions || []).map(p => `
+    <tr>
+      <td><a href="#watch?code=${encodeURIComponent(p.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(p.name)}</a> <small class="flat">${escapeHtml(p.code)}</small></td>
+      <td>${p.quantity}</td>
+      <td>${fmtNum(p.avg_cost, p.code.startsWith('sh.51') || p.code.startsWith('sz.15') ? 3 : 2)} / <b>${fmtNum(p.price, p.code.startsWith('sh.51') || p.code.startsWith('sz.15') ? 3 : 2)}</b></td>
+      <td class="${signClass(p.pnl)}"><b>${p.pnl > 0 ? '+' : ''}${fmtNum(p.pnl)}</b> (${fmtPct(p.pnl_pct)})</td>
+      <td>${fmtNum(p.weight_pct, 1)}%</td>
+      <td class="down">${p.stop_price ? fmtNum(p.stop_price, p.code.startsWith('sh.51') || p.code.startsWith('sz.15') ? 3 : 2) : '—'}</td>
+      <td style="font-size:11.5px;color:var(--text-sub);max-width:210px">${escapeHtml(p.entry_reason)}</td>
+      <td><button type="button" class="v2-btn sm" data-bot-copy="${escapeHtml(p.code)}" data-bot-w="${p.weight_pct}">抄单</button></td>
+    </tr>
+  `).join('');
+
+  const ordRows = (bot.orders || []).map(o => `
+    <tr>
+      <td>${escapeHtml(o.trade_date)}</td>
+      <td><b>${escapeHtml(o.name)}</b> <small class="flat">${escapeHtml(o.code)}</small></td>
+      <td><span class="pill ${o.side === 'buy' ? 'bull' : 'bear'}">${escapeHtml(o.side_label)}</span></td>
+      <td>${o.quantity}</td>
+      <td>${fmtNum(o.exec_price, o.code.startsWith('sh.51') || o.code.startsWith('sz.15') ? 3 : 2)}</td>
+      <td>${fmtNum(o.fee)}元</td>
+      <td><span class="pill ${o.status === 'filled' ? 'bull' : 'watch'}">${escapeHtml(o.status_label)}</span></td>
+      <td class="${o.realized_pnl !== null ? signClass(o.realized_pnl) : ''}">${o.realized_pnl !== null ? (o.realized_pnl > 0 ? '+' : '') + fmtNum(o.realized_pnl) : '—'}</td>
+      <td style="font-size:11.5px;color:var(--text-sub)">${escapeHtml(o.reason)}</td>
+    </tr>
+  `).join('');
+
+  bodyEl.innerHTML = `
+    <div class="q-kpi-4" style="margin-bottom:10px">
+      <div class="q-kpi-cell"><span>策略总资产</span><strong>${fmtMoney(bot.equity)}</strong></div>
+      <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(bot.total_return_pct)}">${fmtPct(bot.total_return_pct)}</strong></div>
+      <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(bot.max_drawdown_pct)}%</strong></div>
+      <div class="q-kpi-cell"><span>仓位 / 持仓</span><strong>${fmtNum(bot.position_ratio_pct, 1)}% · ${bot.position_count}只</strong></div>
+    </div>
+    <div class="q-regime-note" style="margin-bottom:10px">
+      策略：<b>${escapeHtml(bot.strategy_name)}</b> · 启动日 ${escapeHtml(bot.started_date)} · 最近同步 ${escapeHtml(bot.last_synced_at)} · 当前状态：${escapeHtml(bot.regime_note)}
+    </div>
+    ${renderDualCurveSvg(bot.nav_curve, 'return_pct', 'benchmark_return_pct', bot.name, '沪深300基准')}
+    <div class="bt-section-h">当前自动持仓（${bot.position_count} 只，可用现金 ${fmtMoney(bot.cash)}）</div>
+    <div class="v2-table-wrap">
+      <table class="v2-table">
+        <thead><tr><th>标的</th><th>股数</th><th>成本 / 现价</th><th>浮盈</th><th>权重</th><th>止损参考</th><th>建仓理由</th><th>跟单</th></tr></thead>
+        <tbody>${posRows || '<tr><td colspan="8" style="text-align:center;color:var(--text-sub);padding:16px">当前空仓避险或等待满足条件的信号触发</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="bt-section-h">自动调仓执行日志（共 ${bot.total_trades} 笔成交）</div>
+    <div class="v2-table-wrap">
+      <table class="v2-table">
+        <thead><tr><th>交易日</th><th>标的</th><th>方向</th><th>股数</th><th>成交价</th><th>税费</th><th>状态</th><th>盈亏</th><th>调仓理由</th></tr></thead>
+        <tbody>${ordRows || '<tr><td colspan="9" style="text-align:center;color:var(--text-sub);padding:16px">暂无执行记录</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="v2-modal-foot" style="margin-top:12px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="v2-btn sm primary" id="qbm-rebal">立即执行一次调仓</button>
+        <button type="button" class="v2-btn sm" id="qbm-toggle">${bot.status === 'active' ? '暂停自动运行' : '恢复自动运行'}</button>
+      </div>
+      <button type="button" class="v2-btn sm" id="qbm-close-btn">关闭</button>
+    </div>
+  `;
+
+  modal.hidden = false;
+  byId('quant-bot-close')?.focus();
+
+  for (const cb of bodyEl.querySelectorAll('[data-bot-copy]')) {
+    cb.onclick = async () => {
+      cb.disabled = true;
+      try {
+        const res = await api('/api/v2/quant/copy-order', 'POST', {
+          code: cb.dataset.botCopy,
+          side: 'buy',
+          weight_pct: parseFloat(cb.dataset.botW || '18'),
+          strategy_name: bot.name,
+        });
+        invalidateDataCache();
+        showToast(`已抄单到手动账户：${res.order.name} ${res.order.quantity}股（${res.order.status_label}）`);
+      } catch (err) {
+        showToast(displayError(err));
+      } finally {
+        cb.disabled = false;
+      }
+    };
+  }
+
+  byId('qbm-rebal').onclick = async () => {
+    const btn = byId('qbm-rebal');
+    btn.disabled = true;
+    btn.textContent = '调仓同步中…';
+    try {
+      const updated = await api('/api/v2/quant/bots/action', 'POST', {bot_id: bot.id, action: 'rebalance'});
+      invalidateDataCache();
+      showToast(`策略舱「${updated.name}」已完成最新调仓同步`);
+      openQuantBotModal(updated, onChanged);
+      if (onChanged) onChanged();
+    } catch (err) {
+      showToast(displayError(err));
+      btn.disabled = false;
+      btn.textContent = '立即执行一次调仓';
+    }
+  };
+  byId('qbm-toggle').onclick = async () => {
+    try {
+      const act = bot.status === 'active' ? 'pause' : 'resume';
+      const updated = await api('/api/v2/quant/bots/action', 'POST', {bot_id: bot.id, action: act});
+      invalidateDataCache();
+      showToast(act === 'pause' ? '已暂停该策略舱' : '已恢复该策略舱自动运行');
+      openQuantBotModal(updated, onChanged);
+      if (onChanged) onChanged();
+    } catch (err) {
+      showToast(displayError(err));
+    }
+  };
+  byId('qbm-close-btn').onclick = closeQuantBotModal;
+}
+
+function mountQuantAutoDom(screen, seq, quantData, params) {
+  const bots = quantData.bots || [];
+  const activeCount = bots.filter(b => b.status === 'active').length;
+  const strategies = quantData.strategies || [];
+  const arena = quantData.arena || {leaderboard: [], dates: [], series: []};
+
+  const leaderRows = arena.leaderboard.map((row, idx) => `
+    <tr>
+      <td><b>#${idx + 1}</b></td>
+      <td>
+        <b>${escapeHtml(row.name)}</b>
+        ${row.kind === 'manual' ? '<span class="board-tag" style="margin-left:4px">手操</span>' : `<span class="board-tag" style="margin-left:4px">${escapeHtml(row.category)}</span>`}
+      </td>
+      <td>${fmtMoney(row.equity)}</td>
+      <td class="${signClass(row.total_return_pct)}"><b>${fmtPct(row.total_return_pct)}</b></td>
+      <td class="${signClass(row.excess_return_pct)}">${fmtPct(row.excess_return_pct)}</td>
+      <td class="down">-${fmtNum(row.max_drawdown_pct)}%</td>
+      <td>${fmtNum(row.position_ratio_pct, 1)}% (${row.position_count}只)</td>
+    </tr>
+  `).join('');
+
+  const botsHtml = bots.length
+    ? bots.map(b => `
+      <div class="q-card">
+        <div class="q-card-head">
+          <div class="q-card-title">
+            <span>${escapeHtml(b.name)}</span>
+            <span class="pill ${b.status === 'active' ? 'bull' : 'neutral'}">${b.status === 'active' ? '自动运行中' : '已暂停'}</span>
+            <span class="board-tag">${escapeHtml(b.pool_label)}</span>
+          </div>
+          <span style="font-size:11.5px;color:var(--text-sub)">最近同步 ${escapeHtml((b.last_synced_at || '').slice(5, 16))}</span>
+        </div>
+        <div class="q-kpi-4">
+          <div class="q-kpi-cell"><span>策略总资产</span><strong>${fmtMoney(b.equity)}</strong></div>
+          <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(b.total_return_pct)}">${fmtPct(b.total_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(b.max_drawdown_pct)}%</strong></div>
+          <div class="q-kpi-cell"><span>持仓 / 仓位</span><strong>${b.position_count}只 · ${fmtNum(b.position_ratio_pct, 0)}%</strong></div>
+        </div>
+        <div class="q-regime-note">${escapeHtml(b.regime_note || '等待首个调仓信号')}</div>
+        <div class="q-card-foot">
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="v2-btn sm primary" data-qbot-detail="${b.id}">持仓与日志</button>
+            <button type="button" class="v2-btn sm" data-qbot-sync="${b.id}">立即同步</button>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="v2-btn sm" data-qbot-toggle="${b.id}" data-next-act="${b.status === 'active' ? 'pause' : 'resume'}">${b.status === 'active' ? '暂停' : '恢复'}</button>
+            <button type="button" class="v2-btn sm" data-qbot-del="${b.id}">删除</button>
+          </div>
+        </div>
+      </div>
+    `).join('')
+    : '<div class="q-card" style="grid-column:1 / -1;text-align:center;padding:24px;color:var(--text-sub)">暂未启用自动策略舱。从下方「经典量化策略广场」挑一套看中历史业绩的策略，点击「一键启动」即可独立分配 100 万模拟资金自动跟跑，不干扰你的手动账户。</div>';
+
+  const stratCardsHtml = strategies.map(st => {
+    const m = st.metrics;
+    const chips = (st.current_signals || []).slice(0, 3).map(sig =>
+      `<a class="q-signal-chip" href="#watch?code=${encodeURIComponent(sig.code)}">${escapeHtml(sig.name)} <span>${fmtNum(sig.target_weight_pct, 0)}%</span></a>`
+    ).join('');
+    return `
+      <div class="q-card">
+        <div class="q-card-head">
+          <div class="q-card-title">
+            <span>${escapeHtml(st.name)}</span>
+            <span class="pill ${escapeHtml(st.category_tone)}">${escapeHtml(st.category)}</span>
+            <span class="board-tag">${escapeHtml(st.default_pool_label)}</span>
+          </div>
+        </div>
+        <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
+        <div class="q-kpi-4">
+          <div class="q-kpi-cell"><span>历史年化</span><strong class="${signClass(m.annual_return_pct)}">${fmtPct(m.annual_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>跑赢沪深300</span><strong class="${signClass(m.excess_return_pct)}">${fmtPct(m.excess_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(m.max_drawdown_pct)}%</strong></div>
+          <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(m.sharpe_ratio, 2)}</strong></div>
+        </div>
+        <div class="q-signal-row">
+          <span>当期信号：</span>
+          ${chips || '<span class="pill neutral">当前避险空仓</span>'}
+        </div>
+        <div class="q-card-foot">
+          <span style="font-size:11px;color:var(--text-sub)">回测 ${escapeHtml(m.period_start)}~${escapeHtml(m.period_end)}（${m.trade_count}笔）</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="v2-btn sm" data-qstrat-bt="${escapeHtml(st.id)}">回测调参</button>
+            <button type="button" class="v2-btn sm primary" data-qstrat-start="${escapeHtml(st.id)}">一键启动</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  screen.innerHTML = `
+    ${renderTradeModeBarHtml(
+      'quant',
+      `<span class="session-tag" style="margin:0"><i class="session-dot${quantData.session.is_trading_hours ? ' live' : ''}"></i><span>盘后自动推进 · T日收盘信号 T+1开盘撮合</span></span>`
+        + (activeCount > 0 ? '<button type="button" class="v2-btn sm" id="q-sync-all-btn">同步全部运行策略</button>' : ''),
+      activeCount
+    )}
+
+    <div class="quant-stack">
+      <section class="quant-arena-grid">
+        <div class="v2-card side-card">
+          <h2><span>同场竞技 · 手动 vs 量化收益曲线</span></h2>
+          ${renderMultiCurveSvg(arena.dates, arena.series)}
+        </div>
+        <div class="v2-card side-card">
+          <h2><span>实盘模拟竞技榜</span><span class="board-tag">含真实佣金与印花税</span></h2>
+          <div class="v2-table-wrap">
+            <table class="v2-table">
+              <thead><tr><th>排名</th><th>账户 / 策略</th><th>总资产</th><th>累计收益</th><th>超额</th><th>最大回撤</th><th>仓位</th></tr></thead>
+              <tbody>${leaderRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="v2-card side-card">
+        <h2>
+          <span>我的自动量化策略舱（${bots.length}）</span>
+          <span style="font-size:12px;color:var(--text-sub);font-weight:500">独立模拟账本，交易日盘后自动调仓，也可随时手动触发</span>
+        </h2>
+        <div class="quant-bots-grid">${botsHtml}</div>
+      </section>
+
+      <section class="v2-card side-card">
+        <h2>
+          <span>经典量化策略广场（7 套 A 股实证策略）</span>
+          <span style="font-size:12px;color:var(--text-sub);font-weight:500">历史体检均已扣双边税费与滑点，可自定义参数回测再启动</span>
+        </h2>
+        <div class="quant-strategy-grid">${stratCardsHtml}</div>
+      </section>
+    </div>
+  `;
+
+  bindTradeModeBar(screen);
+
+  const syncAllBtn = byId('q-sync-all-btn');
+  if (syncAllBtn) {
+    syncAllBtn.onclick = async () => {
+      syncAllBtn.disabled = true;
+      syncAllBtn.textContent = '正在同步…';
+      try {
+        const next = await api('/api/v2/quant/bots/action', 'POST', {action: 'sync_all'});
+        invalidateDataCache();
+        showToast(`已同步 ${next.synced_count} 个运行中策略舱`);
+        mountQuantAutoDom(screen, seq, next, params);
+      } catch (err) {
+        showToast(displayError(err));
+        syncAllBtn.disabled = false;
+        syncAllBtn.textContent = '同步全部运行策略';
+      }
+    };
+  }
+
+  for (const b of screen.querySelectorAll('[data-qbot-detail]')) {
+    b.onclick = () => {
+      const found = bots.find(x => x.id === Number(b.dataset.qbotDetail));
+      if (found) openQuantBotModal(found, () => renderRoute(false));
+    };
+  }
+
+  for (const b of screen.querySelectorAll('[data-qbot-sync]')) {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        const updated = await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotSync), action: 'sync'});
+        invalidateDataCache();
+        showToast(`已同步「${updated.name}」至最新交易日`);
+        renderRoute(false);
+      } catch (err) {
+        showToast(displayError(err));
+        b.disabled = false;
+      }
+    };
+  }
+
+  for (const b of screen.querySelectorAll('[data-qbot-toggle]')) {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotToggle), action: b.dataset.nextAct});
+        invalidateDataCache();
+        showToast(b.dataset.nextAct === 'pause' ? '已暂停自动运行' : '已恢复自动运行');
+        renderRoute(false);
+      } catch (err) {
+        showToast(displayError(err));
+        b.disabled = false;
+      }
+    };
+  }
+
+  for (const b of screen.querySelectorAll('[data-qbot-del]')) {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotDel), action: 'delete'});
+        invalidateDataCache();
+        showToast('已删除该自动策略舱');
+        renderRoute(false);
+      } catch (err) {
+        showToast(displayError(err));
+        b.disabled = false;
+      }
+    };
+  }
+
+  for (const b of screen.querySelectorAll('[data-qstrat-bt]')) {
+    b.onclick = () => {
+      const st = strategies.find(x => x.id === b.dataset.qstratBt);
+      if (st) openQuantBacktestModal(st, quantData.pools || [], () => renderRoute(false));
+    };
+  }
+
+  for (const b of screen.querySelectorAll('[data-qstrat-start]')) {
+    b.onclick = async () => {
+      const st = strategies.find(x => x.id === b.dataset.qstratStart);
+      if (!st) return;
+      b.disabled = true;
+      const orig = b.textContent;
+      b.textContent = '启动建仓中…';
+      try {
+        const bot = await api('/api/v2/quant/bots', 'POST', {
+          strategy_id: st.id,
+          pool: st.default_pool,
+          initial_cash: 1000000,
+          params: st.default_params,
+        });
+        invalidateDataCache();
+        markOnboardStep('plan_or_trade');
+        showToast(`已启动「${bot.name}」（初始持仓 ${bot.position_count} 只）`);
+        renderRoute(false);
+      } catch (err) {
+        showToast(displayError(err));
+        b.disabled = false;
+        b.textContent = orig;
+      }
+    };
+  }
+}
+
 async function fetchOptionalStock(code, mode) {
   try {
     return await fetchStockWorkspace(code, 'day', mode);
@@ -3053,15 +3736,10 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
   }).join('');
 
   screen.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
-      <div class="session-tag" style="margin-left:0">
-        <i class="session-dot${acc.session.is_trading_hours ? ' live' : ''}"></i>
-        <span>7×24 仿真实券商模拟盘 · ${escapeHtml(acc.session.label)}（遵循 A 股 T+1、科创板200股、真实佣金印花税）</span>
-      </div>
-      <div style="display:flex;gap:8px">
-        <button type="button" class="v2-btn sm" id="toggle-reset-box">调整初始资金 / 重置账户</button>
-      </div>
-    </div>
+    ${renderTradeModeBarHtml(
+      'manual',
+      `<span class="session-tag" style="margin:0"><i class="session-dot${acc.session.is_trading_hours ? ' live' : ''}"></i><span>${escapeHtml(acc.session.label)} · A股 T+1 / 真实税费</span></span><button type="button" class="v2-btn sm" id="toggle-reset-box">调整本金 / 重置</button>`
+    )}
 
     <div class="v2-card side-card" id="reset-account-box" hidden style="margin-bottom:12px">
       <form id="reset-account-form" style="display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap">
@@ -3181,7 +3859,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
                 </tr>
               </thead>
               <tbody>
-                ${posRows || '<tr><td colspan="7" style="padding:26px;text-align:center;color:var(--text-sub)">当前空仓，可在左侧委托台输入任意 A 股代码下单<div style="margin-top:10px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap"><a class="v2-btn sm primary" href="#screener">去选股雷达找标的 →</a><a class="v2-btn sm" href="#watch">回看盘看自选 →</a></div></td></tr>'}
+                ${posRows || '<tr><td colspan="7" style="padding:26px;text-align:center;color:var(--text-sub)">当前空仓，可在左侧委托台输入任意 A 股代码下单<div style="margin-top:10px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap"><button type="button" class="v2-btn sm primary" data-trade-tab="quant">开启自动量化策略 →</button><a class="v2-btn sm" href="#screener">去选股雷达找标的</a><a class="v2-btn sm" href="#watch">回看盘看自选</a></div></td></tr>'}
               </tbody>
             </table>
           </div>
@@ -3217,6 +3895,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
     </section>
   `;
 
+  bindTradeModeBar(screen);
   // 重置账户交互
   byId('toggle-reset-box').onclick = () => {
     const b = byId('reset-account-box');
@@ -3931,6 +4610,10 @@ function canBackgroundRefreshDom(screen, seq) {
   if (btModal && !btModal.hidden) return false;
   const planModal = byId('plan-modal');
   if (planModal && !planModal.hidden) return false;
+  const qBtModal = byId('quant-bt-modal');
+  if (qBtModal && !qBtModal.hidden) return false;
+  const qBotModal = byId('quant-bot-modal');
+  if (qBotModal && !qBotModal.hidden) return false;
   const resetBox = byId('reset-account-box');
   if (resetBox && !resetBox.hidden) return false;
   return true;
@@ -4023,6 +4706,24 @@ function tryPaintRouteFromCache(route, params, screen, seq) {
   }
 
   if (route === 'trade') {
+    const activeTab = params.get('tab') === 'quant' ? 'quant' : (params.get('tab') === 'manual' ? 'manual' : tradeTab);
+    tradeTab = activeTab;
+    if (activeTab === 'quant') {
+      const qHit = readCache('quant_overview');
+      if (!qHit) return false;
+      mountQuantAutoDom(screen, seq, qHit.data, params);
+      screen.setAttribute('aria-busy', 'false');
+      if (!qHit.fresh) {
+        fetchQuantOverview(true)
+          .then(fresh => {
+            if (canBackgroundRefreshDom(screen, seq) && tradeTab === 'quant') {
+              mountQuantAutoDom(screen, seq, fresh, params);
+            }
+          })
+          .catch(logBackgroundWarning);
+      }
+      return true;
+    }
     const modeSnap = currentMode;
     const accHit = readCache('account');
     if (!accHit) return false;
@@ -4037,7 +4738,7 @@ function tryPaintRouteFromCache(route, params, screen, seq) {
     if (!accHit.fresh || !quoteHit.fresh) {
       fetchTradeData(params, modeSnap, !accHit.fresh, !quoteHit.fresh)
         .then(({acc, quoteInfo}) => {
-          if (canBackgroundRefreshDom(screen, seq) && currentMode === modeSnap) {
+          if (canBackgroundRefreshDom(screen, seq) && currentMode === modeSnap && tradeTab === 'manual') {
             mountTradeDom(screen, seq, acc, quoteInfo, params);
           }
         })
@@ -4115,12 +4816,23 @@ async function renderRoute(showSkeleton = true) {
       if (!authed || seq !== navGeneration) return;
       mountReviewDom(screen, seq, rev, params);
     } else if (route === 'trade') {
-      const [authed, tradeBundle] = await Promise.all([
-        sessionTask,
-        fetchTradeData(params, currentMode),
-      ]);
-      if (!authed || seq !== navGeneration) return;
-      mountTradeDom(screen, seq, tradeBundle.acc, tradeBundle.quoteInfo, params);
+      const activeTab = params.get('tab') === 'quant' ? 'quant' : (params.get('tab') === 'manual' ? 'manual' : tradeTab);
+      tradeTab = activeTab;
+      if (activeTab === 'quant') {
+        const [authed, quantData] = await Promise.all([
+          sessionTask,
+          fetchQuantOverview(false),
+        ]);
+        if (!authed || seq !== navGeneration) return;
+        mountQuantAutoDom(screen, seq, quantData, params);
+      } else {
+        const [authed, tradeBundle] = await Promise.all([
+          sessionTask,
+          fetchTradeData(params, currentMode),
+        ]);
+        if (!authed || seq !== navGeneration) return;
+        mountTradeDom(screen, seq, tradeBundle.acc, tradeBundle.quoteInfo, params);
+      }
     } else {
       const llmTask = api('/api/llm-config');
       const adminTask = sessionTask.then(ok => (ok && currentUser && currentUser.role === 'admin' ? api('/api/auth/admin') : null));

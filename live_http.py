@@ -23,6 +23,7 @@ import live_research
 import llm_provider
 import local_planner
 import market_feed
+import quant_auto
 import workbench_v2
 
 SYMBOL = re.compile(r"(?:sh|sz)\.[0-9]{6}")
@@ -321,6 +322,55 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         return workbench_v2.generate_review_ai(db, force=bool(body.get("force")), user=user, feed=feed)
     if path == "/api/v2/ai/chat" and method == "POST":
         return workbench_v2.chat_stock_ai(db, body, user=user, feed=feed)
+    if path == "/api/v2/quant/overview" and method == "GET":
+        return quant_auto.get_quant_overview(db, feed=feed)
+    if path == "/api/v2/quant/backtest" and method == "POST":
+        raw_lb = body.get("lookback_days")
+        if raw_lb is not None and (type(raw_lb) is not int or raw_lb < 40):
+            raise ValueError("回测区间 lookback_days 须为不小于 40 的整数")
+        return quant_auto.run_portfolio_backtest(
+            db,
+            string_field(body, "strategy_id"),
+            pool=body.get("pool"),
+            params=body.get("params"),
+            initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH),
+            lookback_days=raw_lb,
+            feed=feed,
+        )
+    if path == "/api/v2/quant/bots" and method == "GET":
+        raw_id = query.get("id", "")
+        if not raw_id.isdigit():
+            raise ValueError("请提供有效的策略舱编号")
+        try:
+            return quant_auto.get_bot_detail(db, int(raw_id), feed=feed)
+        except KeyError as exc:
+            raise app.NotFound(str(exc)) from exc
+    if path == "/api/v2/quant/bots" and method == "POST":
+        return quant_auto.create_bot(db, body, feed=feed)
+    if path == "/api/v2/quant/bots/action" and method == "POST":
+        action = string_field(body, "action")
+        if action == "sync_all":
+            synced = quant_auto.sync_all_active_bots_for_db(db, feed=feed)
+            return dict(quant_auto.get_quant_overview(db, feed=feed), synced_count=synced)
+        raw_id = body.get("bot_id")
+        if type(raw_id) is not int or raw_id <= 0:
+            raise ValueError("请提供有效的策略舱编号")
+        try:
+            if action == "sync":
+                return quant_auto.sync_bot(db, raw_id, force_rebalance=False, feed=feed)
+            if action == "rebalance":
+                return quant_auto.sync_bot(db, raw_id, force_rebalance=True, feed=feed)
+            if action == "pause":
+                return quant_auto.update_bot_status(db, raw_id, "paused")
+            if action == "resume":
+                return quant_auto.update_bot_status(db, raw_id, "active")
+            if action == "delete":
+                return quant_auto.delete_bot(db, raw_id)
+        except KeyError as exc:
+            raise app.NotFound(str(exc)) from exc
+        raise ValueError("action 仅支持 sync / rebalance / pause / resume / delete / sync_all")
+    if path == "/api/v2/quant/copy-order" and method == "POST":
+        return quant_auto.copy_signal_to_manual(db, body, feed=feed)
     raise app.NotFound("没有这个 v2 接口")
 
 
@@ -1031,13 +1081,38 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
 
     with ThreadingHTTPServer((host, port), Handler) as server:
         server.block_on_close = False
+        bg_stop = threading.Event()
         if threading.current_thread() is threading.main_thread():
             def _graceful_stop(_signum, _frame):
+                bg_stop.set()
                 threading.Thread(target=server.shutdown, daemon=True).start()
             signal.signal(signal.SIGTERM, _graceful_stop)
             signal.signal(signal.SIGINT, _graceful_stop)
             if parsed_origin is not None:
                 market_feed.default_feed().warm_background()
+
+                def _quant_bg_worker() -> None:
+                    # 启动后预热 7 套策略体检卡缓存，并在交易日收盘后（15:10–16:30）自动推进所有用户的运行中量化策略舱。
+                    try:
+                        with closing(app.connect(path)) as warm_db:
+                            quant_auto._strategy_showcase_metrics(warm_db, feed=market_feed.default_feed())
+                    except (db_backend.OperationalError, market_feed.MarketDataError, ValueError):
+                        pass
+                    last_auto_day = ""
+                    while not bg_stop.wait(600.0):
+                        now_cn = app.now()
+                        day_str = now_cn.strftime("%Y-%m-%d")
+                        if now_cn.weekday() < 5 and (now_cn.hour, now_cn.minute) >= (15, 10) and now_cn.hour < 17 and last_auto_day != day_str:
+                            try:
+                                quant_auto.run_scheduled_sync_all_users(path)
+                                last_auto_day = day_str
+                            except (db_backend.OperationalError, market_feed.MarketDataError):
+                                pass
+
+                threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True).start()
         origin_hint = f"（公开来源 {parsed_origin[0]}://{parsed_origin[1]}）" if parsed_origin is not None else ""
         print(f"观市个人工作台 http://{host}:{server.server_port}/{origin_hint}", flush=True)
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            bg_stop.set()

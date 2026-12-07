@@ -836,6 +836,19 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                     with self.assertRaises(auth_service.QuotaExceededError):
                         with auth_service.ai_quota_guard(um, pg_member["id"]):
                             pass
+
+                    # 验证 PostgreSQL 多用户 Schema 下自动量化策略舱严格隔离。
+                    import quant_auto
+                    from test_quant_auto import QuantFakeFeed
+
+                    qfeed = QuantFakeFeed()
+                    quant_auto.invalidate_quant_caches()
+                    u1_bot = quant_auto.create_bot(u1, {"strategy_id": "etf_rotation", "initial_cash": 1_000_000.0}, feed=qfeed)
+                    self.assertGreater(u1_bot["position_count"], 0)
+                    u1_bots = u1.execute("SELECT COUNT(*) FROM v2_quant_bots").fetchone()[0]
+                    um_bots = um.execute("SELECT COUNT(*) FROM v2_quant_bots").fetchone()[0]
+                    self.assertEqual(int(u1_bots), 1)
+                    self.assertEqual(int(um_bots), 0)
             with closing(research_history.open_research(self.dsn)) as pg_res:
                 sessions = list(research_history.iter_sessions(pg_res))
                 self.assertEqual(len(sessions), 2)
