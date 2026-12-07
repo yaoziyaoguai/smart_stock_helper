@@ -86,6 +86,8 @@
           <button type="button" data-mode="trend" title="20–60日业绩估值与中期趋势">中线趋势</button>
         </div>
 
+        <button type="button" class="v2-icon-btn" id="guide-toggle" aria-label="新手引导与使用说明" title="新手引导与口径说明">?</button>
+
         <button type="button" class="v2-icon-btn" id="theme-toggle" aria-label="切换深浅色主题" title="切换浅色/深色盯盘模式">
           <span id="theme-icon" aria-hidden="true">🌙</span>
         </button>
@@ -103,6 +105,60 @@
       <div class="v2-loading" role="status">正在连接实时行情与个人工作台…</div>
     </div>
   </main>
+
+  <div id="guide-modal" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title" hidden>
+    <div class="v2-modal">
+      <div class="v2-modal-head">
+        <h2 id="guide-modal-title">快速上手指南</h2>
+        <button type="button" class="v2-icon-btn" id="guide-close" aria-label="关闭指南">✕</button>
+      </div>
+
+      <div class="guide-section">
+        <div class="guide-kicker">日常 4 步闭环</div>
+        <div class="guide-flow">
+          <a class="guide-node" href="#screener" data-guide-jump="1">
+            <b>1. 选股 · 预测</b>
+            <span>全池初筛找标的</span>
+          </a>
+          <a class="guide-node" href="#watch" data-guide-jump="1">
+            <b>2. 看盘</b>
+            <span>K 线点位 + AI 诊断</span>
+          </a>
+          <a class="guide-node" href="#trade" data-guide-jump="1">
+            <b>3. 模拟交易</b>
+            <span>100 万 7×24 预埋演练</span>
+          </a>
+          <a class="guide-node" href="#review" data-guide-jump="1">
+            <b>4. 每日复盘</b>
+            <span>持仓体检 + 计划核验</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="guide-section">
+        <div class="guide-kicker">核心口径速查</div>
+        <dl class="guide-defs">
+          <div>
+            <dt>短线波段 / 中线趋势</dt>
+            <dd>右上角一键切换，分别按 5–10 日量价动量与 20–60 日业绩趋势加权，并同步调整支撑、压力与止损带宽。</dd>
+          </div>
+          <div>
+            <dt>全池初筛分 vs 个股全维分</dt>
+            <dd>选股雷达对 300–500 只股按盘口与财报快速初筛；点进「看盘」或「每日复盘」后会结合 160 日复权均线、MACD、KDJ、RSI 重算完整评分。</dd>
+          </div>
+          <div>
+            <dt>7×24 模拟盘与 T+1 规则</dt>
+            <dd>收盘或周末均可预埋限价/市价单，系统将在下一交易时段按开盘价与盘中高低点自动撮合，遵循 A 股 T+1、科创板 200 股起步及真实佣金印花税。</dd>
+          </div>
+        </dl>
+      </div>
+
+      <div class="v2-modal-foot">
+        <button type="button" class="v2-btn sm" id="guide-reset-strip">重新显示看盘页 3 步上手条</button>
+        <button type="button" class="v2-btn sm primary" id="guide-ok">开始使用</button>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="v2-toast" role="status" aria-live="polite" hidden></div>
   <noscript>请启用 JavaScript 以运行观市投研工作台。</noscript>

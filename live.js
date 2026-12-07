@@ -346,6 +346,192 @@ function initThemeToggle() {
   };
 }
 
+/* 新手 3 步上手引导状态与快速指南弹窗 */
+function onboardStorageKey() {
+  return `guanshi_onboard_v1:${currentUser && currentUser.id ? currentUser.id : 'local'}`;
+}
+
+function readOnboardState() {
+  const def = {dismissed: false, steps: {pick_stock: false, read_ai: false, plan_or_trade: false}};
+  try {
+    const raw = localStorage.getItem(onboardStorageKey());
+    if (!raw) return def;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return def;
+    const st = parsed.steps && typeof parsed.steps === 'object' ? parsed.steps : {};
+    return {
+      dismissed: Boolean(parsed.dismissed),
+      steps: {
+        pick_stock: Boolean(st.pick_stock),
+        read_ai: Boolean(st.read_ai),
+        plan_or_trade: Boolean(st.plan_or_trade),
+      },
+    };
+  } catch (_) {
+    return def;
+  }
+}
+
+function writeOnboardState(next) {
+  try {
+    localStorage.setItem(onboardStorageKey(), JSON.stringify(next));
+  } catch (_) {}
+}
+
+function renderOnboardStripHtml() {
+  const st = readOnboardState();
+  if (st.dismissed) return '';
+  const items = [
+    {
+      key: 'pick_stock',
+      num: '1',
+      title: '挑一只关注股',
+      done: st.steps.pick_stock,
+      actions: '<a class="v2-btn sm" href="#screener">选股雷达</a><button type="button" class="v2-btn sm" data-onboard-act="focus-search">搜代码</button>',
+    },
+    {
+      key: 'read_ai',
+      num: '2',
+      title: '看点位与 AI 诊断',
+      done: st.steps.read_ai,
+      actions: '<button type="button" class="v2-btn sm" data-onboard-act="focus-ai">定位 AI 诊断</button><button type="button" class="v2-btn sm" data-onboard-act="open-guide">看口径说明</button>',
+    },
+    {
+      key: 'plan_or_trade',
+      num: '3',
+      title: '建计划或模拟演练',
+      done: st.steps.plan_or_trade,
+      actions: '<a class="v2-btn sm" href="#review">每日复盘</a><a class="v2-btn sm" href="#trade">模拟下单</a>',
+    },
+  ];
+  const doneCount = items.filter(it => it.done).length;
+  return `
+    <section class="v2-card onboard-strip" id="onboard-strip" aria-label="新手 3 步上手引导">
+      <div class="onboard-head">
+        <div class="onboard-title">
+          <span>3 步上手观市</span>
+          <span class="pill ${doneCount === 3 ? 'bull' : 'watch'}">已完成 ${doneCount} / 3</span>
+        </div>
+        <button type="button" class="v2-btn sm" id="onboard-dismiss">${doneCount === 3 ? '完成并收起' : '我已了解'}</button>
+      </div>
+      <div class="onboard-steps">
+        ${items.map(it => `
+          <div class="onboard-step${it.done ? ' done' : ''}" data-onboard-step="${it.key}">
+            <div class="onboard-step-top">
+              <span><i class="onboard-num">${it.done ? '✓' : it.num}</i>${it.title}</span>
+              ${it.done ? '<span class="pill bull">已完成</span>' : ''}
+            </div>
+            <div class="onboard-actions">${it.actions}</div>
+          </div>
+        `).join('')}
+      </div>
+    </section>
+  `;
+}
+
+function bindOnboardStrip(root) {
+  const strip = root.querySelector('#onboard-strip');
+  if (!strip) return;
+  const dismissBtn = strip.querySelector('#onboard-dismiss');
+  if (dismissBtn) {
+    dismissBtn.onclick = () => {
+      const cur = readOnboardState();
+      cur.dismissed = true;
+      writeOnboardState(cur);
+      strip.remove();
+    };
+  }
+  for (const btn of strip.querySelectorAll('[data-onboard-act]')) {
+    btn.onclick = () => {
+      const act = btn.dataset.onboardAct;
+      if (act === 'focus-search') {
+        const inp = byId('global-search');
+        if (inp) {
+          inp.focus();
+          inp.select();
+        }
+      } else if (act === 'focus-ai') {
+        const card = byId('ai-stock-card');
+        if (card) {
+          card.scrollIntoView({behavior: 'smooth', block: 'center'});
+          card.classList.remove('pulse-highlight');
+          void card.offsetWidth;
+          card.classList.add('pulse-highlight');
+          const runBtn = byId('run-ai-stock-btn');
+          if (runBtn) runBtn.focus({preventScroll: true});
+        }
+      } else if (act === 'open-guide') {
+        openGuideModal();
+      }
+    };
+  }
+}
+
+function markOnboardStep(stepKey) {
+  const cur = readOnboardState();
+  if (cur.steps[stepKey]) return;
+  cur.steps[stepKey] = true;
+  writeOnboardState(cur);
+  const existing = byId('onboard-strip');
+  if (existing && !cur.dismissed) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = renderOnboardStripHtml().trim();
+    const fresh = tmp.firstElementChild;
+    if (fresh) {
+      existing.replaceWith(fresh);
+      bindOnboardStrip(document);
+    }
+  }
+}
+
+function openGuideModal() {
+  const modal = byId('guide-modal');
+  if (!modal) return;
+  modal.hidden = false;
+  const closeBtn = byId('guide-close');
+  if (closeBtn) closeBtn.focus();
+}
+
+function closeGuideModal() {
+  const modal = byId('guide-modal');
+  if (modal) modal.hidden = true;
+}
+
+function initGuideModal() {
+  const toggleBtn = byId('guide-toggle');
+  const modal = byId('guide-modal');
+  if (!toggleBtn || !modal) return;
+  toggleBtn.onclick = openGuideModal;
+  const closeBtn = byId('guide-close');
+  const okBtn = byId('guide-ok');
+  const resetBtn = byId('guide-reset-strip');
+  if (closeBtn) closeBtn.onclick = closeGuideModal;
+  if (okBtn) okBtn.onclick = closeGuideModal;
+  modal.addEventListener('click', ev => {
+    if (ev.target === modal) closeGuideModal();
+  });
+  for (const link of modal.querySelectorAll('[data-guide-jump]')) {
+    link.addEventListener('click', closeGuideModal);
+  }
+  if (resetBtn) {
+    resetBtn.onclick = () => {
+      const cur = readOnboardState();
+      cur.dismissed = false;
+      writeOnboardState(cur);
+      closeGuideModal();
+      showToast('已重新显示看盘页 3 步上手引导');
+      if (parseRoute().route === 'watch') {
+        renderRoute(false);
+      } else {
+        navigateTo('watch');
+      }
+    };
+  }
+  document.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape' && !modal.hidden) closeGuideModal();
+  });
+}
+
 /* 全局周期切换 */
 function syncModeSwitch() {
   for (const btn of document.querySelectorAll('.v2-mode-switch button')) {
@@ -442,6 +628,7 @@ function initGlobalSearch() {
     input.value = '';
     lastFetchedQ = '';
     currentCode = item.code;
+    markOnboardStep('pick_stock');
     const {route} = parseRoute();
     if (route === 'watch') {
       window.history.replaceState(null, '', `#watch?code=${encodeURIComponent(item.code)}`);
@@ -1405,8 +1592,13 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
   const accSummary = boot.account.summary;
   const minLot = detail.code.startsWith('sh.688') || detail.code.startsWith('sh.689') ? 200 : 100;
 
+  if (boot.account && (boot.account.positions.length > 0 || boot.account.orders.some(o => o.status === 'pending' || o.status === 'filled'))) {
+    markOnboardStep('plan_or_trade');
+  }
+
   screen.innerHTML = `
     ${renderMarketStripHtml(boot.overview)}
+    ${renderOnboardStripHtml()}
 
     <div class="terminal-grid">
       <!-- 左栏：自选 / 持仓 / 活跃热榜 -->
@@ -1569,7 +1761,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
           </form>
         </div>
 
-        <div class="v2-card side-card">
+        <div class="v2-card side-card" id="ai-stock-card">
           <h2>
             <span>✨ AI 深度研判</span>
             <button type="button" class="v2-btn sm primary" id="run-ai-stock-btn">${stockWs.cached_ai ? '重新诊断' : '生成 AI 诊断'}</button>
@@ -1590,6 +1782,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
   `;
 
   bindSectorJumps(screen);
+  bindOnboardStrip(screen);
   mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, lv, currentSubInd);
 
   // 左栏渲染与切换
@@ -1744,6 +1937,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
         showToast(`已将 ${detail.name} 移出自选`);
       } else {
         await api('/api/v2/watchlist', 'POST', {code: detail.code});
+        markOnboardStep('pick_stock');
         showToast(`已将 ${detail.name} 加入自选`);
       }
       renderRoute(true);
@@ -1761,6 +1955,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
       return;
     }
     drawer.hidden = false;
+    markOnboardStep('read_ai');
     drawer.innerHTML = '<div style="font-size:13px;color:var(--text-sub)">正在回算该股近 160 日多头信号胜率与基准超额…</div>';
     try {
       const wsBt = await api('/api/v2/stock?' + new URLSearchParams({code: detail.code, period: 'day', mode: currentMode, backtest: '1'}));
@@ -1867,6 +2062,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
         quantity: Number(qoQty.value),
       };
       const res = await api('/api/v2/orders', 'POST', payload);
+      markOnboardStep('plan_or_trade');
       const ord = res.order;
       showToast(`${ord.side_label}委托已受理：${ord.name} ${ord.quantity}股 · ${ord.status_label}${res.risk_hint ? '（' + res.risk_hint + '）' : ''}`);
       renderRoute(true);
@@ -1891,6 +2087,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
         force: Boolean(stockWs.cached_ai),
       });
       stockWs.cached_ai = res;
+      markOnboardStep('read_ai');
       storeStockPayload(stockWs, detail.code, currentPeriod, currentMode);
       aiBox.innerHTML = `<div class="ai-body" style="white-space:normal">${renderRichText(res.content)}</div><p style="margin:6px 0 0;font-size:11px;color:var(--text-faint)">模型：${escapeHtml(res.model)}</p>`;
       aiBtn.textContent = '重新诊断';
@@ -1933,6 +2130,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
         history: threadHistory.slice(0, -1),
       });
       threadHistory.push({role: 'assistant', content: res.answer});
+      markOnboardStep('read_ai');
       chatThreads.set(threadKey, threadHistory);
       paintChat();
     } catch (err) {
@@ -1962,6 +2160,7 @@ function fetchScreenerData(pool, mode, rating, q = '', limit = 120) {
 }
 
 function mountScreenerDom(screen, seq, data) {
+  markOnboardStep('pick_stock');
   const c = data.counts;
   const ratingTabs = [
     {id: 'all', label: '全部覆盖', count: data.total_count},
@@ -2317,7 +2516,7 @@ function mountReviewDom(screen, seq, rev, params) {
                 </tr>
               </thead>
               <tbody>
-                ${planRows || '<tr><td colspan="7" style="padding:28px;text-align:center;color:var(--text-sub)">暂未建立交易计划。左侧添加后，不仅能一键转成模拟挂单，到目标交易日还会自动核验是否触及目标价。</td></tr>'}
+                ${planRows || '<tr><td colspan="7" style="padding:26px;text-align:center;color:var(--text-sub)">暂未建立交易计划。左侧添加后可一键转模拟挂单，到目标交易日自动核验结果。<div style="margin-top:10px"><button type="button" class="v2-btn sm primary" id="empty-focus-plan">填写第 1 条明日计划</button></div></td></tr>'}
               </tbody>
             </table>
           </div>
@@ -2327,6 +2526,16 @@ function mountReviewDom(screen, seq, rev, params) {
   `;
 
   bindSectorJumps(screen);
+  const emptyFocusPlan = byId('empty-focus-plan');
+  if (emptyFocusPlan) {
+    emptyFocusPlan.onclick = () => {
+      const inp = byId('pf-code');
+      if (inp) {
+        inp.scrollIntoView({behavior: 'smooth', block: 'center'});
+        inp.focus();
+      }
+    };
+  }
 
   byId('gen-review-ai-btn').onclick = async () => {
     const btn = byId('gen-review-ai-btn');
@@ -2370,6 +2579,7 @@ function mountReviewDom(screen, seq, rev, params) {
         quantity: form.elements.quantity.value ? Number(form.elements.quantity.value) : null,
         rationale: form.elements.rationale.value.trim(),
       });
+      markOnboardStep('plan_or_trade');
       showToast('已保存明日交易计划');
       renderRoute(true);
     } catch (err) {
@@ -2622,7 +2832,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
                 </tr>
               </thead>
               <tbody>
-                ${posRows || '<tr><td colspan="7" style="padding:26px;text-align:center;color:var(--text-sub)">当前空仓，可在左侧委托台输入任意 A 股代码下单</td></tr>'}
+                ${posRows || '<tr><td colspan="7" style="padding:26px;text-align:center;color:var(--text-sub)">当前空仓，可在左侧委托台输入任意 A 股代码下单<div style="margin-top:10px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap"><a class="v2-btn sm primary" href="#screener">去选股雷达找标的 →</a><a class="v2-btn sm" href="#watch">回看盘看自选 →</a></div></td></tr>'}
               </tbody>
             </table>
           </div>
@@ -2830,6 +3040,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
         limit_price: ttType.value === 'limit' ? Number(ttPrice.value) : null,
         quantity: Number(ttQty.value),
       });
+      markOnboardStep('plan_or_trade');
       showToast(`已提交：${res.order.name} ${res.order.side_label} ${res.order.quantity}股 · ${res.order.status_label}${res.risk_hint ? '（' + res.risk_hint + '）' : ''}`);
       renderRoute(true);
     } catch (err) {
@@ -3349,6 +3560,7 @@ async function renderRoute(showSkeleton = true) {
 
 /* 初始化绑定 */
 initThemeToggle();
+initGuideModal();
 initModeSwitch();
 initGlobalSearch();
 initHoverPrefetch();
