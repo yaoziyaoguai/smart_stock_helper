@@ -1364,6 +1364,16 @@ html[data-theme="dark"] {
   .settings-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .side-card h2 .pill {
+    white-space: normal;
+    text-align: left;
+  }
+  .bt-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .plan-form-row-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* 新手 3 步上手条 */
@@ -1472,6 +1482,100 @@ html[data-theme="dark"] {
   padding: 18px 20px;
   display: grid;
   gap: 16px;
+}
+.v2-modal.wide {
+  width: min(780px, 100%);
+  max-height: min(88vh, 780px);
+}
+.v2-modal.compact {
+  width: min(540px, 100%);
+}
+.bt-modal-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.bt-rule-note {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
+.bt-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.bt-section-h {
+  margin: 12px 0 6px;
+  font-size: 12.5px;
+  font-weight: 750;
+  color: var(--text-sub);
+}
+.plan-ctx-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.plan-ctx-nums {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  color: var(--text-sub);
+}
+.plan-ctx-nums b {
+  color: var(--text);
+}
+.plan-dir-grid {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.plan-dir-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-sub);
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.plan-dir-btn:hover {
+  border-color: var(--brand-c);
+  color: var(--text);
+}
+.plan-dir-btn.active {
+  background: var(--brand-c);
+  border-color: var(--brand-c);
+  color: #fff;
+}
+.plan-quick-fills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-sub);
+}
+.plan-form-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
 }
 .v2-modal-head {
   display: flex;

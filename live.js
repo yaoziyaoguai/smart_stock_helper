@@ -533,6 +533,309 @@ function initGuideModal() {
   });
 }
 
+function nextWeekdayStr(isoDay) {
+  const parts = String(isoDay || '').split('-').map(Number);
+  const d = (parts.length === 3 && parts.every(Number.isFinite))
+    ? new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]))
+    : new Date();
+  d.setUTCDate(d.getUTCDate() + 1);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) {
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+let btModalReqSeq = 0;
+
+function closeBacktestModal() {
+  const modal = byId('bt-modal');
+  if (modal) modal.hidden = true;
+}
+
+function closeQuickPlanModal() {
+  const modal = byId('plan-modal');
+  if (modal) modal.hidden = true;
+}
+
+function closeActionModals() {
+  closeBacktestModal();
+  closeQuickPlanModal();
+}
+
+function initActionModals() {
+  const btModal = byId('bt-modal');
+  const planModal = byId('plan-modal');
+  const btClose = byId('bt-modal-close');
+  const planClose = byId('plan-modal-close');
+  if (btClose) btClose.onclick = closeBacktestModal;
+  if (planClose) planClose.onclick = closeQuickPlanModal;
+  if (btModal) {
+    btModal.addEventListener('click', ev => {
+      if (ev.target === btModal) closeBacktestModal();
+    });
+  }
+  if (planModal) {
+    planModal.addEventListener('click', ev => {
+      if (ev.target === planModal) closeQuickPlanModal();
+    });
+  }
+  document.addEventListener('keydown', ev => {
+    if (ev.key !== 'Escape') return;
+    if (planModal && !planModal.hidden) closeQuickPlanModal();
+    else if (btModal && !btModal.hidden) closeBacktestModal();
+  });
+}
+
+function openBacktestModal(detail, initialMode) {
+  const modal = byId('bt-modal');
+  const titleEl = byId('bt-modal-title');
+  const bodyEl = byId('bt-modal-body');
+  const modeWrap = byId('bt-mode-switch');
+  if (!modal || !titleEl || !bodyEl || !modeWrap) return;
+
+  let activeMode = initialMode === 'trend' ? 'trend' : 'swing';
+  titleEl.textContent = `${detail.name}（${detail.code}）· 历史信号回测`;
+  modal.hidden = false;
+  markOnboardStep('read_ai');
+  byId('bt-modal-close')?.focus();
+
+  async function loadMode(mode) {
+    activeMode = mode;
+    for (const b of modeWrap.querySelectorAll('button')) {
+      b.classList.toggle('active', b.dataset.btMode === activeMode);
+    }
+    const reqId = ++btModalReqSeq;
+    bodyEl.innerHTML = '<div style="padding:22px 0;text-align:center;font-size:13px;color:var(--text-sub)">正在回算该股近 160 日量化多头信号胜率与交易明细…</div>';
+    try {
+      const wsBt = await api('/api/v2/stock?' + new URLSearchParams({
+        code: detail.code,
+        period: 'day',
+        mode: activeMode,
+        backtest: '1',
+      }));
+      if (reqId !== btModalReqSeq || modal.hidden) return;
+      const bt = wsBt.backtest;
+      if (!bt || !bt.ready) {
+        bodyEl.innerHTML = `<p style="margin:0;color:var(--text-sub);font-size:13px">${escapeHtml(bt ? bt.message : '暂无历史回测数据')}</p>`;
+        return;
+      }
+      const ruleText = activeMode === 'swing'
+        ? `短线波段规则（${bt.period_start} 至 ${bt.period_end}）：量化多头信号次日开盘买，满 7 个交易日 / 跌破 MA20 / 触及 1.45×ATR 止损离场，扣双边万8税费。`
+        : `中线趋势规则（${bt.period_start} 至 ${bt.period_end}）：量化多头信号次日开盘买，满 20 个交易日 / 触及 2.30×ATR 止损离场，扣双边万8税费。`;
+      const curvePts = bt.curve.map(c => ({
+        date: c.date,
+        s_pct: Number(((c.strategy_nav - 1) * 100).toFixed(2)),
+        b_pct: Number(((c.benchmark_nav - 1) * 100).toFixed(2)),
+      }));
+      const trades = Array.isArray(bt.trades) ? bt.trades : [];
+      const tradesHtml = trades.length
+        ? `
+          <div class="bt-section-h">最近历史信号交易明细（共 ${bt.trade_count} 笔，展示最近 ${trades.length} 笔）</div>
+          <div class="v2-table-wrap">
+            <table class="v2-table">
+              <thead>
+                <tr><th>买入日</th><th>买入价</th><th>卖出日</th><th>卖出价</th><th>单笔收益</th><th>离场原因</th></tr>
+              </thead>
+              <tbody>
+                ${trades.map(t => `
+                  <tr>
+                    <td>${escapeHtml(t.entry_date)}</td>
+                    <td>${fmtNum(t.entry_price)}</td>
+                    <td>${escapeHtml(t.exit_date)}</td>
+                    <td>${fmtNum(t.exit_price)}</td>
+                    <td class="${signClass(t.return_pct)}"><b>${fmtPct(t.return_pct)}</b></td>
+                    <td><span class="pill ${t.return_pct >= 0 ? 'bull' : 'bear'}">${escapeHtml(t.reason)}</span></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `
+        : '<div class="bt-rule-note" style="margin-top:10px">该区间未出现满足条件的量化多头信号（策略空仓，收益 0.00%）。</div>';
+
+      bodyEl.innerHTML = `
+        <div class="bt-rule-note">${escapeHtml(ruleText)}</div>
+        <div class="bt-kpi-grid" style="margin:12px 0">
+          <div class="fund-cell"><span>触发信号</span><strong>${bt.trade_count} 笔</strong></div>
+          <div class="fund-cell"><span>历史胜率</span><strong>${fmtNum(bt.win_rate_pct, 1)}%</strong></div>
+          <div class="fund-cell"><span>策略收益</span><strong class="${signClass(bt.strategy_return_pct)}">${fmtPct(bt.strategy_return_pct)}</strong></div>
+          <div class="fund-cell"><span>同期沪深300</span><strong class="${signClass(bt.benchmark_return_pct)}">${fmtPct(bt.benchmark_return_pct)}</strong></div>
+          <div class="fund-cell"><span>最大回撤</span><strong class="down">-${fmtNum(bt.max_drawdown_pct)}%</strong></div>
+        </div>
+        ${renderDualCurveSvg(curvePts, 's_pct', 'b_pct', '信号策略收益', '沪深300基准')}
+        ${tradesHtml}
+      `;
+    } catch (err) {
+      if (reqId !== btModalReqSeq || modal.hidden) return;
+      bodyEl.innerHTML = `<p style="margin:0;color:var(--up-c);font-size:13px">${escapeHtml(displayError(err))}</p>`;
+    }
+  }
+
+  for (const b of modeWrap.querySelectorAll('button')) {
+    b.onclick = () => {
+      if (b.dataset.btMode !== activeMode) loadMode(b.dataset.btMode);
+    };
+  }
+  loadMode(activeMode);
+}
+
+const PLAN_DIR_OPTIONS = [
+  {id: 'buy_dip', label: '回踩低吸'},
+  {id: 'buy_breakout', label: '突破追入'},
+  {id: 'take_profit', label: '冲高止盈'},
+  {id: 'stop_loss', label: '破位止损'},
+  {id: 'watch', label: '观察等待'},
+];
+
+function openQuickPlanModal(detail, score, position, minLot) {
+  const modal = byId('plan-modal');
+  const titleEl = byId('plan-modal-title');
+  const bodyEl = byId('plan-modal-body');
+  if (!modal || !titleEl || !bodyEl) return;
+
+  const lv = score.levels;
+  const hasPos = position !== null && position !== undefined;
+  let dir = hasPos ? 'take_profit' : 'buy_dip';
+  let triggerEdited = false;
+
+  function suggestedTrigger(d) {
+    if (d === 'take_profit' || d === 'buy_breakout') return lv.resistance_price || detail.price;
+    if (d === 'stop_loss') return lv.stop_loss_price || detail.price;
+    return lv.support_price || lv.entry_low || detail.price;
+  }
+
+  const initTrig = suggestedTrigger(dir);
+  const initStop = lv.stop_loss_price || '';
+  const initQty = hasPos ? (position.sellable_quantity || position.quantity || minLot) : minLot;
+  const initDate = nextWeekdayStr(detail.trade_date);
+
+  titleEl.textContent = `记入明日计划 · ${detail.name}（${detail.code}）`;
+  bodyEl.innerHTML = `
+    <div class="plan-ctx-strip">
+      <div class="plan-ctx-nums">
+        <span>现价 <b class="${signClass(detail.pct_change)}">${fmtNum(detail.price)}</b></span>
+        <span>支撑 <b>${fmtNum(lv.support_price)}</b></span>
+        <span>压力 <b class="up">${fmtNum(lv.resistance_price)}</b></span>
+        <span>止损 <b class="down">${fmtNum(lv.stop_loss_price)}</b></span>
+      </div>
+      ${hasPos ? `<span class="pill bull">当前持仓 ${position.quantity} 股</span>` : ''}
+    </div>
+    <p style="margin:0;font-size:12px;color:var(--text-sub)">记下触发价与止损纪律，次日收盘自动核验结果，也可在「每日复盘」一键转为模拟挂单。</p>
+    <form id="quick-plan-form" class="v2-form-grid" autocomplete="off">
+      <div class="v2-field">
+        <span>应对方向</span>
+        <div class="plan-dir-grid" id="qp-dir-grid">
+          ${PLAN_DIR_OPTIONS.map(o => `<button type="button" class="plan-dir-btn${o.id === dir ? ' active' : ''}" data-qp-dir="${o.id}">${o.label}</button>`).join('')}
+        </div>
+      </div>
+      <div class="plan-form-row-3">
+        <label class="v2-field">
+          <span>触发价 (元)</span>
+          <input type="number" id="qp-trig" step="0.01" min="0.01" value="${initTrig ? Number(initTrig).toFixed(2) : ''}" placeholder="选填">
+        </label>
+        <label class="v2-field">
+          <span>止损价 (元)</span>
+          <input type="number" id="qp-stop" step="0.01" min="0.01" value="${initStop ? Number(initStop).toFixed(2) : ''}" placeholder="选填">
+        </label>
+        <label class="v2-field">
+          <span>计划股数</span>
+          <input type="number" id="qp-qty" step="100" min="100" value="${initQty || ''}" placeholder="${minLot}">
+        </label>
+      </div>
+      <div class="plan-quick-fills">
+        <span>触发价快填：</span>
+        <button type="button" class="v2-btn sm" data-qp-fill="${lv.support_price || ''}">支撑 ${fmtNum(lv.support_price)}</button>
+        <button type="button" class="v2-btn sm" data-qp-fill="${detail.price || ''}">现价 ${fmtNum(detail.price)}</button>
+        <button type="button" class="v2-btn sm" data-qp-fill="${lv.resistance_price || ''}">压力 ${fmtNum(lv.resistance_price)}</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label class="v2-field">
+          <span>目标执行日</span>
+          <input type="date" id="qp-date" value="${escapeHtml(initDate)}" required>
+        </label>
+        <div class="v2-field" style="justify-content:flex-end">
+          <span style="visibility:hidden">提示</span>
+          <div style="font-size:11.5px;color:var(--text-sub);line-height:1.4">不立即扣模拟资金，仅记录次日执行纪律</div>
+        </div>
+      </div>
+      <label class="v2-field">
+        <span>计划依据与纪律</span>
+        <textarea id="qp-rationale" rows="2" maxlength="220" placeholder="例如：缩量回踩支撑位分批低吸，有效跌破止损位无条件离场"></textarea>
+      </label>
+      <div class="v2-modal-foot">
+        <a href="#review?plan_code=${encodeURIComponent(detail.code)}" class="v2-btn sm" id="qp-goto-review">查看全部计划 →</a>
+        <button type="submit" class="v2-btn sm primary" id="qp-submit">保存明日计划</button>
+      </div>
+    </form>
+  `;
+
+  modal.hidden = false;
+  const trigInp = byId('qp-trig');
+  const qtyInp = byId('qp-qty');
+  const submitBtn = byId('qp-submit');
+  if (trigInp) {
+    trigInp.oninput = () => { triggerEdited = true; };
+  }
+
+  for (const b of bodyEl.querySelectorAll('[data-qp-dir]')) {
+    b.onclick = () => {
+      dir = b.dataset.qpDir;
+      for (const x of bodyEl.querySelectorAll('[data-qp-dir]')) {
+        x.classList.toggle('active', x === b);
+      }
+      if (!triggerEdited && trigInp) {
+        const nextP = suggestedTrigger(dir);
+        if (nextP) trigInp.value = Number(nextP).toFixed(2);
+      }
+      if (qtyInp && dir === 'watch') {
+        qtyInp.value = '';
+      } else if (qtyInp && !qtyInp.value) {
+        qtyInp.value = String(initQty || minLot);
+      }
+    };
+  }
+
+  for (const fb of bodyEl.querySelectorAll('[data-qp-fill]')) {
+    fb.onclick = () => {
+      if (fb.dataset.qpFill && trigInp) {
+        trigInp.value = Number(fb.dataset.qpFill).toFixed(2);
+        triggerEdited = true;
+      }
+    };
+  }
+
+  const gotoBtn = byId('qp-goto-review');
+  if (gotoBtn) {
+    gotoBtn.onclick = () => closeQuickPlanModal();
+  }
+
+  byId('quick-plan-form').onsubmit = async ev => {
+    ev.preventDefault();
+    submitBtn.disabled = true;
+    submitBtn.textContent = '正在保存…';
+    try {
+      await api('/api/v2/plans', 'POST', {
+        code: detail.code,
+        direction: dir,
+        target_date: byId('qp-date').value,
+        trigger_price: trigInp.value || null,
+        stop_price: byId('qp-stop').value || null,
+        quantity: qtyInp.value ? parseInt(qtyInp.value, 10) : null,
+        rationale: byId('qp-rationale').value.trim(),
+      });
+      invalidateDataCache();
+      markOnboardStep('plan_or_trade');
+      closeQuickPlanModal();
+      showToast(`已保存「${detail.name}」明日计划，可在「每日复盘」自动核验或一键转模拟单`);
+    } catch (err) {
+      showToast(displayError(err));
+      submitBtn.disabled = false;
+      submitBtn.textContent = '保存明日计划';
+    }
+  };
+  byId('qp-rationale')?.focus();
+}
+
 /* 全局周期切换 */
 function syncModeSwitch() {
   for (const btn of document.querySelectorAll('.v2-mode-switch button')) {
@@ -1694,8 +1997,8 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
               <button type="button" class="v2-btn" id="toggle-watch-btn">
                 ${stockWs.in_watchlist ? '★ 已在自选' : '☆ 加入自选'}
               </button>
-              <button type="button" class="v2-btn" id="open-bt-btn">回测验证</button>
-              <button type="button" class="v2-btn" id="jump-plan-btn">写明日计划</button>
+              <button type="button" class="v2-btn" id="open-bt-btn" title="回测该股近 160 日量化多头信号的历史胜率与明细">历史回测</button>
+              <button type="button" class="v2-btn" id="jump-plan-btn" title="就地记下触发价与止损纪律，次日自动核验并可一键转模拟单">记明日计划</button>
             </div>
           </div>
 
@@ -1733,8 +2036,6 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
           <div class="chart-hud" id="chart-hud"></div>
           <div class="kline-wrap" id="kline-stage"><canvas></canvas></div>
         </div>
-
-        <div class="v2-card side-card" id="bt-drawer" hidden></div>
 
         <div class="v2-card fund-strip">
           <h2>核心估值与盈利指标</h2>
@@ -2009,50 +2310,14 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
     }
   };
 
-  // 回测验证抽屉
-  byId('open-bt-btn').onclick = async () => {
-    const drawer = byId('bt-drawer');
-    if (!drawer.hidden) {
-      drawer.hidden = true;
-      return;
-    }
-    drawer.hidden = false;
-    markOnboardStep('read_ai');
-    drawer.innerHTML = '<div style="font-size:13px;color:var(--text-sub)">正在回算该股近 160 日多头信号胜率与基准超额…</div>';
-    try {
-      const wsBt = await api('/api/v2/stock?' + new URLSearchParams({code: detail.code, period: 'day', mode: currentMode, backtest: '1'}));
-      const bt = wsBt.backtest;
-      if (!bt || !bt.ready) {
-        drawer.innerHTML = `<p style="margin:0;color:var(--text-sub)">${escapeHtml(bt ? bt.message : '暂无回测数据')}</p>`;
-        return;
-      }
-      const curvePts = bt.curve.map(c => ({
-        date: c.date,
-        s_pct: Number(((c.strategy_nav - 1) * 100).toFixed(2)),
-        b_pct: Number(((c.benchmark_nav - 1) * 100).toFixed(2)),
-      }));
-      drawer.innerHTML = `
-        <h2>
-          <span>历史信号回测验证（${escapeHtml(score.mode_label)} · 扣双边税费）</span>
-          <button type="button" class="v2-btn sm" id="close-bt-btn">收起</button>
-        </h2>
-        <div class="fund-grid" style="grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:12px">
-          <div class="fund-cell"><span>触发信号笔数</span><strong>${bt.trade_count} 笔</strong></div>
-          <div class="fund-cell"><span>历史胜率</span><strong>${fmtNum(bt.win_rate_pct, 1)}%</strong></div>
-          <div class="fund-cell"><span>策略累计收益</span><strong class="${signClass(bt.strategy_return_pct)}">${fmtPct(bt.strategy_return_pct)}</strong></div>
-          <div class="fund-cell"><span>同期沪深300</span><strong class="${signClass(bt.benchmark_return_pct)}">${fmtPct(bt.benchmark_return_pct)}</strong></div>
-          <div class="fund-cell"><span>最大回撤</span><strong class="down">-${fmtNum(bt.max_drawdown_pct)}%</strong></div>
-        </div>
-        ${renderDualCurveSvg(curvePts, 's_pct', 'b_pct', '信号策略收益', '沪深300基准')}
-      `;
-      byId('close-bt-btn').onclick = () => { drawer.hidden = true; };
-    } catch (err) {
-      drawer.innerHTML = `<p style="margin:0;color:var(--up-c)">${escapeHtml(displayError(err))}</p>`;
-    }
+  // 历史信号回测弹窗（当前页就地打开，支持短线/中线切换与交易明细）
+  byId('open-bt-btn').onclick = () => {
+    openBacktestModal(detail, currentMode);
   };
 
+  // 记明日计划弹窗（当前页就地打开，自动预填支撑/止损价）
   byId('jump-plan-btn').onclick = () => {
-    navigateTo('review', {plan_code: detail.code});
+    openQuickPlanModal(detail, score, stockWs.position, minLot);
   };
 
   // 右栏快捷模拟下单逻辑
@@ -2414,7 +2679,15 @@ function fetchReviewData(mode) {
 }
 
 function mountReviewDom(screen, seq, rev, params) {
-  const presetPlanCode = params.get('plan_code') || (rev.checkup[0] ? rev.checkup[0].code : 'sh.688256');
+  const requestedPlanCode = params.get('plan_code') || '';
+  const presetPlanCode = requestedPlanCode || (rev.checkup[0] ? rev.checkup[0].code : 'sh.688256');
+  const matchedCheckup = rev.checkup.find(c => c.code === presetPlanCode) || null;
+  const presetTrigVal = (requestedPlanCode && matchedCheckup && matchedCheckup.levels.support_price)
+    ? Number(matchedCheckup.levels.support_price).toFixed(2)
+    : '';
+  const presetStopVal = (requestedPlanCode && matchedCheckup && matchedCheckup.levels.stop_loss_price)
+    ? Number(matchedCheckup.levels.stop_loss_price).toFixed(2)
+    : '';
 
   const checkupRows = rev.checkup.map(item => `
     <tr>
@@ -2548,11 +2821,11 @@ function mountReviewDom(screen, seq, rev, params) {
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
               <label class="v2-field">
                 <span>触发价(元)</span>
-                <input type="number" name="trigger_price" id="pf-trig" step="0.01" min="0.01" placeholder="选填">
+                <input type="number" name="trigger_price" id="pf-trig" step="0.01" min="0.01" value="${escapeHtml(presetTrigVal)}" placeholder="选填">
               </label>
               <label class="v2-field">
                 <span>止损价(元)</span>
-                <input type="number" name="stop_price" id="pf-stop" step="0.01" min="0.01" placeholder="选填">
+                <input type="number" name="stop_price" id="pf-stop" step="0.01" min="0.01" value="${escapeHtml(presetStopVal)}" placeholder="选填">
               </label>
               <label class="v2-field">
                 <span>计划股数</span>
@@ -2590,6 +2863,17 @@ function mountReviewDom(screen, seq, rev, params) {
   `;
 
   bindSectorJumps(screen);
+  if (requestedPlanCode) {
+    requestAnimationFrame(() => {
+      const planSec = byId('plan-section');
+      if (planSec) {
+        planSec.scrollIntoView({behavior: 'smooth', block: 'start'});
+        planSec.classList.remove('pulse-highlight');
+        void planSec.offsetWidth;
+        planSec.classList.add('pulse-highlight');
+      }
+    });
+  }
   const emptyFocusPlan = byId('empty-focus-plan');
   if (emptyFocusPlan) {
     emptyFocusPlan.onclick = () => {
@@ -3643,8 +3927,10 @@ function canBackgroundRefreshDom(screen, seq) {
     const tag = active.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return false;
   }
-  const btDrawer = byId('bt-drawer');
-  if (btDrawer && !btDrawer.hidden) return false;
+  const btModal = byId('bt-modal');
+  if (btModal && !btModal.hidden) return false;
+  const planModal = byId('plan-modal');
+  if (planModal && !planModal.hidden) return false;
   const resetBox = byId('reset-account-box');
   if (resetBox && !resetBox.hidden) return false;
   return true;
@@ -3765,6 +4051,7 @@ function tryPaintRouteFromCache(route, params, screen, seq) {
 
 async function renderRoute(showSkeleton = true) {
   const seq = ++navGeneration;
+  closeActionModals();
   const {route, params} = parseRoute();
   if (params.get('code')) {
     currentCode = params.get('code');
@@ -3863,6 +4150,7 @@ async function renderRoute(showSkeleton = true) {
 /* 初始化绑定 */
 initThemeToggle();
 initGuideModal();
+initActionModals();
 initModeSwitch();
 initGlobalSearch();
 initHoverPrefetch();

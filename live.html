@@ -160,6 +160,32 @@
     </div>
   </div>
 
+  <div id="bt-modal" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="bt-modal-title" hidden>
+    <div class="v2-modal wide">
+      <div class="v2-modal-head">
+        <div class="bt-modal-head-left">
+          <h2 id="bt-modal-title">历史信号回测</h2>
+          <div class="seg-group" id="bt-mode-switch" role="group" aria-label="回测策略周期">
+            <button type="button" data-bt-mode="swing">短线波段</button>
+            <button type="button" data-bt-mode="trend">中线趋势</button>
+          </div>
+        </div>
+        <button type="button" class="v2-icon-btn" id="bt-modal-close" aria-label="关闭回测弹窗">✕</button>
+      </div>
+      <div id="bt-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="plan-modal" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="plan-modal-title" hidden>
+    <div class="v2-modal compact">
+      <div class="v2-modal-head">
+        <h2 id="plan-modal-title">记入明日计划</h2>
+        <button type="button" class="v2-icon-btn" id="plan-modal-close" aria-label="关闭计划弹窗">✕</button>
+      </div>
+      <div id="plan-modal-body"></div>
+    </div>
+  </div>
+
   <div id="toast" class="v2-toast" role="status" aria-live="polite" hidden></div>
   <noscript>请启用 JavaScript 以运行观市投研工作台。</noscript>
 </body>
