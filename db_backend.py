@@ -940,8 +940,23 @@ def init_pg_core(db: PgConnection) -> None:
                 role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
                 schema_name TEXT UNIQUE,
                 created_at TEXT NOT NULL,
-                last_login_at TEXT
+                last_login_at TEXT,
+                ai_enabled INTEGER NOT NULL DEFAULT 1 CHECK (ai_enabled IN (0, 1)),
+                ai_quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0 CHECK (ai_quota_usd >= 0.0),
+                ai_spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (ai_spent_usd >= 0.0)
             )
+            """,
+            """
+            ALTER TABLE public.auth_users
+            ADD COLUMN IF NOT EXISTS ai_enabled INTEGER NOT NULL DEFAULT 1
+            """,
+            """
+            ALTER TABLE public.auth_users
+            ADD COLUMN IF NOT EXISTS ai_quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0
+            """,
+            """
+            ALTER TABLE public.auth_users
+            ADD COLUMN IF NOT EXISTS ai_spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0
             """,
             """
             CREATE TABLE IF NOT EXISTS public.auth_sessions(
@@ -966,6 +981,39 @@ def init_pg_core(db: PgConnection) -> None:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS public.auth_ai_usage(
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES public.auth_users(id) ON DELETE CASCADE,
+                provider_type TEXT NOT NULL,
+                model TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                thought_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_auth_ai_usage_user_created ON public.auth_ai_usage(user_id, created_at DESC)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS public.auth_invite_codes(
+                id BIGSERIAL PRIMARY KEY,
+                code_hash TEXT UNIQUE NOT NULL,
+                code_plain TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
+                used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+                quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0 CHECK (quota_usd >= 0.0),
+                revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+                created_at TEXT NOT NULL,
+                last_used_at TEXT,
+                used_by_email TEXT
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS public.llm_settings(
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 payload TEXT NOT NULL,
@@ -975,6 +1023,8 @@ def init_pg_core(db: PgConnection) -> None:
         )
         for sql in shared_statements:
             db.execute(sql)
+        import auth_service
+        auth_service.invalidate_auth_schema_cache(db.dsn)
         for horizon in (5, 20, 120):
             db.execute(
                 """

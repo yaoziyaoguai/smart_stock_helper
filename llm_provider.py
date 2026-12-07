@@ -22,6 +22,7 @@ class ProviderError(RuntimeError):
 PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 PROVIDER_TYPES = ("gemini", "openai_compat", "ollama")
+THINKING_LEVELS = ("", "low", "medium", "high", "xhigh")
 
 DEFAULT_BASE_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -33,10 +34,11 @@ PRESETS = (
     {
         "preset": "gemini",
         "id": "gemini-ultra",
-        "label": "Google Gemini (AI Studio / Ultra 赠金)",
+        "label": "Google Gemini 4 Neon (High Thinking)",
         "type": "gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "model": "gemini-3.5-flash-lite",
+        "model": "gemini-4-neon",
+        "thinking_level": "high",
         "api_key_env": "GEMINI_API_KEY",
     },
     {
@@ -104,6 +106,137 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class UsageStats:
+    """单次或累计模型调用的 Token 消耗明细（用于按用户核算 Gemini / 外部 API 美元额度）。"""
+
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    cached_tokens: int = 0
+    estimated: bool = False
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.output_tokens + self.thought_tokens
+
+    def __add__(self, other: "UsageStats") -> "UsageStats":
+        return UsageStats(
+            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            thought_tokens=self.thought_tokens + other.thought_tokens,
+            cached_tokens=self.cached_tokens + other.cached_tokens,
+            estimated=self.estimated or other.estimated,
+        )
+
+
+def is_metered_provider(provider_type: str) -> bool:
+    """仅外部按量计费协议计入美元配额；本机 Ollama 不消耗外部美元额度。"""
+    return provider_type != "ollama"
+
+
+def _pricing_per_million_usd(provider_type: str, model: str) -> tuple[float, float, float]:
+    """返回 (input_usd, output_usd, cached_input_usd) 每百万 Token 保守单价。"""
+    if provider_type == "ollama":
+        return (0.0, 0.0, 0.0)
+    m = model.strip().lower()
+    if provider_type == "gemini":
+        if "gemini-4-carbon" in m or "gemini-4-argon" in m:
+            return (4.00, 20.00, 0.20)
+        if "gemini-4-neon" in m or "neon" in m:
+            return (3.00, 15.00, 0.15)
+        if "gemini-4-hydrogen" in m:
+            return (1.50, 7.50, 0.075)
+        if "flash-lite" in m:
+            return (0.25, 1.50, 0.025)
+        if "flash" in m:
+            return (0.50, 3.00, 0.05)
+        if "pro" in m:
+            return (2.50, 15.00, 0.25)
+        return (3.00, 15.00, 0.15)
+    if "deepseek" in m:
+        return (0.50, 2.00, 0.05)
+    if "mini" in m or "flash" in m or "haiku" in m:
+        return (0.50, 2.00, 0.05)
+    return (2.00, 10.00, 0.20)
+
+
+def estimate_cost_usd(provider_type: str, model: str, usage: UsageStats) -> float:
+    """按保守单价估算本次调用的美元成本；Gemini 思考 Token 按输出价计费。"""
+    if not is_metered_provider(provider_type):
+        return 0.0
+    in_rate, out_rate, cache_rate = _pricing_per_million_usd(provider_type, model)
+    cached = min(max(0, usage.cached_tokens), max(0, usage.prompt_tokens))
+    billable_prompt = max(0, usage.prompt_tokens) - cached
+    billable_output = max(0, usage.output_tokens) + max(0, usage.thought_tokens)
+    cost = (
+        billable_prompt * in_rate
+        + cached * cache_rate
+        + billable_output * out_rate
+    ) / 1_000_000.0
+    if cost <= 0.0 and usage.total_tokens > 0:
+        return 0.000001
+    return round(cost, 6)
+
+
+def _nonneg_int(raw: object) -> int:
+    if type(raw) is int and raw > 0:
+        return raw
+    return 0
+
+
+def _conservative_tokens(text: str) -> int:
+    # 中文场景约 0.7-1.0 token/字，上游缺省 usageMetadata 时按 0.75 token/字符保守封顶估算，防止零扣费绕过。
+    if not text:
+        return 0
+    return max(1, (len(text) * 3 + 3) // 4)
+
+
+def _extract_gemini_usage(data: dict, input_text: str, output_text: str) -> UsageStats:
+    meta = data.get("usageMetadata")
+    if isinstance(meta, dict):
+        prompt = _nonneg_int(meta.get("promptTokenCount"))
+        cached = min(prompt, _nonneg_int(meta.get("cachedContentTokenCount")))
+        output = _nonneg_int(meta.get("candidatesTokenCount"))
+        thoughts = _nonneg_int(meta.get("thoughtsTokenCount"))
+        if prompt > 0 or output > 0 or thoughts > 0:
+            return UsageStats(
+                prompt_tokens=prompt,
+                output_tokens=output,
+                thought_tokens=thoughts,
+                cached_tokens=cached,
+                estimated=False,
+            )
+    return UsageStats(
+        prompt_tokens=_conservative_tokens(input_text),
+        output_tokens=_conservative_tokens(output_text),
+        estimated=True,
+    )
+
+
+def _extract_openai_usage(data: dict, input_text: str, output_text: str) -> UsageStats:
+    meta = data.get("usage")
+    if isinstance(meta, dict):
+        prompt = _nonneg_int(meta.get("prompt_tokens"))
+        output = _nonneg_int(meta.get("completion_tokens"))
+        # OpenAI 协议的 completion_tokens 已包含 reasoning_tokens，不再重复叠加。
+        prompt_details = meta.get("prompt_tokens_details")
+        cached = min(prompt, _nonneg_int(prompt_details.get("cached_tokens"))) if isinstance(prompt_details, dict) else 0
+        if prompt > 0 or output > 0:
+            return UsageStats(
+                prompt_tokens=prompt,
+                output_tokens=output,
+                thought_tokens=0,
+                cached_tokens=cached,
+                estimated=False,
+            )
+    return UsageStats(
+        prompt_tokens=_conservative_tokens(input_text),
+        output_tokens=_conservative_tokens(output_text),
+        estimated=True,
+    )
+
+
+@dataclass(frozen=True)
 class ProviderConfig:
     id: str
     label: str
@@ -112,6 +245,7 @@ class ProviderConfig:
     base_url: str
     api_key: str = ""
     api_key_env: str = ""
+    thinking_level: str = ""
 
     def resolve_api_key(self) -> str:
         """优先读取配置中保存的密钥，其次读取指定环境变量；绝不在日志或响应中回显明文。"""
@@ -121,10 +255,21 @@ class ProviderConfig:
             return os.environ.get(self.api_key_env, "").strip()
         return ""
 
+    def effective_thinking_level(self) -> str | None:
+        """解析 Gemini 实际请求的思考程度（Gemini 4 默认 HIGH）。"""
+        if self.type != "gemini":
+            return None
+        if self.thinking_level:
+            return self.thinking_level.upper()
+        if "gemini-4" in self.model.lower():
+            return "HIGH"
+        return None
+
     def display_mode(self) -> str:
         if self.type == "ollama":
             return f"本机模型 · {self.model}"
-        return f"外部 API · {self.label} ({self.model})"
+        suffix = f" · {self.thinking_level}" if self.thinking_level else ""
+        return f"外部 API · {self.label} ({self.model}{suffix})"
 
     def source_prefix(self) -> str:
         if self.type == "ollama":
@@ -218,6 +363,26 @@ def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None
     else:
         api_key = ""
 
+    if ptype == "gemini":
+        if "thinking_level" in payload:
+            raw_level = payload.get("thinking_level")
+            if raw_level is None:
+                thinking_level = ""
+            elif isinstance(raw_level, str):
+                thinking_level = raw_level.strip().lower()
+                if thinking_level not in THINKING_LEVELS:
+                    raise ValueError("思考程度仅支持 low / medium / high / xhigh 或留空")
+            else:
+                raise ValueError("思考程度须为字符串")
+        elif existing is not None and existing.thinking_level:
+            thinking_level = existing.thinking_level
+        elif "gemini-4" in model.lower():
+            thinking_level = "high"
+        else:
+            thinking_level = ""
+    else:
+        thinking_level = ""
+
     return ProviderConfig(
         id=pid,
         label=label,
@@ -226,6 +391,7 @@ def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None
         base_url=base_url,
         api_key=api_key,
         api_key_env=api_key_env,
+        thinking_level=thinking_level,
     )
 
 
@@ -305,6 +471,7 @@ def _save_raw_store(path: Path | PgConfigStore, active_id: str | None, providers
                 "base_url": p.base_url,
                 "api_key": p.api_key,
                 "api_key_env": p.api_key_env,
+                "thinking_level": p.thinking_level,
             }
             for p in providers
         ],
@@ -345,6 +512,7 @@ def _public_provider(cfg: ProviderConfig, active_id: str | None) -> dict:
         "model": cfg.model,
         "base_url": cfg.base_url,
         "api_key_env": cfg.api_key_env,
+        "thinking_level": cfg.thinking_level,
         "has_api_key": has_key,
         "api_key_masked": mask_secret(cfg.api_key) if has_key else "",
         "env_key_present": env_present,
@@ -471,6 +639,8 @@ def _http_json(url: str, payload: dict, headers: dict[str, str], timeout: int = 
 class ChatSession:
     """单次多轮工具调用会话，按各家协议原样保留轮次状态（如 Gemini thoughtSignature）。"""
 
+    total_usage: UsageStats = UsageStats()
+
     def step(self) -> list[ToolCall]:
         raise NotImplementedError
 
@@ -486,8 +656,14 @@ class ProviderAdapter:
     def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
         raise NotImplementedError
 
-    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+    def generate_text_with_usage(
+        self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25
+    ) -> tuple[str, UsageStats]:
         raise NotImplementedError
+
+    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+        text, _ = self.generate_text_with_usage(system_prompt, messages, temperature=temperature)
+        return text
 
     def test_connection(self) -> dict:
         raise NotImplementedError
@@ -498,6 +674,7 @@ class _GeminiSession(ChatSession):
         self.adapter = adapter
         self.system_prompt = system_prompt
         self.contents: list[dict] = [{"role": "user", "parts": [{"text": user_text}]}]
+        self.total_usage = UsageStats()
         self.declarations = [
             {
                 "name": t["function"]["name"],
@@ -510,13 +687,21 @@ class _GeminiSession(ChatSession):
     def step(self) -> list[ToolCall]:
         api_key = self.adapter.require_key()
         endpoint = f"{self.adapter.config.base_url}/models/{quote(self.adapter.config.model, safe='')}:generateContent"
+        gen_cfg: dict = {"temperature": 0}
+        level = self.adapter.config.effective_thinking_level()
+        if level is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
         payload = {
             "systemInstruction": {"parts": [{"text": self.system_prompt}]},
             "contents": self.contents,
             "tools": [{"functionDeclarations": self.declarations}],
-            "generationConfig": {"temperature": 0},
+            "generationConfig": gen_cfg,
         }
         data = self.adapter.http_post(endpoint, payload, {"x-goog-api-key": api_key})
+        input_est = self.system_prompt + json.dumps(self.contents, ensure_ascii=False)
+        self.total_usage = self.total_usage + _extract_gemini_usage(
+            data, input_est, json.dumps(data.get("candidates", []), ensure_ascii=False)
+        )
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
             raise ProviderError("Gemini 未返回有效候选响应")
@@ -559,7 +744,9 @@ class GeminiAdapter(ProviderAdapter):
     def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
         return _GeminiSession(self, system_prompt, user_text, tools)
 
-    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+    def generate_text_with_usage(
+        self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25
+    ) -> tuple[str, UsageStats]:
         api_key = self.require_key()
         endpoint = f"{self.config.base_url}/models/{quote(self.config.model, safe='')}:generateContent"
         contents = [
@@ -569,48 +756,67 @@ class GeminiAdapter(ProviderAdapter):
             }
             for m in messages
         ]
+        level = self.config.effective_thinking_level()
+        # Gemini 4 的 maxOutputTokens 同时覆盖思考 Token 与可见正文，开启深度思考时须给足上限防止正文截断。
+        gen_cfg: dict = {"temperature": temperature, "maxOutputTokens": 16384 if level is not None else 2048}
+        if level is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
         data = self.http_post(
             endpoint,
             {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": contents,
-                "generationConfig": {"temperature": temperature, "maxOutputTokens": 1200},
+                "generationConfig": gen_cfg,
             },
             {"x-goog-api-key": api_key},
-            timeout=45,
+            timeout=110 if level is not None else 45,
         )
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
             raise ProviderError("Gemini 未返回有效文本响应")
         parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and "text" in p).strip()
+        text = "".join(
+            str(p.get("text", ""))
+            for p in parts
+            if isinstance(p, dict) and "text" in p and p.get("thought") is not True
+        ).strip()
         if not text:
             raise ProviderError("Gemini 返回了空文本")
-        return text
+        input_est = system_prompt + "".join(str(m["content"]) for m in messages)
+        return text, _extract_gemini_usage(data, input_est, text)
 
     def test_connection(self) -> dict:
         api_key = self.require_key()
         endpoint = f"{self.config.base_url}/models/{quote(self.config.model, safe='')}:generateContent"
+        level = self.config.effective_thinking_level()
+        gen_cfg: dict = {"temperature": 0, "maxOutputTokens": 2048 if level is not None else 64}
+        if level is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
         t0 = time.monotonic()
         data = self.http_post(
             endpoint,
             {
                 "contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}],
-                "generationConfig": {"temperature": 0, "maxOutputTokens": 16},
+                "generationConfig": gen_cfg,
             },
             {"x-goog-api-key": api_key},
-            timeout=30,
+            timeout=45,
         )
         latency_ms = round((time.monotonic() - t0) * 1000)
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates:
             raise ProviderError("Gemini 返回了空响应")
         parts = candidates[0].get("content", {}).get("parts", []) if isinstance(candidates[0], dict) else []
-        reply = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+        reply = "".join(
+            str(p.get("text", ""))
+            for p in parts
+            if isinstance(p, dict) and "text" in p and p.get("thought") is not True
+        ).strip()
         return {
             "ok": True,
             "type": "gemini",
             "model": self.config.model,
+            "thinking_level": self.config.thinking_level,
             "latency_ms": latency_ms,
             "reply": reply[:80] or "OK",
         }
@@ -620,6 +826,7 @@ class _OpenAICompatSession(ChatSession):
     def __init__(self, adapter: "OpenAICompatAdapter", system_prompt: str, user_text: str, tools: list[dict]):
         self.adapter = adapter
         self.tools = tools
+        self.total_usage = UsageStats()
         self.messages: list[dict] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_text},
@@ -635,6 +842,11 @@ class _OpenAICompatSession(ChatSession):
             "temperature": 0,
         }
         data = self.adapter.http_post(endpoint, payload, headers)
+        self.total_usage = self.total_usage + _extract_openai_usage(
+            data,
+            json.dumps(self.messages, ensure_ascii=False),
+            json.dumps(data.get("choices", []), ensure_ascii=False),
+        )
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ProviderError("模型服务未返回有效的 choices 结构")
@@ -693,7 +905,9 @@ class OpenAICompatAdapter(ProviderAdapter):
     def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
         return _OpenAICompatSession(self, system_prompt, user_text, tools)
 
-    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+    def generate_text_with_usage(
+        self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25
+    ) -> tuple[str, UsageStats]:
         headers = self.auth_headers()
         endpoint = f"{self.config.base_url}/chat/completions"
         full_msgs = [{"role": "system", "content": system_prompt}, *messages]
@@ -710,7 +924,8 @@ class OpenAICompatAdapter(ProviderAdapter):
         text = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
         if not text:
             raise ProviderError("模型服务返回了空文本")
-        return text
+        input_est = system_prompt + "".join(str(m["content"]) for m in messages)
+        return text, _extract_openai_usage(data, input_est, text)
 
     def test_connection(self) -> dict:
         headers = self.auth_headers()
@@ -746,6 +961,7 @@ class _OllamaSession(ChatSession):
     def __init__(self, adapter: "OllamaAdapter", system_prompt: str, user_text: str, tools: list[dict]):
         self.adapter = adapter
         self.tools = tools
+        self.total_usage = UsageStats()
         self.messages: list[dict] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_text},
@@ -811,7 +1027,9 @@ class OllamaAdapter(ProviderAdapter):
     def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
         return _OllamaSession(self, system_prompt, user_text, tools)
 
-    def generate_text(self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25) -> str:
+    def generate_text_with_usage(
+        self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25
+    ) -> tuple[str, UsageStats]:
         endpoint = f"{self.config.base_url}/api/chat"
         full_msgs = [{"role": "system", "content": system_prompt}, *messages]
         data = self.http_post(
@@ -824,7 +1042,9 @@ class OllamaAdapter(ProviderAdapter):
         text = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
         if not text:
             raise ProviderError("本机模型返回了空文本")
-        return text
+        prompt = _nonneg_int(data.get("prompt_eval_count")) if isinstance(data, dict) else 0
+        output = _nonneg_int(data.get("eval_count")) if isinstance(data, dict) else 0
+        return text, UsageStats(prompt_tokens=prompt, output_tokens=output, estimated=False)
 
     def test_connection(self) -> dict:
         t0 = time.monotonic()

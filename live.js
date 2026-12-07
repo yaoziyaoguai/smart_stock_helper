@@ -38,6 +38,7 @@ const ROUTES = {
 };
 
 let currentUser = null;
+let currentAiQuota = null;
 let csrfToken = null;
 let sessionChecked = false;
 let sessionPromise = null;
@@ -1580,10 +1581,71 @@ async function loadWatchData(params) {
   return {boot, stockWs, bootStale: false, stockStale: false};
 }
 
+function fmtUsd(val) {
+  const n = Number(val || 0);
+  if (!Number.isFinite(n)) return '$0.00';
+  if (n > 0 && n < 0.01) return '$' + n.toFixed(4);
+  return '$' + n.toFixed(2);
+}
+
+function quotaPillHtml(q) {
+  if (!q) return '';
+  if (!q.ai_enabled) {
+    return '<span class="pill bear" id="ai-quota-pill">AI 已暂停</span>';
+  }
+  const rem = Number(q.ai_remaining_usd || 0);
+  const lim = Number(q.ai_quota_usd || 0);
+  if (lim <= 0 || rem <= 0) {
+    return `<span class="pill bear" id="ai-quota-pill">配额已用完</span>`;
+  }
+  const ratio = lim > 0 ? Number(q.ai_spent_usd || 0) / lim : 0;
+  const cls = ratio >= 0.8 ? 'watch' : 'neutral';
+  return `<span class="pill ${cls}" id="ai-quota-pill" title="已用 ${fmtUsd(q.ai_spent_usd)} / 限额 ${fmtUsd(lim)}">剩 ${fmtUsd(rem)}</span>`;
+}
+
+function syncAiQuota(q) {
+  if (!q) return;
+  currentAiQuota = q;
+  const pill = byId('ai-quota-pill');
+  if (pill) {
+    const tmp = document.createElement('span');
+    tmp.innerHTML = quotaPillHtml(q);
+    if (tmp.firstElementChild) pill.replaceWith(tmp.firstElementChild);
+  }
+}
+
+function renderQuotaBoxHtml(q) {
+  if (!q) return '';
+  const lim = Number(q.ai_quota_usd || 0);
+  const spent = Number(q.ai_spent_usd || 0);
+  const rem = Math.max(0, Number(q.ai_remaining_usd || 0));
+  const pct = lim > 0 ? Math.min(100, (spent / lim) * 100) : 100;
+  const fillCls = !q.ai_enabled || pct >= 100 ? 'full' : (pct >= 80 ? 'warn' : '');
+  const statusPill = !q.ai_enabled
+    ? '<span class="pill bear">已暂停</span>'
+    : (lim <= 0 || rem <= 0 ? '<span class="pill bear">已用完</span>' : '<span class="pill bull">可用</span>');
+  return `
+    <div class="quota-box">
+      <div class="quota-box-head">
+        <strong>我的 Gemini AI 配额</strong>
+        ${statusPill}
+      </div>
+      <div class="quota-meter"><div class="quota-fill ${fillCls}" style="width:${pct.toFixed(1)}%"></div></div>
+      <div class="quota-nums">
+        <span>已用 <strong>${fmtUsd(spent)}</strong> / 上限 <strong>${fmtUsd(lim)}</strong></span>
+        <span>剩余 <strong>${fmtUsd(rem)}</strong> · ${Number(q.call_count || 0)} 次调用</span>
+      </div>
+    </div>
+  `;
+}
+
 function mountWatchDom(screen, seq, boot, initialStockWs) {
   let stockWs = initialStockWs;
   cachedBootstrap = boot;
   currentCode = stockWs.detail.code;
+  if (boot && boot.llm && boot.llm.ai_quota) {
+    currentAiQuota = boot.llm.ai_quota;
+  }
 
   const detail = stockWs.detail;
   const score = stockWs.score;
@@ -1763,7 +1825,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
 
         <div class="v2-card side-card" id="ai-stock-card">
           <h2>
-            <span>✨ AI 深度研判</span>
+            <span class="ai-card-title">✨ AI 深度研判 ${quotaPillHtml(currentAiQuota)}</span>
             <button type="button" class="v2-btn sm primary" id="run-ai-stock-btn">${stockWs.cached_ai ? '重新诊断' : '生成 AI 诊断'}</button>
           </h2>
           <div id="ai-stock-box">
@@ -2087,6 +2149,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
         force: Boolean(stockWs.cached_ai),
       });
       stockWs.cached_ai = res;
+      if (res.ai_quota) syncAiQuota(res.ai_quota);
       markOnboardStep('read_ai');
       storeStockPayload(stockWs, detail.code, currentPeriod, currentMode);
       aiBox.innerHTML = `<div class="ai-body" style="white-space:normal">${renderRichText(res.content)}</div><p style="margin:6px 0 0;font-size:11px;color:var(--text-faint)">模型：${escapeHtml(res.model)}</p>`;
@@ -2130,6 +2193,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
         history: threadHistory.slice(0, -1),
       });
       threadHistory.push({role: 'assistant', content: res.answer});
+      if (res.ai_quota) syncAiQuota(res.ai_quota);
       markOnboardStep('read_ai');
       chatThreads.set(threadKey, threadHistory);
       paintChat();
@@ -2544,6 +2608,7 @@ function mountReviewDom(screen, seq, rev, params) {
     btn.textContent = 'AI 正在撰写复盘…';
     try {
       const res = await api('/api/v2/ai/review', 'POST', {force: true});
+      if (res.ai_quota) syncAiQuota(res.ai_quota);
       box.innerHTML = renderRichText(res.content);
       btn.textContent = `✨ 重新生成 AI 复盘（${res.model}）`;
     } catch (err) {
@@ -3073,15 +3138,37 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
 function mountSettingsDom(screen, llmData, adminData) {
   let latestAdmin = adminData;
   const typeNames = {gemini: 'Gemini API', openai_compat: 'OpenAI 兼容', ollama: '本机 Ollama'};
+  if (llmData && llmData.ai_quota) {
+    currentAiQuota = llmData.ai_quota;
+  }
+
+  function syncSelfQuotaFromAdmin(state) {
+    if (!latestAdmin || !currentUser) return;
+    const me = latestAdmin.users.find(u => u.id === currentUser.id);
+    if (!me) return;
+    const nextQuota = {
+      ai_enabled: me.ai_enabled,
+      ai_quota_usd: me.ai_quota_usd,
+      ai_spent_usd: me.ai_spent_usd,
+      ai_remaining_usd: me.ai_remaining_usd,
+      call_count: me.ai_calls,
+      total_tokens: me.ai_tokens,
+    };
+    state.ai_quota = nextQuota;
+    syncAiQuota(nextQuota);
+  }
 
   function buildSettingsDom(state) {
+    const quotaBlock = renderQuotaBoxHtml(state.ai_quota);
     if (!state.can_manage) {
       screen.innerHTML = `
-        <section class="v2-card side-card">
-          <h2>AI 模型与账户空间</h2>
-          <p>当前激活引擎：<strong>${escapeHtml(state.active_mode)}</strong></p>
-          <p style="color:var(--text-sub);font-size:13px">${escapeHtml(state.privacy_note)}</p>
-        </section>
+        <div class="settings-grid">
+          <section class="v2-card side-card">
+            <h2><span>AI 模型与配额空间</span><span class="pill bull">${escapeHtml(state.active_mode)}</span></h2>
+            ${quotaBlock}
+            <p style="margin:10px 0 0;color:var(--text-sub);font-size:12.5px">${escapeHtml(state.privacy_note)}</p>
+          </section>
+        </div>
       `;
       return;
     }
@@ -3091,7 +3178,7 @@ function mountSettingsDom(screen, llmData, adminData) {
       <div style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <div>
           <div><strong>${escapeHtml(p.label)}</strong> <span class="board-tag">${escapeHtml(typeNames[p.type] || p.type)}</span> ${p.is_active ? '<span class="pill bull">使用中</span>' : ''}</div>
-          <div style="font-size:12px;color:var(--text-sub);margin-top:3px">${escapeHtml(p.model)} · ${p.has_api_key ? '密钥 ' + escapeHtml(p.api_key_masked) : '未存密钥'}</div>
+          <div style="font-size:12px;color:var(--text-sub);margin-top:3px">${escapeHtml(p.model)}${p.thinking_level ? ' · 思考 ' + escapeHtml(p.thinking_level.toUpperCase()) : ''} · ${p.has_api_key ? '密钥 ' + escapeHtml(p.api_key_masked) : '未存密钥'}</div>
           <div class="llm-row-status" style="font-size:12px;color:var(--brand-c)"></div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -3103,15 +3190,44 @@ function mountSettingsDom(screen, llmData, adminData) {
       </div>
     `).join('');
 
+    const invitesList = (latestAdmin && Array.isArray(latestAdmin.invite_codes)) ? latestAdmin.invite_codes : [];
+    const activeInvites = invitesList.filter(item => item.active);
+    const inviteRowsHtml = invitesList.length
+      ? `
+        <div class="v2-table-wrap" style="margin-bottom:14px">
+          <table class="v2-table">
+            <thead><tr><th>专属邀请码</th><th>备注</th><th>初始配额</th><th>使用情况</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody>
+              ${invitesList.map(inv => `
+                <tr>
+                  <td><code style="font-weight:750">${escapeHtml(inv.code)}</code></td>
+                  <td>${escapeHtml(inv.label || '—')}</td>
+                  <td>${fmtUsd(inv.quota_usd)}</td>
+                  <td>${inv.used_count}/${inv.max_uses}${inv.used_by_email ? ' · ' + escapeHtml(inv.used_by_email) : ''}</td>
+                  <td>${inv.revoked ? '<span class="pill neutral">已作废</span>' : (inv.active ? '<span class="pill bull">可用</span>' : '<span class="pill neutral">已用完</span>')}</td>
+                  <td>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap">
+                      ${inv.active ? `<button type="button" class="v2-btn sm" data-copy-inv="${escapeHtml(inv.code)}">复制</button>` : ''}
+                      ${inv.active ? `<button type="button" class="v2-btn sm" data-revoke-inv="${inv.id}">作废</button>` : '—'}
+                    </div>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `
+      : '';
+
     const adminHtml = latestAdmin ? `
       <section class="v2-card side-card" style="grid-column:1 / -1">
         <h2>
-          <span>成员准入与注册邀请码管理</span>
+          <span>成员配额权限与邀请码管理</span>
           <span class="pill ${latestAdmin.registration_open ? 'bull' : 'neutral'}">${latestAdmin.registration_open ? '凭邀请码开放注册' : '已关闭新注册'}</span>
         </h2>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);margin-bottom:12px">
           <div>
-            <span style="font-size:12px;color:var(--text-sub)">当前受邀注册码：</span>
+            <span style="font-size:12px;color:var(--text-sub)">通用受邀码：</span>
             <code style="font-size:16px;font-weight:800;margin-left:6px">${escapeHtml(latestAdmin.invite_code)}</code>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -3122,17 +3238,56 @@ function mountSettingsDom(screen, llmData, adminData) {
             </button>
           </div>
         </div>
+
+        <form id="adm-inv-form" class="invite-gen-bar" autocomplete="off">
+          <label class="v2-field">
+            <span>批量数量</span>
+            <select id="inv-count">
+              <option value="1">1 个</option>
+              <option value="3">3 个</option>
+              <option value="5" selected>5 个</option>
+              <option value="10">10 个</option>
+            </select>
+          </label>
+          <label class="v2-field">
+            <span>每人 AI 配额 ($)</span>
+            <input id="inv-quota" type="number" min="0" max="10000" step="1" value="${Number(latestAdmin.default_ai_quota_usd || 20)}" required>
+          </label>
+          <label class="v2-field grow">
+            <span>备注（可选）</span>
+            <input id="inv-label" type="text" maxlength="40" placeholder="如：同事试用">
+          </label>
+          <button type="submit" class="v2-btn sm primary" id="inv-gen-btn">生成单次邀请码</button>
+          ${activeInvites.length ? `<button type="button" class="v2-btn sm" id="inv-copy-all">复制全部可用码 (${activeInvites.length})</button>` : ''}
+        </form>
+        ${inviteRowsHtml}
+
         <div class="v2-table-wrap">
           <table class="v2-table">
-            <thead><tr><th>称呼</th><th>邮箱</th><th>角色</th><th>注册时间</th><th>最近登录</th></tr></thead>
+            <thead><tr><th>称呼</th><th>邮箱</th><th>角色</th><th>AI 权限</th><th>Gemini 用量 / 配额</th><th>配额调整</th><th>操作</th></tr></thead>
             <tbody>
               ${latestAdmin.users.map(u => `
                 <tr>
                   <td><b>${escapeHtml(u.display_name)}</b></td>
                   <td>${escapeHtml(u.email)}</td>
                   <td>${u.role === 'admin' ? '<span class="pill bull">管理员</span>' : '成员'}</td>
-                  <td>${escapeHtml((u.created_at || '').slice(0, 19).replace('T', ' '))}</td>
-                  <td>${escapeHtml(u.last_login_at ? u.last_login_at.slice(0, 19).replace('T', ' ') : '—')}</td>
+                  <td>${u.ai_enabled ? '<span class="pill bull">已启用</span>' : '<span class="pill bear">已暂停</span>'}</td>
+                  <td style="font-variant-numeric:tabular-nums">
+                    <strong>${fmtUsd(u.ai_spent_usd)}</strong> / ${fmtUsd(u.ai_quota_usd)}
+                    <div style="font-size:11px;color:var(--text-sub)">${Number(u.ai_calls || 0)} 次 · 剩 ${fmtUsd(u.ai_remaining_usd)}</div>
+                  </td>
+                  <td>
+                    <div class="quota-edit-cell">
+                      <input type="number" class="quota-input" min="0" max="10000" step="1" value="${Number(u.ai_quota_usd)}" data-quota-input="${u.id}" aria-label="${escapeHtml(u.display_name)}配额美元">
+                      <button type="button" class="v2-btn sm" data-quota-save="${u.id}">保存</button>
+                    </div>
+                  </td>
+                  <td>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap">
+                      <button type="button" class="v2-btn sm" data-quota-toggle="${u.id}" data-next-enabled="${u.ai_enabled ? '0' : '1'}">${u.ai_enabled ? '停用 AI' : '启用 AI'}</button>
+                      ${u.ai_spent_usd > 0 ? `<button type="button" class="v2-btn sm" data-quota-reset="${u.id}">清零已用</button>` : ''}
+                    </div>
+                  </td>
                 </tr>
               `).join('')}
             </tbody>
@@ -3154,6 +3309,7 @@ function mountSettingsDom(screen, llmData, adminData) {
               ${!state.active_id ? '<span class="pill bull">使用中</span>' : '<button type="button" class="v2-btn sm" data-llm-act="">切回本地</button>'}
             </div>
             ${rowsHtml}
+            ${quotaBlock}
           </div>
         </section>
 
@@ -3166,6 +3322,19 @@ function mountSettingsDom(screen, llmData, adminData) {
               <label class="v2-field"><span>标识 ID</span><input id="lf-id" required maxlength="40" pattern="[a-z0-9][a-z0-9_\\-]{0,39}"></label>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <label class="v2-field"><span>模型名称</span><input id="lf-model" required maxlength="120"></label>
+              <label class="v2-field">
+                <span>思考程度 (Gemini)</span>
+                <select id="lf-thinking">
+                  <option value="">默认</option>
+                  <option value="low">Low（快）</option>
+                  <option value="medium">Medium（均衡）</option>
+                  <option value="high">High（深度）</option>
+                  <option value="xhigh">XHigh（极限）</option>
+                </select>
+              </label>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
               <label class="v2-field">
                 <span>协议类型</span>
                 <select id="lf-type">
@@ -3174,9 +3343,8 @@ function mountSettingsDom(screen, llmData, adminData) {
                   <option value="ollama">本机 Ollama</option>
                 </select>
               </label>
-              <label class="v2-field"><span>模型名称</span><input id="lf-model" required maxlength="120"></label>
+              <label class="v2-field"><span>Base URL</span><input id="lf-url" required maxlength="240"></label>
             </div>
-            <label class="v2-field"><span>Base URL</span><input id="lf-url" required maxlength="240"></label>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
               <label class="v2-field"><span>API Key（留空保留原密钥）</span><input id="lf-key" type="password" autocomplete="new-password"></label>
               <label class="v2-field"><span>或环境变量名</span><input id="lf-env" maxlength="64"></label>
@@ -3201,6 +3369,7 @@ function mountSettingsDom(screen, llmData, adminData) {
       byId('lf-label').value = pr.label;
       byId('lf-type').value = pr.type;
       byId('lf-model').value = pr.model;
+      byId('lf-thinking').value = pr.thinking_level || '';
       byId('lf-url').value = pr.base_url;
       byId('lf-env').value = pr.api_key_env || '';
       byId('lf-key').value = '';
@@ -3214,6 +3383,7 @@ function mountSettingsDom(screen, llmData, adminData) {
         label: byId('lf-label').value.trim(),
         type: byId('lf-type').value,
         model: byId('lf-model').value.trim(),
+        thinking_level: byId('lf-thinking').value,
         base_url: byId('lf-url').value.trim(),
         api_key_env: byId('lf-env').value.trim(),
       };
@@ -3238,6 +3408,7 @@ function mountSettingsDom(screen, llmData, adminData) {
       ev.preventDefault();
       try {
         const next = await api('/api/llm-config/providers', 'POST', collectPayload(true));
+        next.ai_quota = state.ai_quota;
         showToast('已保存并启用模型配置');
         buildSettingsDom(next);
       } catch (err) {
@@ -3249,6 +3420,7 @@ function mountSettingsDom(screen, llmData, adminData) {
       b.onclick = async () => {
         try {
           const next = await api('/api/llm-config/active', 'POST', {id: b.dataset.llmAct || null});
+          next.ai_quota = state.ai_quota;
           showToast('已切换当前模型');
           buildSettingsDom(next);
         } catch (err) {
@@ -3281,6 +3453,7 @@ function mountSettingsDom(screen, llmData, adminData) {
         byId('lf-label').value = found.label;
         byId('lf-type').value = found.type;
         byId('lf-model').value = found.model;
+        byId('lf-thinking').value = found.thinking_level || '';
         byId('lf-url').value = found.base_url;
         byId('lf-env').value = found.api_key_env || '';
         byId('lf-key').value = '';
@@ -3291,6 +3464,7 @@ function mountSettingsDom(screen, llmData, adminData) {
       b.onclick = async () => {
         try {
           const next = await api('/api/llm-config/providers/' + encodeURIComponent(b.dataset.llmDel), 'DELETE');
+          next.ai_quota = state.ai_quota;
           showToast('已删除模型配置');
           buildSettingsDom(next);
         } catch (err) {
@@ -3327,6 +3501,134 @@ function mountSettingsDom(screen, llmData, adminData) {
           showToast(displayError(err));
         }
       };
+
+      const invForm = byId('adm-inv-form');
+      if (invForm) {
+        invForm.onsubmit = async ev => {
+          ev.preventDefault();
+          const btn = byId('inv-gen-btn');
+          btn.disabled = true;
+          try {
+            const count = parseInt(byId('inv-count').value, 10);
+            const quotaUsd = parseFloat(byId('inv-quota').value);
+            const label = byId('inv-label').value.trim();
+            latestAdmin = await api('/api/auth/admin/invites', 'POST', {
+              action: 'create',
+              count,
+              max_uses: 1,
+              quota_usd: quotaUsd,
+              label,
+            });
+            showToast(`已生成 ${count} 个单次邀请码（每人 ${fmtUsd(quotaUsd)}）`);
+            buildSettingsDom(state);
+          } catch (err) {
+            showToast(displayError(err));
+            btn.disabled = false;
+          }
+        };
+      }
+
+      const copyAllBtn = byId('inv-copy-all');
+      if (copyAllBtn) {
+        copyAllBtn.onclick = async () => {
+          const text = activeInvites.map(i => i.code).join('\n');
+          try {
+            await navigator.clipboard.writeText(text);
+            showToast(`已复制 ${activeInvites.length} 个可用邀请码`);
+          } catch (_) {
+            showToast(text);
+          }
+        };
+      }
+
+      for (const b of screen.querySelectorAll('[data-copy-inv]')) {
+        b.onclick = async () => {
+          const code = b.dataset.copyInv;
+          try {
+            await navigator.clipboard.writeText(code);
+            showToast(`已复制邀请码 ${code}`);
+          } catch (_) {
+            showToast(`邀请码：${code}`);
+          }
+        };
+      }
+
+      for (const b of screen.querySelectorAll('[data-revoke-inv]')) {
+        b.onclick = async () => {
+          b.disabled = true;
+          try {
+            latestAdmin = await api('/api/auth/admin/invites', 'POST', {
+              action: 'revoke',
+              id: parseInt(b.dataset.revokeInv, 10),
+            });
+            showToast('已作废该邀请码');
+            buildSettingsDom(state);
+          } catch (err) {
+            showToast(displayError(err));
+            b.disabled = false;
+          }
+        };
+      }
+
+      for (const b of screen.querySelectorAll('[data-quota-save]')) {
+        b.onclick = async () => {
+          const uid = parseInt(b.dataset.quotaSave, 10);
+          const inp = screen.querySelector(`[data-quota-input="${uid}"]`);
+          const val = parseFloat(inp ? inp.value : '');
+          b.disabled = true;
+          try {
+            latestAdmin = await api('/api/auth/admin/user-quota', 'POST', {
+              user_id: uid,
+              ai_quota_usd: val,
+            });
+            syncSelfQuotaFromAdmin(state);
+            showToast(`已更新配额上限为 ${fmtUsd(val)}`);
+            buildSettingsDom(state);
+          } catch (err) {
+            showToast(displayError(err));
+            b.disabled = false;
+          }
+        };
+      }
+
+      for (const b of screen.querySelectorAll('[data-quota-toggle]')) {
+        b.onclick = async () => {
+          const uid = parseInt(b.dataset.quotaToggle, 10);
+          const nextEnabled = b.dataset.nextEnabled === '1';
+          b.disabled = true;
+          try {
+            latestAdmin = await api('/api/auth/admin/user-quota', 'POST', {
+              user_id: uid,
+              ai_enabled: nextEnabled,
+            });
+            syncSelfQuotaFromAdmin(state);
+            showToast(nextEnabled ? '已启用该成员 AI 权限' : '已暂停该成员 AI 权限');
+            buildSettingsDom(state);
+          } catch (err) {
+            showToast(displayError(err));
+            b.disabled = false;
+          }
+        };
+      }
+
+      for (const b of screen.querySelectorAll('[data-quota-reset]')) {
+        b.onclick = async () => {
+          const uid = parseInt(b.dataset.quotaReset, 10);
+          b.disabled = true;
+          try {
+            latestAdmin = await api('/api/auth/admin/user-quota', 'POST', {
+              user_id: uid,
+              reset_spent: true,
+            });
+            syncSelfQuotaFromAdmin(state);
+            showToast('已清零该成员已用额度');
+            buildSettingsDom(state);
+          } catch (err) {
+            showToast(displayError(err));
+            b.disabled = false;
+          }
+        };
+      }
     }
   }
 

@@ -1155,6 +1155,97 @@ html[data-theme="dark"] {
   align-items: start;
 }
 
+.quota-box {
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: grid;
+  gap: 8px;
+}
+.quota-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.quota-meter {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--brand-c);
+  transition: width 0.2s ease;
+}
+.quota-fill.warn { background: var(--watch-c); }
+.quota-fill.full { background: var(--up-c); }
+.quota-nums {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+.quota-nums strong {
+  color: var(--text);
+}
+
+.invite-gen-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.invite-gen-bar .v2-field {
+  min-width: 96px;
+}
+.invite-gen-bar .v2-field.grow {
+  flex: 1 1 160px;
+}
+.invite-gen-bar input,
+.invite-gen-bar select {
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
+.quota-edit-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.quota-input {
+  width: 78px;
+  min-height: 28px;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ai-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 /* 浮动提示：置于顶部居中，避免遮挡右侧快捷下单操作按钮 */
 .v2-toast {
   position: fixed;

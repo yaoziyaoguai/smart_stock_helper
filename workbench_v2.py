@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 from zoneinfo import ZoneInfo
 
+import auth_service
 import db_backend
 import llm_provider
 import market_feed
@@ -1846,12 +1847,50 @@ def _active_llm_adapter(db) -> llm_provider.ProviderAdapter | None:
     return llm_provider.build_adapter(cfg)
 
 
+def _call_metered_text_ai(
+    db,
+    adapter: llm_provider.ProviderAdapter,
+    *,
+    user: dict | None,
+    endpoint: str,
+    system_prompt: str,
+    messages: list[dict],
+    temperature: float,
+) -> tuple[str, dict | None]:
+    """受用户 AI 权限与 20 美元配额约束地调用外部文本模型，并在调用完成后落账真实 Token 与美元消耗。"""
+    if user is None:
+        text, _ = adapter.generate_text_with_usage(system_prompt, messages, temperature=temperature)
+        return text, None
+    uid = int(user["id"])
+    metered = llm_provider.is_metered_provider(adapter.config.type)
+    with auth_service.ai_quota_guard(db, uid, metered=metered):
+        text, usage = adapter.generate_text_with_usage(system_prompt, messages, temperature=temperature)
+        if metered:
+            cost_usd = llm_provider.estimate_cost_usd(adapter.config.type, adapter.config.model, usage)
+            quota = auth_service.record_user_ai_usage(
+                db,
+                uid,
+                provider_type=adapter.config.type,
+                model=adapter.config.model,
+                endpoint=endpoint,
+                prompt_tokens=usage.prompt_tokens,
+                output_tokens=usage.output_tokens,
+                thought_tokens=usage.thought_tokens,
+                cached_tokens=usage.cached_tokens,
+                cost_usd=cost_usd,
+            )
+        else:
+            quota = auth_service.get_user_ai_quota(db, uid)
+    return text, quota
+
+
 def diagnose_stock_ai(
     db,
     code: str,
     *,
     mode: str = "swing",
     force: bool = False,
+    user: dict | None = None,
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
     """结合实时盘口、复权 K 线指标、四维评分与用户持仓，调用 Gemini 生成白话多空深度诊断并按日缓存。"""
@@ -1866,7 +1905,10 @@ def diagnose_stock_ai(
     if not force:
         cached = _read_ai_cache(db, cache_key, trade_date)
         if cached is not None:
-            return dict(cached, cached=True, code=detail["code"], mode=mode)
+            res = dict(cached, cached=True, code=detail["code"], mode=mode)
+            if user is not None:
+                res["ai_quota"] = auth_service.get_user_ai_quota(db, int(user["id"]))
+            return res
 
     adapter = _active_llm_adapter(db)
     lv = score["levels"]
@@ -1881,6 +1923,7 @@ def diagnose_stock_ai(
         else "用户当前未持有该股。"
     )
 
+    quota_info: dict | None = None
     if adapter is not None:
         sys_prompt = (
             "你是观市 2.0 资深 A 股量化与基本面投研顾问。请严格基于提供的真实盘口、K线指标和四维评分，用干练、专业、大白话的中文给出可执行分析。"
@@ -1902,7 +1945,15 @@ def diagnose_stock_ai(
             f"量化点位：参考介入区间 {lv['entry_low']}–{lv['entry_high']} 元，关键支撑 {lv['support_price']} 元，上方压力 {lv['resistance_price']} 元，止损参考 {lv['stop_loss_price']} 元（预估盈亏比 {lv['risk_reward']}）\n"
             f"持仓背景：{pos_desc}"
         )
-        content = adapter.generate_text(sys_prompt, [{"role": "user", "content": user_prompt}], temperature=0.25)
+        content, quota_info = _call_metered_text_ai(
+            db,
+            adapter,
+            user=user,
+            endpoint="stock_diagnose",
+            system_prompt=sys_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+            temperature=0.25,
+        )
         model_name = adapter.config.model
         source = "ai"
     else:
@@ -1914,10 +1965,12 @@ def diagnose_stock_ai(
         )
         model_name = "quant-v2-local"
         source = "quant_rule"
+        if user is not None:
+            quota_info = auth_service.get_user_ai_quota(db, int(user["id"]))
 
     stamp = _now_iso(feed)
     _write_ai_cache(db, cache_key, trade_date, model_name, source, content, stamp)
-    return {
+    result = {
         "code": detail["code"],
         "mode": mode,
         "model": model_name,
@@ -1926,9 +1979,18 @@ def diagnose_stock_ai(
         "created_at": stamp,
         "cached": False,
     }
+    if quota_info is not None:
+        result["ai_quota"] = quota_info
+    return result
 
 
-def generate_review_ai(db, *, force: bool = False, feed: market_feed.MarketFeed | None = None) -> dict:
+def generate_review_ai(
+    db,
+    *,
+    force: bool = False,
+    user: dict | None = None,
+    feed: market_feed.MarketFeed | None = None,
+) -> dict:
     """使用 Gemini 生成融合当日大盘温度、领涨主线与用户持仓/自选体检的个性化盘后复盘报告。"""
     feed = feed or market_feed.default_feed()
     ensure_v2_schema(db, feed=feed)
@@ -1938,9 +2000,13 @@ def generate_review_ai(db, *, force: bool = False, feed: market_feed.MarketFeed 
     if not force:
         cached = _read_ai_cache(db, cache_key, trade_date)
         if cached is not None:
-            return dict(cached, cached=True)
+            res = dict(cached, cached=True)
+            if user is not None:
+                res["ai_quota"] = auth_service.get_user_ai_quota(db, int(user["id"]))
+            return res
 
     adapter = _active_llm_adapter(db)
+    quota_info: dict | None = None
     if adapter is not None:
         ov = rev["overview"]
         b = ov["breadth"]
@@ -1962,20 +2028,39 @@ def generate_review_ai(db, *, force: bool = False, feed: market_feed.MarketFeed 
             f"领涨行业：{lead_str}\n领跌行业：{lag_str}\n"
             f"我的持仓与自选体检：{watch_str}"
         )
-        content = adapter.generate_text(sys_prompt, [{"role": "user", "content": user_prompt}], temperature=0.25)
+        content, quota_info = _call_metered_text_ai(
+            db,
+            adapter,
+            user=user,
+            endpoint="review",
+            system_prompt=sys_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+            temperature=0.25,
+        )
         model_name = adapter.config.model
         source = "ai"
     else:
         content = _rule_market_wrap(rev["overview"])
         model_name = "quant-v2-local"
         source = "quant_rule"
+        if user is not None:
+            quota_info = auth_service.get_user_ai_quota(db, int(user["id"]))
 
     stamp = _now_iso(feed)
     _write_ai_cache(db, cache_key, trade_date, model_name, source, content, stamp)
-    return {"model": model_name, "source": source, "content": content, "created_at": stamp, "cached": False}
+    result = {"model": model_name, "source": source, "content": content, "created_at": stamp, "cached": False}
+    if quota_info is not None:
+        result["ai_quota"] = quota_info
+    return result
 
 
-def chat_stock_ai(db, payload: dict, *, feed: market_feed.MarketFeed | None = None) -> dict:
+def chat_stock_ai(
+    db,
+    payload: dict,
+    *,
+    user: dict | None = None,
+    feed: market_feed.MarketFeed | None = None,
+) -> dict:
     """围绕当前正在查看的股票与个人模拟账户状态进行多轮交互式追问。"""
     feed = feed or market_feed.default_feed()
     ensure_v2_schema(db, feed=feed)
@@ -2011,8 +2096,19 @@ def chat_stock_ai(db, payload: dict, *, feed: market_feed.MarketFeed | None = No
             f"支撑 {lv['support_price']} / 压力 {lv['resistance_price']} / 止损 {lv['stop_loss_price']} 元。"
         )
         msgs = [*clean_history, {"role": "user", "content": question}]
-        answer = adapter.generate_text(sys_prompt, msgs, temperature=0.3)
-        return {"answer": answer, "model": adapter.config.model, "source": "ai"}
+        answer, quota_info = _call_metered_text_ai(
+            db,
+            adapter,
+            user=user,
+            endpoint="chat",
+            system_prompt=sys_prompt,
+            messages=msgs,
+            temperature=0.3,
+        )
+        result = {"answer": answer, "model": adapter.config.model, "source": "ai"}
+        if quota_info is not None:
+            result["ai_quota"] = quota_info
+        return result
 
     # 未配置外部大模型时的透明本地量化解答
     answer = (
@@ -2021,4 +2117,7 @@ def chat_stock_ai(db, payload: dict, *, feed: market_feed.MarketFeed | None = No
         f"- **参考点位**：关注区间 **{lv['entry_low']}–{lv['entry_high']} 元**，上方压力 **{lv['resistance_price']} 元**，破位止损 **{lv['stop_loss_price']} 元**（盈亏比 {lv['risk_reward']}）\n"
         f"- **核心依据**：{'；'.join(score['highlights'])}"
     )
-    return {"answer": answer, "model": "quant-v2-local", "source": "quant_rule"}
+    result = {"answer": answer, "model": "quant-v2-local", "source": "quant_rule"}
+    if user is not None:
+        result["ai_quota"] = auth_service.get_user_ai_quota(db, int(user["id"]))
+    return result

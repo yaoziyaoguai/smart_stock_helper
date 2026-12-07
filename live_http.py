@@ -233,6 +233,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             "active_mode": active_mode,
             "active_id": active_id,
             "can_manage": user is None or user["role"] == "admin",
+            "ai_quota": auth_service.get_user_ai_quota(db, int(user["id"])) if user is not None else None,
         }
         return boot
     if path == "/api/v2/overview" and method == "GET":
@@ -313,12 +314,13 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             string_field(body, "code"),
             mode=str(body.get("mode") or "swing"),
             force=bool(body.get("force")),
+            user=user,
             feed=feed,
         )
     if path == "/api/v2/ai/review" and method == "POST":
-        return workbench_v2.generate_review_ai(db, force=bool(body.get("force")), feed=feed)
+        return workbench_v2.generate_review_ai(db, force=bool(body.get("force")), user=user, feed=feed)
     if path == "/api/v2/ai/chat" and method == "POST":
-        return workbench_v2.chat_stock_ai(db, body, feed=feed)
+        return workbench_v2.chat_stock_ai(db, body, user=user, feed=feed)
     raise app.NotFound("没有这个 v2 接口")
 
 
@@ -330,6 +332,7 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
         return dict(app.status(db), assistant_mode=cfg_info["active_mode"], active_provider_id=cfg_info["active_id"])
     if path == "/api/llm-config" and method == "GET":
         cfg = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
+        ai_quota = auth_service.get_user_ai_quota(db, int(user["id"])) if user is not None else None
         if user is not None and user["role"] != "admin":
             return {
                 "can_manage": False,
@@ -340,9 +343,10 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
                 "providers": [],
                 "presets": [],
                 "provider_types": [],
+                "ai_quota": ai_quota,
                 "privacy_note": "当前研究助手模型由管理员统一维护；问答时仅发送当前问题与工具只读摘要。",
             }
-        return dict(cfg, can_manage=True)
+        return dict(cfg, can_manage=True, ai_quota=ai_quota)
     if path == "/api/llm-config/providers" and method == "POST":
         _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
@@ -528,7 +532,9 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
             return local_planner.model_answer(db, model, report, term, question, body.get("code"), body.get("context"))
         active_provider = llm_provider.get_active_provider(llm_provider.db_config_path(db))
         if active_provider is not None:
-            return local_planner.provider_answer(db, active_provider, report, term, question, body.get("code"), body.get("context"))
+            return local_planner.provider_answer(
+                db, active_provider, report, term, question, body.get("code"), body.get("context"), user=user
+            )
         return research_answer(db, report, term, question, body.get("code"), body.get("context"))
     if path == "/api/watchlist" and method == "POST":
         code = string_field(body, "code")
@@ -823,6 +829,56 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 self.as_json(200, updated)
                 return
 
+            if url_path == "/api/auth/admin/user-quota" and self.command == "POST":
+                session_user = auth_service.authenticate_cookie(db, cookie)
+                if session_user is None:
+                    raise auth_service.AuthenticationError("请先登录观市账户")
+                self._verify_csrf(session_user)
+                if session_user["role"] != "admin":
+                    raise PermissionError("仅管理员可调整成员 AI 配额与权限")
+                try:
+                    updated = auth_service.admin_update_user_quota(
+                        db,
+                        user_id=body.get("user_id"),
+                        ai_quota_usd=body.get("ai_quota_usd"),
+                        ai_enabled=body.get("ai_enabled"),
+                        reset_spent=body.get("reset_spent", False),
+                    )
+                except KeyError as exc:
+                    raise app.NotFound(str(exc)) from exc
+                session_cache.invalidate()
+                self.as_json(200, updated)
+                return
+
+            if url_path == "/api/auth/admin/invites" and self.command == "POST":
+                session_user = auth_service.authenticate_cookie(db, cookie)
+                if session_user is None:
+                    raise auth_service.AuthenticationError("请先登录观市账户")
+                self._verify_csrf(session_user)
+                if session_user["role"] != "admin":
+                    raise PermissionError("仅管理员可管理成员邀请码")
+                action = body.get("action")
+                if action == "create":
+                    created, overview = auth_service.create_invite_codes(
+                        db,
+                        count=body.get("count", 1),
+                        max_uses=body.get("max_uses", 1),
+                        quota_usd=body.get("quota_usd", auth_service.DEFAULT_AI_QUOTA_USD),
+                        label=body.get("label", ""),
+                    )
+                    session_cache.invalidate()
+                    self.as_json(200, dict(overview, created_codes=created))
+                    return
+                if action == "revoke":
+                    try:
+                        overview = auth_service.revoke_invite_code(db, body.get("id"))
+                    except KeyError as exc:
+                        raise app.NotFound(str(exc)) from exc
+                    session_cache.invalidate()
+                    self.as_json(200, overview)
+                    return
+                raise ValueError("action 仅支持 create 或 revoke")
+
             raise app.NotFound("没有这个接口")
 
         def handle_request(self):
@@ -939,7 +995,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                     self.reply(200, data, "text/csv; charset=utf-8", download="guanshi-training.csv" if url.path == "/api/training" else "guanshi-prices.csv")
                 else:
                     self.as_json(200, data)
-            except auth_service.RateLimitError as exc:
+            except (auth_service.RateLimitError, auth_service.QuotaExceededError) as exc:
                 if not body_consumed:
                     self.close_connection = True
                 self.as_json(429, {"error": str(exc)})

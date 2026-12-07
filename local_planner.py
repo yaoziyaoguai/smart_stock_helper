@@ -1,8 +1,10 @@
 """模型驱动的只读研究工具调用（支持 Gemini、OpenAI 兼容接口与本机 Ollama，数值均由共享查询契约生成）。"""
+from contextlib import nullcontext
 from datetime import date as _date
 import json
 from http.client import HTTPConnection, HTTPException
 
+import auth_service
 import live_agent
 import llm_provider
 
@@ -243,7 +245,7 @@ SYSTEM_PROMPT = (
 )
 
 
-def provider_answer(db, provider_cfg, report, horizon, question, code, context, *, adapter=None):
+def provider_answer(db, provider_cfg, report, horizon, question, code, context, *, adapter=None, user=None):
     """使用任意已注册的 Provider（Gemini / OpenAI 兼容 / Ollama）执行多轮只读研究工具调用。"""
     day = report["date"]
     source_prefix = provider_cfg.source_prefix()
@@ -290,7 +292,8 @@ def provider_answer(db, provider_cfg, report, horizon, question, code, context, 
         user_payload["compare_windows"] = [w[2] for w in compare_windows]
 
     active_adapter = adapter if adapter is not None else llm_provider.build_adapter(provider_cfg)
-    session = active_adapter.start_session(SYSTEM_PROMPT, json.dumps(user_payload, ensure_ascii=False), [TOOL])
+    metered = llm_provider.is_metered_provider(active_adapter.config.type)
+    guard = auth_service.ai_quota_guard(db, int(user["id"]), metered=metered) if user is not None else nullcontext()
 
     evidence, answers, codes, seen = [], [], [], set()
     used_asof = default_asof
@@ -300,48 +303,67 @@ def provider_answer(db, provider_cfg, report, horizon, question, code, context, 
     used_cmp = False
     used_topics = []
 
-    for _ in range(3):
+    with guard:
+        session = active_adapter.start_session(SYSTEM_PROMPT, json.dumps(user_payload, ensure_ascii=False), [TOOL])
         try:
-            calls = session.step()
-        except llm_provider.ProviderError as exc:
-            raise LocalModelError(str(exc)) from exc
-        if not calls:
-            break
-        count = len(seen)
-        turn_results = []
-        for call in calls[:6]:
-            if call.name != "read_evidence" or not isinstance(call.arguments, dict):
-                raise LocalModelError("模型未返回有效的研究工具调用")
-            key = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
-            if key in seen or len(seen) == 6:
-                continue
-            seen.add(key)
-            answer, links, stocks, meta = _read(
-                db,
-                report,
-                horizon,
-                code,
-                call.arguments,
-                default_start=default_start,
-                default_asof=default_asof,
-                explicit_window=explicit_window,
-                compare_windows=compare_windows,
-            )
-            used_asof = meta["as_of"]
-            used_start = meta["start"]
-            used_horizon = meta["horizon"]
-            used_method = meta["method"]
-            used_cmp = used_cmp or meta["compare_methods"]
-            if meta["topic"] not in used_topics:
-                used_topics.append(meta["topic"])
-            answers.append(answer)
-            evidence.extend(links)
-            codes.extend(stocks)
-            turn_results.append((call, dict(answer=answer, codes=stocks, as_of=used_asof)))
-        if turn_results:
-            session.add_tool_results(turn_results)
-        if len(seen) == count or len(seen) >= 6:
-            break
+            for _ in range(3):
+                try:
+                    calls = session.step()
+                except llm_provider.ProviderError as exc:
+                    raise LocalModelError(str(exc)) from exc
+                if not calls:
+                    break
+                count = len(seen)
+                turn_results = []
+                for call in calls[:6]:
+                    if call.name != "read_evidence" or not isinstance(call.arguments, dict):
+                        raise LocalModelError("模型未返回有效的研究工具调用")
+                    key = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
+                    if key in seen or len(seen) == 6:
+                        continue
+                    seen.add(key)
+                    answer, links, stocks, meta = _read(
+                        db,
+                        report,
+                        horizon,
+                        code,
+                        call.arguments,
+                        default_start=default_start,
+                        default_asof=default_asof,
+                        explicit_window=explicit_window,
+                        compare_windows=compare_windows,
+                    )
+                    used_asof = meta["as_of"]
+                    used_start = meta["start"]
+                    used_horizon = meta["horizon"]
+                    used_method = meta["method"]
+                    used_cmp = used_cmp or meta["compare_methods"]
+                    if meta["topic"] not in used_topics:
+                        used_topics.append(meta["topic"])
+                    answers.append(answer)
+                    evidence.extend(links)
+                    codes.extend(stocks)
+                    turn_results.append((call, dict(answer=answer, codes=stocks, as_of=used_asof)))
+                if turn_results:
+                    session.add_tool_results(turn_results)
+                if len(seen) == count or len(seen) >= 6:
+                    break
+        finally:
+            if user is not None and metered and session.total_usage.total_tokens > 0:
+                usage = session.total_usage
+                cost_usd = llm_provider.estimate_cost_usd(active_adapter.config.type, active_adapter.config.model, usage)
+                auth_service.record_user_ai_usage(
+                    db,
+                    int(user["id"]),
+                    provider_type=active_adapter.config.type,
+                    model=active_adapter.config.model,
+                    endpoint="ask",
+                    prompt_tokens=usage.prompt_tokens,
+                    output_tokens=usage.output_tokens,
+                    thought_tokens=usage.thought_tokens,
+                    cached_tokens=usage.cached_tokens,
+                    cost_usd=cost_usd,
+                )
 
     uniq_codes = list(dict.fromkeys(codes))
     if used_asof != day or used_start is not None:

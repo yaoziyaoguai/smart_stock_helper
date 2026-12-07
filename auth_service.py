@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from http.cookies import CookieError, SimpleCookie
+import math
 import os
 import re
 import secrets
@@ -19,6 +20,10 @@ import db_backend
 SESSION_COOKIE = "guanshi_session"
 SESSION_TTL_SECONDS = 30 * 24 * 3600
 PBKDF2_ITERATIONS = 310_000
+DEFAULT_AI_QUOTA_USD = 20.0
+MAX_AI_QUOTA_USD = 10_000.0
+# 并发调用期间在进程内预留单次请求的保守上限，防止同一用户并发压测击穿 20 美元配额。
+_IN_FLIGHT_RESERVE_USD = 0.05
 _INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # 账号不存在时用于恒定时间校验的占位哈希，避免通过耗时差异枚举邮箱。
@@ -27,6 +32,11 @@ _DUMMY_HASH = (
     f"{'00' * 16}${hashlib.pbkdf2_hmac('sha256', b'dummy', b'\x00' * 16, PBKDF2_ITERATIONS).hex()}"
 )
 
+_AUTH_SCHEMA_LOCK = threading.Lock()
+_AUTH_SCHEMA_READY: set[str] = set()
+_IN_FLIGHT_LOCK = threading.Lock()
+_IN_FLIGHT_RESERVED: dict[int, float] = {}
+
 
 class AuthenticationError(PermissionError):
     """邮箱/密码或会话鉴权失败（对应 HTTP 401）。"""
@@ -34,6 +44,18 @@ class AuthenticationError(PermissionError):
 
 class RateLimitError(RuntimeError):
     """短时间内认证失败次数过多（对应 HTTP 429）。"""
+
+
+class QuotaExceededError(RuntimeError):
+    """用户 AI 美元配额已用尽（对应 HTTP 429）。"""
+
+
+def invalidate_auth_schema_cache(dsn: str | None = None) -> None:
+    with _AUTH_SCHEMA_LOCK:
+        if dsn is None:
+            _AUTH_SCHEMA_READY.clear()
+        else:
+            _AUTH_SCHEMA_READY.discard(f"pg:{dsn}")
 
 
 def _utc_now() -> datetime:
@@ -119,9 +141,78 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 def ensure_auth_schema(db) -> None:
-    """幂等初始化认证表与默认受控邀请码配置。"""
+    """幂等初始化认证表、配额字段、用量台账表、批量邀请码表与默认配置。"""
     prefix = _table_prefix(db)
-    if not db_backend.is_postgres_conn(db):
+    if db_backend.is_postgres_conn(db):
+        cache_key = f"pg:{db.dsn}"
+        with _AUTH_SCHEMA_LOCK:
+            if cache_key in _AUTH_SCHEMA_READY:
+                return
+        cols = {
+            str(r[0])
+            for r in db.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'auth_users'
+                """
+            ).fetchall()
+        }
+        if cols:
+            if "ai_enabled" not in cols:
+                db.execute("ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_enabled INTEGER NOT NULL DEFAULT 1")
+            if "ai_quota_usd" not in cols:
+                db.execute("ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0")
+            if "ai_spent_usd" not in cols:
+                db.execute("ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0")
+        tables = {
+            str(r[0])
+            for r in db.execute(
+                """
+                SELECT table_name FROM information_schema.tables
+                WHERE table_schema = 'public' AND table_name IN ('auth_ai_usage', 'auth_invite_codes')
+                """
+            ).fetchall()
+        }
+        if "auth_ai_usage" not in tables:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS public.auth_ai_usage(
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES public.auth_users(id) ON DELETE CASCADE,
+                    provider_type TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    thought_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_auth_ai_usage_user_created ON public.auth_ai_usage(user_id, created_at DESC)"
+            )
+        if "auth_invite_codes" not in tables:
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS public.auth_invite_codes(
+                    id BIGSERIAL PRIMARY KEY,
+                    code_hash TEXT UNIQUE NOT NULL,
+                    code_plain TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
+                    used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+                    quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0 CHECK (quota_usd >= 0.0),
+                    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT,
+                    used_by_email TEXT
+                )
+                """
+            )
+    else:
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS auth_users(
@@ -132,7 +223,10 @@ def ensure_auth_schema(db) -> None:
                 role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
                 schema_name TEXT UNIQUE,
                 created_at TEXT NOT NULL,
-                last_login_at TEXT
+                last_login_at TEXT,
+                ai_enabled INTEGER NOT NULL DEFAULT 1 CHECK (ai_enabled IN (0, 1)),
+                ai_quota_usd REAL NOT NULL DEFAULT 20.0 CHECK (ai_quota_usd >= 0.0),
+                ai_spent_usd REAL NOT NULL DEFAULT 0.0 CHECK (ai_spent_usd >= 0.0)
             );
             CREATE TABLE IF NOT EXISTS auth_sessions(
                 token_hash TEXT PRIMARY KEY,
@@ -150,8 +244,43 @@ def ensure_auth_schema(db) -> None:
                 invite_code_plain TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS auth_ai_usage(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+                provider_type TEXT NOT NULL,
+                model TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                thought_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_auth_ai_usage_user_created ON auth_ai_usage(user_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS auth_invite_codes(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code_hash TEXT UNIQUE NOT NULL,
+                code_plain TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1),
+                used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+                quota_usd REAL NOT NULL DEFAULT 20.0 CHECK (quota_usd >= 0.0),
+                revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+                created_at TEXT NOT NULL,
+                last_used_at TEXT,
+                used_by_email TEXT
+            );
             """
         )
+        existing_cols = {str(r[1]) for r in db.execute("PRAGMA table_info(auth_users)").fetchall()}
+        if "ai_enabled" not in existing_cols:
+            db.execute("ALTER TABLE auth_users ADD COLUMN ai_enabled INTEGER NOT NULL DEFAULT 1")
+        if "ai_quota_usd" not in existing_cols:
+            db.execute("ALTER TABLE auth_users ADD COLUMN ai_quota_usd REAL NOT NULL DEFAULT 20.0")
+        if "ai_spent_usd" not in existing_cols:
+            db.execute("ALTER TABLE auth_users ADD COLUMN ai_spent_usd REAL NOT NULL DEFAULT 0.0")
+
     row = db.execute(f"SELECT id FROM {prefix}auth_settings WHERE id = 1").fetchone()
     if row is None:
         code = generate_invite_code()
@@ -164,6 +293,9 @@ def ensure_auth_schema(db) -> None:
             """,
             (code_hash, code, _utc_iso()),
         )
+    if db_backend.is_postgres_conn(db):
+        with _AUTH_SCHEMA_LOCK:
+            _AUTH_SCHEMA_READY.add(f"pg:{db.dsn}")
 
 
 def is_auth_active(db) -> bool:
@@ -271,12 +403,13 @@ def bootstrap_from_env(target) -> dict | None:
 
 
 def register_user(db, *, email: str, display_name: str, password: str, invite_code: str) -> dict:
-    """凭有效邀请码注册普通成员账户，并在 PostgreSQL 下立即分配独立个人空间 Schema。"""
+    """凭有效邀请码（单次/多次同事专属码或通用邀请码）注册普通成员账户，并在 PostgreSQL 下立即分配独立个人空间 Schema。"""
     ensure_auth_schema(db)
     norm_email = normalize_email(email)
     norm_name = normalize_display_name(display_name)
     pwd_hash = hash_password(password)
     norm_code = normalize_invite_code(invite_code)
+    code_hash = _sha256_hex(norm_code)
     prefix = _table_prefix(db)
     is_pg = db_backend.is_postgres_conn(db)
 
@@ -286,26 +419,56 @@ def register_user(db, *, email: str, display_name: str, password: str, invite_co
         ).fetchone()
         if str(settings["registration_mode"]) != "invite":
             raise PermissionError("当前已暂停新用户注册，请联系管理员")
-        if not hmac.compare_digest(_sha256_hex(norm_code), str(settings["invite_code_hash"])):
+
+        matched_invite_id: int | None = None
+        initial_quota_usd = DEFAULT_AI_QUOTA_USD
+        inv_row = db.execute(
+            f"SELECT id, max_uses, used_count, quota_usd, revoked FROM {prefix}auth_invite_codes WHERE code_hash = ?",
+            (code_hash,),
+        ).fetchone()
+        if inv_row is not None:
+            if int(inv_row["revoked"]) != 0 or int(inv_row["used_count"]) >= int(inv_row["max_uses"]):
+                raise PermissionError("该邀请码已被使用或已作废")
+            matched_invite_id = int(inv_row["id"])
+            initial_quota_usd = float(inv_row["quota_usd"])
+        elif not hmac.compare_digest(code_hash, str(settings["invite_code_hash"])):
             raise PermissionError("邀请码无效或已过期")
 
         dup = db.execute(f"SELECT 1 FROM {prefix}auth_users WHERE email = ?", (norm_email,)).fetchone()
         if dup is not None:
             raise ValueError("该邮箱已注册，请直接登录")
 
+        now_iso = _utc_iso()
         try:
             uid = int(
                 db.execute(
                     f"""
-                    INSERT INTO {prefix}auth_users(email, display_name, password_hash, role, schema_name, created_at)
-                    VALUES(?, ?, ?, 'member', NULL, ?)
+                    INSERT INTO {prefix}auth_users(
+                        email, display_name, password_hash, role, schema_name, created_at,
+                        ai_enabled, ai_quota_usd, ai_spent_usd
+                    )
+                    VALUES(?, ?, ?, 'member', NULL, ?, 1, ?, 0.0)
                     RETURNING id
                     """,
-                    (norm_email, norm_name, pwd_hash, _utc_iso()),
+                    (norm_email, norm_name, pwd_hash, now_iso, initial_quota_usd),
                 ).fetchone()[0]
             )
         except db_backend.IntegrityError as exc:
             raise ValueError("该邮箱已注册，请直接登录") from exc
+
+        if matched_invite_id is not None:
+            # 原子扣减可用次数，避免并发注册抢占同一个单次邀请码。
+            consumed = db.execute(
+                f"""
+                UPDATE {prefix}auth_invite_codes
+                SET used_count = used_count + 1, last_used_at = ?, used_by_email = ?
+                WHERE id = ? AND revoked = 0 AND used_count < max_uses
+                RETURNING id
+                """,
+                (now_iso, norm_email, matched_invite_id),
+            ).fetchone()
+            if consumed is None:
+                raise PermissionError("该邀请码已被使用或已作废")
 
         schema_name = f"user_{uid}"
         db.execute(f"UPDATE {prefix}auth_users SET schema_name = ? WHERE id = ?", (schema_name, uid))
@@ -432,15 +595,301 @@ def format_session_cookie(token: str | None, *, secure: bool) -> str:
     return "; ".join(parts)
 
 
+def _validate_quota_usd(raw: object) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("配额金额须为数字（美元）")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0 or val > MAX_AI_QUOTA_USD:
+        raise ValueError(f"配额金额须在 0–{int(MAX_AI_QUOTA_USD)} 美元之间")
+    return round(val, 4)
+
+
+def get_user_ai_quota(db, user_id: int) -> dict:
+    """查询指定用户的 AI 权限状态、20 美元默认配额及累计消耗明细。"""
+    ensure_auth_schema(db)
+    prefix = _table_prefix(db)
+    row = db.execute(
+        f"SELECT ai_enabled, ai_quota_usd, ai_spent_usd FROM {prefix}auth_users WHERE id = ?",
+        (int(user_id),),
+    ).fetchone()
+    if row is None:
+        raise AuthenticationError("账户不存在，请重新登录")
+    agg = db.execute(
+        f"""
+        SELECT COUNT(*) AS call_count,
+               COALESCE(SUM(prompt_tokens + output_tokens + thought_tokens), 0) AS total_tokens
+        FROM {prefix}auth_ai_usage
+        WHERE user_id = ?
+        """,
+        (int(user_id),),
+    ).fetchone()
+    quota = float(row["ai_quota_usd"])
+    spent = float(row["ai_spent_usd"])
+    return {
+        "ai_enabled": bool(int(row["ai_enabled"])),
+        "ai_quota_usd": round(quota, 4),
+        "ai_spent_usd": round(spent, 6),
+        "ai_remaining_usd": round(max(0.0, quota - spent), 6),
+        "call_count": int(agg["call_count"]),
+        "total_tokens": int(agg["total_tokens"]),
+    }
+
+
+@contextmanager
+def ai_quota_guard(db, user_id: int, *, metered: bool = True):
+    """在调用外部大模型前校验权限与美元配额，并在并发窗口内预留防并发穿透额度。"""
+    ensure_auth_schema(db)
+    prefix = _table_prefix(db)
+    uid = int(user_id)
+    row = db.execute(
+        f"SELECT ai_enabled, ai_quota_usd, ai_spent_usd FROM {prefix}auth_users WHERE id = ?",
+        (uid,),
+    ).fetchone()
+    if row is None:
+        raise AuthenticationError("账户不存在，请重新登录")
+    if int(row["ai_enabled"]) == 0:
+        raise PermissionError("管理员已暂停你的 AI 模型调用权限，请联系管理员开启")
+    if not metered:
+        yield
+        return
+
+    quota = float(row["ai_quota_usd"])
+    spent = float(row["ai_spent_usd"])
+    with _IN_FLIGHT_LOCK:
+        inflight = _IN_FLIGHT_RESERVED.get(uid, 0.0)
+        effective_spent = spent + inflight
+        if quota <= 0.0 or effective_spent >= quota:
+            raise QuotaExceededError(
+                f"你的 Gemini AI 配额已用完（已用 ${spent:.2f} / 限额 ${quota:.2f}），请联系管理员调整配额"
+            )
+        reserve = min(_IN_FLIGHT_RESERVE_USD, max(0.0001, quota - effective_spent))
+        _IN_FLIGHT_RESERVED[uid] = inflight + reserve
+    try:
+        yield
+    finally:
+        with _IN_FLIGHT_LOCK:
+            remain = _IN_FLIGHT_RESERVED.get(uid, 0.0) - reserve
+            if remain <= 1e-9:
+                _IN_FLIGHT_RESERVED.pop(uid, None)
+            else:
+                _IN_FLIGHT_RESERVED[uid] = remain
+
+
+def record_user_ai_usage(
+    db,
+    user_id: int,
+    *,
+    provider_type: str,
+    model: str,
+    endpoint: str,
+    prompt_tokens: int,
+    output_tokens: int,
+    thought_tokens: int,
+    cached_tokens: int,
+    cost_usd: float,
+) -> dict:
+    """记录单次 AI 调用明细并原子累加用户美元消耗。"""
+    ensure_auth_schema(db)
+    prefix = _table_prefix(db)
+    uid = int(user_id)
+    safe_cost = max(0.0, round(float(cost_usd), 6))
+    with db_backend.transaction(db):
+        db.execute(
+            f"""
+            INSERT INTO {prefix}auth_ai_usage(
+                user_id, provider_type, model, endpoint,
+                prompt_tokens, output_tokens, thought_tokens, cached_tokens, cost_usd, created_at
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uid,
+                str(provider_type),
+                str(model),
+                str(endpoint),
+                max(0, int(prompt_tokens)),
+                max(0, int(output_tokens)),
+                max(0, int(thought_tokens)),
+                max(0, int(cached_tokens)),
+                safe_cost,
+                _utc_iso(),
+            ),
+        )
+        db.execute(
+            f"UPDATE {prefix}auth_users SET ai_spent_usd = ai_spent_usd + ? WHERE id = ?",
+            (safe_cost, uid),
+        )
+    return get_user_ai_quota(db, uid)
+
+
+def list_invite_codes(db) -> list[dict]:
+    ensure_auth_schema(db)
+    prefix = _table_prefix(db)
+    rows = db.execute(
+        f"""
+        SELECT id, code_plain, label, max_uses, used_count, quota_usd, revoked,
+               created_at, last_used_at, used_by_email
+        FROM {prefix}auth_invite_codes
+        ORDER BY id DESC
+        LIMIT 100
+        """
+    ).fetchall()
+    items = []
+    for r in rows:
+        revoked = bool(int(r["revoked"]))
+        used_count = int(r["used_count"])
+        max_uses = int(r["max_uses"])
+        items.append(
+            {
+                "id": int(r["id"]),
+                "code": str(r["code_plain"]),
+                "label": str(r["label"]),
+                "max_uses": max_uses,
+                "used_count": used_count,
+                "quota_usd": round(float(r["quota_usd"]), 4),
+                "revoked": revoked,
+                "active": (not revoked) and used_count < max_uses,
+                "created_at": str(r["created_at"]),
+                "last_used_at": str(r["last_used_at"]) if r["last_used_at"] is not None else None,
+                "used_by_email": str(r["used_by_email"]) if r["used_by_email"] is not None else None,
+            }
+        )
+    return items
+
+
+def create_invite_codes(
+    db,
+    *,
+    count: int = 1,
+    max_uses: int = 1,
+    quota_usd: float = DEFAULT_AI_QUOTA_USD,
+    label: str = "",
+) -> tuple[list[dict], dict]:
+    """批量生成可独立追踪与作废的邀请码，并绑定新注册用户的初始美元配额。"""
+    ensure_auth_schema(db)
+    if type(count) is not int or not (1 <= count <= 20):
+        raise ValueError("单次生成数量须为 1–20 个")
+    if type(max_uses) is not int or not (1 <= max_uses <= 100):
+        raise ValueError("单个邀请码可用次数须为 1–100 次")
+    clean_quota = _validate_quota_usd(quota_usd)
+    if not isinstance(label, str):
+        raise ValueError("邀请码备注须为字符串")
+    clean_label = label.strip()
+    if len(clean_label) > 40 or any(ord(c) < 32 for c in clean_label):
+        raise ValueError("邀请码备注长度须在 0–40 个字符以内且不含控制字符")
+
+    prefix = _table_prefix(db)
+    created: list[dict] = []
+    now_iso = _utc_iso()
+    with db_backend.transaction(db):
+        for _ in range(count):
+            code = generate_invite_code()
+            code_hash = _sha256_hex(normalize_invite_code(code))
+            row = db.execute(
+                f"""
+                INSERT INTO {prefix}auth_invite_codes(
+                    code_hash, code_plain, label, max_uses, used_count, quota_usd, revoked, created_at
+                )
+                VALUES(?, ?, ?, ?, 0, ?, 0, ?)
+                RETURNING id
+                """,
+                (code_hash, code, clean_label, max_uses, clean_quota, now_iso),
+            ).fetchone()
+            created.append(
+                {
+                    "id": int(row[0]),
+                    "code": code,
+                    "label": clean_label,
+                    "max_uses": max_uses,
+                    "used_count": 0,
+                    "quota_usd": clean_quota,
+                    "revoked": False,
+                    "active": True,
+                    "created_at": now_iso,
+                    "last_used_at": None,
+                    "used_by_email": None,
+                }
+            )
+    return created, admin_overview(db)
+
+
+def revoke_invite_code(db, invite_id: int) -> dict:
+    ensure_auth_schema(db)
+    if type(invite_id) is not int or invite_id <= 0:
+        raise ValueError("请提供有效的邀请码编号")
+    prefix = _table_prefix(db)
+    with db_backend.transaction(db):
+        row = db.execute(
+            f"UPDATE {prefix}auth_invite_codes SET revoked = 1 WHERE id = ? RETURNING id",
+            (invite_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError("未找到该邀请码")
+    return admin_overview(db)
+
+
+def admin_update_user_quota(
+    db,
+    *,
+    user_id: int,
+    ai_quota_usd: float | None = None,
+    ai_enabled: bool | None = None,
+    reset_spent: bool = False,
+) -> dict:
+    """管理员调整指定用户的 AI 美元配额上限、启停权限或清零已用计数。"""
+    ensure_auth_schema(db)
+    if type(user_id) is not int or user_id <= 0:
+        raise ValueError("请提供有效的用户编号")
+    if ai_enabled is not None and type(ai_enabled) is not bool:
+        raise ValueError("ai_enabled 须为布尔值")
+    if type(reset_spent) is not bool:
+        raise ValueError("reset_spent 须为布尔值")
+    clean_quota = _validate_quota_usd(ai_quota_usd) if ai_quota_usd is not None else None
+    if clean_quota is None and ai_enabled is None and not reset_spent:
+        raise ValueError("请至少提供一项要更新的配额或权限参数")
+
+    sets: list[str] = []
+    params: list[object] = []
+    if clean_quota is not None:
+        sets.append("ai_quota_usd = ?")
+        params.append(clean_quota)
+    if ai_enabled is not None:
+        sets.append("ai_enabled = ?")
+        params.append(1 if ai_enabled else 0)
+    if reset_spent:
+        sets.append("ai_spent_usd = 0.0")
+    params.append(user_id)
+
+    prefix = _table_prefix(db)
+    with db_backend.transaction(db):
+        row = db.execute(
+            f"UPDATE {prefix}auth_users SET {', '.join(sets)} WHERE id = ? RETURNING id",
+            tuple(params),
+        ).fetchone()
+        if row is None:
+            raise KeyError("未找到该成员账户")
+    return admin_overview(db)
+
+
 def admin_overview(db) -> dict:
     ensure_auth_schema(db)
     prefix = _table_prefix(db)
     settings = get_auth_settings(db)
     rows = db.execute(
         f"""
-        SELECT id, email, display_name, role, created_at, last_login_at
-        FROM {prefix}auth_users
-        ORDER BY id ASC
+        SELECT u.id, u.email, u.display_name, u.role, u.created_at, u.last_login_at,
+               u.ai_enabled, u.ai_quota_usd, u.ai_spent_usd,
+               COALESCE(a.call_count, 0) AS ai_calls,
+               COALESCE(a.total_tokens, 0) AS ai_tokens
+        FROM {prefix}auth_users u
+        LEFT JOIN (
+            SELECT user_id,
+                   COUNT(*) AS call_count,
+                   COALESCE(SUM(prompt_tokens + output_tokens + thought_tokens), 0) AS total_tokens
+            FROM {prefix}auth_ai_usage
+            GROUP BY user_id
+        ) a ON a.user_id = u.id
+        ORDER BY u.id ASC
         """
     ).fetchall()
     return {
@@ -448,6 +897,8 @@ def admin_overview(db) -> dict:
         "registration_open": settings["registration_open"],
         "invite_code": settings["invite_code"],
         "updated_at": settings["updated_at"],
+        "default_ai_quota_usd": DEFAULT_AI_QUOTA_USD,
+        "invite_codes": list_invite_codes(db),
         "users": [
             {
                 "id": int(r["id"]),
@@ -456,6 +907,12 @@ def admin_overview(db) -> dict:
                 "role": str(r["role"]),
                 "created_at": str(r["created_at"]),
                 "last_login_at": str(r["last_login_at"]) if r["last_login_at"] is not None else None,
+                "ai_enabled": bool(int(r["ai_enabled"])),
+                "ai_quota_usd": round(float(r["ai_quota_usd"]), 4),
+                "ai_spent_usd": round(float(r["ai_spent_usd"]), 6),
+                "ai_remaining_usd": round(max(0.0, float(r["ai_quota_usd"]) - float(r["ai_spent_usd"])), 6),
+                "ai_calls": int(r["ai_calls"]),
+                "ai_tokens": int(r["ai_tokens"]),
             }
             for r in rows
         ],

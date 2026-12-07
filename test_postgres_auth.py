@@ -290,6 +290,263 @@ class TestAuthHttpFlowSqlite(unittest.TestCase):
         st, _, _, _ = _http(self.port, "GET", "/api/status", headers={"Cookie": member_cookie})
         self.assertEqual(st, 401)
 
+    def test_ai_quota_permissions_and_batch_invite_codes(self):
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+        from test_workbench_v2 import FakeMarketFeed
+
+        # 管理员登录
+        st, _, cookies, data = _http(
+            self.port,
+            "POST",
+            "/api/auth/login",
+            body={"email": "admin@example.com", "password": "AdminPassword!123"},
+        )
+        self.assertEqual(st, 200)
+        admin_cookie = _cookie_pair(cookies)
+        admin_csrf = data["csrf_token"]
+
+        # 批量生成 3 个同事单次试用邀请码（默认 20 美元配额）。
+        st, _, _, inv_resp = _http(
+            self.port,
+            "POST",
+            "/api/auth/admin/invites",
+            body={"action": "create", "count": 3, "max_uses": 1, "quota_usd": 20.0, "label": "同事试用"},
+            headers={"Cookie": admin_cookie, "X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(st, 200)
+        created = inv_resp["created_codes"]
+        self.assertEqual(len(created), 3)
+        self.assertEqual(len({c["code"] for c in created}), 3)
+
+        # 同事 1 用第 1 个单次邀请码注册成功，同一码二次注册必须被拒。
+        st, _, m1_cookies, m1_data = _http(
+            self.port,
+            "POST",
+            "/api/auth/register",
+            body={
+                "email": "colleague1@example.com",
+                "display_name": "同事甲",
+                "password": "Colleague!123",
+                "invite_code": created[0]["code"],
+            },
+        )
+        self.assertEqual(st, 201)
+        m1_cookie = _cookie_pair(m1_cookies)
+        m1_csrf = m1_data["csrf_token"]
+        m1_id = m1_data["user"]["id"]
+
+        st, _, _, err = _http(
+            self.port,
+            "POST",
+            "/api/auth/register",
+            body={
+                "email": "colleague2@example.com",
+                "display_name": "同事乙",
+                "password": "Colleague!456",
+                "invite_code": created[0]["code"],
+            },
+        )
+        self.assertEqual(st, 403)
+        self.assertIn("已", err["error"])
+
+        # 管理员作废第 2 个邀请码后不可注册。
+        st, _, _, _ = _http(
+            self.port,
+            "POST",
+            "/api/auth/admin/invites",
+            body={"action": "revoke", "id": created[1]["id"]},
+            headers={"Cookie": admin_cookie, "X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(st, 200)
+        st, _, _, _ = _http(
+            self.port,
+            "POST",
+            "/api/auth/register",
+            body={
+                "email": "colleague2@example.com",
+                "display_name": "同事乙",
+                "password": "Colleague!456",
+                "invite_code": created[1]["code"],
+            },
+        )
+        self.assertEqual(st, 403)
+
+        # 普通成员不可调用邀请码管理、配额管理或模型测联接口。
+        for ep, payload in (
+            ("/api/auth/admin/invites", {"action": "create", "count": 1}),
+            ("/api/auth/admin/user-quota", {"user_id": m1_id, "ai_quota_usd": 999}),
+            ("/api/llm-config/test", {"type": "gemini", "model": "gemini-4-neon", "api_key": "AIzaFakeKey123456"}),
+        ):
+            st, _, _, _ = _http(
+                self.port,
+                "POST",
+                ep,
+                body=payload,
+                headers={"Cookie": m1_cookie, "X-CSRF-Token": m1_csrf},
+            )
+            self.assertEqual(st, 403, f"普通成员应无法调用 {ep}")
+
+        # 管理员配置激活 Gemini 4 Neon (high)。
+        st, _, _, _ = _http(
+            self.port,
+            "POST",
+            "/api/llm-config/providers",
+            body={
+                "id": "gemini-ultra",
+                "label": "Gemini 4 Neon",
+                "type": "gemini",
+                "model": "gemini-4-neon",
+                "thinking_level": "high",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_key": "AIzaQuotaTestKey12345678",
+                "activate": True,
+            },
+            headers={"Cookie": admin_cookie, "X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(st, 200)
+
+        # 普通成员可在 /api/llm-config 查看自己的 20 美元配额。
+        st, _, _, cfg = _http(self.port, "GET", "/api/llm-config", headers={"Cookie": m1_cookie})
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg["ai_quota"]["ai_quota_usd"], 20.0)
+        self.assertEqual(cfg["ai_quota"]["ai_spent_usd"], 0.0)
+        self.assertTrue(cfg["ai_quota"]["ai_enabled"])
+
+        # 模拟 Gemini 4 Neon 响应，核验扣费、日缓存免费、20 美元硬拦截与停用开关。
+        fake_feed = FakeMarketFeed(datetime(2026, 12, 4, 15, 30, tzinfo=ZoneInfo("Asia/Shanghai")), "2026-12-04")
+        gemini_calls = []
+
+        def fake_gemini(url, payload, headers, timeout=90):
+            gemini_calls.append(payload)
+            return {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "### 1. 核心结论\n模拟研判通过。"}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 2000,
+                    "candidatesTokenCount": 500,
+                    "thoughtsTokenCount": 1500,
+                },
+            }
+
+        with (
+            patch("market_feed.default_feed", return_value=fake_feed),
+            patch.object(llm_provider, "_http_json", side_effect=fake_gemini),
+        ):
+            # 第 1 次个股 AI 诊断：走模型并扣费。
+            st, _, _, r1 = _http(
+                self.port,
+                "POST",
+                "/api/v2/ai/stock",
+                body={"code": "sh.688256", "mode": "swing", "force": False},
+                headers={"Cookie": m1_cookie, "X-CSRF-Token": m1_csrf},
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(r1["cached"])
+            self.assertEqual(len(gemini_calls), 1)
+            self.assertEqual(gemini_calls[0]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
+            spent_1 = r1["ai_quota"]["ai_spent_usd"]
+            # (2000*3 + 2000*15)/1e6 = 0.036
+            self.assertAlmostEqual(spent_1, 0.036, places=5)
+            self.assertEqual(r1["ai_quota"]["call_count"], 1)
+
+            # 同日非强制二次读取走缓存，不调用 Gemini 且不扣费。
+            st, _, _, r1_cached = _http(
+                self.port,
+                "POST",
+                "/api/v2/ai/stock",
+                body={"code": "sh.688256", "mode": "swing", "force": False},
+                headers={"Cookie": m1_cookie, "X-CSRF-Token": m1_csrf},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(r1_cached["cached"])
+            self.assertEqual(len(gemini_calls), 1)
+            self.assertAlmostEqual(r1_cached["ai_quota"]["ai_spent_usd"], spent_1, places=6)
+
+            # 将同事甲消耗推满至 20.0 美元，验证后续所有 AI 写调用被 429 拦截且不再发请求到 Gemini。
+            with closing(app.connect(self.db_path)) as db:
+                auth_service.record_user_ai_usage(
+                    db,
+                    m1_id,
+                    provider_type="gemini",
+                    model="gemini-4-neon",
+                    endpoint="chat",
+                    prompt_tokens=100,
+                    output_tokens=100,
+                    thought_tokens=0,
+                    cached_tokens=0,
+                    cost_usd=20.0,
+                )
+
+            for ep, payload in (
+                ("/api/v2/ai/chat", {"code": "sh.688256", "mode": "swing", "question": "还能买吗？"}),
+                ("/api/v2/ai/stock", {"code": "sh.688256", "mode": "swing", "force": True}),
+                ("/api/v2/ai/review", {"force": True}),
+            ):
+                st, _, _, blocked = _http(
+                    self.port,
+                    "POST",
+                    ep,
+                    body=payload,
+                    headers={"Cookie": m1_cookie, "X-CSRF-Token": m1_csrf},
+                )
+                self.assertEqual(st, 429, f"{ep} 超出 20 美元配额应返回 429")
+                self.assertIn("配额已用完", blocked["error"])
+            self.assertEqual(len(gemini_calls), 1)
+
+            # 已缓存的当日诊断在额度用完后仍可只读查看。
+            st, _, _, still_cached = _http(
+                self.port,
+                "POST",
+                "/api/v2/ai/stock",
+                body={"code": "sh.688256", "mode": "swing", "force": False},
+                headers={"Cookie": m1_cookie, "X-CSRF-Token": m1_csrf},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(still_cached["cached"])
+
+            # 管理员暂停 AI 权限 -> 403；重新开启并清零已用/调整上限 -> 恢复 200。
+            st, _, _, adm = _http(
+                self.port,
+                "POST",
+                "/api/auth/admin/user-quota",
+                body={"user_id": m1_id, "ai_enabled": False},
+                headers={"Cookie": admin_cookie, "X-CSRF-Token": admin_csrf},
+            )
+            self.assertEqual(st, 200)
+            m1_row = next(u for u in adm["users"] if u["id"] == m1_id)
+            self.assertFalse(m1_row["ai_enabled"])
+
+            st, _, _, paused = _http(
+                self.port,
+                "POST",
+                "/api/v2/ai/chat",
+                body={"code": "sh.688256", "mode": "swing", "question": "继续追问"},
+                headers={"Cookie": m1_cookie, "X-CSRF-Token": m1_csrf},
+            )
+            self.assertEqual(st, 403)
+            self.assertIn("暂停", paused["error"])
+
+            st, _, _, _ = _http(
+                self.port,
+                "POST",
+                "/api/auth/admin/user-quota",
+                body={"user_id": m1_id, "ai_enabled": True, "ai_quota_usd": 25.0, "reset_spent": True},
+                headers={"Cookie": admin_cookie, "X-CSRF-Token": admin_csrf},
+            )
+            self.assertEqual(st, 200)
+
+            st, _, _, resumed = _http(
+                self.port,
+                "POST",
+                "/api/v2/ai/chat",
+                body={"code": "sh.688256", "mode": "swing", "question": "恢复后再问一次"},
+                headers={"Cookie": m1_cookie, "X-CSRF-Token": m1_csrf},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(gemini_calls), 2)
+            self.assertEqual(resumed["ai_quota"]["ai_quota_usd"], 25.0)
+            self.assertAlmostEqual(resumed["ai_quota"]["ai_spent_usd"], 0.036, places=5)
+
 
 def _reset_pg_test_db(dsn: str) -> None:
     """清空测试 PostgreSQL 实例中的所有用户 Schema、research Schema 及 public 对象。"""
@@ -540,6 +797,45 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                 ord_res = workbench_v2.convert_plan_to_order(u1, plan_res["plan_id"], {}, feed=feed)
                 self.assertEqual(ord_res["order"]["status"], "pending")
                 self.assertEqual(ord_res["account"]["summary"]["pending_count"], 1)
+
+                # 验证 PostgreSQL 下批量单次邀请码、20 美元默认配额及跨 Schema 扣费落账正常。
+                codes, _ = auth_service.create_invite_codes(u1, count=2, max_uses=1, quota_usd=20.0, label="PG同事试用")
+                self.assertEqual(len(codes), 2)
+                pg_member = auth_service.register_user(
+                    u1,
+                    email="pg_colleague@example.com",
+                    display_name="PG同事",
+                    password="PgColleague!123",
+                    invite_code=codes[0]["code"],
+                )
+                with self.assertRaises(PermissionError):
+                    auth_service.register_user(
+                        u1,
+                        email="pg_colleague2@example.com",
+                        display_name="PG同事2",
+                        password="PgColleague!456",
+                        invite_code=codes[0]["code"],
+                    )
+                with closing(app.connect(self.dsn, user_schema=pg_member["schema_name"])) as um:
+                    q0 = auth_service.get_user_ai_quota(um, pg_member["id"])
+                    self.assertEqual(q0["ai_quota_usd"], 20.0)
+                    with auth_service.ai_quota_guard(um, pg_member["id"]):
+                        q1 = auth_service.record_user_ai_usage(
+                            um,
+                            pg_member["id"],
+                            provider_type="gemini",
+                            model="gemini-4-neon",
+                            endpoint="chat",
+                            prompt_tokens=1000,
+                            output_tokens=1000,
+                            thought_tokens=0,
+                            cached_tokens=0,
+                            cost_usd=20.0,
+                        )
+                    self.assertAlmostEqual(q1["ai_spent_usd"], 20.0, places=4)
+                    with self.assertRaises(auth_service.QuotaExceededError):
+                        with auth_service.ai_quota_guard(um, pg_member["id"]):
+                            pass
             with closing(research_history.open_research(self.dsn)) as pg_res:
                 sessions = list(research_history.iter_sessions(pg_res))
                 self.assertEqual(len(sessions), 2)

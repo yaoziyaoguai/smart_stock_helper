@@ -315,6 +315,88 @@ class LlmProviderTests(unittest.TestCase):
         self.assertNotIn("http://stock.wangjinkun333.me", mapping["stock.wangjinkun333.me"])
         self.assertNotIn("evil.example.com", mapping)
 
+    def test_gemini_4_neon_high_thinking_and_cost_estimation(self):
+        # 默认 Gemini 预设必须指向 gemini-4-neon + high 思考程度。
+        gemini_preset = next(p for p in llm_provider.PRESETS if p["preset"] == "gemini")
+        self.assertEqual(gemini_preset["model"], "gemini-4-neon")
+        self.assertEqual(gemini_preset["thinking_level"], "high")
+
+        saved = live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/llm-config/providers",
+            {},
+            {
+                "id": "gemini-ultra",
+                "label": "Gemini 4 Neon",
+                "type": "gemini",
+                "model": "gemini-4-neon",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_key": "AIzaSyNeonTestKey1234567890",
+                "activate": True,
+            },
+        )
+        self.assertEqual(saved["providers"][0]["thinking_level"], "high")
+        self.assertIn("gemini-4-neon · high", saved["active_mode"])
+
+        seen_payloads = []
+
+        def fake_post(url, payload, headers, timeout=90):
+            seen_payloads.append((url, payload, timeout))
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "内部思考草稿不应该出现在正文", "thought": True},
+                                {"text": "### 1. 核心结论\n结构偏强。"},
+                            ],
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 1000,
+                    "cachedContentTokenCount": 200,
+                    "candidatesTokenCount": 300,
+                    "thoughtsTokenCount": 700,
+                },
+            }
+
+        cfg = llm_provider.get_active_provider(self.cfg_path)
+        adapter = llm_provider.GeminiAdapter(cfg, http_post=fake_post)
+        text, usage = adapter.generate_text_with_usage("sys", [{"role": "user", "content": "分析寒武纪"}])
+        self.assertEqual(text, "### 1. 核心结论\n结构偏强。")
+        self.assertEqual(seen_payloads[0][1]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
+        self.assertEqual(seen_payloads[0][1]["generationConfig"]["maxOutputTokens"], 16384)
+        self.assertEqual(seen_payloads[0][2], 110)
+        self.assertFalse(usage.estimated)
+        self.assertEqual(usage.prompt_tokens, 1000)
+        self.assertEqual(usage.cached_tokens, 200)
+        self.assertEqual(usage.output_tokens, 300)
+        self.assertEqual(usage.thought_tokens, 700)
+
+        # gemini-4-neon: (800*3 + 200*0.15 + 1000*15) / 1e6 = 0.01743
+        cost = llm_provider.estimate_cost_usd("gemini", "gemini-4-neon", usage)
+        self.assertAlmostEqual(cost, 0.01743, places=6)
+        self.assertEqual(llm_provider.estimate_cost_usd("ollama", "qwen2.5:7b", usage), 0.0)
+
+        # test_connection 对思考模型应使用 LOW + 2048 防止 maxOutputTokens 耗尽于思考。
+        ping = adapter.test_connection()
+        self.assertTrue(ping["ok"])
+        self.assertEqual(seen_payloads[1][1]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "LOW"})
+        self.assertEqual(seen_payloads[1][1]["generationConfig"]["maxOutputTokens"], 2048)
+
+        # 上游缺失 usageMetadata 时走保守字数估算，防止零扣费绕过。
+        def fake_no_usage(url, payload, headers, timeout=90):
+            return {"candidates": [{"content": {"role": "model", "parts": [{"text": "简短答复"}]}}]}
+
+        adapter2 = llm_provider.GeminiAdapter(cfg, http_post=fake_no_usage)
+        _, est_usage = adapter2.generate_text_with_usage("系统提示", [{"role": "user", "content": "测试问题"}])
+        self.assertTrue(est_usage.estimated)
+        self.assertGreater(est_usage.total_tokens, 0)
+        self.assertGreater(llm_provider.estimate_cost_usd("gemini", "gemini-4-neon", est_usage), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
