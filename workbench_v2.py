@@ -1421,6 +1421,17 @@ _SCORED_POOL_LOCK = threading.Lock()
 _SCORED_POOL_CACHE: dict[tuple[int, str, str], tuple[object, list[dict], dict[str, int]]] = {}
 
 
+SCREENER_SORT_FIELDS = frozenset({"total_score", "price", "pct_change", "chg_5d", "chg_60d"})
+SCREENER_SORT_DIRS = frozenset({"desc", "asc"})
+
+
+def _screener_sort_key(row: dict, sort_by: str, sort_dir: str) -> tuple:
+    raw = row[sort_by]
+    valid = raw is not None and math.isfinite(raw)
+    primary = 0.0 if not valid else (-float(raw) if sort_dir == "desc" else float(raw))
+    return (0 if valid else 1, primary, -float(row["total_score"]), row["code"])
+
+
 def screen_pool(
     db,
     *,
@@ -1430,13 +1441,19 @@ def screen_pool(
     q: str = "",
     limit: int = 120,
     offset: int = 0,
+    sort_by: str = "total_score",
+    sort_dir: str = "desc",
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
-    """运行 0-100 多维量化选股雷达，按综合得分排序并支持关键字过滤与全池分页。"""
+    """运行 0-100 多维量化选股雷达，按指定指标全池排序并支持关键字过滤与分页。"""
     feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
     if mode not in quant_v2.MODES:
         raise ValueError("评分模式须为 swing 或 trend")
+    if sort_by not in SCREENER_SORT_FIELDS:
+        raise ValueError(f"不支持的排序字段：{sort_by}")
+    if sort_dir not in SCREENER_SORT_DIRS:
+        raise ValueError("排序方向须为 desc 或 asc")
     safe_limit = max(1, min(500, int(limit)))
     safe_offset = max(0, int(offset))
     q_norm = q.strip().lower()
@@ -1483,6 +1500,9 @@ def screen_pool(
                 continue
         filtered.append(s)
 
+    if (sort_by, sort_dir) != ("total_score", "desc"):
+        filtered.sort(key=lambda row: _screener_sort_key(row, sort_by, sort_dir))
+
     matched_count = len(filtered)
     sliced = filtered[safe_offset : safe_offset + safe_limit]
     rows = []
@@ -1497,6 +1517,8 @@ def screen_pool(
         "pools": [{"id": k, "label": v["label"]} for k, v in market_feed.POOL_DEFS.items()],
         "mode": mode,
         "mode_label": "短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
+        "sort_by": sort_by,
+        "sort_dir": sort_dir,
         "total_count": len(cached_scored),
         "matched_count": matched_count,
         "limit": safe_limit,

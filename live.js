@@ -58,6 +58,8 @@ let screenerPool = 'hs300';
 let screenerRating = 'all';
 let screenerQuery = '';
 let screenerLimit = 120;
+let screenerSortBy = 'total_score';
+let screenerSortDir = 'desc';
 let restoreScreenerFocus = false;
 let cachedHotPool = null;
 let cachedBootstrap = null;
@@ -99,6 +101,75 @@ function priceDigitsForCode(raw) {
   return isEtfCode(raw) ? 3 : 2;
 }
 
+function sortScreenerRows(rows, sortBy = 'total_score', sortDir = 'desc') {
+  const dir = sortDir === 'asc' ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const av = a[sortBy];
+    const bv = b[sortBy];
+    const aValid = av !== null && av !== undefined && typeof av === 'number' && Number.isFinite(av);
+    const bValid = bv !== null && bv !== undefined && typeof bv === 'number' && Number.isFinite(bv);
+    if (aValid !== bValid) return aValid ? -1 : 1;
+    if (aValid && av !== bv) return (av - bv) * dir;
+    const scoreDiff = b.total_score - a.total_score;
+    if (scoreDiff !== 0) return scoreDiff;
+    return a.code.localeCompare(b.code);
+  });
+}
+
+function validateOrderTicketInput({code, side, orderType, limitPriceRaw, quantityRaw, sellableQty = 0}) {
+  const normCode = normalizeCodeClient(code);
+  if (!normCode) {
+    return {ok: false, field: 'code', message: '请先输入有效的 A 股代码'};
+  }
+  if (orderType === 'limit') {
+    const priceStr = String(limitPriceRaw ?? '').trim();
+    const price = Number(priceStr);
+    if (!priceStr || !Number.isFinite(price) || price <= 0) {
+      return {ok: false, field: 'price', message: '限价委托须填写大于 0 的委托价格'};
+    }
+  }
+  const qtyStr = String(quantityRaw ?? '').trim();
+  const qty = Number(qtyStr);
+  if (!qtyStr || !Number.isInteger(qty) || qty <= 0) {
+    return {ok: false, field: 'qty', message: '委托股数须为正整数'};
+  }
+  const star = isStarCode(normCode);
+  const bse = isBseCode(normCode);
+  if (side === 'buy') {
+    if (star) {
+      if (qty < 200) {
+        return {ok: false, field: 'qty', message: '科创板买入至少 200 股起（超过 200 股可按 1 股递增）'};
+      }
+    } else if (bse) {
+      if (qty < 100) {
+        return {ok: false, field: 'qty', message: '北交所买入至少 100 股起（超过 100 股可按 1 股递增）'};
+      }
+    } else if (qty < 100 || qty % 100 !== 0) {
+      return {ok: false, field: 'qty', message: '主板/创业板买入须为 100 股整数倍'};
+    }
+  } else if (side === 'sell') {
+    const sellable = Math.max(0, Math.trunc(sellableQty));
+    if (qty > sellable) {
+      return {ok: false, field: 'qty', message: `超过当前可卖股数（可用 ${sellable} 股，T+1 当日买入需下一交易日可卖）`};
+    }
+    if (qty === sellable) {
+      return {ok: true};
+    }
+    if (star) {
+      if (qty < 200) {
+        return {ok: false, field: 'qty', message: '科创板零股须一次性全部卖出，或至少委托 200 股'};
+      }
+    } else if (bse) {
+      if (qty < 100) {
+        return {ok: false, field: 'qty', message: '北交所零股须一次性全部卖出，或至少委托 100 股'};
+      }
+    } else if (qty % 100 !== 0) {
+      return {ok: false, field: 'qty', message: '卖出非清仓委托须为 100 股整数倍'};
+    }
+  }
+  return {ok: true};
+}
+
 // 客户端内存 SWR 缓存（6s 内新鲜直出，6s–60s 秒开直出并静默后台刷新，写操作立即失效）
 const SWR_FRESH_MS = 6000;
 const SWR_STALE_MS = 60000;
@@ -109,7 +180,9 @@ let cacheEpoch = 0;
 
 const bootCacheKey = mode => `bootstrap:${mode}`;
 const stockCacheKey = (code, period, mode) => `stock:${code}:${period}:${mode}`;
-const screenerCacheKey = (pool, mode, rating, q = '', limit = 120) => `screener:${pool}:${mode}:${rating}:${q}:${limit}`;
+const screenerCacheKey = (pool, mode, rating, q = '', limit = 120, sortBy = 'total_score', sortDir = 'desc') => (
+  `screener:${pool}:${mode}:${rating}:${q}:${limit}:${sortBy}:${sortDir}`
+);
 const reviewCacheKey = mode => `review:${mode}`;
 
 function readCache(key) {
@@ -2345,7 +2418,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
             <a href="#trade" style="font-size:12px;font-weight:600">账户详情 →</a>
           </h2>
           ${stockWs.position ? `<p style="margin:0 0 8px;font-size:12px;color:var(--text-sub)">当前持仓 <b>${stockWs.position.quantity}</b> 股（可卖 ${stockWs.position.sellable_qty} 股），浮盈 <b class="${signClass(stockWs.position.pnl)}">${fmtPct(stockWs.position.pnl_pct)}</b></p>` : ''}
-          <form id="quick-order-form" class="v2-form-grid">
+          <form id="quick-order-form" class="v2-form-grid" novalidate>
             <div class="ticket-sides">
               <button type="button" data-side="buy" class="active-buy">买入</button>
               <button type="button" data-side="sell">卖出</button>
@@ -2610,7 +2683,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
       qoQty.step = (starStock || bseStock) ? '1' : '100';
       qoHint.textContent = `可用 ${fmtMoney(accSummary.available_cash)}`;
     } else {
-      const allowOddSell = sellable > 0 && sellable < minLot;
+      const allowOddSell = sellable > 0 && (sellable < minLot || sellable % 100 !== 0);
       qoQty.min = allowOddSell ? String(sellable) : String(minLot);
       qoQty.step = (starStock || bseStock || allowOddSell) ? '1' : '100';
       qoHint.textContent = `可卖 ${sellable} 股`;
@@ -2663,6 +2736,21 @@ function mountWatchDom(screen, seq, boot, initialStockWs) {
 
   qoForm.onsubmit = async ev => {
     ev.preventDefault();
+    const sellable = stockWs.position ? Number(stockWs.position.sellable_qty || 0) : 0;
+    const check = validateOrderTicketInput({
+      code: detail.code,
+      side: qSide,
+      orderType: qoType.value,
+      limitPriceRaw: qoPrice.value,
+      quantityRaw: qoQty.value,
+      sellableQty: sellable,
+    });
+    if (!check.ok) {
+      showToast(check.message);
+      if (check.field === 'price') qoPrice.focus();
+      else if (check.field === 'qty') qoQty.focus();
+      return;
+    }
     qoSubmit.disabled = true;
     try {
       const payload = {
@@ -2801,17 +2889,28 @@ function bindSectorJumps(root) {
 }
 
 /* ==================== 页面 2：选股 · 预测（0-100 多维量化雷达） ==================== */
-function fetchScreenerData(pool, mode, rating, q = '', limit = 120) {
-  const key = screenerCacheKey(pool, mode, rating, q, limit);
+function fetchScreenerData(pool, mode, rating, q = '', limit = 120, sortBy = 'total_score', sortDir = 'desc') {
+  const key = screenerCacheKey(pool, mode, rating, q, limit, sortBy, sortDir);
   const qs = new URLSearchParams({pool, mode, rating});
   if (q) qs.set('q', q);
   if (limit !== 120) qs.set('limit', String(limit));
+  if (sortBy !== 'total_score' || sortDir !== 'desc') {
+    qs.set('sort_by', sortBy);
+    qs.set('sort_dir', sortDir);
+  }
   const url = '/api/v2/screener?' + qs;
   return fetchCached(key, url);
 }
 
 function mountScreenerDom(screen, seq, data) {
   markOnboardStep('pick_stock');
+  const activeSortBy = data.sort_by || screenerSortBy;
+  const activeSortDir = data.sort_dir || screenerSortDir;
+  const sortBtnHtml = (key, label) => {
+    const active = activeSortBy === key;
+    const arrow = active ? (activeSortDir === 'asc' ? '▲' : '▼') : '⇅';
+    return `<button type="button" class="th-sort-btn${active ? ' active' : ''}" data-sort-key="${key}" aria-pressed="${active ? 'true' : 'false'}">${label}<i class="th-sort-arrow" aria-hidden="true">${arrow}</i></button>`;
+  };
   const c = data.counts;
   const ratingTabs = [
     {id: 'all', label: '全部覆盖', count: data.total_count},
@@ -2895,9 +2994,9 @@ function mountScreenerDom(screen, seq, data) {
             <tr>
               <th>#</th>
               <th>股票 / 行业</th>
-              <th>现价 / 今日</th>
-              <th>阶段动量</th>
-              <th title="全池统一按实时盘口、换手与财报初筛，点击「看K线」将结合160日复权均线/MACD/RSI重算">全池初筛分 (趋/量/动/基)</th>
+              <th>${sortBtnHtml('price', '现价')}<span class="th-sort-sep">/</span>${sortBtnHtml('pct_change', '今日')}</th>
+              <th>${sortBtnHtml('chg_5d', '5日')}<span class="th-sort-sep">/</span>${sortBtnHtml('chg_60d', '60日')}</th>
+              <th title="全池统一按实时盘口、换手与财报初筛，点击「看K线」将结合160日复权均线/MACD/RSI重算">${sortBtnHtml('total_score', '全池初筛分 (趋/量/动/基)')}</th>
               <th>多空分级</th>
               <th>参考关注区间</th>
               <th>目标压力 / 止损</th>
@@ -2965,6 +3064,32 @@ function mountScreenerDom(screen, seq, data) {
     showAllBtn.onclick = () => {
       screenerLimit = 500;
       renderRoute(false);
+    };
+  }
+  for (const sb of screen.querySelectorAll('[data-sort-key]')) {
+    sb.onclick = () => {
+      const nextKey = sb.dataset.sortKey;
+      if (screenerSortBy === nextKey) {
+        screenerSortDir = screenerSortDir === 'desc' ? 'asc' : 'desc';
+      } else {
+        screenerSortBy = nextKey;
+        screenerSortDir = 'desc';
+      }
+      if (!data.has_more) {
+        const sortedData = {
+          ...data,
+          sort_by: screenerSortBy,
+          sort_dir: screenerSortDir,
+          rows: sortScreenerRows(data.rows, screenerSortBy, screenerSortDir),
+        };
+        writeCache(
+          screenerCacheKey(screenerPool, currentMode, screenerRating, screenerQuery, screenerLimit, screenerSortBy, screenerSortDir),
+          sortedData,
+        );
+        mountScreenerDom(screen, seq, sortedData);
+      } else {
+        renderRoute(false);
+      }
     };
   }
   for (const wb of screen.querySelectorAll('[data-watch-toggle]')) {
@@ -3387,15 +3512,15 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
       ${poolControlHtml}
       <label class="v2-field">
         <span>初始资金 (万)</span>
-        <input type="number" id="qbt-cash" min="1" max="10000" step="10" value="100">
+        <input type="number" id="qbt-cash" min="1" max="10000" step="1" value="100">
       </label>
       <label class="v2-field">
         <span>持仓只数</span>
-        <input type="number" id="qbt-maxpos" min="1" max="${isEtf ? 5 : 15}" value="${dp.max_positions}">
+        <input type="number" id="qbt-maxpos" min="1" max="${isEtf ? 5 : 15}" step="1" value="${dp.max_positions}">
       </label>
       <label class="v2-field">
         <span>调仓周期 (交易日)</span>
-        <input type="number" id="qbt-rebal" min="1" max="60" value="${dp.rebalance_days}">
+        <input type="number" id="qbt-rebal" min="1" max="60" step="1" value="${dp.rebalance_days}">
       </label>
       <label class="v2-field">
         <span>单票仓位上限 (%)</span>
@@ -3408,17 +3533,17 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
       ${strategyCard.id === 'steady_momentum' ? `
         <label class="v2-field">
           <span>动量窗口 (日)</span>
-          <input type="number" id="qbt-lb" min="10" max="120" step="5" value="${dp.lookback_days || 20}">
+          <input type="number" id="qbt-lb" min="10" max="120" step="1" value="${dp.lookback_days || 20}">
         </label>
       ` : ''}
       ${strategyCard.id === 'rsrs_timing' ? `
         <label class="v2-field">
           <span>RSRS 买入阈值</span>
-          <input type="number" id="qbt-bth" min="0.2" max="1.5" step="0.1" value="${dp.buy_threshold}">
+          <input type="number" id="qbt-bth" min="0.2" max="1.5" step="0.05" value="${dp.buy_threshold}">
         </label>
         <label class="v2-field">
           <span>RSRS 避险阈值</span>
-          <input type="number" id="qbt-sth" min="-1.5" max="-0.2" step="0.1" value="${dp.sell_threshold}">
+          <input type="number" id="qbt-sth" min="-1.5" max="-0.2" step="0.05" value="${dp.sell_threshold}">
         </label>
       ` : ''}
       <label class="v2-field" style="justify-content:flex-end">
@@ -4089,7 +4214,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
       <form id="reset-account-form" style="display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap">
         <label class="v2-field" style="min-width:220px">
           <span>设定初始模拟本金（元）</span>
-          <input type="number" name="initial_cash" step="10000" min="10000" max="100000000" value="${s.initial_cash}">
+          <input type="number" name="initial_cash" step="1000" min="10000" max="100000000" value="${s.initial_cash}">
         </label>
         <div style="display:flex;gap:6px">
           <button type="button" class="v2-btn sm" data-cap-preset="200000">20万</button>
@@ -4133,7 +4258,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
       <!-- 左：全A委托台 -->
       <section class="v2-card side-card" aria-label="全A模拟委托下单">
         <h2><span>委托交易台</span><span class="board-tag">全A可买 · 随时预埋</span></h2>
-        <form id="trade-ticket-form" class="v2-form-grid">
+        <form id="trade-ticket-form" class="v2-form-grid" novalidate>
           <div class="ticket-sides">
             <button type="button" data-tside="buy" class="${initSide === 'buy' ? 'active-buy' : ''}">买入</button>
             <button type="button" data-tside="sell" class="${initSide === 'sell' ? 'active-sell' : ''}">卖出</button>
@@ -4335,7 +4460,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
     } else {
       const foundPos = acc.positions.find(p => normalizeCodeClient(p.code) === codeStr);
       const sellable = foundPos ? Number(foundPos.sellable_qty || 0) : 0;
-      const allowOddSell = sellable > 0 && sellable < minLot;
+      const allowOddSell = sellable > 0 && (sellable < minLot || sellable % 100 !== 0);
       ttQty.min = allowOddSell ? String(sellable) : String(minLot);
       ttQty.step = (isStar || isBse || allowOddSell) ? '1' : '100';
       ttMaxHint.textContent = `可卖 ${sellable} 股`;
@@ -4465,7 +4590,24 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params) {
 
   async function submitTradeTicket() {
     if (ttSubmit.disabled) return;
-    if (!tradeForm.reportValidity()) return;
+    const normCode = normalizeCodeClient(ttCode.value);
+    const foundPos = acc.positions.find(p => normalizeCodeClient(p.code) === normCode);
+    const sellable = foundPos ? Number(foundPos.sellable_qty || 0) : 0;
+    const check = validateOrderTicketInput({
+      code: ttCode.value,
+      side: tSide,
+      orderType: ttType.value,
+      limitPriceRaw: ttPrice.value,
+      quantityRaw: ttQty.value,
+      sellableQty: sellable,
+    });
+    if (!check.ok) {
+      showToast(check.message);
+      if (check.field === 'code') ttCode.focus();
+      else if (check.field === 'price') ttPrice.focus();
+      else if (check.field === 'qty') ttQty.focus();
+      return;
+    }
     ttSubmit.disabled = true;
     try {
       const res = await api('/api/v2/orders', 'POST', {
@@ -4678,7 +4820,7 @@ function mountSettingsDom(screen, llmData, adminData) {
     screen.innerHTML = `
       <div class="settings-grid">
         <section class="v2-card side-card">
-          <h2><span>当前 AI 投研引擎</span><span class="pill bull">${escapeHtml(state.active_mode)}</span></h2>
+          <h2><span>当前 AI 投研引擎</span><span class="pill bull" title="${escapeHtml(state.active_mode)}">${escapeHtml(state.active_mode)}</span></h2>
           <div style="display:grid;gap:10px">
             <div style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);display:flex;justify-content:space-between;align-items:center">
               <div>
@@ -5093,14 +5235,16 @@ function tryPaintRouteFromCache(route, params, screen, seq) {
     const ratingSnap = screenerRating;
     const qSnap = screenerQuery;
     const limitSnap = screenerLimit;
-    const scHit = readCache(screenerCacheKey(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap));
+    const sortBySnap = screenerSortBy;
+    const sortDirSnap = screenerSortDir;
+    const scHit = readCache(screenerCacheKey(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap, sortBySnap, sortDirSnap));
     if (!scHit) return false;
 
     mountScreenerDom(screen, seq, scHit.data);
     screen.setAttribute('aria-busy', 'false');
 
     if (!scHit.fresh) {
-      fetchScreenerData(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap)
+      fetchScreenerData(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap, sortBySnap, sortDirSnap)
         .then(fresh => {
           if (
             canBackgroundRefreshDom(screen, seq)
@@ -5109,6 +5253,8 @@ function tryPaintRouteFromCache(route, params, screen, seq) {
             && screenerRating === ratingSnap
             && screenerQuery === qSnap
             && screenerLimit === limitSnap
+            && screenerSortBy === sortBySnap
+            && screenerSortDir === sortDirSnap
           ) {
             mountScreenerDom(screen, seq, fresh);
           }
@@ -5237,7 +5383,7 @@ async function renderRoute(showSkeleton = true) {
     } else if (route === 'screener') {
       const [authed, data] = await Promise.all([
         sessionTask,
-        fetchScreenerData(screenerPool, currentMode, screenerRating, screenerQuery, screenerLimit),
+        fetchScreenerData(screenerPool, currentMode, screenerRating, screenerQuery, screenerLimit, screenerSortBy, screenerSortDir),
       ]);
       if (!authed || seq !== navGeneration) return;
       mountScreenerDom(screen, seq, data);

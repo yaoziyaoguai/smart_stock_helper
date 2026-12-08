@@ -627,6 +627,77 @@ class WorkbenchV2Tests(unittest.TestCase):
                 self.assertEqual(int(row_note["is_retrospective"]), 1)
                 self.assertEqual(row_note["note"], "修改备注")
 
+    def test_screener_full_pool_sorting_and_http_params(self) -> None:
+        feed = FakeMarketFeed(datetime(2026, 12, 4, 14, 0, tzinfo=SHANGHAI), "2026-12-04")
+        # 注入第三只低分但最高涨幅/最低价标的，验证全池排序先于 limit 切片且空值恒排末尾
+        feed.quotes["sz.300750"] = {
+            **feed.quotes["sh.600519"],
+            "code": "sz.300750",
+            "name": "宁德时代",
+            "board": "创业板",
+            "industry": "电池",
+            "price": 210.00,
+            "pct_change": 8.25,
+            "chg_5d": None,
+            "chg_60d": -5.4,
+            "pe_dynamic": 18.0,
+            "roe": 24.0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db = guanshi.connect(Path(tmp) / "screener_sort.db")
+            try:
+                # 1. 按现价降序 / 升序（limit=1 验证先排序再分页）
+                top_price = workbench_v2.screen_pool(db, pool="hs300", sort_by="price", sort_dir="desc", limit=1, feed=feed)
+                self.assertEqual(top_price["sort_by"], "price")
+                self.assertEqual(top_price["sort_dir"], "desc")
+                self.assertEqual(top_price["rows"][0]["code"], "sh.600519")
+                self.assertTrue(top_price["has_more"])
+
+                low_price = workbench_v2.screen_pool(db, pool="hs300", sort_by="price", sort_dir="asc", limit=1, feed=feed)
+                self.assertEqual(low_price["rows"][0]["code"], "sz.000793")
+
+                # 2. 按今日涨跌幅降序：宁德时代(+8.25%)排第一
+                top_chg = workbench_v2.screen_pool(db, pool="hs300", sort_by="pct_change", sort_dir="desc", feed=feed)
+                self.assertEqual(top_chg["rows"][0]["code"], "sz.300750")
+
+                # 3. 缺失值(None)无论升序还是降序都排在末尾
+                for direction in ("desc", "asc"):
+                    res_5d = workbench_v2.screen_pool(db, pool="hs300", sort_by="chg_5d", sort_dir=direction, feed=feed)
+                    self.assertEqual(res_5d["rows"][-1]["code"], "sz.300750")
+
+                # 4. HTTP 路由正确透传 sort_by/sort_dir 并校验非法参数
+                http_res = live_http._dispatch_v2(
+                    db,
+                    "GET",
+                    "/api/v2/screener",
+                    {"pool": "hs300", "sort_by": "pct_change", "sort_dir": "asc"},
+                    {},
+                    feed=feed,
+                )
+                self.assertEqual(http_res["sort_by"], "pct_change")
+                self.assertEqual(http_res["sort_dir"], "asc")
+                self.assertEqual(http_res["rows"][-1]["code"], "sz.300750")
+
+                with self.assertRaises(ValueError):
+                    live_http._dispatch_v2(
+                        db,
+                        "GET",
+                        "/api/v2/screener",
+                        {"pool": "hs300", "sort_by": "evil_col"},
+                        {},
+                        feed=feed,
+                    )
+                with self.assertRaises(ValueError):
+                    live_http._dispatch_v2(
+                        db,
+                        "GET",
+                        "/api/v2/screener",
+                        {"pool": "hs300", "sort_by": "price", "sort_dir": "sideways"},
+                        {},
+                        feed=feed,
+                    )
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

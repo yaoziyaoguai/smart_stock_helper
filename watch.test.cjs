@@ -88,3 +88,62 @@ test('auth.js safeNextUrl 拦截反斜杠与控制字符开放重定向并保留
   assert.equal(runAuth('').formatInviteInput('abcd1234efgh'),'ABCD-1234-EFGH');
   assert.equal(runAuth('').formatInviteInput('CUSTOM_LONG_INVITE_2026_OK').length,26);
 });
+
+test('live.js 量化回测数值输入框默认值严格满足 HTML5 min/step 约束，避免 stepMismatch 阻塞提交',()=>{
+  const liveSrc=readFileSync(join(__dirname,'live.js'),'utf8');
+  const qbtCashMatch=/<input\s+type="number"\s+id="qbt-cash"([^>]*)>/.exec(liveSrc);
+  assert.ok(qbtCashMatch,'应存在 #qbt-cash 输入框');
+  const attrs=qbtCashMatch[1];
+  const min=Number(/min="([^"]+)"/.exec(attrs)[1]);
+  const max=Number(/max="([^"]+)"/.exec(attrs)[1]);
+  const step=Number(/step="([^"]+)"/.exec(attrs)[1]);
+  const val=Number(/value="([^"]+)"/.exec(attrs)[1]);
+  assert.ok(val>=min&&val<=max,'默认值应在 min/max 区间内');
+  assert.equal((val-min)%step,0,'默认值 100 必须对齐 min+k*step 步长');
+  assert.match(liveSrc,/id="qbt-lb"[^>]*min="10"[^>]*max="120"[^>]*step="1"/);
+  assert.match(liveSrc,/id="qbt-bth"[^>]*min="0\.2"[^>]*max="1\.5"[^>]*step="0\.05"/);
+  assert.match(liveSrc,/id="qbt-sth"[^>]*min="-1\.5"[^>]*max="-0\.2"[^>]*step="0\.05"/);
+});
+
+test('live.js 选股排序与委托表单前端校验与后端 A 股手数规则一致',()=>{
+  const liveSrc=readFileSync(join(__dirname,'live.js'),'utf8');
+  // 提取纯函数段在隔离 VM 中验证，避免触发页面启动 DOM 依赖
+  const start=liveSrc.indexOf('function normalizeCodeClient');
+  const end=liveSrc.indexOf('// 客户端内存 SWR 缓存');
+  assert.ok(start>0&&end>start,'应定位到纯辅助函数定义区');
+  const ctx={};
+  runInNewContext(
+    liveSrc.slice(start,end)+'\n;this.__api={sortScreenerRows,validateOrderTicketInput};',
+    ctx,
+  );
+  const {sortScreenerRows,validateOrderTicketInput}=ctx.__api;
+
+  const rows=[
+    {code:'sh.600519',price:1500,pct_change:1.2,total_score:80},
+    {code:'sz.300750',price:210,pct_change:null,total_score:70},
+    {code:'sh.688256',price:600,pct_change:5.5,total_score:90},
+  ];
+  assert.deepEqual([...sortScreenerRows(rows,'price','desc').map(r=>r.code)],['sh.600519','sh.688256','sz.300750']);
+  assert.deepEqual([...sortScreenerRows(rows,'price','asc').map(r=>r.code)],['sz.300750','sh.688256','sh.600519']);
+  // 缺失值无论升序降序都在末尾
+  assert.equal(sortScreenerRows(rows,'pct_change','desc')[2].code,'sz.300750');
+  assert.equal(sortScreenerRows(rows,'pct_change','asc')[2].code,'sz.300750');
+
+  // 主板/创业板买入 50 股拦截并给中文提示
+  const badMain=validateOrderTicketInput({code:'sh.601398',side:'buy',orderType:'limit',limitPriceRaw:'8.5',quantityRaw:'50'});
+  assert.equal(badMain.ok,false);
+  assert.equal(badMain.field,'qty');
+  assert.match(badMain.message,/100 股整数倍/);
+
+  // 科创板 200 股起、可 1 股递增
+  assert.equal(validateOrderTicketInput({code:'sh.688256',side:'buy',orderType:'limit',limitPriceRaw:'600',quantityRaw:'150'}).ok,false);
+  assert.equal(validateOrderTicketInput({code:'sh.688256',side:'buy',orderType:'limit',limitPriceRaw:'600',quantityRaw:'201'}).ok,true);
+
+  // 零股清仓卖出（150/150）允许，非清仓零股（150/250）拦截
+  assert.equal(validateOrderTicketInput({code:'sh.601398',side:'sell',orderType:'market',limitPriceRaw:'',quantityRaw:'150',sellableQty:150}).ok,true);
+  assert.equal(validateOrderTicketInput({code:'sh.601398',side:'sell',orderType:'market',limitPriceRaw:'',quantityRaw:'150',sellableQty:250}).ok,false);
+
+  // 限价单空价格或 0 价格拦截；市价单忽略价格
+  assert.equal(validateOrderTicketInput({code:'sh.601398',side:'buy',orderType:'limit',limitPriceRaw:'0',quantityRaw:'100'}).field,'price');
+  assert.equal(validateOrderTicketInput({code:'sh.601398',side:'buy',orderType:'market',limitPriceRaw:'',quantityRaw:'100'}).ok,true);
+});

@@ -743,9 +743,10 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
 .side-card h2 .pill,
 .section-h2 .pill {
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 .fund-grid {
   display: grid;
@@ -1044,6 +1045,7 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
 
 .v2-table-wrap {
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   max-width: 100%;
 }
 .v2-table {
@@ -1064,6 +1066,38 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
   color: var(--text-sub);
   background: var(--surface-2);
   white-space: nowrap;
+}
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 4px;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.th-sort-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.th-sort-btn.active {
+  color: var(--brand-c);
+}
+.th-sort-arrow {
+  font-style: normal;
+  font-size: 10px;
+  opacity: 0.5;
+}
+.th-sort-btn.active .th-sort-arrow {
+  opacity: 1;
+}
+.th-sort-sep {
+  margin: 0 3px;
+  color: var(--text-faint);
 }
 .v2-table tbody tr:hover {
   background: var(--surface-hover);
@@ -1396,9 +1430,10 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
     top: auto;
     bottom: max(16px, env(safe-area-inset-bottom));
   }
-  .side-card h2 .pill {
-    white-space: normal;
-    text-align: left;
+  #pool-switcher {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    width: 100%;
   }
 }
 

@@ -304,6 +304,8 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             q=query.get("q", ""),
             limit=limit_val,
             offset=offset_val,
+            sort_by=query.get("sort_by", "total_score"),
+            sort_dir=query.get("sort_dir", "desc"),
             feed=feed,
         )
     if path == "/api/v2/account" and method == "GET":
