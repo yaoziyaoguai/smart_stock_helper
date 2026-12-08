@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from datetime import date as _date
 import json
 from http.client import HTTPConnection, HTTPException
+import time
 
 import auth_service
 import live_agent
@@ -293,7 +294,22 @@ def provider_answer(db, provider_cfg, report, horizon, question, code, context, 
 
     active_adapter = adapter if adapter is not None else llm_provider.build_adapter(provider_cfg)
     metered = llm_provider.is_metered_provider(active_adapter.config.type)
-    guard = auth_service.ai_quota_guard(db, int(user["id"]), metered=metered) if user is not None else nullcontext()
+    session_max_out = (
+        (8192 if active_adapter.config.effective_thinking_level() is not None else 4096)
+        if active_adapter.config.type == "gemini"
+        else 4096
+    )
+    reserve_usd = llm_provider.estimate_max_call_cost_usd(
+        active_adapter.config,
+        input_chars=len(SYSTEM_PROMPT) + len(json.dumps(user_payload, ensure_ascii=False)),
+        max_output_tokens=session_max_out,
+        max_turns=3,
+    )
+    guard = (
+        auth_service.ai_quota_guard(db, int(user["id"]), metered=metered, reserve_usd=reserve_usd)
+        if user is not None
+        else nullcontext()
+    )
 
     evidence, answers, codes, seen = [], [], [], set()
     used_asof = default_asof
@@ -303,14 +319,17 @@ def provider_answer(db, provider_cfg, report, horizon, question, code, context, 
     used_cmp = False
     used_topics = []
 
-    with guard:
+    deadline = time.monotonic() + 105.0
+    with guard as quota_lease:
         session = active_adapter.start_session(SYSTEM_PROMPT, json.dumps(user_payload, ensure_ascii=False), [TOOL])
         try:
-            for _ in range(3):
+            for turn_idx in range(3):
+                if turn_idx > 0 and time.monotonic() >= deadline:
+                    break
                 try:
                     calls = session.step()
                 except llm_provider.ProviderError as exc:
-                    raise LocalModelError(str(exc)) from exc
+                    raise LocalModelError(exc.public_message) from exc
                 if not calls:
                     break
                 count = len(seen)
@@ -352,18 +371,30 @@ def provider_answer(db, provider_cfg, report, horizon, question, code, context, 
             if user is not None and metered and session.total_usage.total_tokens > 0:
                 usage = session.total_usage
                 cost_usd = llm_provider.estimate_cost_usd(active_adapter.config.type, active_adapter.config.model, usage)
-                auth_service.record_user_ai_usage(
-                    db,
-                    int(user["id"]),
-                    provider_type=active_adapter.config.type,
-                    model=active_adapter.config.model,
-                    endpoint="ask",
-                    prompt_tokens=usage.prompt_tokens,
-                    output_tokens=usage.output_tokens,
-                    thought_tokens=usage.thought_tokens,
-                    cached_tokens=usage.cached_tokens,
-                    cost_usd=cost_usd,
-                )
+                if quota_lease is not None:
+                    quota_lease.record_usage(
+                        provider_type=active_adapter.config.type,
+                        model=active_adapter.config.model,
+                        endpoint="ask",
+                        prompt_tokens=usage.prompt_tokens,
+                        output_tokens=usage.output_tokens,
+                        thought_tokens=usage.thought_tokens,
+                        cached_tokens=usage.cached_tokens,
+                        cost_usd=cost_usd,
+                    )
+                else:
+                    auth_service.record_user_ai_usage(
+                        db,
+                        int(user["id"]),
+                        provider_type=active_adapter.config.type,
+                        model=active_adapter.config.model,
+                        endpoint="ask",
+                        prompt_tokens=usage.prompt_tokens,
+                        output_tokens=usage.output_tokens,
+                        thought_tokens=usage.thought_tokens,
+                        cached_tokens=usage.cached_tokens,
+                        cost_usd=cost_usd,
+                    )
 
     uniq_codes = list(dict.fromkeys(codes))
     if used_asof != day or used_start is not None:
@@ -392,7 +423,7 @@ def provider_answer(db, provider_cfg, report, horizon, question, code, context, 
     )
 
 
-def model_answer(db, model, report, horizon, question, code, context, *, chat=_post):
+def model_answer(db, model, report, horizon, question, code, context, *, chat=_post, user=None):
     cfg = llm_provider.ProviderConfig(
         id="cli-ollama",
         label="本机 Ollama",
@@ -405,4 +436,4 @@ def model_answer(db, model, report, horizon, question, code, context, *, chat=_p
         return chat("/api/chat", payload)
 
     adapter = llm_provider.OllamaAdapter(cfg, http_post=_compat_post)
-    return provider_answer(db, cfg, report, horizon, question, code, context, adapter=adapter)
+    return provider_answer(db, cfg, report, horizon, question, code, context, adapter=adapter, user=user)

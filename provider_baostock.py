@@ -9,6 +9,7 @@ import fcntl
 from math import isfinite
 from pathlib import Path
 import re
+import socket
 import sys
 from zoneinfo import ZoneInfo
 
@@ -59,11 +60,16 @@ def _session():
     with (directory / "baostock-session.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with redirect_stdout(sys.stderr):
-            _check(bs.login(), "匿名登录")
+            prev_timeout = socket.getdefaulttimeout()
+            socket.setdefaulttimeout(30.0)
             try:
-                yield bs
+                _check(bs.login(), "匿名登录")
+                try:
+                    yield bs
+                finally:
+                    bs.logout()
             finally:
-                bs.logout()
+                socket.setdefaulttimeout(prev_timeout)
 
 
 def _calendar_map(bs, start, end) -> dict[str, bool]:

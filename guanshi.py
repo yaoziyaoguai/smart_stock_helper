@@ -1915,7 +1915,11 @@ def save_decision_note(db, *, report_date, code, horizon, stance, reason_tag, no
             reason_tag = excluded.reason_tag,
             note = excluded.note,
             report_sha256 = excluded.report_sha256,
-            is_retrospective = MAX(decision_notes.is_retrospective, excluded.is_retrospective),
+            is_retrospective = CASE
+                WHEN decision_notes.is_retrospective >= excluded.is_retrospective
+                THEN decision_notes.is_retrospective
+                ELSE excluded.is_retrospective
+            END,
             reviewed_at = NULL
         """,
         (day, symbol, name, horizon, stance, reason_tag.strip(), note.strip(), report_sha, is_retro, stamp),
@@ -2197,18 +2201,29 @@ def collection_lock(path):
         yield
 
 
+_FINANCE_SEM = threading.Semaphore(4)
+
+
 def finance_info(db, code, day):
     row = db.execute("SELECT result FROM fundamentals WHERE code=? AND day=?", (code, day)).fetchone()
     if row is not None:
         return decoded(row[0])
     command = [sys.executable, str(Path(__file__).resolve()), "_finance", "--code", code, "--date", day]
+    if not _FINANCE_SEM.acquire(timeout=15):
+        raise ValueError("财报查询并发繁忙，请稍后重试")
     try:
-        child = subprocess.run(command, text=True, capture_output=True, timeout=45)
-    except subprocess.TimeoutExpired:
-        raise ValueError("财报来源响应超时，稍后可以重试")
+        try:
+            child = subprocess.run(command, text=True, capture_output=True, timeout=45)
+        except subprocess.TimeoutExpired:
+            raise ValueError("财报来源响应超时，稍后可以重试")
+    finally:
+        _FINANCE_SEM.release()
     if child.returncode:
         last_error = child.stderr.strip().splitlines()
-        raise ValueError("财报来源暂不可用。" + (last_error[-1][:200] if last_error else ""))
+        logging.getLogger("guanshi").warning(
+            "财报子进程异常 (%s %s): %s", code, day, last_error[-1][:300] if last_error else child.returncode
+        )
+        raise ValueError("财报来源暂不可用，请稍后重试")
     # SDK 自带登录提示；子进程在成功时以结构化的结果行结束。
     result = json.loads(child.stdout.splitlines()[-1])
     db.execute("INSERT INTO fundamentals VALUES(?,?,?,?) ON CONFLICT(code,day) DO NOTHING",
@@ -2461,16 +2476,17 @@ def _scheduled_tick(path, after, state):
 
 
 def _run_tick_with_lock_guard(path, after, state):
-    """仅对数据库锁竞争或短暂不可用边界异常执行有界退避重试，避免后台调度线程意外终止。"""
+    """对 SQLite 锁竞争或 PostgreSQL 断连/短暂不可用执行有界退避重试，语法/结构错误继续上抛。"""
     try:
         return _scheduled_tick(path, after, state)
     except db_backend.OperationalError as exc:
-        msg = str(exc).lower()
-        if "locked" in msg or "busy" in msg or "connection" in msg:
-            logging.getLogger("guanshi").warning("定时调度遇到数据库锁竞争或短暂断连，60秒后自动重试：%s", exc)
-            state["last_lock_error"] = str(exc)
-            return 60
-        raise
+        if isinstance(exc, sqlite3.OperationalError):
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+        logging.getLogger("guanshi").warning("定时调度遇到数据库锁竞争或短暂断连，60秒后自动重试：%s", exc)
+        state["last_lock_error"] = str(exc)
+        return 60
 
 
 def scheduled(path, after):

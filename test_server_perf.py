@@ -79,6 +79,15 @@ class _FakePgRawCursor:
             self._conn.search_path = tuple(s.strip() for s in raw_sp.split(","))
             self.description = None
             return
+        if upper == "SELECT CURRENT_SCHEMA()":
+            active_schema = (
+                self._conn.local_search_path[0]
+                if self._conn.local_search_path is not None
+                else self._conn.search_path[0]
+            )
+            self.description = (type("Col", (), {"name": "current_schema"})(),)
+            self._rows = [(active_schema,)]
+            return
         if "FAIL_SQL" in upper:
             if self._conn.info.transaction_status == TransactionStatus.INTRANS:
                 self._conn.info.transaction_status = TransactionStatus.INERROR

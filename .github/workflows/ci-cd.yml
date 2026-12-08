@@ -101,19 +101,28 @@ jobs:
           else:
               raise SystemExit("Container failed to become healthy")
 
-          # 1. 反代授权域名 GET 放行校验（/api/auth/session、/auth.html 与 /api/llm-config）。
-          for ep in ("/api/auth/session", "/api/llm-config"):
-              req = urllib.request.Request(
-                  f"http://127.0.0.1:8765{ep}",
-                  headers={"Host": "stock.wangjinkun333.me"},
+          # 1. 反代公开部署必须 fail-closed 强制鉴权：/api/auth/session 放行且 auth_required=True，/api/llm-config 未登录返回 401。
+          sess_req = urllib.request.Request(
+              "http://127.0.0.1:8765/api/auth/session",
+              headers={"Host": "stock.wangjinkun333.me"},
+          )
+          with urllib.request.urlopen(sess_req, timeout=5) as r:
+              assert r.status == 200
+              data = json.loads(r.read())
+              assert data["authenticated"] is False
+              assert data["auth_required"] is True
+
+          try:
+              urllib.request.urlopen(
+                  urllib.request.Request(
+                      "http://127.0.0.1:8765/api/llm-config",
+                      headers={"Host": "stock.wangjinkun333.me"},
+                  ),
+                  timeout=5,
               )
-              with urllib.request.urlopen(req, timeout=5) as r:
-                  assert r.status == 200
-                  data = json.loads(r.read())
-                  if ep == "/api/llm-config":
-                      assert data["active_mode"] == "本地研究工具"
-                  else:
-                      assert data["authenticated"] is False
+              raise AssertionError("Expected HTTP 401 for unauthenticated /api/llm-config in public_origin mode")
+          except urllib.error.HTTPError as exc:
+              assert exc.code == 401, exc.code
 
           auth_req = urllib.request.Request(
               "http://127.0.0.1:8765/auth.html",
@@ -169,20 +178,6 @@ jobs:
       cancel-in-progress: false
     environment: production
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:15-alpine
-        env:
-          POSTGRES_USER: guanshi_test
-          POSTGRES_PASSWORD: guanshi_test_pw
-          POSTGRES_DB: guanshi_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:

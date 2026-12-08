@@ -547,6 +547,98 @@ class TestAuthHttpFlowSqlite(unittest.TestCase):
             self.assertEqual(resumed["ai_quota"]["ai_quota_usd"], 25.0)
             self.assertAlmostEqual(resumed["ai_quota"]["ai_spent_usd"], 0.036, places=5)
 
+    def test_carbon_audit_fail_closed_public_origin_no_store_nan_json_and_quota_reserve(self):
+        # 1. 空库（0 用户）在设置 public_origin 公开部署时必须强制 fail-closed，绝不降级匿名管理员。
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_db = Path(tmp) / "empty.sqlite3"
+            app.initialize(empty_db)
+            port, stop = _start_test_server(empty_db, public_origin="https://stock.example.com")
+            try:
+                st_sess, _, _, sess_data = _http(port, "GET", "/api/auth/session")
+                self.assertEqual(st_sess, 200)
+                self.assertTrue(sess_data["auth_required"])
+                self.assertFalse(sess_data["authenticated"])
+
+                st_llm, _, _, _ = _http(port, "GET", "/api/llm-config")
+                self.assertEqual(st_llm, 401)
+
+                st_root, hdrs_root, _, _ = _http(port, "GET", "/")
+                self.assertEqual(st_root, 302)
+                self.assertEqual(hdrs_root.get("location"), "/auth.html")
+
+                st_auth, hdrs_auth, _, _ = _http(port, "GET", "/auth.html")
+                self.assertEqual(st_auth, 200)
+                self.assertEqual(hdrs_auth.get("cache-control"), "no-store")
+            finally:
+                stop()
+
+        # 2. 登录页与主工作台 HTML 严格返回 Cache-Control: no-store，且 JSON 拒绝 NaN/Infinity。
+        st_l, hdrs_l, c_l, d_l = _http(
+            self.port, "POST", "/api/auth/login",
+            body={"email": "admin@example.com", "password": "AdminPassword!123"},
+        )
+        self.assertEqual(st_l, 200)
+        cookie = _cookie_pair(c_l)
+        csrf = d_l["csrf_token"]
+
+        st_html, hdrs_html, _, _ = _http(self.port, "GET", "/live.html", headers={"Cookie": cookie})
+        self.assertEqual(st_html, 200)
+        self.assertEqual(hdrs_html.get("cache-control"), "no-store")
+
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(
+                "POST",
+                "/api/v2/quant/backtest",
+                body=b'{"strategy_id":"etf_rotation","initial_cash":NaN}',
+                headers={
+                    "Host": f"127.0.0.1:{self.port}",
+                    "Origin": f"http://127.0.0.1:{self.port}",
+                    "Content-Type": "application/json",
+                    "Cookie": cookie,
+                    "X-CSRF-Token": csrf,
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+        finally:
+            conn.close()
+
+        # 3. 原子预扣额度：预算剩余 $0.20 时，第 1 个预留 $0.15 期间第 2 个请求不得透支，且异常回退全额退还预扣。
+        with closing(app.connect(self.db_path)) as db:
+            uid = d_l["user"]["id"]
+            auth_service.admin_update_user_quota(db, user_id=uid, ai_quota_usd=0.20, reset_spent=True)
+            try:
+                with auth_service.ai_quota_guard(db, uid, reserve_usd=0.15):
+                    # 预扣期间数据库中剩余额度应已降为 $0.05
+                    mid_q = auth_service.get_user_ai_quota(db, uid)
+                    self.assertAlmostEqual(mid_q["ai_remaining_usd"], 0.05, places=4)
+                    raise RuntimeError("模拟模型调用失败")
+            except RuntimeError:
+                pass
+            after_fail = auth_service.get_user_ai_quota(db, uid)
+            self.assertAlmostEqual(after_fail["ai_spent_usd"], 0.0, places=5)
+            self.assertAlmostEqual(after_fail["ai_remaining_usd"], 0.20, places=5)
+
+            # 修改管理员密码必须吊销数据库中现有全部旧会话，且旧密码无法再登录。
+            self.assertIsNotNone(auth_service.authenticate_cookie(db, cookie))
+            auth_service.ensure_admin_user(
+                db, email="admin@example.com", password="NewAdminPassword!456", update_password=True
+            )
+            self.assertIsNone(auth_service.authenticate_cookie(db, cookie))
+        st_old_pw, _, _, _ = _http(
+            self.port, "POST", "/api/auth/login",
+            body={"email": "admin@example.com", "password": "AdminPassword!123"},
+        )
+        self.assertEqual(st_old_pw, 401)
+        st_new_pw, _, _, _ = _http(
+            self.port, "POST", "/api/auth/login",
+            body={"email": "admin@example.com", "password": "NewAdminPassword!456"},
+        )
+        self.assertEqual(st_new_pw, 200)
+
+
 
 def _reset_pg_test_db(dsn: str) -> None:
     """清空测试 PostgreSQL 实例中的所有用户 Schema、research Schema 及 public 对象。"""

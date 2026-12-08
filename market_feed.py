@@ -5,6 +5,7 @@ import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as day_time
+from decimal import Decimal, ROUND_HALF_UP
 import gzip
 from http.client import BadStatusLine, HTTPConnection, HTTPException, HTTPSConnection, RemoteDisconnected
 import json
@@ -50,6 +51,7 @@ CORE_INDICES = (
 POOL_DEFS = {
     "hs300": {"label": "沪深 300", "fs": "b:BK0500+f:!50", "pages": 3},
     "zz500": {"label": "中证 500", "fs": "b:BK0701+f:!50", "pages": 3},
+    "cyb": {"label": "创业板", "fs": "m:0+t:80+f:!50", "pages": 2},
     "kccy": {"label": "科创创业活跃", "fs": "m:0+t:80+f:!50,m:1+t:23+f:!50", "pages": 2},
     "active": {"label": "全 A 领涨活跃", "fs": "m:0+t:6+f:!50,m:0+t:80+f:!50,m:1+t:2+f:!50,m:1+t:23+f:!50", "pages": 2},
     "watchlist": {"label": "我的自选", "fs": "", "pages": 0},
@@ -99,9 +101,67 @@ class MarketDataError(RuntimeError):
     """上游实时或历史行情服务暂不可用。"""
 
 
+_ETF_20PCT_CODES = frozenset({
+    "sz.159915", "sz.159949", "sz.159952", "sz.159977",
+    "sz.159781", "sz.159782", "sz.159783", "sz.159967",
+})
+_MAIN_BOARD_ST_10PCT_START = "2026-07-06"
+_CHINEXT_20PCT_START = "2020-08-24"
+_TICK_STOCK = Decimal("0.01")
+_TICK_ETF = Decimal("0.001")
+
+
 def is_etf_code(code: str) -> bool:
     """判断标准代码是否属于 A 股场内 ETF（沪市 51/56/58、深市 15/16 开头）。"""
     return code.startswith(("sh.51", "sh.56", "sh.58", "sz.15", "sz.16"))
+
+
+def is_20pct_etf_code(code: str) -> bool:
+    """判断场内 ETF 是否执行 ±20% 涨跌幅（科创板 588/589 系列及创业板/双创核心 ETF）。"""
+    return code.startswith(("sh.588", "sh.589")) or code in _ETF_20PCT_CODES
+
+
+def price_limit_ratio(code: str, *, is_st: bool = False, day: str | None = None) -> float:
+    """统一返回各板块与 ETF 的有效涨跌幅比例（严格对齐 2026-07-06 主板 ST 10% 与双创 20% 规则）。"""
+    if is_etf_code(code):
+        return 0.20 if is_20pct_etf_code(code) else 0.10
+    if code.startswith("bj."):
+        return 0.30
+    if code.startswith(("sh.688", "sh.689")):
+        return 0.20
+    if code.startswith(("sz.300", "sz.301")):
+        if day is None or day >= _CHINEXT_20PCT_START:
+            return 0.20
+        return 0.05 if is_st else 0.10
+    if is_st and (day is None or day < _MAIN_BOARD_ST_10PCT_START):
+        return 0.05
+    return 0.10
+
+
+def calc_price_limits(
+    code: str,
+    prev_close: float | None,
+    *,
+    is_st: bool = False,
+    day: str | None = None,
+) -> tuple[float | None, float | None]:
+    """按交易所四舍五入（ROUND_HALF_UP）与最小报价单位（ETF 0.001 / 股票 0.01）计算涨跌停价。"""
+    if prev_close is None or not math.isfinite(prev_close) or prev_close <= 0.0:
+        return None, None
+    ratio = Decimal(str(price_limit_ratio(code, is_st=is_st, day=day)))
+    tick = _TICK_ETF if is_etf_code(code) else _TICK_STOCK
+    prev = Decimal(str(prev_close))
+    lim_dn = float((prev * (Decimal("1") - ratio)).quantize(tick, rounding=ROUND_HALF_UP))
+    lim_up = float((prev * (Decimal("1") + ratio)).quantize(tick, rounding=ROUND_HALF_UP))
+    return lim_dn, lim_up
+
+
+def _em_code_from_mkt(mkt, c6: str) -> str:
+    if mkt == 1:
+        return f"sh.{c6}"
+    if c6.startswith(("4", "8", "9")):
+        return f"bj.{c6}"
+    return f"sz.{c6}"
 
 
 def normalize_symbol(raw: str) -> str:
@@ -263,10 +323,11 @@ class _SingleFlight:
 class _TTLCache:
     """支持 Stale-While-Revalidate (SWR) 零阻塞后台重验与冷未命中 Singleflight 并发合并的线程安全缓存。"""
 
-    def __init__(self, *, time_fn=time.monotonic, bg_executor: _DaemonThreadPoolExecutor | None = None):
+    def __init__(self, *, time_fn=time.monotonic, bg_executor: _DaemonThreadPoolExecutor | None = None, max_entries: int = 2048):
         self._lock = threading.Lock()
         self._time = time_fn
         self._bg = bg_executor if bg_executor is not None else _SWR_EXECUTOR
+        self._max_entries = max_entries
         self._data: dict[str, tuple[float, float, object]] = {}
         self._inflight: dict[str, _SingleFlight] = {}
 
@@ -302,6 +363,12 @@ class _TTLCache:
         fresh_exp = now_t + ttl
         stale_exp = (now_t + max(ttl, stale_ttl)) if (stale_ttl is not None and stale_ttl > 0.0) else fresh_exp
         with self._lock:
+            if len(self._data) >= self._max_entries and key not in self._data:
+                expired = [k for k, v in self._data.items() if now_t >= v[1]]
+                for k in expired:
+                    self._data.pop(k, None)
+                while len(self._data) >= self._max_entries:
+                    self._data.pop(next(iter(self._data)), None)
             self._data[key] = (fresh_exp, stale_exp, value)
 
     def delete(self, key: str) -> None:
@@ -821,7 +888,7 @@ def _fmt_sector(r: dict) -> dict:
     lead_mkt = r.get("f141")
     lead_code = None
     if len(lead_c6) == 6 and lead_c6.isdigit():
-        lead_code = f"{'sh' if lead_mkt == 1 else 'sz'}.{lead_c6}"
+        lead_code = _em_code_from_mkt(lead_mkt, lead_c6)
     raw_leader = r.get("f128")
     leader_name = str(raw_leader).strip() if raw_leader not in (None, "", "-") else "—"
     return {
@@ -1106,7 +1173,11 @@ class MarketFeed:
         limit_down = _num(parts[48]) if len(parts) > 48 else None
         vol_ratio = _num(parts[49]) if len(parts) > 49 else None
         is_st = "ST" in name.upper() or "退" in name
-        tradable = price is not None and price > 0 and (vol_raw is None or vol_raw > 0 or (open_p is not None and open_p > 0))
+        tradable = price is not None and price > 0 and ((vol_raw is not None and vol_raw > 0) or (open_p is not None and open_p > 0))
+        if limit_up is None or limit_down is None:
+            calc_dn, calc_up = calc_price_limits(code, prev_close, is_st=is_st, day=trade_date)
+            limit_down = limit_down if limit_down is not None else calc_dn
+            limit_up = limit_up if limit_up is not None else calc_up
         return {
             "code": code,
             "name": name,
@@ -1177,10 +1248,7 @@ class MarketFeed:
                     else self._now().date().isoformat()
                 )
                 is_st = "ST" in name.upper() or "退" in name
-                is_20pct = canon.startswith(("sh.688", "sh.689", "sz.300", "sz.301"))
-                lim_mult = 0.30 if canon.startswith("bj.") else (0.20 if is_20pct else (0.05 if is_st else 0.10))
-                lim_up = round(prev_c * (1.0 + lim_mult), 2) if prev_c is not None else None
-                lim_dn = round(prev_c * (1.0 - lim_mult), 2) if prev_c is not None else None
+                lim_dn, lim_up = calc_price_limits(canon, prev_c, is_st=is_st, day=t_date)
                 ind_raw = r.get("f100")
                 parsed = {
                     "code": canon,
@@ -1490,11 +1558,18 @@ class MarketFeed:
                     classify = str(r.get("Classify", ""))
                     if not BARE_RE.fullmatch(c6):
                         continue
-                    if classify == "NEEQ" or "三板" in sec_type or "B" in sec_type or "基金" in sec_type or "债" in sec_type:
+                    if classify == "NEEQ" or "三板" in sec_type or "B" in sec_type or "债" in sec_type:
+                        continue
+                    is_etf_hit = "ETF" in sec_type.upper() or classify == "Fund"
+                    if "基金" in sec_type and not is_etf_hit:
                         continue
                     if mkt == "1" and c6.startswith("6"):
                         canon = f"sh.{c6}"
                     elif mkt == "0" and c6.startswith(("0", "3")):
+                        canon = f"sz.{c6}"
+                    elif mkt == "1" and c6.startswith(("51", "56", "58")) and is_etf_hit:
+                        canon = f"sh.{c6}"
+                    elif mkt == "0" and c6.startswith(("15", "16")) and is_etf_hit:
                         canon = f"sz.{c6}"
                     elif c6.startswith(("4", "8", "9")) and "北" in sec_type:
                         canon = f"bj.{c6}"
@@ -1523,9 +1598,12 @@ class MarketFeed:
                         if len(seg) < 5:
                             continue
                         mkt, c6, raw_name, py, kind = seg[0], seg[1], seg[2], seg[3], seg[4]
-                        if mkt not in ("sh", "sz", "bj") or not BARE_RE.fullmatch(c6) or not kind.startswith("GP"):
+                        canon_cand = f"{mkt}.{c6}"
+                        if mkt not in ("sh", "sz", "bj") or not BARE_RE.fullmatch(c6):
                             continue
-                        canon = f"{mkt}.{c6}"
+                        if not kind.startswith("GP") and not (kind.startswith(("JJ", "ETF")) and is_etf_code(canon_cand)):
+                            continue
+                        canon = canon_cand
                         if canon in seen:
                             continue
                         try:
@@ -2022,6 +2100,12 @@ class MarketFeed:
             _extend_unique(self._get_csindex_codes("000300"))
         elif pool == "zz500":
             _extend_unique(self._get_csindex_codes("000905"))
+        elif pool == "cyb":
+            try:
+                _extend_unique(c for c in self._get_csindex_codes("931643") if c.startswith("sz.30"))
+            except MarketDataError:
+                pass
+            _extend_unique(c for c in _KCCY_FALLBACK_CODES if c.startswith("sz.30"))
         elif pool == "kccy":
             fut_931 = _IO_EXECUTOR.submit(self._get_csindex_codes, "931643")
             got_any = False
@@ -2127,7 +2211,7 @@ class MarketFeed:
                 mkt = r.get("f13")
                 if not BARE_RE.fullmatch(c6):
                     continue
-                canon = f"{'sh' if mkt == 1 else 'sz'}.{c6}"
+                canon = _em_code_from_mkt(mkt, c6)
                 if canon in seen:
                     continue
                 seen.add(canon)
@@ -2161,6 +2245,8 @@ class MarketFeed:
                         "chg_5d": _num(r.get("f109")),
                         "chg_60d": _num(r.get("f24")),
                         "ytd_chg": _num(r.get("f25")),
+                        "volume_lots": round(vol_lots) if vol_lots is not None else 0,
+                        "amount_yuan": _num(r.get("f6")),
                         "turnover_rate": _num(r.get("f8")),
                         "volume_ratio": _num(r.get("f10")),
                         "pe_dynamic": pe_dyn if pe_dyn is not None else pe_ttm,

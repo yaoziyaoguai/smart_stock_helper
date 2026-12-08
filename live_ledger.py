@@ -9,6 +9,7 @@ import json
 from math import floor, isfinite
 import re
 import sqlite3
+import zlib
 from zoneinfo import ZoneInfo
 
 import db_backend
@@ -269,11 +270,11 @@ def _fee_cents(gross_cents: int) -> int:
 
 
 def _min_buy_lot(code: str) -> int:
-    return 200 if code.startswith("sh.688") else 100
+    return 200 if code.startswith(("sh.688", "sh.689")) else 100
 
 
 def _buy_step(code: str) -> int:
-    return 1 if code.startswith("sh.688") else 100
+    return 1 if code.startswith(("sh.688", "sh.689")) else 100
 
 
 def _valid_buy_quantity(code: str, quantity: int) -> bool:
@@ -318,11 +319,15 @@ def price_limits(
     if unbounded_ipo or not isfinite(previous_close) or previous_close <= 0:
         return None, None
     if code.startswith(_ETF_PREFIXES):
-        ratio = Decimal("0.10")
+        is_20_etf = code.startswith(("sh.588", "sh.589")) or code in {
+            "sz.159915", "sz.159949", "sz.159952", "sz.159977",
+            "sz.159781", "sz.159782", "sz.159783", "sz.159967",
+        }
+        ratio = Decimal("0.20") if is_20_etf else Decimal("0.10")
         tick = _TICK_ETF
     else:
         tick = _TICK_STOCK
-        if code.startswith("sh.688"):
+        if code.startswith(("sh.688", "sh.689")):
             ratio = Decimal("0.20")
         elif code.startswith("sz.30"):
             if day is None or day >= _CHINEXT_20PCT_START:
@@ -1164,6 +1169,8 @@ def _apply_corporate_actions(db: sqlite3.Connection, current_day: str, snap: _Sn
             if ev_sum is not None and int(ev_sum["cnt"]) > 0:
                 total_gross = int(ev_sum["total_gross"])
                 target_tax = tax_cents if tax_cents is not None else 0
+                if target_tax > total_gross:
+                    raise ValueError(f"红利税额（{_to_yuan(target_tax):.2f} 元）不能超过应得红利总额（{_to_yuan(total_gross):.2f} 元）")
                 prev_st = db.execute(
                     "SELECT settled_gross_cents, deducted_tax_cents, cash_settled FROM dividend_settlements WHERE action_id = ?",
                     (action_id,),
@@ -1176,6 +1183,10 @@ def _apply_corporate_actions(db: sqlite3.Connection, current_day: str, snap: _Sn
                     cash_delta = gross_delta - tax_delta
                     if cash_delta != 0:
                         cash_now = int(db.execute("SELECT cash_cents FROM manual_account WHERE id = 1").fetchone()["cash_cents"])
+                        if cash_now + cash_delta < 0:
+                            raise ValueError(
+                                f"当前可用现金不足以补扣红利税（需补扣 {_to_yuan(-cash_delta):.2f} 元，可用 {_to_yuan(cash_now):.2f} 元）"
+                            )
                         db.execute("UPDATE manual_account SET cash_cents = ? WHERE id = 1", (cash_now + cash_delta,))
                     db.execute(
                         """
@@ -1590,7 +1601,11 @@ def _refresh_manual_lots_continuity(db: sqlite3.Connection, snap: _Snapshot, *, 
                 (cur_date, snap.day),
             ).fetchall()
             for mr in mid_rows:
-                steps.append((_parse_snapshot(json.loads(mr["snapshot"]), require_prev=False), False))
+                raw_snap = mr["snapshot"]
+                snap_obj = json.loads(
+                    zlib.decompress(bytes(raw_snap)) if isinstance(raw_snap, (bytes, bytearray, memoryview)) else raw_snap
+                )
+                steps.append((_parse_snapshot(snap_obj, require_prev=False), False))
         steps.append((snap, is_gap))
 
         for step_snap, step_is_gap in steps:

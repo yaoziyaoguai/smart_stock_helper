@@ -57,6 +57,18 @@ PERSONAL_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("ledger_events", ("id", "action_id", "lot_id", "code", "ex_date", "pay_date", "old_quantity", "added_shares", "gross_dividend_cents", "tax_cents", "cash_settled", "created_at"), "id"),
     ("manual_lot_breaks", ("lot_id", "break_date", "resolved_action_id"), "lot_id, break_date"),
     ("dividend_settlements", ("action_id", "code", "ex_date", "pay_date", "gross_dividend_cents", "tax_cents", "settled_gross_cents", "deducted_tax_cents", "cash_settled", "updated_at"), "action_id"),
+    # Workbench 2.0 个人模拟账户、自选、计划、AI 缓存与自动量化策略舱表（按外键顺序）。
+    ("v2_account", ("id", "initial_cash", "cash", "seeded_watchlist", "created_at", "updated_at"), "id"),
+    ("v2_watchlist", ("code", "name", "note", "added_price", "added_at", "sort_order"), "code"),
+    ("v2_positions", ("code", "name", "quantity", "locked_today_qty", "locked_date", "avg_cost", "updated_at"), "code"),
+    ("v2_orders", ("id", "code", "name", "side", "order_type", "limit_price", "quantity", "frozen_cash", "status", "filled_price", "filled_amount", "fee", "realized_pnl", "submitted_at", "submitted_trade_date", "settled_at", "note"), "id"),
+    ("v2_equity_curve", ("day", "total_assets", "cash", "market_value", "nav", "benchmark_close", "benchmark_nav", "updated_at"), "day"),
+    ("v2_trade_plans", ("id", "plan_date", "target_date", "code", "name", "direction", "trigger_price", "stop_price", "quantity", "rationale", "linked_order_id", "outcome_status", "outcome_note", "created_at"), "id"),
+    ("v2_ai_cache", ("cache_key", "trade_date", "model", "source", "content", "created_at"), "cache_key"),
+    ("v2_quant_bots", ("id", "name", "strategy_id", "status", "pool", "initial_cash", "cash", "params_json", "started_date", "last_run_date", "last_rebalance_date", "last_synced_at", "regime_state", "regime_note", "realized_pnl", "peak_equity", "max_drawdown_pct", "total_trades", "win_trades", "closed_trades", "created_at"), "id"),
+    ("v2_quant_positions", ("bot_id", "code", "name", "quantity", "avg_cost", "opened_date", "last_buy_date", "highest_price", "stop_price", "entry_reason"), "bot_id, code"),
+    ("v2_quant_orders", ("id", "bot_id", "trade_date", "signal_date", "code", "name", "side", "quantity", "exec_price", "amount", "fee", "status", "realized_pnl", "reason", "created_at"), "id"),
+    ("v2_quant_nav", ("bot_id", "day", "equity", "cash", "market_value", "return_pct", "benchmark_close", "benchmark_return_pct", "position_count", "regime_note"), "bot_id, day"),
 )
 
 RESEARCH_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
@@ -73,11 +85,11 @@ RESEARCH_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("revision_notes", ("id", "detected_at", "date", "code", "kind", "old_value", "new_value", "source"), "id"),
 )
 
-UPSERT_SEED_TABLES = frozenset({"auto_ledgers", "manual_account", "strategy_settings", "runtime_state", "build_state", "extension", "quality"})
+UPSERT_SEED_TABLES = frozenset({"auto_ledgers", "manual_account", "v2_account", "strategy_settings", "runtime_state", "build_state", "extension", "quality"})
 
 SERIAL_TABLES: dict[str, tuple[str, ...]] = {
     "public": ("attempts", "holdouts", "pool_archives", "auto_periods", "auto_lots", "auto_orders", "auto_records"),
-    "personal": ("decision_notes", "manual_lots", "manual_orders", "corporate_actions", "ledger_events"),
+    "personal": ("decision_notes", "manual_lots", "manual_orders", "corporate_actions", "ledger_events", "v2_orders", "v2_trade_plans", "v2_quant_bots", "v2_quant_orders"),
     "research": ("revision_notes",),
 }
 
@@ -138,10 +150,12 @@ def _copy_research_bars(src: sqlite3.Connection, dst: db_backend.PgConnection) -
         return 0
     cols = research_history.COLUMNS
     col_sql = ", ".join(cols)
-    src_count = int(src.execute("SELECT COUNT(*) FROM bars").fetchone()[0])
+    src_sig = src.execute("SELECT COUNT(*), MIN(date), MAX(date) FROM bars").fetchone()
+    src_count = int(src_sig[0])
     if src_count == 0:
         return 0
-    dst_count = int(dst.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
+    dst_sig = dst.execute("SELECT COUNT(*), MIN(date), MAX(date) FROM research.bars").fetchone()
+    dst_count = int(dst_sig[0])
     if dst_count == 0:
         # 首次空表迁入走 PostgreSQL COPY 流式写入，32 万行可在数秒内完成。
         with dst._conn.cursor() as cur:
@@ -149,7 +163,7 @@ def _copy_research_bars(src: sqlite3.Connection, dst: db_backend.PgConnection) -
                 for row in src.execute(f"SELECT {col_sql} FROM bars"):
                     copy.write_row(tuple(row))
         return src_count
-    if dst_count == src_count:
+    if dst_count == src_count and dst_sig[1] == src_sig[1] and dst_sig[2] == src_sig[2]:
         return src_count
 
     placeholders = ", ".join("?" for _ in cols)
@@ -234,7 +248,13 @@ def migrate(
         if research_db is not None and research_db.is_file():
             db_backend.init_pg_research(pg)
             with closing(sqlite3.connect(research_db.as_uri() + "?mode=ro", uri=True)) as rsrc:
+                # 先在独立事务中迁入 bars，确保 build_state 仅在全部日线完整落库后才标记 ready。
                 with db_backend.transaction(pg):
+                    bars_src = _copy_research_bars(rsrc, pg)
+                    bars_pg = int(pg.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
+                    if bars_pg < bars_src:
+                        raise RuntimeError(f"表 research.bars 迁移行数不足：{bars_pg} < {bars_src}")
+                    report["research"]["bars"] = bars_pg
                     for table, cols, conflict in RESEARCH_TABLES:
                         count = _copy_table(rsrc, pg, schema="research", table=table, columns=cols, conflict_cols=conflict)
                         pg_count = int(pg.execute(f"SELECT COUNT(*) FROM research.{table}").fetchone()[0])
@@ -243,11 +263,6 @@ def migrate(
                         report["research"][table] = pg_count
                     for seq_table in SERIAL_TABLES["research"]:
                         _reset_sequence(pg, "research", seq_table)
-                bars_src = _copy_research_bars(rsrc, pg)
-                bars_pg = int(pg.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
-                if bars_pg < bars_src:
-                    raise RuntimeError(f"表 research.bars 迁移行数不足：{bars_pg} < {bars_src}")
-                report["research"]["bars"] = bars_pg
 
             with closing(research_history.open_research(pg_target)) as pg_res:
                 cov = research_history.coverage(pg_res)

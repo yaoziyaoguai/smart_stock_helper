@@ -397,6 +397,96 @@ class LlmProviderTests(unittest.TestCase):
         self.assertGreater(est_usage.total_tokens, 0)
         self.assertGreater(llm_provider.estimate_cost_usd("gemini", "gemini-4-neon", est_usage), 0.0)
 
+    def test_carbon_audit_security_ssrf_env_allowlist_and_thinking_billing(self):
+        # 1. 禁止通过 api_key_env 窃取非白名单环境变量（如 DATABASE_URL）。
+        with self.assertRaises(ValueError):
+            live_http.dispatch(
+                self.db,
+                "POST",
+                "/api/llm-config/providers",
+                {},
+                {
+                    "id": "evil-env",
+                    "label": "Evil",
+                    "type": "openai_compat",
+                    "model": "gpt-4o",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key_env": "DATABASE_URL",
+                },
+            )
+
+        # 2. 更新 provider 时若变更 base_url 或 type，严禁继承原 api_key（防止换址窃取明文密钥）。
+        live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/llm-config/providers",
+            {},
+            {
+                "id": "key-guard",
+                "label": "Key Guard",
+                "type": "openai_compat",
+                "model": "deepseek-chat",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key": "sk-original-secret-1234567890",
+            },
+        )
+        updated = live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/llm-config/providers",
+            {},
+            {
+                "id": "key-guard",
+                "label": "Key Guard Moved",
+                "type": "openai_compat",
+                "model": "deepseek-chat",
+                "base_url": "https://other.example.com/v1",
+            },
+        )
+        moved = next(p for p in updated["providers"] if p["id"] == "key-guard")
+        self.assertFalse(moved["has_api_key"])
+
+        # 3. 公开部署模式（GUANSHI_PUBLIC_ORIGIN 非空）禁止内网/回环地址与 ollama SSRF。
+        with patch.dict(os.environ, {"GUANSHI_PUBLIC_ORIGIN": "https://stock.example.com"}, clear=False):
+            for bad_url in ("http://127.0.0.1:8080/v1", "http://169.254.169.254/latest", "http://10.0.0.5/v1"):
+                with self.subTest(bad_url=bad_url):
+                    with self.assertRaises(ValueError):
+                        llm_provider._validate_base_url(bad_url, "openai_compat")
+            with self.assertRaises(ValueError):
+                llm_provider._validate_base_url("http://127.0.0.1:11434", "ollama")
+
+        # 4. 思考耗尽导致空文本截断时，ProviderError 仍携带 usage 以便照常计费，杜绝免费刷思考 Token。
+        cfg = llm_provider.ProviderConfig(
+            id="gemini-empty",
+            label="Gemini Empty",
+            type="gemini",
+            model="gemini-4-neon",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="AIzaSyDummyKeyForTest12345",
+            thinking_level="high",
+        )
+
+        def fake_thought_only(url, payload, headers, timeout=90):
+            return {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "只思考未输出", "thought": True}]}}],
+                "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 0, "thoughtsTokenCount": 4000},
+            }
+
+        adapter = llm_provider.GeminiAdapter(cfg, http_post=fake_thought_only)
+        with self.assertRaises(llm_provider.ProviderError) as ctx:
+            adapter.generate_text_with_usage("sys", [{"role": "user", "content": "hi"}])
+        self.assertIsNotNone(ctx.exception.usage)
+        self.assertEqual(ctx.exception.usage.thought_tokens, 4000)
+        self.assertGreater(llm_provider.estimate_cost_usd("gemini", "gemini-4-neon", ctx.exception.usage), 0.0)
+        # >200k 长上下文阶梯计价
+        long_usage = llm_provider.UsageStats(prompt_tokens=250_000, output_tokens=1000)
+        short_usage = llm_provider.UsageStats(prompt_tokens=100_000, output_tokens=1000)
+        self.assertGreater(
+            llm_provider.estimate_cost_usd("gemini", "gemini-4-neon", long_usage),
+            llm_provider.estimate_cost_usd("gemini", "gemini-4-neon", short_usage) * 2.5,
+        )
+
+
 
 if __name__ == "__main__":
     unittest.main()

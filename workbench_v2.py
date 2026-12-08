@@ -107,8 +107,8 @@ def v2_personal_ddl(schema_prefix: str = "", *, pg: bool = False) -> tuple[str, 
         f"""
         CREATE TABLE IF NOT EXISTS {p}v2_account(
             id INTEGER PRIMARY KEY CHECK (id = 1),
-            initial_cash {num_t} NOT NULL,
-            cash {num_t} NOT NULL,
+            initial_cash {num_t} NOT NULL CHECK (initial_cash > 0),
+            cash {num_t} NOT NULL CHECK (cash >= 0),
             seeded_watchlist INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -282,10 +282,10 @@ def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
                 return
     is_pg = db_backend.is_postgres_conn(db)
     if (
-        not db_backend.has_table(db, "v2_account")
-        or not db_backend.has_table(db, "v2_ai_cache")
-        or not db_backend.has_table(db, "v2_quant_bots")
-        or not db_backend.has_table(db, "v2_quant_nav")
+        not db_backend.has_table(db, "v2_account", current_schema_only=True)
+        or not db_backend.has_table(db, "v2_ai_cache", current_schema_only=True)
+        or not db_backend.has_table(db, "v2_quant_bots", current_schema_only=True)
+        or not db_backend.has_table(db, "v2_quant_nav", current_schema_only=True)
     ):
         with db_backend.transaction(db):
             for sql in v2_personal_ddl("", pg=is_pg):
@@ -319,14 +319,18 @@ def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
             _V2_SCHEMA_READY.add(ready_key)
 
 
+def _price_decimals(code: str) -> int:
+    return 3 if market_feed.is_etf_code(code) else 2
+
+
 def calc_trade_fee(code: str, side: str, amount: float) -> float:
-    """真实 A 股交易税费核算：佣金万2.5（最低5元）；股票另计沪市过户费十万分之1与卖出印花税万5，场内 ETF 免印花税与过户费。"""
+    """真实 A 股交易税费核算：佣金万2.5（最低5元）；股票另计沪市/北交所过户费十万分之1与卖出印花税万5，场内 ETF 免印花税与过户费。"""
     if amount <= 0:
         return 0.0
     commission = max(round(amount * 0.00025, 2), 5.00)
     if market_feed.is_etf_code(code):
         return round(commission, 2)
-    transfer = round(amount * 0.00001, 2) if code.startswith("sh.") else 0.0
+    transfer = round(amount * 0.00001, 2) if code.startswith(("sh.", "bj.")) else 0.0
     stamp_tax = round(amount * 0.0005, 2) if side == "sell" else 0.0
     return round(commission + transfer + stamp_tax, 2)
 
@@ -335,10 +339,14 @@ def validate_order_quantity(code: str, side: str, quantity: int, *, sellable_qty
     if type(quantity) is not int or quantity <= 0:
         raise ValueError("委托股数须为正整数")
     is_star = code.startswith(("sh.688", "sh.689"))
+    is_bse = code.startswith("bj.")
     if side == "buy":
         if is_star:
             if quantity < 200:
                 raise ValueError("科创板买入至少 200 股起（超过 200 股可按 1 股递增）")
+        elif is_bse:
+            if quantity < 100:
+                raise ValueError("北交所买入至少 100 股起（超过 100 股可按 1 股递增）")
         elif quantity < 100 or quantity % 100 != 0:
             raise ValueError("主板/创业板买入须为 100 股整数倍")
     elif side == "sell":
@@ -349,6 +357,9 @@ def validate_order_quantity(code: str, side: str, quantity: int, *, sellable_qty
         if is_star:
             if quantity < 200:
                 raise ValueError("科创板零股须一次性全部卖出，或至少委托 200 股")
+        elif is_bse:
+            if quantity < 100:
+                raise ValueError("北交所零股须一次性全部卖出，或至少委托 100 股")
         elif quantity % 100 != 0:
             raise ValueError("卖出非清仓委托须为 100 股整数倍")
     else:
@@ -381,32 +392,35 @@ def _execute_fill(
     side = str(order_row["side"])
     qty = int(order_row["quantity"])
     frozen = float(order_row["frozen_cash"])
-    amount = round(fill_price * qty, 2)
+    px_dec = _price_decimals(code)
+    exec_p = round(float(fill_price), px_dec)
+    amount = round(exec_p * qty, 2)
     fee = calc_trade_fee(code, side, amount)
 
-    acc = db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()
+    lock_clause = " FOR UPDATE" if db_backend.is_postgres_conn(db) else ""
+    acc = db.execute(f"SELECT cash FROM v2_account WHERE id = 1{lock_clause}").fetchone()
     cash = float(acc["cash"])
 
     if side == "buy":
         total_cost = round(amount + fee, 2)
         available_with_frozen = round(cash + frozen, 2)
-        if total_cost > available_with_frozen + 0.01:
+        if total_cost > available_with_frozen + 1e-6:
             db.execute(
                 """
                 UPDATE v2_orders
                 SET status = 'rejected', frozen_cash = 0.0, settled_at = ?, note = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
                 """,
                 (settled_at, f"开盘价跳空高开致资金不足（需 {total_cost:.2f} 元），委托已自动退回", oid),
             )
             db.execute("UPDATE v2_account SET cash = ?, updated_at = ? WHERE id = 1", (available_with_frozen, settled_at))
             return
 
-        new_cash = round(available_with_frozen - total_cost, 2)
+        new_cash = max(0.0, round(available_with_frozen - total_cost, 2))
         db.execute("UPDATE v2_account SET cash = ?, updated_at = ? WHERE id = 1", (new_cash, settled_at))
 
         pos = db.execute(
-            "SELECT quantity, locked_today_qty, locked_date, avg_cost FROM v2_positions WHERE code = ?",
+            f"SELECT quantity, locked_today_qty, locked_date, avg_cost FROM v2_positions WHERE code = ?{lock_clause}",
             (code,),
         ).fetchone()
         if pos is None:
@@ -436,18 +450,18 @@ def _execute_fill(
             """
             UPDATE v2_orders
             SET status = 'filled', frozen_cash = 0.0, filled_price = ?, filled_amount = ?, fee = ?, settled_at = ?, note = ?
-            WHERE id = ?
+            WHERE id = ? AND status = 'pending'
             """,
-            (round(fill_price, 2), amount, fee, settled_at, note_msg, oid),
+            (exec_p, amount, fee, settled_at, note_msg, oid),
         )
     else:
         pos = db.execute(
-            "SELECT quantity, locked_today_qty, locked_date, avg_cost FROM v2_positions WHERE code = ?",
+            f"SELECT quantity, locked_today_qty, locked_date, avg_cost FROM v2_positions WHERE code = ?{lock_clause}",
             (code,),
         ).fetchone()
         if pos is None or int(pos["quantity"]) < qty:
             db.execute(
-                "UPDATE v2_orders SET status = 'rejected', settled_at = ?, note = '持仓不足，委托已失效' WHERE id = ?",
+                "UPDATE v2_orders SET status = 'rejected', settled_at = ?, note = '持仓不足，委托已失效' WHERE id = ? AND status = 'pending'",
                 (settled_at, oid),
             )
             return
@@ -470,10 +484,39 @@ def _execute_fill(
             """
             UPDATE v2_orders
             SET status = 'filled', filled_price = ?, filled_amount = ?, fee = ?, realized_pnl = ?, settled_at = ?, note = ?
-            WHERE id = ?
+            WHERE id = ? AND status = 'pending'
             """,
-            (round(fill_price, 2), amount, fee, realized, settled_at, note_msg, oid),
+            (exec_p, amount, fee, realized, settled_at, note_msg, oid),
         )
+
+
+def _eval_bar_fill(
+    *,
+    code: str,
+    side: str,
+    otype: str,
+    limit_p: float | None,
+    day_str: str,
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    lim_up: float | None,
+    lim_dn: float | None,
+) -> tuple[float | None, str]:
+    eps = 0.0005 if market_feed.is_etf_code(code) else 0.001
+    px_fmt = f".{_price_decimals(code)}f"
+    if otype == "market":
+        if side == "buy" and (lim_up is None or open_p < float(lim_up) - eps):
+            return open_p, f"{day_str} 开盘市价撮合成交"
+        if side == "sell" and (lim_dn is None or open_p > float(lim_dn) + eps):
+            return open_p, f"{day_str} 开盘市价撮合成交"
+        return None, ""
+    assert limit_p is not None
+    if side == "buy" and low_p <= limit_p and (lim_up is None or low_p < float(lim_up) - eps):
+        return min(open_p, limit_p), f"{day_str} 触及限价 {limit_p:{px_fmt}} 元成交"
+    if side == "sell" and high_p >= limit_p and (lim_dn is None or high_p > float(lim_dn) + eps):
+        return max(open_p, limit_p), f"{day_str} 触及限价 {limit_p:{px_fmt}} 元成交"
+    return None, ""
 
 
 def _match_pending_rows(
@@ -490,15 +533,47 @@ def _match_pending_rows(
     filled_count = 0
     stamp = _now_iso(feed)
 
+    # 在加锁前预拉跨多日离线挂单的历史日 K 线，避免在事务锁内做慢网络 I/O。
+    hist_bars_by_code: dict[str, list[dict]] = {}
+    for row in pending:
+        code = str(row["code"])
+        q = quotes.get(code)
+        if q is None:
+            continue
+        q_day = str(q["trade_date"])
+        sub_day = str(row["submitted_trade_date"])
+        if q_day > sub_day and code not in hist_bars_by_code:
+            try:
+                gap_days = (date.fromisoformat(q_day) - date.fromisoformat(sub_day)).days
+            except ValueError:
+                gap_days = 1
+            if gap_days > 4:
+                try:
+                    hist_bars_by_code[code] = feed.stock_chart(code, "day", limit=30)["bars"]
+                except market_feed.MarketDataError:
+                    hist_bars_by_code[code] = []
+
+    lock_clause = " FOR UPDATE" if db_backend.is_postgres_conn(db) else ""
     with db_backend.transaction(db):
+        # 必须先锁定账户行并重查挂单状态，杜绝并发读取/撤单与撮合竞态造成的双倍成交或凭空造币。
+        db.execute(f"SELECT cash FROM v2_account WHERE id = 1{lock_clause}").fetchone()
         _unlock_t1_shares(db, any_quote["trade_date"])
-        for row in pending:
+        for cand in pending:
+            row = db.execute(
+                f"SELECT * FROM v2_orders WHERE id = ? AND status = 'pending'{lock_clause}",
+                (int(cand["id"]),),
+            ).fetchone()
+            if row is None:
+                continue
             code = str(row["code"])
             q = quotes.get(code)
             if q is None or not q["tradable"] or q["price"] is None:
                 continue
             q_day = str(q["trade_date"])
             sub_day = str(row["submitted_trade_date"])
+            # 09:15–09:29 集合竞价阶段禁止使用未成交试盘价提前撮合隔夜单或当日单。
+            if q_day == sess["today"] and sess["state"] == "pre_open":
+                continue
             crossed_session = q_day > sub_day
             if not sess["is_trading_hours"] and not crossed_session:
                 continue
@@ -514,51 +589,89 @@ def _match_pending_rows(
             lim_dn = q["limit_down"]
 
             fill_price = None
+            fill_day = q_day
             reason = ""
             if crossed_session:
-                # 隔夜/周末预埋单在新交易日按开盘与盘中高低点真实撮合
-                if otype == "market":
-                    if side == "buy" and (lim_up is None or open_p < float(lim_up) - 0.001):
-                        fill_price = open_p
-                        reason = f"{q_day} 开盘市价撮合成交"
-                    elif side == "sell" and (lim_dn is None or open_p > float(lim_dn) + 0.001):
-                        fill_price = open_p
-                        reason = f"{q_day} 开盘市价撮合成交"
-                else:
-                    assert limit_p is not None
-                    if side == "buy" and low_p <= limit_p and (lim_up is None or low_p < float(lim_up) - 0.001):
-                        fill_price = min(open_p, limit_p)
-                        reason = f"{q_day} 触及限价 {limit_p:.2f} 元成交"
-                    elif side == "sell" and high_p >= limit_p and (lim_dn is None or high_p > float(lim_dn) + 0.001):
-                        fill_price = max(open_p, limit_p)
-                        reason = f"{q_day} 触及限价 {limit_p:.2f} 元成交"
+                # 跨多日离线单按历史日 K 线从最早可成交交易日顺次撮合，杜绝时间穿越到多日后。
+                bars = hist_bars_by_code.get(code, [])
+                if bars:
+                    prev_close_b: float | None = None
+                    for b in bars:
+                        b_day = str(b["date"])
+                        b_close = float(b["close"])
+                        if b_day <= sub_day:
+                            prev_close_b = b_close
+                            continue
+                        if b_day >= q_day:
+                            break
+                        b_vol = float(b.get("volume", 0.0))
+                        if b_vol <= 0.0:
+                            prev_close_b = b_close
+                            continue
+                        b_dn, b_up = market_feed.calc_price_limits(
+                            code, prev_close_b, is_st=bool(q.get("is_st")), day=b_day
+                        )
+                        cand_p, cand_r = _eval_bar_fill(
+                            code=code,
+                            side=side,
+                            otype=otype,
+                            limit_p=limit_p,
+                            day_str=b_day,
+                            open_p=float(b["open"]),
+                            high_p=float(b["high"]),
+                            low_p=float(b["low"]),
+                            lim_up=b_up,
+                            lim_dn=b_dn,
+                        )
+                        prev_close_b = b_close
+                        if cand_p is not None:
+                            fill_price = cand_p
+                            fill_day = b_day
+                            reason = cand_r
+                            break
+                if fill_price is None:
+                    fill_price, reason = _eval_bar_fill(
+                        code=code,
+                        side=side,
+                        otype=otype,
+                        limit_p=limit_p,
+                        day_str=q_day,
+                        open_p=open_p,
+                        high_p=high_p,
+                        low_p=low_p,
+                        lim_up=lim_up,
+                        lim_dn=lim_dn,
+                    )
             else:
-                # 盘中实时撮合
+                eps = 0.0005 if market_feed.is_etf_code(code) else 0.001
+                px_fmt = f".{_price_decimals(code)}f"
                 if otype == "market":
-                    if side == "buy" and (lim_up is None or live_p < float(lim_up) - 0.001):
+                    if side == "buy" and (lim_up is None or live_p < float(lim_up) - eps):
                         fill_price = live_p
                         reason = "盘中市价即时成交"
-                    elif side == "sell" and (lim_dn is None or live_p > float(lim_dn) + 0.001):
+                    elif side == "sell" and (lim_dn is None or live_p > float(lim_dn) + eps):
                         fill_price = live_p
                         reason = "盘中市价即时成交"
                 else:
                     assert limit_p is not None
-                    if side == "buy" and live_p <= limit_p and (lim_up is None or live_p < float(lim_up) - 0.001):
+                    if side == "buy" and live_p <= limit_p and (lim_up is None or live_p < float(lim_up) - eps):
                         fill_price = live_p
-                        reason = f"盘中现价优于限价 {limit_p:.2f} 元即时成交"
-                    elif side == "sell" and live_p >= limit_p and (lim_dn is None or live_p > float(lim_dn) + 0.001):
+                        reason = f"盘中现价优于限价 {limit_p:{px_fmt}} 元即时成交"
+                    elif side == "sell" and live_p >= limit_p and (lim_dn is None or live_p > float(lim_dn) + eps):
                         fill_price = live_p
-                        reason = f"盘中现价达到限价 {limit_p:.2f} 元即时成交"
+                        reason = f"盘中现价达到限价 {limit_p:{px_fmt}} 元即时成交"
 
             if fill_price is not None:
                 _execute_fill(
                     db,
                     order_row=row,
                     fill_price=fill_price,
-                    trade_date=q_day,
+                    trade_date=fill_day,
                     settled_at=stamp,
                     note_msg=reason,
                 )
+                if fill_day < any_quote["trade_date"]:
+                    _unlock_t1_shares(db, any_quote["trade_date"])
                 filled_count += 1
     return filled_count
 
@@ -842,9 +955,10 @@ def get_account_overview(
     acc = db.execute("SELECT initial_cash, cash, created_at FROM v2_account WHERE id = 1").fetchone()
     initial_cash = float(acc["initial_cash"])
     available_cash = round(float(acc["cash"]), 2)
+    # 独立查询全部待成交挂单（不加 LIMIT），防止超过 60 笔历史单后漏算冻结资金与可卖股数。
+    pending_orders = db.execute("SELECT * FROM v2_orders WHERE status = 'pending' ORDER BY id DESC").fetchall()
     order_rows = db.execute("SELECT * FROM v2_orders ORDER BY id DESC LIMIT 60").fetchall()
 
-    pending_orders = [r for r in order_rows if str(r["status"]) == "pending"]
     frozen_cash = round(sum(float(r["frozen_cash"]) for r in pending_orders if str(r["side"]) == "buy"), 2)
     pending_sell_by_code: dict[str, int] = {}
     for r in pending_orders:
@@ -900,7 +1014,7 @@ def get_account_overview(
                 "locked_today_qty": locked,
                 "frozen_sell_qty": frozen_sell,
                 "avg_cost": round(avg_cost, 3),
-                "price": round(price, 2),
+                "price": round(price, _price_decimals(code)),
                 "pct_change": pct_chg,
                 "market_value": mv,
                 "pnl": pnl,
@@ -961,9 +1075,21 @@ def get_account_overview(
             )
             if first_eq is not None and first_eq["benchmark_close"] is not None:
                 base_bench = float(first_eq["benchmark_close"])
-            elif b_bars and len(b_bars) >= 2 and float(b_bars[-2]["close"]) > 0:
-                # 建户首日以上一交易日沪深300收盘作基准原点，避免与零收益基线完全重合
-                base_bench = float(b_bars[-2]["close"])
+            elif b_bars and len(b_bars) >= 2 and float(b_bars[-2]["close"] or 0.0) > 0.0:
+                # 建户首日持久化上一交易日基准原点（benchmark_nav=1.0），既展示首日沪深300真实涨跌幅，
+                # 又保证次日起基准锚点恒定不回溯漂移。
+                prev_day_seed = str(b_bars[-2]["date"])
+                prev_bench_seed = float(b_bars[-2]["close"])
+                if prev_day_seed < trade_date:
+                    db.execute(
+                        """
+                        INSERT INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at)
+                        VALUES(?, ?, ?, 0.0, 1.0, ?, 1.0, ?)
+                        ON CONFLICT(day) DO NOTHING
+                        """,
+                        (prev_day_seed, initial_cash, initial_cash, prev_bench_seed, stamp),
+                    )
+                base_bench = prev_bench_seed
             else:
                 base_bench = bench_close
             bench_nav = (
@@ -1019,15 +1145,17 @@ def get_account_overview(
             )
 
     def _fmt_order(r) -> dict:
+        c = str(r["code"])
+        dec = _price_decimals(c)
         return {
             "id": int(r["id"]),
-            "code": str(r["code"]),
+            "code": c,
             "name": str(r["name"]),
             "side": str(r["side"]),
             "side_label": "买入" if str(r["side"]) == "buy" else "卖出",
             "order_type": str(r["order_type"]),
             "order_type_label": "市价单" if str(r["order_type"]) == "market" else "限价单",
-            "limit_price": round(float(r["limit_price"]), 2) if r["limit_price"] is not None else None,
+            "limit_price": round(float(r["limit_price"]), dec) if r["limit_price"] is not None else None,
             "quantity": int(r["quantity"]),
             "frozen_cash": round(float(r["frozen_cash"]), 2),
             "status": str(r["status"]),
@@ -1037,7 +1165,7 @@ def get_account_overview(
                 "cancelled": "已撤单",
                 "rejected": "已废单",
             }[str(r["status"])],
-            "filled_price": round(float(r["filled_price"]), 2) if r["filled_price"] is not None else None,
+            "filled_price": round(float(r["filled_price"]), dec) if r["filled_price"] is not None else None,
             "filled_amount": round(float(r["filled_amount"]), 2) if r["filled_amount"] is not None else None,
             "fee": round(float(r["fee"]), 2) if r["fee"] is not None else None,
             "realized_pnl": round(float(r["realized_pnl"]), 2) if r["realized_pnl"] is not None else None,
@@ -1047,6 +1175,7 @@ def get_account_overview(
         }
 
     formatted_orders = [_fmt_order(r) for r in order_rows]
+    formatted_pending = [_fmt_order(r) for r in pending_orders]
     return {
         "session": sess,
         "summary": {
@@ -1064,7 +1193,7 @@ def get_account_overview(
             "pending_count": len(pending_orders),
         },
         "positions": positions,
-        "pending_orders": [o for o in formatted_orders if o["status"] == "pending"],
+        "pending_orders": formatted_pending,
         "orders": formatted_orders,
         "equity_curve": equity_curve,
     }
@@ -1093,34 +1222,39 @@ def submit_order(db, payload: dict, *, feed: market_feed.MarketFeed | None = Non
     trade_date = detail["trade_date"]
     sess = market_feed.session_info(feed._now(), latest_trade_date=trade_date)
 
+    px_dec = _price_decimals(canon)
+    px_eps = 0.0005 if market_feed.is_etf_code(canon) else 0.001
+    px_fmt = f".{px_dec}f"
     limit_price: float | None = None
     if order_type == "limit":
         raw_lp = payload.get("limit_price")
-        if raw_lp is None or raw_lp == "":
+        if raw_lp is None or raw_lp == "" or isinstance(raw_lp, bool):
             raise ValueError("限价单请填写有效的委托价格")
         try:
-            limit_price = round(float(raw_lp), 2)
+            lp_f = float(raw_lp)
         except (TypeError, ValueError) as exc:
             raise ValueError("限价单价格须为正数") from exc
-        if limit_price <= 0 or math.isnan(limit_price) or math.isinf(limit_price):
+        if not math.isfinite(lp_f) or lp_f <= 0:
             raise ValueError("限价单价格须大于 0")
+        limit_price = round(lp_f, px_dec)
         if sess["is_trading_hours"]:
-            if detail["limit_up"] is not None and limit_price > float(detail["limit_up"]) + 0.001:
-                raise ValueError(f"委托价超过当日涨停价 {detail['limit_up']:.2f} 元")
-            if detail["limit_down"] is not None and limit_price < float(detail["limit_down"]) - 0.001:
-                raise ValueError(f"委托价低于当日跌停价 {detail['limit_down']:.2f} 元")
+            if detail["limit_up"] is not None and limit_price > float(detail["limit_up"]) + px_eps:
+                raise ValueError(f"委托价超过当日涨停价 {detail['limit_up']:{px_fmt}} 元")
+            if detail["limit_down"] is not None and limit_price < float(detail["limit_down"]) - px_eps:
+                raise ValueError(f"委托价低于当日跌停价 {detail['limit_down']:{px_fmt}} 元")
 
     stamp = _now_iso(feed)
     user_note = str(payload.get("note") or "").strip()[:120]
     risk_hint = None
 
+    lock_clause = " FOR UPDATE" if db_backend.is_postgres_conn(db) else ""
     with db_backend.transaction(db):
         _unlock_t1_shares(db, trade_date)
-        acc = db.execute("SELECT initial_cash, cash FROM v2_account WHERE id = 1").fetchone()
+        acc = db.execute(f"SELECT initial_cash, cash FROM v2_account WHERE id = 1{lock_clause}").fetchone()
         available_cash = float(acc["cash"])
 
         pos = db.execute(
-            "SELECT quantity, locked_today_qty, locked_date FROM v2_positions WHERE code = ?",
+            f"SELECT quantity, locked_today_qty, locked_date FROM v2_positions WHERE code = ?{lock_clause}",
             (canon,),
         ).fetchone()
         held_qty = int(pos["quantity"]) if pos is not None else 0
@@ -1140,13 +1274,13 @@ def submit_order(db, payload: dict, *, feed: market_feed.MarketFeed | None = Non
         est_fee = calc_trade_fee(canon, side, est_amount)
         frozen_need = round(est_amount + est_fee, 2) if side == "buy" else 0.0
 
-        if side == "buy" and frozen_need > available_cash + 0.001:
+        if side == "buy" and frozen_need > available_cash + 1e-6:
             raise ValueError(f"可用资金不足：预计需冻结 {frozen_need:,.2f} 元（含预估税费），当前可用 {available_cash:,.2f} 元")
 
         if side == "buy" and frozen_need > 0:
             db.execute(
                 "UPDATE v2_account SET cash = ?, updated_at = ? WHERE id = 1",
-                (round(available_cash - frozen_need, 2), stamp),
+                (max(0.0, round(available_cash - frozen_need, 2)), stamp),
             )
 
         immediate_fill_price = None
@@ -1236,21 +1370,22 @@ def cancel_order(db, order_id: int, *, feed: market_feed.MarketFeed | None = Non
     feed = feed or market_feed.default_feed()
     ensure_v2_schema(db, feed=feed)
     stamp = _now_iso(feed)
+    lock_clause = " FOR UPDATE" if db_backend.is_postgres_conn(db) else ""
     with db_backend.transaction(db):
-        row = db.execute("SELECT * FROM v2_orders WHERE id = ?", (order_id,)).fetchone()
+        acc = db.execute(f"SELECT cash FROM v2_account WHERE id = 1{lock_clause}").fetchone()
+        row = db.execute(f"SELECT * FROM v2_orders WHERE id = ?{lock_clause}", (order_id,)).fetchone()
         if row is None:
             raise KeyError("未找到该笔委托记录")
         if str(row["status"]) != "pending":
             raise ValueError("仅待撮合状态的挂单可撤单")
         frozen = float(row["frozen_cash"])
         if frozen > 0:
-            acc = db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()
             db.execute(
                 "UPDATE v2_account SET cash = ?, updated_at = ? WHERE id = 1",
                 (round(float(acc["cash"]) + frozen, 2), stamp),
             )
         db.execute(
-            "UPDATE v2_orders SET status = 'cancelled', frozen_cash = 0.0, settled_at = ?, note = '用户主动撤单' WHERE id = ?",
+            "UPDATE v2_orders SET status = 'cancelled', frozen_cash = 0.0, settled_at = ?, note = '用户主动撤单' WHERE id = ? AND status = 'pending'",
             (stamp, order_id),
         )
     return {"ok": True, "order_id": order_id, "account": get_account_overview(db, feed=feed)}
@@ -1259,10 +1394,15 @@ def cancel_order(db, order_id: int, *, feed: market_feed.MarketFeed | None = Non
 def reset_account(db, *, initial_cash: float = DEFAULT_INITIAL_CASH, feed: market_feed.MarketFeed | None = None) -> dict:
     feed = feed or market_feed.default_feed()
     ensure_v2_schema(db, feed=feed)
+    if isinstance(initial_cash, bool):
+        raise ValueError("初始资金须为有效数字")
     try:
-        cap = round(float(initial_cash), 2)
+        cap_f = float(initial_cash)
     except (TypeError, ValueError) as exc:
         raise ValueError("初始资金须为有效数字") from exc
+    if not math.isfinite(cap_f):
+        raise ValueError("初始资金须为有限数字")
+    cap = round(cap_f, 2)
     if not (MIN_INITIAL_CASH <= cap <= MAX_INITIAL_CASH):
         raise ValueError(f"初始资金范围须在 {MIN_INITIAL_CASH:,.0f} 元至 {MAX_INITIAL_CASH:,.0f} 元之间")
     stamp = _now_iso(feed)
@@ -1409,17 +1549,25 @@ def inspect_stock_workspace(
     if pos is not None:
         qty = int(pos["quantity"])
         locked = int(pos["locked_today_qty"]) if str(pos["locked_date"]) == detail["trade_date"] else 0
+        frozen_sell = int(
+            db.execute(
+                "SELECT COALESCE(SUM(quantity), 0) FROM v2_orders WHERE code = ? AND side = 'sell' AND status = 'pending'",
+                (canon,),
+            ).fetchone()[0]
+        )
         avg_c = float(pos["avg_cost"])
         price = float(detail["price"]) if detail["price"] is not None else avg_c
         pos_info = {
             "quantity": qty,
-            "sellable_qty": max(0, qty - locked),
+            "sellable_qty": max(0, qty - locked - frozen_sell),
+            "frozen_sell_qty": frozen_sell,
             "avg_cost": round(avg_c, 3),
             "pnl": round((price - avg_c) * qty, 2),
             "pnl_pct": round((price / avg_c - 1.0) * 100.0, 2) if avg_c > 0 else 0.0,
         }
 
-    cached_ai = _read_ai_cache(db, f"stock:{canon}:{mode}", detail["trade_date"])
+    pos_sig = f"pos{pos_info['quantity']}" if pos_info is not None else "flat"
+    cached_ai = _read_ai_cache(db, f"stock:{canon}:{mode}:{pos_sig}", detail["trade_date"])
     bt = None
     if include_backtest:
         if prefetched_bench is not None:
@@ -1558,7 +1706,13 @@ def bootstrap_workspace(
     return result
 
 
-def _evaluate_pending_plans(db, quotes: dict[str, dict], current_trade_date: str) -> None:
+def _evaluate_pending_plans(
+    db,
+    quotes: dict[str, dict],
+    current_trade_date: str,
+    *,
+    is_trading_hours: bool = False,
+) -> None:
     pending_plans = db.execute(
         "SELECT * FROM v2_trade_plans WHERE outcome_status = 'pending' AND target_date <= ?",
         (current_trade_date,),
@@ -1595,6 +1749,10 @@ def _evaluate_pending_plans(db, quotes: dict[str, dict], current_trade_date: str
                     note = f"跌破止损触发价 {trig:.2f} 元（最低 {low_p:.2f}）"
             else:
                 status = "reviewed"
+
+            # 交易时段内尚未触价的当日计划保持 pending，避免早盘误定性为未触发而漏掉午后突破。
+            if str(q["trade_date"]) == str(p["target_date"]) and is_trading_hours and status in ("untriggered", "reviewed"):
+                continue
 
             db.execute(
                 "UPDATE v2_trade_plans SET outcome_status = ?, outcome_note = ? WHERE id = ?",
@@ -1663,7 +1821,12 @@ def get_daily_review(db, *, mode: str = "swing", feed: market_feed.MarketFeed | 
         bars_by_code = {}
     trade_date = overview["trade_date"]
 
-    _evaluate_pending_plans(db, quotes, trade_date)
+    _evaluate_pending_plans(
+        db,
+        quotes,
+        trade_date,
+        is_trading_hours=bool(overview["session"]["is_trading_hours"]),
+    )
 
     checkup_items: list[dict] = []
     for code in checkup_codes:
@@ -1938,19 +2101,35 @@ def _call_metered_text_ai(
     messages: list[dict],
     temperature: float,
 ) -> tuple[str, dict | None]:
-    """受用户 AI 权限与 20 美元配额约束地调用外部文本模型，并在调用完成后落账真实 Token 与美元消耗。"""
+    """受用户 AI 权限与 20 美元配额约束地调用外部文本模型，并在调用完成后（含空文本思考耗尽）落账真实 Token 与美元消耗。"""
     if user is None:
         text, _ = adapter.generate_text_with_usage(system_prompt, messages, temperature=temperature)
         return text, None
     uid = int(user["id"])
     metered = llm_provider.is_metered_provider(adapter.config.type)
-    with auth_service.ai_quota_guard(db, uid, metered=metered):
-        text, usage = adapter.generate_text_with_usage(system_prompt, messages, temperature=temperature)
+    input_chars = len(system_prompt) + sum(len(str(m.get("content", ""))) for m in messages)
+    reserve_usd = llm_provider.estimate_max_call_cost_usd(adapter.config, input_chars=input_chars, max_turns=1)
+    with auth_service.ai_quota_guard(db, uid, metered=metered, reserve_usd=reserve_usd) as quota_lease:
+        try:
+            text, usage = adapter.generate_text_with_usage(system_prompt, messages, temperature=temperature)
+        except llm_provider.ProviderError as exc:
+            # 思考耗尽 maxOutputTokens 抛出空文本异常时，仍按上游实际消耗的思考+输入 Token 扣费。
+            if metered and exc.usage is not None and exc.usage.total_tokens > 0:
+                err_cost = llm_provider.estimate_cost_usd(adapter.config.type, adapter.config.model, exc.usage)
+                quota_lease.record_usage(
+                    provider_type=adapter.config.type,
+                    model=adapter.config.model,
+                    endpoint=endpoint,
+                    prompt_tokens=exc.usage.prompt_tokens,
+                    output_tokens=exc.usage.output_tokens,
+                    thought_tokens=exc.usage.thought_tokens,
+                    cached_tokens=exc.usage.cached_tokens,
+                    cost_usd=err_cost,
+                )
+            raise
         if metered:
             cost_usd = llm_provider.estimate_cost_usd(adapter.config.type, adapter.config.model, usage)
-            quota = auth_service.record_user_ai_usage(
-                db,
-                uid,
+            quota = quota_lease.record_usage(
                 provider_type=adapter.config.type,
                 model=adapter.config.model,
                 endpoint=endpoint,
@@ -1974,18 +2153,19 @@ def diagnose_stock_ai(
     user: dict | None = None,
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
-    """结合实时盘口、复权 K 线指标、四维评分与用户持仓，调用 Gemini 生成白话多空深度诊断并按日缓存。"""
+    """结合实时盘口、复权 K 线指标、四维评分与用户持仓，调用 Gemini 生成白话多空深度诊断并按日+持仓态缓存。"""
     feed = feed or market_feed.default_feed()
     ensure_v2_schema(db, feed=feed)
     ws = inspect_stock_workspace(db, code, period="day", mode=mode, feed=feed)
     detail = ws["detail"]
     score = ws["score"]
     trade_date = detail["trade_date"]
-    cache_key = f"stock:{detail['code']}:{mode}"
+    pos_sig = f"pos{ws['position']['quantity']}" if ws["position"] is not None else "flat"
+    cache_key = f"stock:{detail['code']}:{mode}:{pos_sig}"
 
     if not force:
         cached = _read_ai_cache(db, cache_key, trade_date)
-        if cached is not None:
+        if cached is not None and cached.get("source") == "ai":
             res = dict(cached, cached=True, code=detail["code"], mode=mode)
             if user is not None:
                 res["ai_quota"] = auth_service.get_user_ai_quota(db, int(user["id"]))
@@ -2050,7 +2230,8 @@ def diagnose_stock_ai(
             quota_info = auth_service.get_user_ai_quota(db, int(user["id"]))
 
     stamp = _now_iso(feed)
-    _write_ai_cache(db, cache_key, trade_date, model_name, source, content, stamp)
+    if source == "ai":
+        _write_ai_cache(db, cache_key, trade_date, model_name, source, content, stamp)
     result = {
         "code": detail["code"],
         "mode": mode,
@@ -2080,7 +2261,7 @@ def generate_review_ai(
     cache_key = f"review:{trade_date}"
     if not force:
         cached = _read_ai_cache(db, cache_key, trade_date)
-        if cached is not None:
+        if cached is not None and cached.get("source") == "ai":
             res = dict(cached, cached=True)
             if user is not None:
                 res["ai_quota"] = auth_service.get_user_ai_quota(db, int(user["id"]))
@@ -2128,7 +2309,8 @@ def generate_review_ai(
             quota_info = auth_service.get_user_ai_quota(db, int(user["id"]))
 
     stamp = _now_iso(feed)
-    _write_ai_cache(db, cache_key, trade_date, model_name, source, content, stamp)
+    if source == "ai":
+        _write_ai_cache(db, cache_key, trade_date, model_name, source, content, stamp)
     result = {"model": model_name, "source": source, "content": content, "created_at": stamp, "cached": False}
     if quota_info is not None:
         result["ai_quota"] = quota_info

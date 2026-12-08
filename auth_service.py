@@ -19,11 +19,12 @@ import db_backend
 
 SESSION_COOKIE = "guanshi_session"
 SESSION_TTL_SECONDS = 30 * 24 * 3600
+MAX_SESSIONS_PER_USER = 10
 PBKDF2_ITERATIONS = 310_000
 DEFAULT_AI_QUOTA_USD = 20.0
 MAX_AI_QUOTA_USD = 10_000.0
-# 并发调用期间在进程内预留单次请求的保守上限，防止同一用户并发压测击穿 20 美元配额。
-_IN_FLIGHT_RESERVE_USD = 0.05
+# 单次大模型调用默认保守预扣上限（美元）；实际调用可按模型单价与 maxOutputTokens 传入更精确值。
+_IN_FLIGHT_RESERVE_USD = 0.35
 _INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # 账号不存在时用于恒定时间校验的占位哈希，避免通过耗时差异枚举邮箱。
@@ -34,8 +35,7 @@ _DUMMY_HASH = (
 
 _AUTH_SCHEMA_LOCK = threading.Lock()
 _AUTH_SCHEMA_READY: set[str] = set()
-_IN_FLIGHT_LOCK = threading.Lock()
-_IN_FLIGHT_RESERVED: dict[int, float] = {}
+_ACTIVE_QUOTA_LEASES = threading.local()
 
 
 class AuthenticationError(PermissionError):
@@ -148,6 +148,47 @@ def ensure_auth_schema(db) -> None:
         with _AUTH_SCHEMA_LOCK:
             if cache_key in _AUTH_SCHEMA_READY:
                 return
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS public.auth_users(
+                id BIGSERIAL PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+                schema_name TEXT UNIQUE,
+                created_at TEXT NOT NULL,
+                last_login_at TEXT,
+                ai_enabled INTEGER NOT NULL DEFAULT 1 CHECK (ai_enabled IN (0, 1)),
+                ai_quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0 CHECK (ai_quota_usd >= 0.0),
+                ai_spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (ai_spent_usd >= 0.0)
+            )
+            """
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS public.auth_sessions(
+                token_hash TEXT PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES public.auth_users(id) ON DELETE CASCADE,
+                csrf_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                user_agent TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id ON public.auth_sessions(user_id)")
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS public.auth_settings(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                registration_mode TEXT NOT NULL CHECK (registration_mode IN ('invite', 'closed')),
+                invite_code_hash TEXT NOT NULL,
+                invite_code_plain TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         cols = {
             str(r[0])
             for r in db.execute(
@@ -159,11 +200,17 @@ def ensure_auth_schema(db) -> None:
         }
         if cols:
             if "ai_enabled" not in cols:
-                db.execute("ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_enabled INTEGER NOT NULL DEFAULT 1")
+                db.execute(
+                    "ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_enabled INTEGER NOT NULL DEFAULT 1 CHECK (ai_enabled IN (0, 1))"
+                )
             if "ai_quota_usd" not in cols:
-                db.execute("ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0")
+                db.execute(
+                    "ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0 CHECK (ai_quota_usd >= 0.0)"
+                )
             if "ai_spent_usd" not in cols:
-                db.execute("ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0")
+                db.execute(
+                    "ALTER TABLE public.auth_users ADD COLUMN IF NOT EXISTS ai_spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (ai_spent_usd >= 0.0)"
+                )
         tables = {
             str(r[0])
             for r in db.execute(
@@ -361,6 +408,8 @@ def ensure_admin_user(
                     f"UPDATE {prefix}auth_users SET role = 'admin', password_hash = ?, schema_name = ? WHERE id = ?",
                     (pwd_hash, schema_name, uid),
                 )
+                # 轮换管理员密码时吊销既有全部会话，防止旧 Cookie 继续生效。
+                db.execute(f"DELETE FROM {prefix}auth_sessions WHERE user_id = ?", (uid,))
             else:
                 db.execute(
                     f"UPDATE {prefix}auth_users SET role = 'admin', schema_name = ? WHERE id = ?",
@@ -380,8 +429,9 @@ def ensure_admin_user(
             schema_name = f"user_{uid}"
             db.execute(f"UPDATE {prefix}auth_users SET schema_name = ? WHERE id = ?", (schema_name, uid))
 
-    if is_pg:
-        db_backend.init_pg_user_schema(db, schema_name)
+        if is_pg:
+            # 在同一事务内原子创建用户独立 Schema 与个人表，防止半初始化回退到 public。
+            db_backend.init_pg_user_schema(db, schema_name)
 
     row = db.execute(
         f"SELECT id, email, display_name, role, schema_name FROM {prefix}auth_users WHERE id = ?",
@@ -412,6 +462,8 @@ def register_user(db, *, email: str, display_name: str, password: str, invite_co
     code_hash = _sha256_hex(norm_code)
     prefix = _table_prefix(db)
     is_pg = db_backend.is_postgres_conn(db)
+    if not is_pg and os.environ.get("GUANSHI_PUBLIC_ORIGIN", "").strip():
+        raise PermissionError("公开多用户部署须使用 PostgreSQL 隔离个人空间，已禁止 SQLite 多成员注册")
 
     with db_backend.transaction(db):
         settings = db.execute(
@@ -426,12 +478,13 @@ def register_user(db, *, email: str, display_name: str, password: str, invite_co
             f"SELECT id, max_uses, used_count, quota_usd, revoked FROM {prefix}auth_invite_codes WHERE code_hash = ?",
             (code_hash,),
         ).fetchone()
+        global_hash = str(settings["invite_code_hash"])
         if inv_row is not None:
             if int(inv_row["revoked"]) != 0 or int(inv_row["used_count"]) >= int(inv_row["max_uses"]):
                 raise PermissionError("该邀请码已被使用或已作废")
             matched_invite_id = int(inv_row["id"])
             initial_quota_usd = float(inv_row["quota_usd"])
-        elif not hmac.compare_digest(code_hash, str(settings["invite_code_hash"])):
+        elif not global_hash or not hmac.compare_digest(code_hash, global_hash):
             raise PermissionError("邀请码无效或已过期")
 
         dup = db.execute(f"SELECT 1 FROM {prefix}auth_users WHERE email = ?", (norm_email,)).fetchone()
@@ -473,8 +526,9 @@ def register_user(db, *, email: str, display_name: str, password: str, invite_co
         schema_name = f"user_{uid}"
         db.execute(f"UPDATE {prefix}auth_users SET schema_name = ? WHERE id = ?", (schema_name, uid))
 
-    if is_pg:
-        db_backend.init_pg_user_schema(db, schema_name)
+        if is_pg:
+            # 必须在同一事务内完成用户独立 Schema 初始化，杜绝半提交导致跨租户回退 public。
+            db_backend.init_pg_user_schema(db, schema_name)
 
     row = db.execute(
         f"SELECT id, email, display_name, role, schema_name FROM {prefix}auth_users WHERE id = ?",
@@ -532,6 +586,26 @@ def create_session(db, user_id: int, *, user_agent: str = "") -> tuple[str, dict
             """,
             (token_hash, int(user_id), csrf_token, _utc_iso(now_dt), _utc_iso(expires_dt), ua),
         )
+        # 单用户仅保留最近 MAX_SESSIONS_PER_USER 条活跃会话，防止长期登录无限堆积。
+        stale_sessions = db.execute(
+            f"""
+            SELECT token_hash FROM {prefix}auth_sessions
+            WHERE user_id = ?
+            ORDER BY created_at DESC, token_hash DESC
+            OFFSET ?
+            """,
+            (int(user_id), MAX_SESSIONS_PER_USER),
+        ).fetchall() if db_backend.is_postgres_conn(db) else db.execute(
+            f"""
+            SELECT token_hash FROM {prefix}auth_sessions
+            WHERE user_id = ?
+            ORDER BY created_at DESC, token_hash DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (int(user_id), MAX_SESSIONS_PER_USER),
+        ).fetchall()
+        for sr in stale_sessions:
+            db.execute(f"DELETE FROM {prefix}auth_sessions WHERE token_hash = ?", (sr["token_hash"],))
     return raw_token, {"csrf_token": csrf_token, "expires_at": _utc_iso(expires_dt)}
 
 
@@ -635,44 +709,114 @@ def get_user_ai_quota(db, user_id: int) -> dict:
     }
 
 
+class _QuotaLease:
+    """数据库原子预扣句柄：调用结束后把预扣额精确结算为真实消耗，异常退出时自动退回未结算预扣。"""
+
+    def __init__(self, db, user_id: int, reserved_usd: float):
+        self._db = db
+        self.user_id = int(user_id)
+        self.reserved_usd = round(max(0.0, float(reserved_usd)), 6)
+        self.settled = False
+
+    def record_usage(
+        self,
+        *,
+        provider_type: str,
+        model: str,
+        endpoint: str,
+        prompt_tokens: int,
+        output_tokens: int,
+        thought_tokens: int,
+        cached_tokens: int,
+        cost_usd: float,
+    ) -> dict:
+        quota = record_user_ai_usage(
+            self._db,
+            self.user_id,
+            provider_type=provider_type,
+            model=model,
+            endpoint=endpoint,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            thought_tokens=thought_tokens,
+            cached_tokens=cached_tokens,
+            cost_usd=cost_usd,
+            release_reserved_usd=0.0 if self.settled else self.reserved_usd,
+        )
+        self.settled = True
+        return quota
+
+
 @contextmanager
-def ai_quota_guard(db, user_id: int, *, metered: bool = True):
-    """在调用外部大模型前校验权限与美元配额，并在并发窗口内预留防并发穿透额度。"""
+def ai_quota_guard(db, user_id: int, *, metered: bool = True, reserve_usd: float | None = None):
+    """在数据库事务内原子校验权限并预扣本次调用保守上限，彻底消除多线程/多进程 TOCTOU 配额穿透。"""
     ensure_auth_schema(db)
     prefix = _table_prefix(db)
     uid = int(user_id)
-    row = db.execute(
-        f"SELECT ai_enabled, ai_quota_usd, ai_spent_usd FROM {prefix}auth_users WHERE id = ?",
-        (uid,),
-    ).fetchone()
-    if row is None:
-        raise AuthenticationError("账户不存在，请重新登录")
-    if int(row["ai_enabled"]) == 0:
-        raise PermissionError("管理员已暂停你的 AI 模型调用权限，请联系管理员开启")
+    is_pg = db_backend.is_postgres_conn(db)
+    lock_clause = " FOR UPDATE" if is_pg else ""
+
     if not metered:
-        yield
+        row = db.execute(
+            f"SELECT ai_enabled FROM {prefix}auth_users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+        if row is None:
+            raise AuthenticationError("账户不存在，请重新登录")
+        if int(row["ai_enabled"]) == 0:
+            raise PermissionError("管理员已暂停你的 AI 模型调用权限，请联系管理员开启")
+        yield _QuotaLease(db, uid, 0.0)
         return
 
-    quota = float(row["ai_quota_usd"])
-    spent = float(row["ai_spent_usd"])
-    with _IN_FLIGHT_LOCK:
-        inflight = _IN_FLIGHT_RESERVED.get(uid, 0.0)
-        effective_spent = spent + inflight
-        if quota <= 0.0 or effective_spent >= quota:
+    req_reserve = _IN_FLIGHT_RESERVE_USD if reserve_usd is None else max(0.01, float(reserve_usd))
+    actual_reserve = 0.0
+    with db_backend.transaction(db):
+        row = db.execute(
+            f"SELECT ai_enabled, ai_quota_usd, ai_spent_usd FROM {prefix}auth_users WHERE id = ?{lock_clause}",
+            (uid,),
+        ).fetchone()
+        if row is None:
+            raise AuthenticationError("账户不存在，请重新登录")
+        if int(row["ai_enabled"]) == 0:
+            raise PermissionError("管理员已暂停你的 AI 模型调用权限，请联系管理员开启")
+        quota = float(row["ai_quota_usd"])
+        spent = float(row["ai_spent_usd"])
+        remaining = quota - spent
+        if quota <= 0.0 or remaining <= 1e-6:
             raise QuotaExceededError(
                 f"你的 Gemini AI 配额已用完（已用 ${spent:.2f} / 限额 ${quota:.2f}），请联系管理员调整配额"
             )
-        reserve = min(_IN_FLIGHT_RESERVE_USD, max(0.0001, quota - effective_spent))
-        _IN_FLIGHT_RESERVED[uid] = inflight + reserve
+        # 余额不足单次预扣上限时锁死全部剩余额度，保证并发下最多只放行最后 1 笔调用。
+        actual_reserve = round(min(req_reserve, remaining), 6)
+        db.execute(
+            f"UPDATE {prefix}auth_users SET ai_spent_usd = ai_spent_usd + ? WHERE id = ?",
+            (actual_reserve, uid),
+        )
+
+    lease = _QuotaLease(db, uid, actual_reserve)
+    stack = getattr(_ACTIVE_QUOTA_LEASES, "stack", None)
+    if stack is None:
+        stack = []
+        _ACTIVE_QUOTA_LEASES.stack = stack
+    stack.append(lease)
     try:
-        yield
+        yield lease
     finally:
-        with _IN_FLIGHT_LOCK:
-            remain = _IN_FLIGHT_RESERVED.get(uid, 0.0) - reserve
-            if remain <= 1e-9:
-                _IN_FLIGHT_RESERVED.pop(uid, None)
-            else:
-                _IN_FLIGHT_RESERVED[uid] = remain
+        if stack and stack[-1] is lease:
+            stack.pop()
+        if not lease.settled and actual_reserve > 0.0:
+            with db_backend.transaction(db):
+                db.execute(
+                    f"""
+                    UPDATE {prefix}auth_users
+                    SET ai_spent_usd = CASE
+                        WHEN ai_spent_usd > ? THEN ai_spent_usd - ?
+                        ELSE 0.0
+                    END
+                    WHERE id = ?
+                    """,
+                    (actual_reserve, actual_reserve, uid),
+                )
 
 
 def record_user_ai_usage(
@@ -687,12 +831,24 @@ def record_user_ai_usage(
     thought_tokens: int,
     cached_tokens: int,
     cost_usd: float,
+    release_reserved_usd: float = 0.0,
 ) -> dict:
-    """记录单次 AI 调用明细并原子累加用户美元消耗。"""
+    """记录单次 AI 调用明细并原子结算用户美元消耗（同步冲销已预扣额度，确保 ai_spent_usd >= 0）。"""
     ensure_auth_schema(db)
     prefix = _table_prefix(db)
     uid = int(user_id)
     safe_cost = max(0.0, round(float(cost_usd), 6))
+    safe_release = max(0.0, round(float(release_reserved_usd), 6))
+    matched_lease = None
+    if safe_release == 0.0:
+        stack = getattr(_ACTIVE_QUOTA_LEASES, "stack", None)
+        if stack:
+            for item in reversed(stack):
+                if item.user_id == uid and not item.settled and item.reserved_usd > 0.0:
+                    matched_lease = item
+                    safe_release = item.reserved_usd
+                    break
+    delta = round(safe_cost - safe_release, 6)
     with db_backend.transaction(db):
         db.execute(
             f"""
@@ -716,9 +872,18 @@ def record_user_ai_usage(
             ),
         )
         db.execute(
-            f"UPDATE {prefix}auth_users SET ai_spent_usd = ai_spent_usd + ? WHERE id = ?",
-            (safe_cost, uid),
+            f"""
+            UPDATE {prefix}auth_users
+            SET ai_spent_usd = CASE
+                WHEN ai_spent_usd + ? < 0.0 THEN 0.0
+                ELSE ai_spent_usd + ?
+            END
+            WHERE id = ?
+            """,
+            (delta, delta, uid),
         )
+    if matched_lease is not None:
+        matched_lease.settled = True
     return get_user_ai_quota(db, uid)
 
 
@@ -919,14 +1084,22 @@ def admin_overview(db) -> dict:
     }
 
 
-def admin_update(db, *, registration_mode: str | None = None, rotate_invite: bool = False) -> dict:
+def admin_update(
+    db,
+    *,
+    registration_mode: str | None = None,
+    rotate_invite: bool = False,
+    disable_global_invite: bool = False,
+) -> dict:
     ensure_auth_schema(db)
     prefix = _table_prefix(db)
     if registration_mode is not None and registration_mode not in {"invite", "closed"}:
         raise ValueError("注册模式仅支持 invite（凭邀请码开放）或 closed（暂停注册）")
     if type(rotate_invite) is not bool:
         raise ValueError("rotate_invite 须为布尔值")
-    if registration_mode is None and not rotate_invite:
+    if type(disable_global_invite) is not bool:
+        raise ValueError("disable_global_invite 须为布尔值")
+    if registration_mode is None and not rotate_invite and not disable_global_invite:
         raise ValueError("请指定要更新的注册模式或勾选更换邀请码")
 
     with db_backend.transaction(db):
@@ -934,7 +1107,10 @@ def admin_update(db, *, registration_mode: str | None = None, rotate_invite: boo
             f"SELECT registration_mode, invite_code_hash, invite_code_plain FROM {prefix}auth_settings WHERE id = 1"
         ).fetchone()
         mode = registration_mode if registration_mode is not None else str(current["registration_mode"])
-        if rotate_invite:
+        if disable_global_invite:
+            plain = ""
+            code_hash = ""
+        elif rotate_invite:
             plain = generate_invite_code()
             code_hash = _sha256_hex(normalize_invite_code(plain))
         else:
@@ -952,33 +1128,58 @@ def admin_update(db, *, registration_mode: str | None = None, rotate_invite: boo
 
 
 class RateLimiter:
-    """按来源 IP 限制认证失败频次的线程安全内存滑窗，防撞库与邀请码暴力试探。"""
+    """按来源键限制认证失败频次的线程安全有界内存滑窗，防撞库、邀请码暴力试探与内存膨胀。"""
 
-    def __init__(self, *, max_attempts: int = 10, window_seconds: int = 300):
+    def __init__(self, *, max_attempts: int = 10, window_seconds: int = 300, max_keys: int = 10_000):
         self.max_attempts = max_attempts
         self.window_seconds = window_seconds
+        self.max_keys = max_keys
         self._lock = threading.Lock()
         self._failures: dict[str, deque[float]] = {}
+        self._last_sweep: float = 0.0
 
     def _prune(self, bucket: deque[float], now_ts: float) -> None:
         cutoff = now_ts - self.window_seconds
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
 
-    def check_allowed(self, key: str) -> None:
+    def _sweep_locked(self, now_ts: float) -> None:
+        if now_ts - self._last_sweep < 60.0 and len(self._failures) < self.max_keys:
+            return
+        self._last_sweep = now_ts
+        expired = []
+        for k, b in self._failures.items():
+            self._prune(b, now_ts)
+            if not b:
+                expired.append(k)
+        for k in expired:
+            self._failures.pop(k, None)
+        while len(self._failures) >= self.max_keys:
+            oldest_key = next(iter(self._failures))
+            self._failures.pop(oldest_key, None)
+
+    def check_allowed(self, key: str, *, max_attempts: int | None = None) -> None:
+        limit = self.max_attempts if max_attempts is None else max_attempts
         now_ts = time.monotonic()
         with self._lock:
             bucket = self._failures.get(key)
             if bucket is None:
                 return
             self._prune(bucket, now_ts)
-            if len(bucket) >= self.max_attempts:
+            if not bucket:
+                self._failures.pop(key, None)
+                return
+            if len(bucket) >= limit:
                 raise RateLimitError("尝试过于频繁，请 5 分钟后再试")
 
     def record_failure(self, key: str) -> None:
         now_ts = time.monotonic()
         with self._lock:
-            bucket = self._failures.setdefault(key, deque())
+            self._sweep_locked(now_ts)
+            bucket = self._failures.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._failures[key] = bucket
             self._prune(bucket, now_ts)
             bucket.append(now_ts)
 

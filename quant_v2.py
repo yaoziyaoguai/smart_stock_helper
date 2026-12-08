@@ -116,6 +116,75 @@ def _enrich_bars_nonfinite(
             rsi14 = 100.0 - (100.0 / (1.0 + rs))
 
         tr = max(high - low, abs(high - prev_c), abs(low - prev_c))
+def _safe_round(val: float, digits: int) -> float | None:
+    return round(val, digits) if math.isfinite(val) else None
+
+
+def _sma(vals: list[float], idx: int, period: int) -> float | None:
+    if idx + 1 < period:
+        return None
+    return sum(vals[idx - period + 1 : idx + 1]) / period
+
+
+def _enrich_bars_nonfinite(raw_bars, opens, closes, highs, lows):
+    """含 NaN/Inf 的罕见异常 K 线回退路径：保证与主路径完全一致并过滤非有限数值。"""
+    out: list[dict] = []
+    ema12 = 0.0
+    ema26 = 0.0
+    dea = 0.0
+    k_val = 50.0
+    d_val = 50.0
+    avg_gain = 0.0
+    avg_loss = 0.0
+    atr = 0.0
+    for idx, bar in enumerate(raw_bars):
+        close = closes[idx]
+        high = highs[idx]
+        low = lows[idx]
+        open_p = opens[idx]
+        prev_c = closes[idx - 1] if idx > 0 else close
+
+        ma5 = _sma(closes, idx, 5)
+        ma10 = _sma(closes, idx, 10)
+        ma20 = _sma(closes, idx, 20)
+        ma60 = _sma(closes, idx, 60)
+
+        if idx == 0:
+            ema12 = close
+            ema26 = close
+            dif = 0.0
+            dea = 0.0
+        else:
+            ema12 = ema12 * (11.0 / 13.0) + close * (2.0 / 13.0)
+            ema26 = ema26 * (25.0 / 27.0) + close * (2.0 / 27.0)
+            dif = ema12 - ema26
+            dea = dea * (8.0 / 10.0) + dif * (2.0 / 10.0)
+        macd_hist = (dif - dea) * 2.0
+
+        lo_win = min(lows[max(0, idx - 8) : idx + 1])
+        hi_win = max(highs[max(0, idx - 8) : idx + 1])
+        rsv = 50.0 if hi_win <= lo_win else (close - lo_win) / (hi_win - lo_win) * 100.0
+        k_val = (2.0 / 3.0) * k_val + (1.0 / 3.0) * rsv
+        d_val = (2.0 / 3.0) * d_val + (1.0 / 3.0) * k_val
+        j_val = 3.0 * k_val - 2.0 * d_val
+
+        delta = close - prev_c
+        gain = max(delta, 0.0)
+        loss = max(-delta, 0.0)
+        if idx == 0:
+            rsi14 = 50.0
+        elif idx < 14:
+            avg_gain = (avg_gain * (idx - 1) + gain) / idx
+            avg_loss = (avg_loss * (idx - 1) + loss) / idx
+            rs = avg_gain / avg_loss if avg_loss > 1e-9 else 99.0
+            rsi14 = 100.0 - (100.0 / (1.0 + rs))
+        else:
+            avg_gain = (avg_gain * 13.0 + gain) / 14.0
+            avg_loss = (avg_loss * 13.0 + loss) / 14.0
+            rs = avg_gain / avg_loss if avg_loss > 1e-9 else 99.0
+            rsi14 = 100.0 - (100.0 / (1.0 + rs))
+
+        tr = max(high - low, abs(high - prev_c), abs(low - prev_c))
         if idx == 0:
             atr = tr
         elif idx < 14:
@@ -134,14 +203,14 @@ def _enrich_bars_nonfinite(
                 "ma10": _round2(ma10),
                 "ma20": _round2(ma20),
                 "ma60": _round2(ma60),
-                "macd_dif": round(dif, 3),
-                "macd_dea": round(dea, 3),
-                "macd_hist": round(macd_hist, 3),
-                "kdj_k": round(k_val, 2),
-                "kdj_d": round(d_val, 2),
-                "kdj_j": round(j_val, 2),
-                "rsi14": round(rsi14, 2),
-                "atr14": round(atr, 3),
+                "macd_dif": _safe_round(dif, 3),
+                "macd_dea": _safe_round(dea, 3),
+                "macd_hist": _safe_round(macd_hist, 3),
+                "kdj_k": _safe_round(k_val, 2),
+                "kdj_d": _safe_round(d_val, 2),
+                "kdj_j": _safe_round(j_val, 2),
+                "rsi14": _safe_round(rsi14, 2),
+                "atr14": _safe_round(atr, 3),
             }
         )
     return out
@@ -553,8 +622,10 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
             risks.append("股价运行于 20 日与 60 日均线下方，均线空头压制明显")
 
     if len(enriched_bars) >= 6 and enriched_bars[-6]["ma20"] is not None and ma20 is not None:
-        slope20 = (ma20 / float(enriched_bars[-6]["ma20"]) - 1.0) * 100.0
-        trend += _clamp(slope20 * 2.2, -8.0, 8.0)
+        base_ma20 = float(enriched_bars[-6]["ma20"])
+        if base_ma20 > 0.0:
+            slope20 = (ma20 / base_ma20 - 1.0) * 100.0
+            trend += _clamp(slope20 * 2.2, -8.0, 8.0)
 
     dif = float(last["macd_dif"])
     dea = float(last["macd_dea"])
@@ -578,7 +649,13 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
     avg_vol5 = (sum(vols) / len(vols)) if vols else float(last["volume"] if last.get("volume") is not None else 1.0)
     cur_vol = float(last["volume"]) if last.get("volume") is not None else avg_vol5
     vol_ratio_calc = cur_vol / max(avg_vol5, 1.0)
-    vr = float(detail["volume_ratio"]) if detail.get("volume_ratio") is not None else vol_ratio_calc
+    # 若上游缺失实时量比且盘中半根 K 线成交量偏低，不误判为全天缩量（保守回退 1.0）。
+    if detail.get("volume_ratio") is not None:
+        vr = float(detail["volume_ratio"])
+    elif detail.get("trade_date") == last.get("date") and vol_ratio_calc < 0.85:
+        vr = 1.0
+    else:
+        vr = vol_ratio_calc
     pct = (
         float(detail["pct_change"])
         if detail.get("pct_change") is not None
@@ -618,8 +695,10 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
     # 3. 动量位置 (0-100)
     mom = 50.0
     rsi = float(last["rsi14"])
-    chg5 = (price / float(enriched_bars[-6]["close"]) - 1.0) * 100.0 if len(enriched_bars) >= 6 else pct
-    chg20 = (price / float(enriched_bars[-21]["close"]) - 1.0) * 100.0 if len(enriched_bars) >= 21 else chg5
+    c5 = float(enriched_bars[-6]["close"]) if len(enriched_bars) >= 6 else 0.0
+    chg5 = (price / c5 - 1.0) * 100.0 if c5 > 0.0 else pct
+    c20 = float(enriched_bars[-21]["close"]) if len(enriched_bars) >= 21 else 0.0
+    chg20 = (price / c20 - 1.0) * 100.0 if c20 > 0.0 else chg5
 
     mom += _clamp(chg5 * 1.4, -14.0, 16.0)
     mom += _clamp(chg20 * 0.65, -14.0, 16.0)
@@ -902,13 +981,16 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
     trades_append = trades.append
 
     bench_rows = benchmark_bars if benchmark_bars is not None else []
-    bench_by_date = {b["date"]: float(b["close"]) for b in bench_rows if b.get("close") is not None}
+    bench_by_date = {b["date"]: float(b["close"]) for b in bench_rows if b.get("close") is not None and float(b["close"]) > 0.0}
     first_date = enriched_bars[start_idx]["date"]
     bench_base = bench_by_date.get(first_date)
-    if bench_base is None and benchmark_bars:
-        bench_base = float(benchmark_bars[0]["close"])
+    if bench_base is None and bench_rows:
+        for b in bench_rows:
+            if b.get("date") is not None and str(b["date"]) >= str(first_date) and b.get("close") is not None and float(b["close"]) > 0.0:
+                bench_base = float(b["close"])
+                break
     has_bench = bench_base is not None and bench_base > 0.0
-    stock_base = float(enriched_bars[start_idx]["close"])
+    last_b_nav = 1.0
 
     in_pos = False
     entry_price = 0.0
@@ -923,26 +1005,42 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
     for idx in range(start_idx, n):
         bar = enriched_bars[idx]
         close = float(bar["close"])
+        high = float(bar["high"])
         low = float(bar["low"])
         open_p = float(bar["open"])
+        vol = float(bar.get("volume", 1.0)) if bar.get("volume") is not None else 1.0
         b_date = bar["date"]
+        is_halted = vol <= 0.0 or open_p <= 0.0 or close <= 0.0
+        one_word_up = (
+            not is_halted
+            and prev_c > 0.0
+            and abs(high - low) <= 1e-6
+            and open_p >= prev_c * 1.095
+        )
+        one_word_dn = (
+            not is_halted
+            and prev_c > 0.0
+            and abs(high - low) <= 1e-6
+            and open_p <= prev_c * 0.905
+        )
 
         if in_pos:
             held += 1
             exit_reason = None
             exit_price = close
-            if low <= stop_price:
-                exit_price = open_p if open_p < stop_price else stop_price
-                exit_reason = "触及止损"
-            elif held >= hold_days:
-                exit_reason = f"满{hold_days}日止盈/轮换"
-            elif is_swing and held >= 3:
+            if not is_halted and not one_word_dn:
+                # 严格按时间因果顺序：盘前已知昨日跌破 MA20 先在 09:30 开盘离场，其次盘中止损，最后收盘满期离场。
                 p_ma20 = prev_bar["ma20"]
-                if p_ma20 is not None and prev_c < float(p_ma20):
+                if is_swing and held >= 3 and p_ma20 is not None and prev_c < float(p_ma20):
                     exit_price = open_p
                     exit_reason = "跌破MA20离场"
+                elif low <= stop_price:
+                    exit_price = open_p if open_p < stop_price else stop_price
+                    exit_reason = "触及止损"
+                elif held >= hold_days:
+                    exit_reason = f"满{hold_days}日止盈/轮换"
 
-            if exit_reason is not None:
+            if exit_reason is not None and entry_price > 0.0 and exit_price > 0.0:
                 ret = (exit_price / entry_price - 1.0) - fee_roundtrip
                 nav *= 1.0 + ret
                 trades_append(
@@ -956,10 +1054,10 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
                     }
                 )
                 in_pos = False
-        elif idx < last_entry_idx:
+        elif idx < last_entry_idx and not is_halted and not one_word_up:
             ma20 = prev_bar["ma20"]
             ma5 = prev_bar["ma5"]
-            if ma20 is not None and ma5 is not None:
+            if ma20 is not None and ma5 is not None and prev_c > 0.0:
                 ma20_f = float(ma20)
                 if (
                     prev_c > ma20_f
@@ -976,7 +1074,7 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
                     stop_price = entry_price - stop_mult * atr
                     held = 0
 
-        mark_nav = nav * (close / entry_price if in_pos and entry_price > 0.0 else 1.0)
+        mark_nav = nav * (close / entry_price if in_pos and entry_price > 0.0 and close > 0.0 else 1.0)
         if mark_nav > peak:
             peak = mark_nav
         elif peak > 0.0:
@@ -985,7 +1083,9 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
                 max_dd = dd
 
         b_close = bench_by_date.get(b_date)
-        b_nav = (b_close / bench_base) if (b_close is not None and has_bench and bench_base is not None) else (close / stock_base)
+        if b_close is not None and has_bench and bench_base is not None:
+            last_b_nav = b_close / bench_base
+        b_nav = last_b_nav
         curve_append(
             {
                 "date": b_date,

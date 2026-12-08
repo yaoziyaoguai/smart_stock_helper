@@ -1,8 +1,11 @@
 """仅从个人数据库提供页面和 JSON 数据。"""
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import hmac
+import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,7 +14,7 @@ import threading
 import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import auth_service
 import db_backend
@@ -134,10 +137,12 @@ def _fast_llm_active_summary(db, *, cli_model: str | None = None) -> tuple[str, 
 
 
 class _SessionAuthCache:
-    """短 TTL 线程安全会话与认证开启态缓存，登出/登录/注册/管理变更时立即失效。"""
+    """短 TTL 线程安全有界会话与认证开启态缓存，登出/登录/注册/管理变更时立即失效。"""
 
-    def __init__(self, *, ttl_seconds: float = 5.0):
+    def __init__(self, *, ttl_seconds: float = 5.0, force_auth_required: bool = False, max_sessions: int = 4096):
         self.ttl_seconds = ttl_seconds
+        self.force_auth_required = force_auth_required
+        self.max_sessions = max_sessions
         self._lock = threading.Lock()
         self._active_entry: tuple[float, str, bool] | None = None
         self._sessions: dict[str, tuple[float, dict]] = {}
@@ -156,18 +161,19 @@ class _SessionAuthCache:
         with self._lock:
             if self._active_entry is None or now_m >= self._active_entry[0] or self._active_entry[1] != env_flag:
                 return None
-            active = self._active_entry[2]
+            active = True if self.force_auth_required else self._active_entry[2]
             if token is None:
                 return active, None
             token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
             sess_hit = self._sessions.get(token_hash)
             if sess_hit is None or now_m >= sess_hit[0]:
+                self._sessions.pop(token_hash, None)
                 return None
             return active, dict(sess_hit[1])
 
     def query_and_store(self, db, cookie_header: str | None) -> tuple[bool, dict | None]:
         env_flag = os.environ.get("GUANSHI_AUTH_REQUIRED", "").strip()
-        active = auth_service.is_auth_active(db)
+        active = True if self.force_auth_required else auth_service.is_auth_active(db)
         token = auth_service.extract_session_token(cookie_header)
         session_user = auth_service.authenticate_cookie(db, cookie_header) if token is not None else None
         now_m = time.monotonic()
@@ -175,6 +181,12 @@ class _SessionAuthCache:
         with self._lock:
             self._active_entry = (exp, env_flag, active)
             if token is not None and session_user is not None:
+                if len(self._sessions) >= self.max_sessions:
+                    expired = [k for k, v in self._sessions.items() if now_m >= v[0]]
+                    for k in expired:
+                        self._sessions.pop(k, None)
+                    while len(self._sessions) >= self.max_sessions:
+                        self._sessions.pop(next(iter(self._sessions)), None)
                 token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
                 self._sessions[token_hash] = (exp, dict(session_user))
         return active, session_user
@@ -210,9 +222,27 @@ def find_stock(snapshot, code):
     return result
 
 
-def _require_admin(user):
+def _require_admin(user, *, require_signed_in: bool = False):
+    if require_signed_in and user is None:
+        raise PermissionError("公网部署禁止匿名执行管理配置操作，请先登录管理员账户")
     if user is not None and user["role"] != "admin":
         raise PermissionError("仅管理员可执行此全局配置操作")
+
+
+def _reject_nonfinite_json(token: str):
+    raise ValueError(f"JSON 不支持非有限数值：{token}")
+
+
+def _is_trusted_proxy_peer(peer: str, *, allow_private_bridge: bool) -> bool:
+    if peer in {"127.0.0.1", "::1"}:
+        return True
+    if not allow_private_bridge:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return ip_obj.is_loopback or ip_obj.is_private
 
 
 def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=None):
@@ -579,7 +609,9 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
         report = app.get_blob(db, day, "report")
         term = horizon_value(body.get("horizon", 20))
         if model is not None:
-            return local_planner.model_answer(db, model, report, term, question, body.get("code"), body.get("context"))
+            return local_planner.model_answer(
+                db, model, report, term, question, body.get("code"), body.get("context"), user=user
+            )
         active_provider = llm_provider.get_active_provider(llm_provider.db_config_path(db))
         if active_provider is not None:
             return local_planner.provider_answer(
@@ -643,11 +675,32 @@ def allowed_host_origins(server_port, public_origin=None):
     return mapping
 
 
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """限制 HTTP 并发处理线程数并扩大监听队列，防止高并发慢请求耗尽线程与 PostgreSQL 连接池。"""
+
+    request_queue_size = 128
+
+    def __init__(self, server_address, RequestHandlerClass, *, max_workers: int = 48):
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="guanshi-http")
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        self._executor.submit(self.process_request_thread, request, client_address)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._executor.shutdown(wait=False, cancel_futures=False)
+
+
 def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
     parsed_origin = parse_public_origin(public_origin)
     rate_limiter = auth_service.RateLimiter(max_attempts=10, window_seconds=300)
-    session_cache = _SessionAuthCache(ttl_seconds=5.0)
+    # 反向代理公开部署（public_origin 非空）强制开启全站鉴权，杜绝空库或未设环境变量时 fail-open 匿名管理员。
+    session_cache = _SessionAuthCache(ttl_seconds=5.0, force_auth_required=parsed_origin is not None)
     host_origin_cache: dict[int, dict[str, set[str]]] = {}
+    log = logging.getLogger("guanshi.http")
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -664,7 +717,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
 
         def _client_ip(self):
             peer = self.client_address[0] if self.client_address else "unknown"
-            if peer in {"127.0.0.1", "::1"}:
+            if _is_trusted_proxy_peer(peer, allow_private_bridge=parsed_origin is not None):
                 real_ip = self.headers.get("X-Real-IP", "").strip()
                 if real_ip:
                     return real_ip
@@ -696,14 +749,20 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(content)
+            try:
+                self.wfile.write(content)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
         def serve_asset(self, filename: str) -> None:
             raw_bytes, gzipped_bytes, etag = _get_static_asset(filename)
+            # 含会话态的入口 HTML 必须禁止浏览器缓存与 bfcache 留存，防止退出登录后按后退泄露页面快照。
+            no_store_html = filename in {"live.html", "auth.html"}
+            cache_ctrl = "no-store" if no_store_html else "no-cache"
             if _etag_matches(self.headers.get("If-None-Match"), etag):
                 self.send_response(304)
                 self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Cache-Control", cache_ctrl)
                 self.send_header("Vary", "Accept-Encoding")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
@@ -718,7 +777,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 200,
                 payload,
                 MIME[filename.rsplit(".", 1)[1]],
-                cache_control="no-cache",
+                cache_control=cache_ctrl,
                 extra_headers=extra,
             )
 
@@ -783,15 +842,22 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
 
             if url_path == "/api/auth/login" and self.command == "POST":
                 ip = self._client_ip()
-                rate_limiter.check_allowed(ip)
+                raw_email = body.get("email")
+                email_key = raw_email.strip().lower()[:120] if isinstance(raw_email, str) else ""
+                ip_bucket = f"login_ip:{ip}"
+                acct_bucket = f"login_acct:{ip}:{email_key}"
+                # IP 维度的总失败桶永不因登录自身账号而清空，阻断「错 9 次后登自己重置」撞库绕过。
+                rate_limiter.check_allowed(ip_bucket, max_attempts=25)
+                rate_limiter.check_allowed(acct_bucket, max_attempts=10)
                 try:
                     user = auth_service.authenticate_password(
-                        db, email=body.get("email"), password=body.get("password")
+                        db, email=raw_email, password=body.get("password")
                     )
                 except auth_service.AuthenticationError:
-                    rate_limiter.record_failure(ip)
+                    rate_limiter.record_failure(ip_bucket)
+                    rate_limiter.record_failure(acct_bucket)
                     raise
-                rate_limiter.reset(ip)
+                rate_limiter.reset(acct_bucket)
                 token, meta = auth_service.create_session(
                     db, user["id"], user_agent=self.headers.get("User-Agent", "")
                 )
@@ -815,7 +881,8 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
 
             if url_path == "/api/auth/register" and self.command == "POST":
                 ip = self._client_ip()
-                rate_limiter.check_allowed(ip)
+                reg_bucket = f"register_ip:{ip}"
+                rate_limiter.check_allowed(reg_bucket, max_attempts=10)
                 try:
                     user = auth_service.register_user(
                         db,
@@ -824,10 +891,9 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                         password=body.get("password"),
                         invite_code=body.get("invite_code"),
                     )
-                except PermissionError:
-                    rate_limiter.record_failure(ip)
+                except (PermissionError, ValueError):
+                    rate_limiter.record_failure(reg_bucket)
                     raise
-                rate_limiter.reset(ip)
                 token, meta = auth_service.create_session(
                     db, user["id"], user_agent=self.headers.get("User-Agent", "")
                 )
@@ -873,8 +939,16 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 raw_rotate = body.get("rotate_invite", False)
                 if type(raw_rotate) is not bool:
                     raise ValueError("rotate_invite 须为布尔值")
+                raw_disable_global = body.get("disable_global_invite", False)
+                if type(raw_disable_global) is not bool:
+                    raise ValueError("disable_global_invite 须为布尔值")
                 raw_mode = body.get("registration_mode")
-                updated = auth_service.admin_update(db, registration_mode=raw_mode, rotate_invite=raw_rotate)
+                updated = auth_service.admin_update(
+                    db,
+                    registration_mode=raw_mode,
+                    rotate_invite=raw_rotate,
+                    disable_global_invite=raw_disable_global,
+                )
                 session_cache.invalidate()
                 self.as_json(200, updated)
                 return
@@ -936,6 +1010,12 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             req_host = self.headers.get("Host", "").strip().lower()
             allowed_map = self._allowed_map()
             body_consumed = self.command != "POST"
+            # 非 POST 请求若异常携带请求体或分块头，关闭 keep-alive 防止 HTTP/1.1 管线脱同步。
+            if self.command != "POST" and (
+                self.headers.get("Content-Length") not in (None, "0")
+                or self.headers.get("Transfer-Encoding") is not None
+            ):
+                self.close_connection = True
             if req_host not in allowed_map:
                 if not body_consumed:
                     self.close_connection = True
@@ -962,13 +1042,12 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                     self.redirect("/auth.html")
                     return
                 filename = url.path[1:]
-                self.send_response(200)
-                raw = (app.ROOT / filename).read_bytes()
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                target_file = app.ROOT / filename
+                if not target_file.is_file():
+                    self.as_json(404, {"error": "文件不存在"})
+                    return
+                raw = target_file.read_bytes()
+                self.reply(200, raw, "application/octet-stream", download=filename)
                 return
             if not url.path.startswith("/api/"):
                 filename = "live.html" if url.path == "/" else url.path.lstrip("/")
@@ -988,7 +1067,11 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                             active, sess_u = session_cache.query_and_store(db, cookie_hdr)
                             signed_in = sess_u is not None
                     if filename == "live.html" and active and not signed_in:
-                        self.redirect("/auth.html")
+                        if url.query:
+                            next_target = quote(f"/live.html?{url.query}", safe="")
+                            self.redirect(f"/auth.html?next={next_target}")
+                        else:
+                            self.redirect("/auth.html")
                         return
                     if filename == "auth.html" and signed_in:
                         self.redirect("/live.html")
@@ -996,6 +1079,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 self.serve_asset(filename)
                 return
             body = {}
+            session_user = None
             try:
                 if self.command in {"POST","DELETE"}:
                     origin = self.headers.get("Origin")
@@ -1005,6 +1089,9 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                         self.as_json(403, {"error":"请求来源与工作台不一致"})
                         return
                     if self.command == "POST":
+                        if self.headers.get("Transfer-Encoding") is not None:
+                            self.close_connection = True
+                            raise ValueError("不支持分块传输请求体")
                         if self.headers.get_content_type() != "application/json":
                             raise ValueError("提交内容须为 JSON")
                         size = int(self.headers.get("Content-Length", "0"))
@@ -1014,7 +1101,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                             raise ValueError("提交内容长度无效")
                         raw_body = self.rfile.read(size)
                         body_consumed = True
-                        body = json.loads(raw_body)
+                        body = json.loads(raw_body, parse_constant=_reject_nonfinite_json)
                         if not isinstance(body, dict):
                             raise ValueError("提交内容应为 JSON 对象")
                 query = {k: v[-1] for k,v in parse_qs(url.query).items()}
@@ -1048,7 +1135,14 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             except (auth_service.RateLimitError, auth_service.QuotaExceededError) as exc:
                 if not body_consumed:
                     self.close_connection = True
-                self.as_json(429, {"error": str(exc)})
+                err_payload: dict[str, object] = {"error": str(exc)}
+                if isinstance(exc, auth_service.QuotaExceededError) and session_user is not None:
+                    try:
+                        with closing(app.connect(path)) as qdb:
+                            err_payload["ai_quota"] = auth_service.get_user_ai_quota(qdb, int(session_user["id"]))
+                    except db_backend.OperationalError:
+                        pass
+                self.as_json(429, err_payload)
             except auth_service.AuthenticationError as exc:
                 if not body_consumed:
                     self.close_connection = True
@@ -1056,15 +1150,30 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             except PermissionError as exc:
                 if not body_consumed:
                     self.close_connection = True
-                self.as_json(403, {"error": str(exc)})
+                err_payload = {"error": str(exc)}
+                if url.path.startswith("/api/v2/ai/") and session_user is not None:
+                    try:
+                        with closing(app.connect(path)) as qdb:
+                            err_payload["ai_quota"] = auth_service.get_user_ai_quota(qdb, int(session_user["id"]))
+                    except db_backend.OperationalError:
+                        pass
+                self.as_json(403, err_payload)
             except app.NotFound as exc:
                 if not body_consumed:
                     self.close_connection = True
                 self.as_json(404, {"error": str(exc)})
+            except db_backend.IntegrityError as exc:
+                if not body_consumed:
+                    self.close_connection = True
+                self.as_json(409, {"error": str(exc) or "数据状态冲突，请刷新后重试"})
             except (local_planner.LocalModelError, llm_provider.ProviderError, market_feed.MarketDataError) as exc:
                 if not body_consumed:
                     self.close_connection = True
-                self.as_json(503, {"error": str(exc)})
+                if isinstance(exc, llm_provider.ProviderError) and session_user is not None and session_user["role"] != "admin":
+                    log.warning("外部 AI 服务错误 (%s): %s", url.path, exc)
+                    self.as_json(503, {"error": exc.public_message})
+                else:
+                    self.as_json(503, {"error": str(exc)})
             except ValueError as exc:
                 if not body_consumed:
                     self.close_connection = True
@@ -1074,14 +1183,17 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                     self.close_connection = True
                 self.log_error("数据库操作失败")
                 self.as_json(503, {"error": "归档暂时不可用，请稍后重试"})
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
         do_GET = handle_request
         do_POST = handle_request
         do_DELETE = handle_request
 
-    with ThreadingHTTPServer((host, port), Handler) as server:
+    with _BoundedThreadingHTTPServer((host, port), Handler) as server:
         server.block_on_close = False
         bg_stop = threading.Event()
+        bg_threads: list[threading.Thread] = []
         if threading.current_thread() is threading.main_thread():
             def _graceful_stop(_signum, _frame):
                 bg_stop.set()
@@ -1091,28 +1203,36 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             if parsed_origin is not None:
                 market_feed.default_feed().warm_background()
 
-                def _quant_bg_worker() -> None:
-                    # 启动后预热 7 套策略体检卡缓存，并在交易日收盘后（15:10–16:30）自动推进所有用户的运行中量化策略舱。
+            def _quant_bg_worker() -> None:
+                # 公开部署启动后预热 7 套策略体检卡缓存；无论是否公开部署，均在交易日 15:10–17:00 自动推进运行中策略舱。
+                if parsed_origin is not None:
                     try:
                         with closing(app.connect(path)) as warm_db:
                             quant_auto._strategy_showcase_metrics(warm_db, feed=market_feed.default_feed())
-                    except (db_backend.OperationalError, market_feed.MarketDataError, ValueError):
-                        pass
-                    last_auto_day = ""
-                    while not bg_stop.wait(600.0):
-                        now_cn = app.now()
-                        day_str = now_cn.strftime("%Y-%m-%d")
-                        if now_cn.weekday() < 5 and (now_cn.hour, now_cn.minute) >= (15, 10) and now_cn.hour < 17 and last_auto_day != day_str:
-                            try:
-                                quant_auto.run_scheduled_sync_all_users(path)
+                    except (db_backend.OperationalError, market_feed.MarketDataError, ValueError) as exc:
+                        log.warning("启动预热量化策略体检缓存失败：%s", exc)
+                last_auto_day = ""
+                while not bg_stop.wait(600.0):
+                    now_cn = app.now()
+                    day_str = now_cn.strftime("%Y-%m-%d")
+                    if now_cn.weekday() < 5 and (now_cn.hour, now_cn.minute) >= (15, 10) and now_cn.hour < 17 and last_auto_day != day_str:
+                        try:
+                            stats = quant_auto.run_scheduled_sync_all_users(path)
+                            if stats["failed"] == 0:
                                 last_auto_day = day_str
-                            except (db_backend.OperationalError, market_feed.MarketDataError):
-                                pass
+                        except (db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                            log.exception("15:10 自动量化模拟盘同步异常，将在下个周期重试")
 
-                threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True).start()
+            qt = threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True)
+            qt.start()
+            bg_threads.append(qt)
         origin_hint = f"（公开来源 {parsed_origin[0]}://{parsed_origin[1]}）" if parsed_origin is not None else ""
         print(f"观市个人工作台 http://{host}:{server.server_port}/{origin_hint}", flush=True)
         try:
             server.serve_forever()
         finally:
             bg_stop.set()
+            for t in bg_threads:
+                t.join(timeout=3.0)
+            if threading.current_thread() is threading.main_thread():
+                db_backend.clear_pg_pool()

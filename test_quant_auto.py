@@ -387,6 +387,112 @@ class QuantAutoTests(unittest.TestCase):
         after_ov = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_day_feed)
         self.assertEqual(len(after_ov["bots"]), 1)
 
+    def test_carbon_audit_raw_open_sizing_pit_no_leak_idempotent_sync_and_arena_drawdown(self):
+        # 1. 高后复权因子老牌蓝筹（raw open=15 元，adj_open=15000 元）：按未复权开盘价定仓必须能正常买入，不因 100*15000>100万 被永久漏买。
+        days = _weekdays("2026-01-05", 100)
+        n = len(days)
+        bench_s = quant_auto._Series(
+            code=quant_auto.BENCHMARK_CODE,
+            name="沪深300ETF",
+            is_etf=True,
+            open=[4.0 + i * 0.01 for i in range(n)],
+            high=[4.05 + i * 0.01 for i in range(n)],
+            low=[3.95 + i * 0.01 for i in range(n)],
+            close=[4.02 + i * 0.01 for i in range(n)],
+            adj_close=[4.02 + i * 0.01 for i in range(n)],
+            adj_open=[4.0 + i * 0.01 for i in range(n)],
+            adj_high=[4.05 + i * 0.01 for i in range(n)],
+            adj_low=[3.95 + i * 0.01 for i in range(n)],
+            prev_close=[4.0 + max(0, i - 1) * 0.01 for i in range(n)],
+            volume=[1_000_000.0] * n,
+            turnover=[1.0] * n,
+            pe=[None] * n,
+            pb=[None] * n,
+            roe=[None] * n,
+            tradable=[True] * n,
+            is_st=[False] * n,
+            in_universe=[True] * n,
+        )
+        bluechip_s = quant_auto._Series(
+            code="sh.600887",
+            name="伊利股份",
+            is_etf=False,
+            open=[15.0 + i * 0.05 for i in range(n)],
+            high=[15.3 + i * 0.05 for i in range(n)],
+            low=[14.8 + i * 0.05 for i in range(n)],
+            close=[15.1 + i * 0.05 for i in range(n)],
+            adj_close=[(15.1 + i * 0.05) * 1000.0 for i in range(n)],
+            adj_open=[(15.0 + i * 0.05) * 1000.0 for i in range(n)],
+            adj_high=[(15.3 + i * 0.05) * 1000.0 for i in range(n)],
+            adj_low=[(14.8 + i * 0.05) * 1000.0 for i in range(n)],
+            prev_close=[15.0 + max(0, i - 1) * 0.05 for i in range(n)],
+            volume=[500_000.0] * n,
+            turnover=[1.2] * n,
+            pe=[12.0] * n,
+            pb=[2.0] * n,
+            roe=[16.6] * n,
+            tradable=[True] * n,
+            is_st=[False] * n,
+            in_universe=[True] * n,
+        )
+        rsrs_mod, ma20, ma60 = quant_auto._compute_benchmark_regime(bench_s, n)
+        fake_panel = quant_auto._MarketPanel(
+            dates=days,
+            date_idx={d: i for i, d in enumerate(days)},
+            series={quant_auto.BENCHMARK_CODE: bench_s, "sh.600887": bluechip_s},
+            bench_code=quant_auto.BENCHMARK_CODE,
+            data_source="unit_high_adj",
+            rsrs_mod=rsrs_mod,
+            bench_ma20=ma20,
+            bench_ma60=ma60,
+        )
+        from unittest.mock import patch as _patch
+        with _patch.object(quant_auto, "_resolve_panel", return_value=fake_panel):
+            bt_blue = quant_auto.run_portfolio_backtest(
+                self.db, "steady_momentum", pool="hs300", initial_cash=200_000.0, feed=self.feed
+            )
+        self.assertGreater(bt_blue["trade_count"], 0)
+        self.assertEqual(bt_blue["recent_trades"][0]["code"], "sh.600887")
+        self.assertLess(bt_blue["recent_trades"][0]["price"], 50.0)
+
+        # 2. 实时池历史回测绝不把今日静态 PE/PB 快照广播到历史日期（篡改终日 PE/PB 不影响历史低波价值收益曲线）。
+        bt_lv_base = quant_auto.run_portfolio_backtest(self.db, "low_vol_value", pool="hs300", feed=self.feed)
+        mut_feed = QuantFakeFeed()
+        for row in mut_feed.pool_rows:
+            row["pe_dynamic"] = 55.0 if row["code"] == "sh.600036" else 5.0
+            row["pb"] = 12.0 if row["code"] == "sh.600036" else 0.7
+        quant_auto.invalidate_quant_caches()
+        bt_lv_mut = quant_auto.run_portfolio_backtest(self.db, "low_vol_value", pool="hs300", feed=mut_feed)
+        self.assertEqual(bt_lv_base["equity_curve"][:-1], bt_lv_mut["equity_curve"][:-1])
+
+        # 3. sync_bot 同交易日重复同步严格幂等（不生成重复成交或重复 skipped 记录），且建仓均价包含买入手续费。
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation", "initial_cash": 1_000_000.0}, feed=self.feed)
+        first_pos = bot["positions"][0]
+        first_ord = bot["orders"][0]
+        self.assertGreaterEqual(first_pos["avg_cost"], first_ord["exec_price"])
+        orders_before = len(bot["orders"])
+        again = quant_auto.sync_bot(self.db, bot["id"], force_rebalance=False, feed=self.feed)
+        self.assertEqual(len(again["orders"]), orders_before)
+
+        # 4. 竞技榜计算手动模拟账户真实最大回撤（不再硬编码 0.0%），且后台调度返回结构化统计字典。
+        with guanshi.transaction(self.db):
+            self.db.execute(
+                "INSERT OR REPLACE INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                ("2026-11-10", 1_000_000.0, 1_000_000.0, 0.0, 1.0, 4.0, 1.0, "2026-11-10 15:30:00"),
+            )
+            self.db.execute(
+                "INSERT OR REPLACE INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                ("2026-11-11", 920_000.0, 920_000.0, 0.0, 0.92, 4.0, 1.0, "2026-11-11 15:30:00"),
+            )
+        ov = quant_auto.get_quant_overview(self.db, feed=self.feed)
+        manual_row = next(r for r in ov["arena"]["leaderboard"] if r["kind"] == "manual")
+        self.assertGreaterEqual(manual_row["max_drawdown_pct"], 8.0)
+
+        bg_stats = quant_auto.run_scheduled_sync_all_users(self.db_path, feed=self.feed)
+        self.assertEqual(bg_stats["failed"], 0)
+        self.assertGreaterEqual(bg_stats["synced"], 1)
+
+
 
 if __name__ == "__main__":
     unittest.main()

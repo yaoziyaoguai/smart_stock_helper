@@ -28,7 +28,7 @@
         <p class="ds-intro">把当前样本带去 Colab，训练一个 20 日模型，再回来对照同日排名。</p>
         <ol class="ds-steps">
           <li><h3>下载数据与笔记本</h3><p>CSV 截至 ${date}。推进模拟日期后，可以重新导出。</p>
-            <div class="ds-actions"><button type="button" class="btn primary" data-csv>导出训练 CSV</button><a class="btn" href="colab_challenger.ipynb" download>下载实验笔记本</a></div></li>
+            <div class="ds-actions"><button type="button" class="btn primary" data-csv>导出训练 CSV</button><a class="btn" href="live_colab.ipynb" download>下载实验笔记本</a></div></li>
           <li><h3>在 Colab 运行实验</h3><p>打开「文件 → 上传笔记本」，运行单元格，按提示上传 <code>market-panel.csv</code>。</p>
             <a class="ds-link" href="https://colab.research.google.com/" target="_blank" rel="noreferrer">打开 Google Colab <span aria-hidden="true">↗</span></a></li>
           <li data-challenger></li>

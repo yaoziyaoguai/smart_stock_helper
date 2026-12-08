@@ -12,6 +12,9 @@ html[data-theme="light"] {
   --text-faint: #7d8ea8;
   --brand-c: #245cdb;
   --brand-soft: rgba(36, 92, 219, 0.10);
+  --btn-primary-bg: #245cdb;
+  --btn-buy-bg: #d92d3a;
+  --btn-sell-bg: #0d8a68;
   --up-c: #d92d3a;
   --up-bg: rgba(217, 45, 58, 0.10);
   --down-c: #0d8a68;
@@ -36,6 +39,9 @@ html[data-theme="dark"] {
   --text-faint: #677b9e;
   --brand-c: #5b90ff;
   --brand-soft: rgba(91, 144, 255, 0.16);
+  --btn-primary-bg: #2563eb;
+  --btn-buy-bg: #dc2626;
+  --btn-sell-bg: #0a7c5c;
   --up-c: #f54856;
   --up-bg: rgba(245, 72, 86, 0.16);
   --down-c: #16c08d;
@@ -57,6 +63,7 @@ html[data-theme="dark"] {
   font-variant-numeric: tabular-nums;
 }
 
+.v2-body a { color: var(--brand-c); }
 .v2-body [hidden] { display: none !important; }
 
 /* 顶栏 */
@@ -217,7 +224,7 @@ html[data-theme="dark"] {
   white-space: nowrap;
 }
 .v2-mode-switch button.active {
-  background: var(--brand-c);
+  background: var(--btn-primary-bg);
   color: #fff;
 }
 
@@ -351,10 +358,10 @@ html[data-theme="dark"] {
   white-space: nowrap;
 }
 .v2-btn:hover { background: var(--surface-hover); }
-.v2-btn.primary { background: var(--brand-c); border-color: var(--brand-c); color: #fff; }
+.v2-btn.primary { background: var(--btn-primary-bg); border-color: var(--btn-primary-bg); color: #fff; }
 .v2-btn.primary:hover { filter: brightness(1.07); }
-.v2-btn.buy-btn { background: var(--up-c); border-color: var(--up-c); color: #fff; }
-.v2-btn.sell-btn { background: var(--down-c); border-color: var(--down-c); color: #fff; }
+.v2-btn.buy-btn { background: var(--btn-buy-bg); border-color: var(--btn-buy-bg); color: #fff; }
+.v2-btn.sell-btn { background: var(--btn-sell-bg); border-color: var(--btn-sell-bg); color: #fff; }
 .v2-btn.sm { min-height: 28px; padding: 4px 9px; font-size: 12px; }
 
 /* 顶部市场全景条 */
@@ -654,6 +661,8 @@ html[data-theme="dark"] {
   border-radius: 7px;
   background: var(--surface-2);
   border: 1px solid var(--border);
+  max-width: 100%;
+  overflow-x: auto;
 }
 .seg-group button {
   border: 0;
@@ -664,6 +673,8 @@ html[data-theme="dark"] {
   padding: 4px 10px;
   border-radius: 5px;
   min-height: 27px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .seg-group button.active {
   background: var(--surface);
@@ -685,6 +696,9 @@ html[data-theme="dark"] {
 .ma10-c { color: #2980b9; }
 .ma20-c { color: #8e44ad; }
 .ma60-c { color: #16a085; }
+html[data-theme="dark"] .ma10-c { color: #60a5fa; }
+html[data-theme="dark"] .ma20-c { color: #c084fc; }
+html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
 
 .kline-wrap {
   position: relative;
@@ -868,13 +882,13 @@ html[data-theme="dark"] {
   font-size: 13px;
 }
 .ticket-sides button.active-buy {
-  background: var(--up-c);
-  border-color: var(--up-c);
+  background: var(--btn-buy-bg);
+  border-color: var(--btn-buy-bg);
   color: #fff;
 }
 .ticket-sides button.active-sell {
-  background: var(--down-c);
-  border-color: var(--down-c);
+  background: var(--btn-sell-bg);
+  border-color: var(--btn-sell-bg);
   color: #fff;
 }
 
@@ -886,6 +900,12 @@ html[data-theme="dark"] {
   display: grid;
   gap: 4px;
   font-size: 12px;
+  min-width: 0;
+}
+.llm-form-row-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 .v2-field > span {
   color: var(--text-sub);
@@ -1256,6 +1276,7 @@ html[data-theme="dark"] {
   max-width: min(420px, calc(100vw - 32px));
   padding: 11px 16px;
   border-radius: 10px;
+  border: 1px solid var(--border-strong);
   background: #14213e;
   color: #fff;
   box-shadow: var(--shadow-lg);
@@ -1363,6 +1384,17 @@ html[data-theme="dark"] {
   }
   .settings-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .quote-metrics,
+  .fund-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .llm-form-row-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .v2-toast {
+    top: auto;
+    bottom: max(16px, env(safe-area-inset-bottom));
   }
   .side-card h2 .pill {
     white-space: normal;
@@ -1559,8 +1591,8 @@ html[data-theme="dark"] {
   color: var(--text);
 }
 .plan-dir-btn.active {
-  background: var(--brand-c);
-  border-color: var(--brand-c);
+  background: var(--btn-primary-bg);
+  border-color: var(--btn-primary-bg);
   color: #fff;
 }
 .plan-quick-fills {

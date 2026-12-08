@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.client import HTTPException
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -16,11 +17,33 @@ import db_backend
 
 
 class ProviderError(RuntimeError):
-    """模型 Provider 配置、鉴权、协议或连通性异常。"""
+    """模型 Provider 配置、鉴权、协议或连通性异常；可附带已产生的上游用量与脱敏提示。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: "UsageStats | None" = None,
+        public_message: str | None = None,
+    ):
+        super().__init__(message)
+        self.usage = usage
+        self.public_message = public_message if public_message is not None else message
 
 
 PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+# 严格白名单限制可绑定的密钥环境变量，彻底阻断 DATABASE_URL 等敏感容器环境变量外泄。
+ALLOWED_API_KEY_ENVS = frozenset({
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "MOONSHOT_API_KEY",
+    "ZHIPU_API_KEY",
+})
 PROVIDER_TYPES = ("gemini", "openai_compat", "ollama")
 THINKING_LEVELS = ("", "low", "medium", "high", "xhigh")
 
@@ -135,36 +158,48 @@ def is_metered_provider(provider_type: str) -> bool:
 
 
 def _pricing_per_million_usd(provider_type: str, model: str) -> tuple[float, float, float]:
-    """返回 (input_usd, output_usd, cached_input_usd) 每百万 Token 保守单价。"""
+    """返回 (input_usd, output_usd, cached_input_usd) 每百万 Token 保守单价（覆盖直连与 OpenRouter 等兼容网关）。"""
     if provider_type == "ollama":
         return (0.0, 0.0, 0.0)
     m = model.strip().lower()
+    if "gemini-4-carbon" in m or "gemini-4-argon" in m:
+        return (4.00, 20.00, 0.20)
+    if "gemini-4-neon" in m or "neon" in m:
+        return (3.00, 15.00, 0.15)
+    if "gemini-4-hydrogen" in m:
+        return (1.50, 7.50, 0.075)
+    if "o1-pro" in m or "o3-pro" in m:
+        return (150.00, 600.00, 15.00)
+    if "gpt-4.5" in m:
+        return (75.00, 150.00, 37.50)
+    if "claude-opus" in m or "opus-5" in m or "opus-4" in m:
+        return (15.00, 75.00, 1.50)
+    if "claude-sonnet" in m or "sonnet-5" in m or "sonnet-4" in m:
+        return (3.00, 15.00, 0.30)
+    if "flash-lite" in m:
+        return (0.25, 1.50, 0.025)
+    if "flash" in m:
+        return (0.50, 3.00, 0.05)
+    if "gemini" in m and "pro" in m:
+        return (2.50, 15.00, 0.25)
     if provider_type == "gemini":
-        if "gemini-4-carbon" in m or "gemini-4-argon" in m:
-            return (4.00, 20.00, 0.20)
-        if "gemini-4-neon" in m or "neon" in m:
-            return (3.00, 15.00, 0.15)
-        if "gemini-4-hydrogen" in m:
-            return (1.50, 7.50, 0.075)
-        if "flash-lite" in m:
-            return (0.25, 1.50, 0.025)
-        if "flash" in m:
-            return (0.50, 3.00, 0.05)
-        if "pro" in m:
-            return (2.50, 15.00, 0.25)
         return (3.00, 15.00, 0.15)
     if "deepseek" in m:
         return (0.50, 2.00, 0.05)
-    if "mini" in m or "flash" in m or "haiku" in m:
+    if "mini" in m or "haiku" in m:
         return (0.50, 2.00, 0.05)
     return (2.00, 10.00, 0.20)
 
 
 def estimate_cost_usd(provider_type: str, model: str, usage: UsageStats) -> float:
-    """按保守单价估算本次调用的美元成本；Gemini 思考 Token 按输出价计费。"""
+    """按保守单价估算本次调用的美元成本；Gemini 思考 Token 按输出价计费，超 200k 长上下文按 2× 保守计费。"""
     if not is_metered_provider(provider_type):
         return 0.0
     in_rate, out_rate, cache_rate = _pricing_per_million_usd(provider_type, model)
+    if ("gemini" in model.strip().lower() or provider_type == "gemini") and usage.prompt_tokens > 200_000:
+        in_rate *= 2.0
+        out_rate *= 2.0
+        cache_rate *= 2.0
     cached = min(max(0, usage.cached_tokens), max(0, usage.prompt_tokens))
     billable_prompt = max(0, usage.prompt_tokens) - cached
     billable_output = max(0, usage.output_tokens) + max(0, usage.thought_tokens)
@@ -176,6 +211,28 @@ def estimate_cost_usd(provider_type: str, model: str, usage: UsageStats) -> floa
     if cost <= 0.0 and usage.total_tokens > 0:
         return 0.000001
     return round(cost, 6)
+
+
+def estimate_max_call_cost_usd(
+    config: "ProviderConfig",
+    *,
+    input_chars: int = 8000,
+    max_output_tokens: int | None = None,
+    max_turns: int = 1,
+) -> float:
+    """按模型单价与最大输出 Token 上限计算单次请求的并发预扣上限（美元）。"""
+    if not is_metered_provider(config.type):
+        return 0.0
+    if max_output_tokens is None:
+        if config.type == "gemini":
+            max_output_tokens = 16384 if config.effective_thinking_level() is not None else 2048
+        else:
+            max_output_tokens = 1200
+    turns = max(1, int(max_turns))
+    est_prompt = max(500, int(input_chars)) * turns
+    est_out = max(256, int(max_output_tokens)) * turns
+    in_rate, out_rate, _ = _pricing_per_million_usd(config.type, config.model)
+    return round(max(0.05, (est_prompt * in_rate + est_out * out_rate) / 1_000_000.0), 4)
 
 
 def _nonneg_int(raw: object) -> int:
@@ -248,10 +305,10 @@ class ProviderConfig:
     thinking_level: str = ""
 
     def resolve_api_key(self) -> str:
-        """优先读取配置中保存的密钥，其次读取指定环境变量；绝不在日志或响应中回显明文。"""
+        """优先读取配置中保存的密钥，其次读取白名单内的指定环境变量；绝不在日志或响应中回显明文。"""
         if self.api_key:
             return self.api_key
-        if self.api_key_env:
+        if self.api_key_env and self.api_key_env in ALLOWED_API_KEY_ENVS:
             return os.environ.get(self.api_key_env, "").strip()
         return ""
 
@@ -295,14 +352,28 @@ def _validate_base_url(raw: str, provider_type: str) -> str:
     parsed = urlsplit(url)
     host = (parsed.hostname or "").lower()
     is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+    is_public_deploy = bool(os.environ.get("GUANSHI_PUBLIC_ORIGIN", "").strip())
+    allow_local_llm = os.environ.get("GUANSHI_ALLOW_LOCAL_LLM", "").strip() == "1"
     if provider_type == "ollama":
+        if is_public_deploy and not allow_local_llm:
+            raise ValueError("公网部署已禁用本机回环 Ollama 接口（如需启用请由运维设置 GUANSHI_ALLOW_LOCAL_LLM=1）")
         if parsed.scheme != "http" or not is_loopback:
             raise ValueError("本机 Ollama 接口地址仅允许本机回环 http://127.0.0.1 或 http://localhost")
     else:
         if parsed.scheme == "https" and host:
-            pass
+            if is_public_deploy and not allow_local_llm:
+                try:
+                    ip_obj = ipaddress.ip_address(host)
+                except ValueError:
+                    ip_obj = None
+                if is_loopback or (
+                    ip_obj is not None
+                    and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved)
+                ):
+                    raise ValueError("公网部署禁止将外部模型地址指向本机或内网 IP")
         elif parsed.scheme == "http" and is_loopback:
-            pass
+            if is_public_deploy and not allow_local_llm:
+                raise ValueError("公网部署禁止使用本机回环 http:// 地址，请改用 https:// 外部接口")
         else:
             raise ValueError("外部接口地址必须使用 https://（仅本机回环服务允许 http://）")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -342,13 +413,19 @@ def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None
 
     raw_env = payload.get("api_key_env")
     if raw_env is None:
-        api_key_env = existing.api_key_env if existing is not None else ""
+        api_key_env = (
+            existing.api_key_env
+            if existing is not None and existing.api_key_env in ALLOWED_API_KEY_ENVS
+            else ""
+        )
     elif not isinstance(raw_env, str):
         raise ValueError("环境变量名须为字符串")
     else:
         api_key_env = raw_env.strip()
-        if api_key_env and not ENV_NAME_RE.fullmatch(api_key_env):
-            raise ValueError("环境变量名仅限大写字母、数字与下划线，例如 GEMINI_API_KEY")
+        if api_key_env:
+            if not ENV_NAME_RE.fullmatch(api_key_env) or api_key_env not in ALLOWED_API_KEY_ENVS:
+                allowed_txt = "、".join(sorted(ALLOWED_API_KEY_ENVS))
+                raise ValueError(f"环境变量名仅支持受控模型密钥变量：{allowed_txt}")
 
     clear_key = payload.get("clear_api_key") is True
     raw_key = payload.get("api_key")
@@ -358,7 +435,8 @@ def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None
         api_key = ""
     elif isinstance(raw_key, str) and raw_key.strip():
         api_key = raw_key.strip()
-    elif existing is not None:
+    elif existing is not None and base_url == existing.base_url and ptype == existing.type:
+        # 仅当目标接口地址与协议未改变时复用既有密钥，防止改写 base_url 外泄已存 API Key。
         api_key = existing.api_key
     else:
         api_key = ""
@@ -624,9 +702,15 @@ def _http_json(url: str, payload: dict, headers: dict[str, str], timeout: int = 
         except (OSError, json.JSONDecodeError):
             pass
         suffix = f"：{detail[:180]}" if detail else ""
-        raise ProviderError(f"模型服务返回 HTTP {exc.code}{suffix}") from exc
+        raise ProviderError(
+            f"模型服务返回 HTTP {exc.code}{suffix}",
+            public_message=f"外部 AI 模型服务暂时返回 HTTP {exc.code}，请稍后重试或联系管理员检查模型配置",
+        ) from exc
     except (URLError, OSError, HTTPException) as exc:
-        raise ProviderError(f"无法连接模型服务：{exc}") from exc
+        raise ProviderError(
+            f"无法连接模型服务：{exc}",
+            public_message="暂时无法连接外部 AI 模型服务，请稍后重试",
+        ) from exc
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -687,8 +771,9 @@ class _GeminiSession(ChatSession):
     def step(self) -> list[ToolCall]:
         api_key = self.adapter.require_key()
         endpoint = f"{self.adapter.config.base_url}/models/{quote(self.adapter.config.model, safe='')}:generateContent"
-        gen_cfg: dict = {"temperature": 0}
         level = self.adapter.config.effective_thinking_level()
+        # 显式限制单轮 maxOutputTokens，避免默认 65k 输出/思考把单次工具问答成本放大到配额之外。
+        gen_cfg: dict = {"temperature": 0, "maxOutputTokens": 8192 if level is not None else 4096}
         if level is not None:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
         payload = {
@@ -771,19 +856,22 @@ class GeminiAdapter(ProviderAdapter):
             {"x-goog-api-key": api_key},
             timeout=110 if level is not None else 45,
         )
+        input_est = system_prompt + "".join(str(m["content"]) for m in messages)
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
-            raise ProviderError("Gemini 未返回有效文本响应")
+            usage = _extract_gemini_usage(data, input_est, "")
+            raise ProviderError("Gemini 未返回有效文本响应", usage=usage)
         parts = candidates[0].get("content", {}).get("parts", [])
         text = "".join(
             str(p.get("text", ""))
             for p in parts
             if isinstance(p, dict) and "text" in p and p.get("thought") is not True
         ).strip()
+        usage = _extract_gemini_usage(data, input_est, text)
         if not text:
-            raise ProviderError("Gemini 返回了空文本")
-        input_est = system_prompt + "".join(str(m["content"]) for m in messages)
-        return text, _extract_gemini_usage(data, input_est, text)
+            # 思考耗尽 maxOutputTokens 导致无可见正文时，仍附带真实用量以便上层准确计费。
+            raise ProviderError("Gemini 返回了空文本", usage=usage)
+        return text, usage
 
     def test_connection(self) -> dict:
         api_key = self.require_key()
@@ -840,6 +928,7 @@ class _OpenAICompatSession(ChatSession):
             "messages": self.messages,
             "tools": self.tools,
             "temperature": 0,
+            "max_tokens": 4096,
         }
         data = self.adapter.http_post(endpoint, payload, headers)
         self.total_usage = self.total_usage + _extract_openai_usage(
@@ -917,15 +1006,17 @@ class OpenAICompatAdapter(ProviderAdapter):
             headers,
             timeout=45,
         )
+        input_est = system_prompt + "".join(str(m["content"]) for m in messages)
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ProviderError("模型服务返回了空响应")
+            usage = _extract_openai_usage(data, input_est, "")
+            raise ProviderError("模型服务返回了空响应", usage=usage)
         msg = choices[0].get("message")
         text = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
+        usage = _extract_openai_usage(data, input_est, text)
         if not text:
-            raise ProviderError("模型服务返回了空文本")
-        input_est = system_prompt + "".join(str(m["content"]) for m in messages)
-        return text, _extract_openai_usage(data, input_est, text)
+            raise ProviderError("模型服务返回了空文本", usage=usage)
+        return text, usage
 
     def test_connection(self) -> dict:
         headers = self.auth_headers()

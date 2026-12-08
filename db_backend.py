@@ -18,7 +18,8 @@ POSTGRES_SENTINEL = "postgres"
 DEFAULT_DB = Path.home() / ".guanshi" / "personal.sqlite3"
 
 IntegrityError = (sqlite3.IntegrityError, psycopg.IntegrityError)
-OperationalError = (sqlite3.OperationalError, psycopg.OperationalError)
+InterfaceError = (sqlite3.InterfaceError, psycopg.InterfaceError)
+OperationalError = (sqlite3.OperationalError, psycopg.OperationalError, psycopg.InterfaceError)
 
 _USER_SCHEMA_RE = re.compile(r"^user_[0-9]+$")
 _VALID_SCHEMA_RE = re.compile(r"^(?:public|research|user_[0-9]+)$")
@@ -90,23 +91,60 @@ def validate_schema_name(name: str, *, user_only: bool = False) -> str:
 
 
 def _translate_sql(sql: str) -> str:
-    """将 SQLite 风格的 ? 参数占位符转换为 psycopg 的 %s，并转义字面量百分号。"""
+    """将 SQLite 风格的 ? 参数占位符转换为 psycopg 的 %s，并转义字面量百分号，跳过引号与注释。"""
     out: list[str] = []
     in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
     i = 0
     n = len(sql)
     while i < n:
         ch = sql[i]
-        if ch == "'":
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            out.append("%%" if ch == "%" else ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                out.append("*/")
+                in_block_comment = False
+                i += 2
+                continue
+            out.append("%%" if ch == "%" else ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch == "-" and nxt == "-":
+                out.append("--")
+                in_line_comment = True
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                out.append("/*")
+                in_block_comment = True
+                i += 2
+                continue
+        if ch == "'" and not in_double:
             out.append(ch)
-            if in_single and i + 1 < n and sql[i + 1] == "'":
+            if in_single and nxt == "'":
                 out.append("'")
                 i += 2
                 continue
             in_single = not in_single
+        elif ch == '"' and not in_single:
+            out.append(ch)
+            if in_double and nxt == '"':
+                out.append('"')
+                i += 2
+                continue
+            in_double = not in_double
         elif ch == "%":
             out.append("%%")
-        elif ch == "?" and not in_single:
+        elif ch == "?" and not in_single and not in_double:
             out.append("%s")
         else:
             out.append(ch)
@@ -204,12 +242,21 @@ def _connect_pg(dsn: str):
 
 
 class _PgConnectionPool:
-    """按 DSN 隔离的线程安全空闲 PostgreSQL 连接池（仅复用常规 autocommit 会话连接）。"""
+    """按 DSN 隔离的线程安全 PostgreSQL 连接池，限制空闲连接数与总并发活跃连接数，防耗尽 max_connections。"""
 
-    def __init__(self, *, max_idle: int = 12):
+    def __init__(self, *, max_idle: int = 12, max_active: int = 40):
         self.max_idle = max_idle
+        self.max_active = max_active
         self._lock = threading.Lock()
         self._idle: dict[str, deque] = {}
+        self._sem = threading.BoundedSemaphore(max_active)
+
+    def acquire_slot(self, timeout: float = 15.0) -> None:
+        if not self._sem.acquire(timeout=timeout):
+            raise psycopg.OperationalError("数据库连接池并发已满，请稍后重试")
+
+    def release_slot(self) -> None:
+        self._sem.release()
 
     def pop_idle(self, dsn: str):
         stale: list = []
@@ -266,7 +313,7 @@ class _PgConnectionPool:
             conn.close()
 
 
-_PG_POOL = _PgConnectionPool(max_idle=12)
+_PG_POOL = _PgConnectionPool(max_idle=12, max_active=40)
 
 
 def clear_pg_pool(dsn: str | None = None) -> None:
@@ -284,19 +331,30 @@ class PgConnection:
         search_path: tuple[str, ...] = ("public",),
         _raw_conn=None,
         _pool: _PgConnectionPool | None = None,
+        _slot_pool: _PgConnectionPool | None = None,
+        _owns_slot: bool = False,
     ):
         self.dsn = dsn
-        self._conn = _connect_pg(dsn) if _raw_conn is None else _raw_conn
         self._pool = _pool
+        self._slot_pool = _slot_pool if _slot_pool is not None else _pool
+        self._owns_slot = _owns_slot
         self._tx_depth = 0
         self._manual_begin = False
         self._closed = False
         self._search_path: tuple[str, ...] = ("public",)
         self._local_search_path: tuple[str, ...] | None = None
+        self._tx_search_paths: list[tuple[tuple[str, ...], tuple[str, ...] | None]] = []
+        self._manual_saved_search_path: tuple[str, ...] | None = None
         try:
+            self._conn = _connect_pg(dsn) if _raw_conn is None else _raw_conn
             self.set_search_path(*search_path)
         except BaseException:
-            self._conn.close()
+            conn = getattr(self, "_conn", None)
+            if conn is not None:
+                conn.close()
+            if self._owns_slot and self._slot_pool is not None:
+                self._owns_slot = False
+                self._slot_pool.release_slot()
             raise
 
     @property
@@ -319,6 +377,13 @@ class PgConnection:
         clause = ", ".join(validated)
         with self._conn.cursor() as cur:
             cur.execute(f"{scope} search_path TO {clause}")
+            if validated[0].startswith("user_"):
+                # 严禁不存在的 user_<id> schema 静默回退到 public 共享表，必须立即失败。
+                cur.execute("SELECT current_schema()")
+                actual = cur.fetchone()
+                if actual is None or actual[0] != validated[0]:
+                    cur.execute(f"{scope} search_path TO public")
+                    raise RuntimeError(f"用户独立空间 {validated[0]} 尚未就绪，已拒绝回退至共享空间")
         if local:
             self._local_search_path = validated
         else:
@@ -332,6 +397,7 @@ class PgConnection:
                 cur = self._conn.cursor()
                 cur.execute("BEGIN")
                 self._manual_begin = True
+                self._manual_saved_search_path = self._search_path
                 return PgCursor(cur)
             return PgCursor(None)
         if upper == "COMMIT":
@@ -340,6 +406,7 @@ class PgConnection:
                 cur.execute("COMMIT")
                 self._manual_begin = False
                 self._local_search_path = None
+                self._manual_saved_search_path = None
                 return PgCursor(cur)
             return PgCursor(None)
         if upper == "ROLLBACK":
@@ -348,6 +415,9 @@ class PgConnection:
                 cur.execute("ROLLBACK")
                 self._manual_begin = False
                 self._local_search_path = None
+                if self._manual_saved_search_path is not None:
+                    self._search_path = self._manual_saved_search_path
+                    self._manual_saved_search_path = None
                 return PgCursor(cur)
             return PgCursor(None)
 
@@ -367,6 +437,7 @@ class PgConnection:
         return PgCursor(cur)
 
     def __enter__(self) -> "PgConnection":
+        self._tx_search_paths.append((self._search_path, self._local_search_path))
         if self._tx_depth == 0 and not self._manual_begin:
             with self._conn.cursor() as cur:
                 cur.execute("BEGIN")
@@ -379,14 +450,19 @@ class PgConnection:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self._tx_depth -= 1
+        saved_sp, saved_local = self._tx_search_paths.pop() if self._tx_search_paths else (self._search_path, None)
         if self._tx_depth == 0 and not self._manual_begin:
             self._local_search_path = None
+            if exc_type is not None:
+                self._search_path = saved_sp
             with self._conn.cursor() as cur:
                 cur.execute("ROLLBACK" if exc_type is not None else "COMMIT")
         else:
             sp = f"guanshi_sp_{self._tx_depth + 1}"
             with self._conn.cursor() as cur:
                 if exc_type is not None:
+                    self._search_path = saved_sp
+                    self._local_search_path = saved_local
                     cur.execute(f"ROLLBACK TO SAVEPOINT {sp}")
                     cur.execute(f"RELEASE SAVEPOINT {sp}")
                 else:
@@ -397,42 +473,49 @@ class PgConnection:
             return
         self._closed = True
         self._local_search_path = None
+        self._tx_search_paths.clear()
+        self._manual_saved_search_path = None
         raw = self._conn
-        if raw.closed or raw.broken:
-            self._tx_depth = 0
-            self._manual_begin = False
-            raw.close()
-            return
-        tx_status = raw.info.transaction_status
-        need_rollback = (
-            self._manual_begin
-            or self._tx_depth > 0
-            or tx_status in (TransactionStatus.INTRANS, TransactionStatus.INERROR)
-        )
-        self._manual_begin = False
-        self._tx_depth = 0
-        if need_rollback:
-            try:
-                with raw.cursor() as cur:
-                    cur.execute("ROLLBACK")
-            except (psycopg.Error, OSError):
+        try:
+            if raw.closed or raw.broken:
+                self._tx_depth = 0
+                self._manual_begin = False
                 raw.close()
                 return
-        if self._pool is None:
-            raw.close()
-            return
-        if raw.closed or raw.broken or raw.info.transaction_status != TransactionStatus.IDLE:
-            raw.close()
-            return
-        if self._search_path != ("public",):
+            tx_status = raw.info.transaction_status
+            need_rollback = (
+                self._manual_begin
+                or self._tx_depth > 0
+                or tx_status in (TransactionStatus.INTRANS, TransactionStatus.INERROR)
+            )
+            self._manual_begin = False
+            self._tx_depth = 0
+            if need_rollback:
+                try:
+                    with raw.cursor() as cur:
+                        cur.execute("ROLLBACK")
+                except (psycopg.Error, OSError):
+                    raw.close()
+                    return
+            if self._pool is None:
+                raw.close()
+                return
+            if raw.closed or raw.broken or raw.info.transaction_status != TransactionStatus.IDLE:
+                raw.close()
+                return
             try:
+                # 归还连接池前无条件重置 search_path，杜绝任何事务回滚导致的跨用户 Schema 残留。
                 with raw.cursor() as cur:
                     cur.execute("SET search_path TO public")
                 self._search_path = ("public",)
             except (psycopg.Error, OSError):
                 raw.close()
                 return
-        self._pool.put_idle(self.dsn, raw)
+            self._pool.put_idle(self.dsn, raw)
+        finally:
+            if self._owns_slot and self._slot_pool is not None:
+                self._owns_slot = False
+                self._slot_pool.release_slot()
 
 
 def connect_sqlite(path: Path | str) -> sqlite3.Connection:
@@ -443,15 +526,19 @@ def connect_sqlite(path: Path | str) -> sqlite3.Connection:
 
 
 def _acquire_pooled_pg(dsn: str, schemas: tuple[str, ...]) -> PgConnection:
-    """从连接池借用 PostgreSQL 连接并校验 search_path；若空闲连接已断连则丢弃并透明重连一次。"""
+    """从连接池借用有界并发槽位和 PostgreSQL 连接；若空闲连接已断连则丢弃并透明重连一次。"""
+    _PG_POOL.acquire_slot()
     raw_conn = _PG_POOL.pop_idle(dsn)
     if raw_conn is not None:
         try:
-            return PgConnection(dsn, search_path=schemas, _raw_conn=raw_conn, _pool=_PG_POOL)
+            return PgConnection(
+                dsn, search_path=schemas, _raw_conn=raw_conn, _pool=_PG_POOL, _owns_slot=True
+            )
         except (psycopg.OperationalError, psycopg.InterfaceError, OSError):
-            # 池中空闲连接已被服务端关闭，清空同 DSN 陈旧连接后新建一次连接。
+            # 池中空闲连接已被服务端关闭，清空同 DSN 陈旧连接后重新占用槽位并建连。
             _PG_POOL.clear(dsn)
-    return PgConnection(dsn, search_path=schemas, _pool=_PG_POOL)
+            _PG_POOL.acquire_slot()
+    return PgConnection(dsn, search_path=schemas, _pool=_PG_POOL, _owns_slot=True)
 
 
 def connect(target, *, user_schema: str | None = None, research: bool = False):
@@ -459,7 +546,11 @@ def connect(target, *, user_schema: str | None = None, research: bool = False):
     if is_postgres_target(target):
         dsn = dsn_for(target)
         if research:
-            return PgConnection(dsn, search_path=("research",))
+            # 研究库只读连接直连直关（不回池污染常规事务连接），但仍受全局有界槽位并发控制。
+            _PG_POOL.acquire_slot()
+            return PgConnection(
+                dsn, search_path=("research",), _pool=None, _slot_pool=_PG_POOL, _owns_slot=True
+            )
         schemas = (
             (validate_schema_name(user_schema, user_only=True), "public")
             if user_schema is not None
@@ -473,19 +564,43 @@ def connect(target, *, user_schema: str | None = None, research: bool = False):
     return connect_sqlite(target)
 
 
+_SQLITE_SP_SEQ = 0
+_SQLITE_SP_LOCK = threading.Lock()
+
+
 @contextmanager
 def transaction(db):
     if is_postgres_conn(db):
         with db:
             yield
         return
+    if db.in_transaction:
+        global _SQLITE_SP_SEQ
+        with _SQLITE_SP_LOCK:
+            _SQLITE_SP_SEQ += 1
+            sp = f"guanshi_sq_sp_{_SQLITE_SP_SEQ}"
+        db.execute(f"SAVEPOINT {sp}")
+        try:
+            yield
+        except BaseException:
+            db.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            db.execute(f"RELEASE SAVEPOINT {sp}")
+            raise
+        db.execute(f"RELEASE SAVEPOINT {sp}")
+        return
     with db:
         db.execute("BEGIN IMMEDIATE")
         yield
 
 
-def has_table(db, name: str) -> bool:
+def has_table(db, name: str, *, current_schema_only: bool = False) -> bool:
     if is_postgres_conn(db):
+        if current_schema_only:
+            row = db.execute(
+                "SELECT 1 FROM pg_tables WHERE schemaname = current_schema() AND tablename = ? LIMIT 1",
+                (name,),
+            ).fetchone()
+            return row is not None
         row = db.execute(
             "SELECT 1 FROM pg_tables WHERE schemaname = ANY(current_schemas(false)) AND tablename = ? LIMIT 1",
             (name,),
@@ -948,15 +1063,15 @@ def init_pg_core(db: PgConnection) -> None:
             """,
             """
             ALTER TABLE public.auth_users
-            ADD COLUMN IF NOT EXISTS ai_enabled INTEGER NOT NULL DEFAULT 1
+            ADD COLUMN IF NOT EXISTS ai_enabled INTEGER NOT NULL DEFAULT 1 CHECK (ai_enabled IN (0, 1))
             """,
             """
             ALTER TABLE public.auth_users
-            ADD COLUMN IF NOT EXISTS ai_quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0
+            ADD COLUMN IF NOT EXISTS ai_quota_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0 CHECK (ai_quota_usd >= 0.0)
             """,
             """
             ALTER TABLE public.auth_users
-            ADD COLUMN IF NOT EXISTS ai_spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0
+            ADD COLUMN IF NOT EXISTS ai_spent_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (ai_spent_usd >= 0.0)
             """,
             """
             CREATE TABLE IF NOT EXISTS public.auth_sessions(

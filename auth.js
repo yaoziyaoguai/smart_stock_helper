@@ -8,10 +8,22 @@ let registrationOpen = true;
 
 function safeNextUrl() {
   const raw = params.get('next');
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/auth.html')) {
+  if (!raw) {
+    // 保留未登录直访 /live.html#... 经服务端 302 后浏览器仍保留的 hash 深链。
+    return location.hash && location.hash.startsWith('#') ? '/live.html' + location.hash : '/live.html';
+  }
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\') || /[\x00-\x1f\x7f]/.test(raw)) {
     return '/live.html';
   }
-  return raw;
+  try {
+    const parsed = new URL(raw, location.origin);
+    if (parsed.origin !== location.origin || parsed.pathname === '/auth.html') {
+      return '/live.html';
+    }
+    return parsed.pathname + parsed.search + parsed.hash;
+  } catch (_) {
+    return '/live.html';
+  }
 }
 
 function showError(message) {
@@ -67,10 +79,13 @@ async function postJson(url, payload) {
 }
 
 function formatInviteInput(value) {
-  const clean = value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 12);
-  const parts = [];
-  for (let i = 0; i < clean.length; i += 4) parts.push(clean.slice(i, i + 4));
-  return parts.join('-');
+  const clean = value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 32);
+  if (clean.length <= 12) {
+    const parts = [];
+    for (let i = 0; i < clean.length; i += 4) parts.push(clean.slice(i, i + 4));
+    return parts.join('-');
+  }
+  return value.replace(/[^a-zA-Z0-9_-]/g, '').toUpperCase().slice(0, 32);
 }
 
 for (const tab of document.querySelectorAll('.auth-seg button')) {
@@ -91,7 +106,24 @@ for (const btn of document.querySelectorAll('[data-toggle-pwd]')) {
 
 byId('reg-invite').addEventListener('input', event => {
   const input = event.target;
-  input.value = formatInviteInput(input.value);
+  const raw = input.value;
+  const caret = typeof input.selectionStart === 'number' ? input.selectionStart : raw.length;
+  const alnumBefore = raw.slice(0, caret).replace(/[^a-zA-Z0-9]/g, '').length;
+  const formatted = formatInviteInput(raw);
+  input.value = formatted;
+  if (typeof input.setSelectionRange === 'function') {
+    let seen = 0;
+    let nextPos = formatted.length;
+    for (let i = 0; i < formatted.length; i++) {
+      if (seen >= alnumBefore) {
+        nextPos = i;
+        break;
+      }
+      if (/[A-Z0-9]/.test(formatted[i])) seen += 1;
+    }
+    if (alnumBefore === 0) nextPos = 0;
+    input.setSelectionRange(nextPos, nextPos);
+  }
 });
 
 byId('login-form').onsubmit = async event => {

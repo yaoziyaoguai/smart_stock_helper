@@ -490,6 +490,144 @@ class WorkbenchV2Tests(unittest.TestCase):
                 self.assertEqual(filtered["rows"][0]["code"], "sh.688256")
                 self.assertFalse(filtered["has_more"])
 
+    def test_carbon_audit_cyb_pool_pre_open_pending_freeze_zlib_and_benchmark_continuity(self):
+        # 1. 创业板 (cyb) 标的池已在 POOL_DEFS 正式注册，且双创 ETF 按 20% + 三位小数计算涨跌停。
+        self.assertIn("cyb", market_feed.POOL_DEFS)
+        self.assertTrue(market_feed.is_20pct_etf_code("sz.159915"))
+        self.assertTrue(market_feed.is_20pct_etf_code("sh.588000"))
+        dn_etf, up_etf = market_feed.calc_price_limits("sz.159915", 2.000, day="2026-12-04")
+        self.assertEqual((dn_etf, up_etf), (1.600, 2.400))
+        # 主板 ST 自 2026-07-06 起改为 ±10%，此前为 ±5%。
+        self.assertEqual(market_feed.price_limit_ratio("sh.600519", is_st=True, day="2026-07-05"), 0.05)
+        self.assertEqual(market_feed.price_limit_ratio("sh.600519", is_st=True, day="2026-07-06"), 0.10)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "audit_v2.sqlite3"
+            guanshi.initialize(db_path)
+
+            # 2. 09:20 盘前集合竞价窗口（pre_open）严禁立即撮合成交，必须挂单排队。
+            pre_open_feed = FakeMarketFeed(datetime(2026, 12, 4, 9, 20, tzinfo=SHANGHAI), "2026-12-04")
+            with guanshi.connect(db_path) as db:
+                res_pre = workbench_v2.submit_order(
+                    db,
+                    {"code": "sh.600519", "side": "buy", "order_type": "market", "quantity": 100},
+                    feed=pre_open_feed,
+                )
+                self.assertEqual(res_pre["order"]["status"], "pending")
+                workbench_v2.cancel_order(db, res_pre["order"]["id"], feed=pre_open_feed)
+
+                # 3. 隔夜持仓 500 股挂出 300 股未成交卖单后，看盘 inspect_stock_workspace 必须返回 sellable_qty = 200。
+                day1_feed = FakeMarketFeed(datetime(2026, 12, 3, 14, 0, tzinfo=SHANGHAI), "2026-12-03")
+                buy500 = workbench_v2.submit_order(
+                    db,
+                    {"code": "sh.600519", "side": "buy", "order_type": "market", "quantity": 500},
+                    feed=day1_feed,
+                )
+                self.assertEqual(buy500["order"]["status"], "filled")
+
+                day2_feed = FakeMarketFeed(datetime(2026, 12, 4, 14, 0, tzinfo=SHANGHAI), "2026-12-04")
+                sell300 = workbench_v2.submit_order(
+                    db,
+                    {"code": "sh.600519", "side": "sell", "order_type": "limit", "limit_price": 1640.0, "quantity": 300},
+                    feed=day2_feed,
+                )
+                self.assertEqual(sell300["order"]["status"], "pending")
+                ws = workbench_v2.inspect_stock_workspace(db, "sh.600519", period="day", mode="swing", feed=day2_feed)
+                self.assertEqual(ws["position"]["quantity"], 500)
+                self.assertEqual(ws["position"]["sellable_qty"], 200)
+
+                # 4. Day 1 -> Day 2 净值曲线基准锚点恒定不回溯漂移。
+                acc_d1 = workbench_v2.get_account_overview(db, feed=day1_feed)
+                d1_bench_ret = acc_d1["equity_curve"][-1]["benchmark_return_pct"]
+                acc_d2 = workbench_v2.get_account_overview(db, feed=day2_feed)
+                d1_point_after = next(pt for pt in acc_d2["equity_curve"] if pt["date"] == "2026-12-03")
+                self.assertEqual(d1_point_after["benchmark_return_pct"], d1_bench_ret)
+
+                # 5. live_ledger 正确解压 zlib 压缩的 archives.snapshot bytes，不触发 UnicodeDecodeError。
+                import json as _json
+                import zlib as _zlib
+                import live_ledger
+
+                mid_bar = {
+                    "code": "sh.600519",
+                    "name": "贵州茅台",
+                    "open": 1520.0,
+                    "high": 1530.0,
+                    "low": 1510.0,
+                    "close": 1525.0,
+                    "previous_close": 1520.0,
+                    "volume": 100000.0,
+                    "tradable": True,
+                    "is_st": False,
+                }
+                raw_snap = _zlib.compress(
+                    _json.dumps({
+                        "date": "2026-12-04",
+                        "previous_trading_date": "2026-12-03",
+                        "benchmark": {"code": "sh.510300", "name": "沪深300ETF", "open": 4.0, "high": 4.05, "low": 3.98, "close": 4.02, "previous_close": 4.0, "volume": 1000000.0, "tradable": True, "is_st": False},
+                        "stocks": [mid_bar],
+                    }).encode("utf-8")
+                )
+                raw_rep = _zlib.compress(
+                    _json.dumps({"rankings": {"20": [{"code": "sh.600519", "name": "贵州茅台"}]}}).encode("utf-8")
+                )
+                db.execute(
+                    """
+                    INSERT INTO archives(day, mode, strategy, created, fingerprint, verified, origin, snapshot, compact, report)
+                    VALUES(?, 'forward', 'live', ?, 'fp1', 1, 'unit', ?, ?, ?)
+                    """,
+                    ("2026-12-04", "2026-12-04T20:00:00+08:00", raw_snap, raw_snap, raw_rep),
+                )
+                db.execute(
+                    """
+                    INSERT INTO manual_lots(code, name, acquired_date, quantity, cost_cents, last_date, last_close_cents)
+                    VALUES('sh.600519', '贵州茅台', '2026-12-03', 100, 15200000, '2026-12-03', 152000)
+                    """
+                )
+                next_snap = live_ledger._parse_snapshot(
+                    {
+                        "date": "2026-12-05",
+                        "previous_trading_date": "2026-12-04",
+                        "benchmark": {"code": "sh.510300", "name": "沪深300ETF", "open": 4.02, "high": 4.06, "low": 4.0, "close": 4.04, "previous_close": 4.02, "volume": 1000000.0, "tradable": True, "is_st": False},
+                        "stocks": [{**mid_bar, "close": 1530.0, "previous_close": 1525.0}],
+                    },
+                    require_prev=False,
+                )
+                live_ledger._refresh_manual_lots_continuity(db, next_snap, is_gap=False)
+                lot_row = db.execute("SELECT last_date FROM manual_lots WHERE code = 'sh.600519'").fetchone()
+                self.assertEqual(lot_row["last_date"], "2026-12-05")
+
+                # 6. guanshi.save_decision_note 可移植 CASE WHEN SQL：is_retrospective=1 在后续更新中保持不可清除。
+                guanshi.save_decision_note(
+                    db,
+                    report_date="2026-12-04",
+                    code="sh.600519",
+                    horizon=20,
+                    stance="watch",
+                    reason_tag="事后补录",
+                    note="首次记录",
+                )
+                db.execute(
+                    "UPDATE decision_notes SET is_retrospective = 1 WHERE report_date = ? AND code = ? AND horizon = ?",
+                    ("2026-12-04", "sh.600519", 20),
+                )
+                guanshi.save_decision_note(
+                    db,
+                    report_date="2026-12-04",
+                    code="sh.600519",
+                    horizon=20,
+                    stance="watch",
+                    reason_tag="再次补充",
+                    note="修改备注",
+                )
+                row_note = db.execute(
+                    "SELECT is_retrospective, note FROM decision_notes WHERE report_date = ? AND code = ? AND horizon = ?",
+                    ("2026-12-04", "sh.600519", 20),
+                ).fetchone()
+                self.assertEqual(int(row_note["is_retrospective"]), 1)
+                self.assertEqual(row_note["note"], "修改备注")
+
+
 
 if __name__ == "__main__":
     unittest.main()

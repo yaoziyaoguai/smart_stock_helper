@@ -52,3 +52,39 @@ test('旧自选无需迁移，意见未变也会在正确的到期日出现提�
   assert.equal(due.before,due.after);
   assert.equal(watch.dailyChanges(7)[0].daysLeft,-1);
 });
+
+test('auth.js safeNextUrl 拦截反斜杠与控制字符开放重定向并保留 hash 深链',()=>{
+  const authSrc=readFileSync(join(__dirname,'auth.js'),'utf8');
+  const runAuth=(search,hash='')=>{
+    const els=new Map();
+    const mkEl=id=>{
+      const e={
+        id,value:'',textContent:'',hidden:false,disabled:false,type:'password',
+        dataset:{},classList:{toggle(){}},setAttribute(){},focus(){},
+        addEventListener(){},querySelectorAll:()=>[],
+      };
+      els.set(id,e);
+      return e;
+    };
+    const ctx={
+      location:{origin:'https://stock.wangjinkun333.me',search,hash,replace(){}},
+      document:{
+        title:'',
+        getElementById:id=>els.get(id)||mkEl(id),
+        querySelectorAll:()=>[],
+      },
+      URL,URLSearchParams,
+      fetch:async()=>({ok:false,headers:{get:()=>''}}),
+    };
+    runInNewContext(authSrc+'\n;this.__test={safeNextUrl,formatInviteInput};',ctx);
+    return ctx.__test;
+  };
+  assert.equal(runAuth('?next=%2F%5Cevil.com').safeNextUrl(),'/live.html');
+  assert.equal(runAuth('?next=%2F%09%2Fevil.com').safeNextUrl(),'/live.html');
+  assert.equal(runAuth('?next=%2F%2Fevil.com').safeNextUrl(),'/live.html');
+  assert.equal(runAuth('?next=%2Fauth.html').safeNextUrl(),'/live.html');
+  assert.equal(runAuth('?next=%2Flive.html%23trade%3Ftab%3Dquant').safeNextUrl(),'/live.html#trade?tab=quant');
+  assert.equal(runAuth('','#trade?tab=quant').safeNextUrl(),'/live.html#trade?tab=quant');
+  assert.equal(runAuth('').formatInviteInput('abcd1234efgh'),'ABCD-1234-EFGH');
+  assert.equal(runAuth('').formatInviteInput('CUSTOM_LONG_INVITE_2026_OK').length,26);
+});

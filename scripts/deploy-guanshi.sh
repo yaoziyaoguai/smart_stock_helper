@@ -40,21 +40,30 @@ if [[ -f "$GUANSHI_ENV_FILE" ]]; then
   fi
 fi
 
-# 1. 候选镜像断网启动前校验，未通过绝不触碰线上容器。
+# 1. 候选镜像断网启动前校验，未通过绝不触碰线上容器（通过环境变量传参，禁止脚本插值）。
 docker image inspect "$IMAGE_TAG" >/dev/null
-docker run --rm --network none --entrypoint python "$IMAGE_TAG" -c \
-  "import db_backend, auth_service, guanshi, live_http, llm_provider; assert live_http.parse_public_origin('${GUANSHI_PUBLIC_ORIGIN}') is not None"
+docker run --rm --network none -e "GUANSHI_PUBLIC_ORIGIN=${GUANSHI_PUBLIC_ORIGIN}" --entrypoint python "$IMAGE_TAG" -c \
+  "import os, db_backend, auth_service, guanshi, live_http, llm_provider, quant_auto; assert live_http.parse_public_origin(os.environ['GUANSHI_PUBLIC_ORIGIN']) is not None"
 
 # 2. 记录当前线上镜像用于失败自动回滚，并在停服前对 PostgreSQL（或旧 SQLite）做热备份。
 PREVIOUS_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
 stamp="$(date +%Y%m%d-%H%M%S)"
 
-if [[ -f "$GUANSHI_ENV_FILE" ]] && grep -qE '^DATABASE_URL=' "$GUANSHI_ENV_FILE" \
-   && docker ps -q --filter "name=^/${PG_CONTAINER_NAME}$" | grep -q .; then
-  pg_backup="${GUANSHI_BACKUP_DIR}/guanshi-pg-${stamp}.dump"
-  docker exec "$PG_CONTAINER_NAME" pg_dump -U "$PG_DUMP_USER" -Fc "$PG_DUMP_DB" > "$pg_backup"
-  chmod 600 "$pg_backup"
-  ls -1t "${GUANSHI_BACKUP_DIR}"/guanshi-pg-*.dump 2>/dev/null | tail -n +15 | xargs -r rm -f
+if [[ -f "$GUANSHI_ENV_FILE" ]] && grep -qE '^DATABASE_URL=' "$GUANSHI_ENV_FILE"; then
+  if docker ps -q --filter "name=^/${PG_CONTAINER_NAME}$" | grep -q .; then
+    pg_backup="${GUANSHI_BACKUP_DIR}/guanshi-pg-${stamp}.dump"
+    pg_backup_tmp="${pg_backup}.tmp"
+    trap 'rm -f "$pg_backup_tmp"' EXIT
+    docker exec "$PG_CONTAINER_NAME" pg_dump -U "$PG_DUMP_USER" -Fc "$PG_DUMP_DB" > "$pg_backup_tmp"
+    test -s "$pg_backup_tmp"
+    chmod 600 "$pg_backup_tmp"
+    mv "$pg_backup_tmp" "$pg_backup"
+    trap - EXIT
+    ls -1t "${GUANSHI_BACKUP_DIR}"/guanshi-pg-*.dump 2>/dev/null | tail -n +15 | xargs -r rm -f
+  elif [[ "${ALLOW_SKIP_PG_BACKUP:-0}" != "1" ]]; then
+    echo "检测到 DATABASE_URL 但未找到运行中的 PostgreSQL 容器 ${PG_CONTAINER_NAME}，已中止发布防止无备份切流（若使用外部 RDS 请先完成快照并设置 ALLOW_SKIP_PG_BACKUP=1）" >&2
+    exit 1
+  fi
 elif [[ -f "${GUANSHI_DATA_DIR}/personal.sqlite3" ]]; then
   backup_file="${GUANSHI_BACKUP_DIR}/personal-${stamp}.sqlite3"
   python3 - "${GUANSHI_DATA_DIR}/personal.sqlite3" "$backup_file" <<'PY'
@@ -87,9 +96,10 @@ start_container() {
     --restart unless-stopped \
     -p "127.0.0.1:${GUANSHI_PORT}:8765" \
     -v "${GUANSHI_DATA_DIR}:/data" \
-    -e "TZ=Asia/Shanghai" \
-    -e "GUANSHI_PUBLIC_ORIGIN=${GUANSHI_PUBLIC_ORIGIN}" \
     "${extra_args[@]}" \
+    -e "TZ=Asia/Shanghai" \
+    -e "GUANSHI_AUTH_REQUIRED=1" \
+    -e "GUANSHI_PUBLIC_ORIGIN=${GUANSHI_PUBLIC_ORIGIN}" \
     "$target_image" \
     serve --host 0.0.0.0 --port 8765 --after "$GUANSHI_AFTER" >/dev/null
 }
@@ -100,12 +110,15 @@ wait_healthy() {
     if python3 - "$GUANSHI_PORT" <<'PY'
 import json, sys, urllib.request
 port = sys.argv[1]
-with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/livez", timeout=3) as r:
+headers = {"Host": "127.0.0.1:8765"}
+with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/livez", headers=headers), timeout=3) as r:
     assert r.status == 200
     assert json.loads(r.read()).get("ok") is True
-with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/auth/session", timeout=3) as r:
+with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/auth/session", headers=headers), timeout=3) as r:
     assert r.status == 200
-    assert "authenticated" in json.loads(r.read())
+    sess = json.loads(r.read())
+    assert "authenticated" in sess
+    assert sess.get("auth_required") is True
 PY
     then
       return 0
@@ -121,9 +134,10 @@ wait_rollback_healthy() {
     if python3 - "$GUANSHI_PORT" <<'PY'
 import json, sys, urllib.error, urllib.request
 port = sys.argv[1]
+headers = {"Host": "127.0.0.1:8765"}
 for ep in ("/api/livez", "/api/status"):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=3) as r:
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{ep}", headers=headers), timeout=3) as r:
             if r.status == 200:
                 json.loads(r.read())
                 raise SystemExit(0)
