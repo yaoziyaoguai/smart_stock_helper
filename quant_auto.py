@@ -5,11 +5,10 @@ from __future__ import annotations
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 import json
 import math
-from statistics import median
 import sys
 import threading
 import time
@@ -189,7 +188,7 @@ def _cache_put(cache: dict[str, tuple[float, object]], key: str, value: object, 
     cache[key] = (now_m + ttl, value)
 
 
-@dataclass
+@dataclass(slots=True)
 class _Series:
     code: str
     name: str
@@ -211,9 +210,138 @@ class _Series:
     tradable: list[bool]
     is_st: list[bool]
     in_universe: list[bool]
+    # 1-indexed O(1) 前缀和缓存数组：彻底消除多策略组合回测中的 O(W) 列表推导与重复浮点除法
+    _p_ready: bool = field(default=False, init=False, repr=False)
+    _p_ac_sum: list[float] = field(default_factory=list, init=False, repr=False)
+    _p_ac_cnt: list[int] = field(default_factory=list, init=False, repr=False)
+    _p_ret_sum: list[float] = field(default_factory=list, init=False, repr=False)
+    _p_ret_sq: list[float] = field(default_factory=list, init=False, repr=False)
+    _p_ret_cnt: list[int] = field(default_factory=list, init=False, repr=False)
+    _p_gain_sum: list[float] = field(default_factory=list, init=False, repr=False)
+    _p_loss_sum: list[float] = field(default_factory=list, init=False, repr=False)
+    _p_tr_sum: list[float] = field(default_factory=list, init=False, repr=False)
+    _p_tr_cnt: list[int] = field(default_factory=list, init=False, repr=False)
+    _p_vol_sum: list[float] = field(default_factory=list, init=False, repr=False)
+    _p_vol_cnt: list[int] = field(default_factory=list, init=False, repr=False)
+    _p_turn_sum: list[float] = field(default_factory=list, init=False, repr=False)
+    _p_turn_cnt: list[int] = field(default_factory=list, init=False, repr=False)
 
 
-@dataclass
+def _build_series_prefixes(s: _Series) -> None:
+    """单遍 O(N) 构建标的时序前缀统计量，使 MA / 波动率 / RSI / ATR / 均量 / 换手率查询全部降为 O(1) 零分配。"""
+    ac = s.adj_close
+    ah = s.adj_high
+    al = s.adj_low
+    vols = s.volume
+    turns = s.turnover
+    n = len(ac)
+    m = n + 1
+
+    ac_sum = [0.0] * m
+    ac_cnt = [0] * m
+    ret_sum = [0.0] * m
+    ret_sq = [0.0] * m
+    ret_cnt = [0] * m
+    gain_sum = [0.0] * m
+    loss_sum = [0.0] * m
+    tr_sum = [0.0] * m
+    tr_cnt = [0] * m
+    vol_sum = [0.0] * m
+    vol_cnt = [0] * m
+    turn_sum = [0.0] * m
+    turn_cnt = [0] * m
+
+    s_ac = 0.0
+    c_ac = 0
+    s_ret = 0.0
+    sq_ret = 0.0
+    c_ret = 0
+    s_gain = 0.0
+    s_loss = 0.0
+    s_tr = 0.0
+    c_tr = 0
+    s_vol = 0.0
+    c_vol = 0
+    s_turn = 0.0
+    c_turn = 0
+
+    isfinite = math.isfinite
+    prev_c: float | None = None
+    for i in range(n):
+        k = i + 1
+        raw_c1 = ac[i]
+        c1 = raw_c1 if (raw_c1 is not None and isfinite(raw_c1) and raw_c1 > 0.0) else None
+        if c1 is not None:
+            s_ac += c1
+            c_ac += 1
+        ac_sum[k] = s_ac
+        ac_cnt[k] = c_ac
+
+        if i > 0 and prev_c is not None:
+            if c1 is not None:
+                r = c1 / prev_c - 1.0
+                if isfinite(r):
+                    s_ret += r
+                    sq_ret += r * r
+                    c_ret += 1
+                    diff = c1 - prev_c
+                    if diff > 0.0:
+                        s_gain += diff
+                    else:
+                        s_loss -= diff
+            hi = ah[i]
+            lo = al[i]
+            if hi is not None and lo is not None and isfinite(hi) and isfinite(lo) and hi > 0.0 and lo > 0.0:
+                tr = hi - lo
+                d1 = hi - prev_c if hi >= prev_c else prev_c - hi
+                d2 = lo - prev_c if lo >= prev_c else prev_c - lo
+                if d1 > tr:
+                    tr = d1
+                if d2 > tr:
+                    tr = d2
+                if isfinite(tr):
+                    s_tr += tr
+                    c_tr += 1
+        ret_sum[k] = s_ret
+        ret_sq[k] = sq_ret
+        ret_cnt[k] = c_ret
+        gain_sum[k] = s_gain
+        loss_sum[k] = s_loss
+        tr_sum[k] = s_tr
+        tr_cnt[k] = c_tr
+
+        v = vols[i]
+        if v is not None and isfinite(v) and v > 0.0:
+            s_vol += v
+            c_vol += 1
+        vol_sum[k] = s_vol
+        vol_cnt[k] = c_vol
+
+        tn = turns[i]
+        if tn is not None and isfinite(tn) and tn > 0.0:
+            s_turn += tn
+            c_turn += 1
+        turn_sum[k] = s_turn
+        turn_cnt[k] = c_turn
+        prev_c = c1
+
+    s._p_ac_sum = ac_sum
+    s._p_ac_cnt = ac_cnt
+    s._p_ret_sum = ret_sum
+    s._p_ret_sq = ret_sq
+    s._p_ret_cnt = ret_cnt
+    s._p_gain_sum = gain_sum
+    s._p_loss_sum = loss_sum
+    s._p_tr_sum = tr_sum
+    s._p_tr_cnt = tr_cnt
+    s._p_vol_sum = vol_sum
+    s._p_vol_cnt = vol_cnt
+    s._p_turn_sum = turn_sum
+    s._p_turn_cnt = turn_cnt
+    s._p_ready = True
+
+
+@dataclass(slots=True)
 class _MarketPanel:
     dates: list[str]
     date_idx: dict[str, int]
@@ -261,9 +389,9 @@ def _ols_slope_r2(xs: list[float], ys: list[float]) -> tuple[float, float] | Non
     sxx = 0.0
     syy = 0.0
     sxy = 0.0
-    for x, y in zip(xs, ys):
-        dx = x - mx
-        dy = y - my
+    for i in range(n):
+        dx = xs[i] - mx
+        dy = ys[i] - my
         sxx += dx * dx
         syy += dy * dy
         sxy += dx * dy
@@ -271,85 +399,152 @@ def _ols_slope_r2(xs: list[float], ys: list[float]) -> tuple[float, float] | Non
         return None
     slope = sxy / sxx
     r2 = (sxy * sxy) / (sxx * syy)
-    return slope, max(0.0, min(1.0, r2))
+    return slope, (0.0 if r2 < 0.0 else (1.0 if r2 > 1.0 else r2))
 
 
 def _compute_benchmark_regime(bench: _Series | None, n_days: int) -> tuple[list[float | None], list[float | None], list[float | None]]:
-    """预计算沪深300基准的右偏修正 RSRS 序列、MA20 与 MA60（严格仅用截至当日数据）。"""
+    """预计算沪深300基准的右偏修正 RSRS 序列、MA20 与 MA60（严格仅用截至当日数据）。
+
+    18 日 High/Low OLS 与 600 日斜率标准分均采用窗口内两遍中心化计算（fsum 补偿求和），
+    彻底消除跨年二阶矩前缀和的灾难性浮点抵消与平盘零方差伪信号。
+    """
     rsrs_mod: list[float | None] = [None] * n_days
     ma20: list[float | None] = [None] * n_days
     ma60: list[float | None] = [None] * n_days
-    if bench is None:
+    if bench is None or n_days <= 0:
         return rsrs_mod, ma20, ma60
+    if not bench._p_ready:
+        _build_series_prefixes(bench)
 
+    ac_sum = bench._p_ac_sum
+    ac_cnt = bench._p_ac_cnt
+    b_low = bench.adj_low
+    b_high = bench.adj_high
+    isfinite = math.isfinite
+    sqrt_fn = math.sqrt
     slopes: list[float | None] = [None] * n_days
-    r2s: list[float | None] = [None] * n_days
-    win_reg = 18
+
+    size = n_days + 1
+    p_sl_cnt = [0] * size
+    p_sl_sum = [0.0] * size
+    p_sl_sq = [0.0] * size
+    acc_cnt = 0
+    acc_sum = 0.0
+    acc_sq = 0.0
+
     for t in range(n_days):
-        # 均线
+        k = t + 1
         if t >= 19:
-            vals20 = [bench.adj_close[i] for i in range(t - 19, t + 1) if bench.adj_close[i] is not None]
-            if len(vals20) >= 16:
-                ma20[t] = sum(vals20) / len(vals20)
+            cnt20 = ac_cnt[k] - ac_cnt[t - 19]
+            if cnt20 >= 16:
+                ma20[t] = (ac_sum[k] - ac_sum[t - 19]) / cnt20
         if t >= 59:
-            vals60 = [bench.adj_close[i] for i in range(t - 59, t + 1) if bench.adj_close[i] is not None]
-            if len(vals60) >= 48:
-                ma60[t] = sum(vals60) / len(vals60)
-        # 18日 High vs Low 回归
-        if t >= win_reg - 1:
+            cnt60 = ac_cnt[k] - ac_cnt[t - 59]
+            if cnt60 >= 48:
+                ma60[t] = (ac_sum[k] - ac_sum[t - 59]) / cnt60
+
+        sl: float | None = None
+        r2 = 0.0
+        if t >= 17:
             xs: list[float] = []
             ys: list[float] = []
-            for i in range(t - win_reg + 1, t + 1):
-                lo = bench.adj_low[i]
-                hi = bench.adj_high[i]
-                if lo is not None and hi is not None and lo > 0.0 and hi > 0.0:
+            for j in range(t - 17, k):
+                lo = b_low[j]
+                hi = b_high[j]
+                if lo is not None and hi is not None and isfinite(lo) and isfinite(hi) and lo > 0.0 and hi > 0.0:
                     xs.append(lo)
                     ys.append(hi)
-            res = _ols_slope_r2(xs, ys)
-            if res is not None:
-                slopes[t], r2s[t] = res
+            m = len(xs)
+            if m >= 5 and max(xs) != min(xs) and max(ys) != min(ys):
+                mx = sum(xs) / m
+                my = sum(ys) / m
+                sxx = 0.0
+                syy = 0.0
+                sxy = 0.0
+                for idx in range(m):
+                    dx = xs[idx] - mx
+                    dy = ys[idx] - my
+                    sxx += dx * dx
+                    syy += dy * dy
+                    sxy += dx * dy
+                if sxx > 1e-12 and syy > 1e-12:
+                    sl = sxy / sxx
+                    r2 = (sxy * sxy) / (sxx * syy)
+                    if r2 < 0.0:
+                        r2 = 0.0
+                    elif r2 > 1.0:
+                        r2 = 1.0
+                    slopes[t] = sl
+                    d_sl = sl - 1.0
+                    acc_cnt += 1
+                    acc_sum += d_sl
+                    acc_sq += d_sl * d_sl
 
-    # 滚动标准分（窗口最长 600 日，最短 40 日起算以兼容 160 日轻样本面板）
-    for t in range(n_days):
-        b = slopes[t]
-        r2 = r2s[t]
-        if b is None or r2 is None:
-            continue
-        start = max(0, t - 599)
-        hist = [slopes[i] for i in range(start, t + 1) if slopes[i] is not None]
-        if len(hist) < 35:
-            continue
-        mean_b = sum(hist) / len(hist)
-        var_b = sum((v - mean_b) ** 2 for v in hist) / len(hist)
-        std_b = math.sqrt(var_b)
-        if std_b <= 1e-9:
-            continue
-        z = (b - mean_b) / std_b
-        rsrs_mod[t] = z * r2
+        p_sl_cnt[k] = acc_cnt
+        p_sl_sum[k] = acc_sum
+        p_sl_sq[k] = acc_sq
+
+        if sl is not None:
+            start = 0 if t < 599 else t - 599
+            w_cnt = acc_cnt - p_sl_cnt[start]
+            if w_cnt >= 35:
+                mean_d = (acc_sum - p_sl_sum[start]) / w_cnt
+                var_b = (acc_sq - p_sl_sq[start]) / w_cnt - mean_d * mean_d
+                mean_s = 1.0 + mean_d
+                if var_b < 1e-10:
+                    win = [s_val for s_val in slopes[start:k] if s_val is not None]
+                    if len(win) < 35 or max(win) == min(win):
+                        var_b = 0.0
+                    else:
+                        mean_s = math.fsum(win) / len(win)
+                        var_b = math.fsum((x - mean_s) * (x - mean_s) for x in win) / len(win)
+                if var_b > 1e-18:
+                    std_b = sqrt_fn(var_b)
+                    if std_b > 1e-9:
+                        rsrs_mod[t] = ((sl - mean_s) / std_b) * r2
+
     return rsrs_mod, ma20, ma60
 
 
 def _zscore_map(raw: dict[str, float]) -> dict[str, float]:
-    """截面 MAD 去极值 + Z-Score 标准化（防止单只极端估值/涨幅扭曲因子合成）。"""
-    if len(raw) < 3:
+    """截面 MAD 去极值 + Z-Score 标准化（单次排序直取中位数，消除中间 clipped 字典与二次排序分配）。"""
+    n = len(raw)
+    if n < 3:
         return {k: 0.0 for k in raw}
-    vals = list(raw.values())
-    med = median(vals)
-    mad = median([abs(v - med) for v in vals])
+    vals = sorted(raw.values())
+    mid = n >> 1
+    med = vals[mid] if (n & 1) else 0.5 * (vals[mid - 1] + vals[mid])
+    devs = sorted(abs(v - med) for v in vals)
+    mad = devs[mid] if (n & 1) else 0.5 * (devs[mid - 1] + devs[mid])
     scale = 1.4826 * mad
     if scale > 1e-12:
         lo = med - 3.5 * scale
         hi = med + 3.5 * scale
-        clipped = {k: max(lo, min(hi, v)) for k, v in raw.items()}
-    else:
-        clipped = dict(raw)
-    cvals = list(clipped.values())
-    mean_v = sum(cvals) / len(cvals)
-    var_v = sum((v - mean_v) ** 2 for v in cvals) / len(cvals)
-    std_v = math.sqrt(var_v)
+        s_val = 0.0
+        for v in vals:
+            s_val += lo if v < lo else (hi if v > hi else v)
+        mean_v = s_val / n
+        s_var = 0.0
+        for v in vals:
+            cv = lo if v < lo else (hi if v > hi else v)
+            dv = cv - mean_v
+            s_var += dv * dv
+        std_v = math.sqrt(s_var / n)
+        if std_v <= 1e-12:
+            return {k: 0.0 for k in raw}
+        inv_std = 1.0 / std_v
+        return {k: ((lo if v < lo else (hi if v > hi else v)) - mean_v) * inv_std for k, v in raw.items()}
+
+    mean_v = sum(vals) / n
+    s_var = 0.0
+    for v in vals:
+        dv = v - mean_v
+        s_var += dv * dv
+    std_v = math.sqrt(s_var / n)
     if std_v <= 1e-12:
-        return {k: 0.0 for k in clipped}
-    return {k: (v - mean_v) / std_v for k, v in clipped.items()}
+        return {k: 0.0 for k in raw}
+    inv_std = 1.0 / std_v
+    return {k: (v - mean_v) * inv_std for k, v in raw.items()}
 
 
 def _series_return(s: _Series, t: int, lookback: int) -> float | None:
@@ -357,7 +552,7 @@ def _series_return(s: _Series, t: int, lookback: int) -> float | None:
         return None
     c1 = s.adj_close[t]
     c0 = s.adj_close[t - lookback]
-    if c1 is None or c0 is None or c0 <= 0.0:
+    if c1 is None or c0 is None or not math.isfinite(c1) or not math.isfinite(c0) or c1 <= 0.0 or c0 <= 0.0:
         return None
     return c1 / c0 - 1.0
 
@@ -365,27 +560,56 @@ def _series_return(s: _Series, t: int, lookback: int) -> float | None:
 def _series_vol(s: _Series, t: int, window: int) -> float | None:
     if t < window:
         return None
-    rets: list[float] = []
-    for i in range(t - window + 1, t + 1):
-        c1 = s.adj_close[i]
-        c0 = s.adj_close[i - 1]
-        if c1 is not None and c0 is not None and c0 > 0.0:
-            rets.append(c1 / c0 - 1.0)
-    if len(rets) < max(5, int(window * 0.7)):
+    if not s._p_ready:
+        _build_series_prefixes(s)
+    l_idx = t - window + 1
+    r_idx = t + 1
+    cnt = s._p_ret_cnt[r_idx] - s._p_ret_cnt[l_idx]
+    min_cnt = max(5, int(window * 0.7))
+    if cnt < min_cnt:
         return None
-    m = sum(rets) / len(rets)
-    var = sum((r - m) ** 2 for r in rets) / len(rets)
-    return math.sqrt(var)
+    s_r = s._p_ret_sum[r_idx] - s._p_ret_sum[l_idx]
+    sq_r = s._p_ret_sq[r_idx] - s._p_ret_sq[l_idx]
+    m = s_r / cnt
+    var = sq_r / cnt - m * m
+    if not math.isfinite(var):
+        return None
+    if var < 1e-10:
+        ac = s.adj_close
+        isfinite = math.isfinite
+        rets: list[float] = []
+        for j in range(max(1, l_idx), r_idx):
+            c_prev = ac[j - 1]
+            c_cur = ac[j]
+            if (
+                c_prev is not None
+                and c_cur is not None
+                and isfinite(c_prev)
+                and isfinite(c_cur)
+                and c_prev > 0.0
+                and c_cur > 0.0
+            ):
+                r = c_cur / c_prev - 1.0
+                if isfinite(r):
+                    rets.append(r)
+        if len(rets) < min_cnt:
+            return None
+        if max(rets) == min(rets):
+            return 0.0
+        m_loc = math.fsum(rets) / len(rets)
+        var = math.fsum((r - m_loc) * (r - m_loc) for r in rets) / len(rets)
+    return math.sqrt(var) if var > 0.0 else 0.0
 
 
 def _series_max_dd(s: _Series, t: int, window: int) -> float | None:
     if t < window:
         return None
+    ac = s.adj_close
     peak = 0.0
     worst = 0.0
     count = 0
     for i in range(t - window, t + 1):
-        c = s.adj_close[i]
+        c = ac[i]
         if c is None or c <= 0.0:
             continue
         count += 1
@@ -403,70 +627,68 @@ def _series_max_dd(s: _Series, t: int, window: int) -> float | None:
 def _series_ma(s: _Series, t: int, window: int) -> float | None:
     if t < window - 1:
         return None
-    vals = [s.adj_close[i] for i in range(t - window + 1, t + 1) if s.adj_close[i] is not None]
-    if len(vals) < max(4, int(window * 0.75)):
+    if not s._p_ready:
+        _build_series_prefixes(s)
+    l_idx = t - window + 1
+    r_idx = t + 1
+    cnt = s._p_ac_cnt[r_idx] - s._p_ac_cnt[l_idx]
+    if cnt < max(4, int(window * 0.75)):
         return None
-    return sum(vals) / len(vals)
+    return (s._p_ac_sum[r_idx] - s._p_ac_sum[l_idx]) / cnt
 
 
 def _series_rsi(s: _Series, t: int, window: int = 6) -> float | None:
     if t < window:
         return None
-    gains = 0.0
-    losses = 0.0
-    cnt = 0
-    for i in range(t - window + 1, t + 1):
-        c1 = s.adj_close[i]
-        c0 = s.adj_close[i - 1]
-        if c1 is None or c0 is None or c0 <= 0.0:
-            continue
-        cnt += 1
-        diff = c1 - c0
-        if diff > 0.0:
-            gains += diff
-        else:
-            losses -= diff
+    if not s._p_ready:
+        _build_series_prefixes(s)
+    l_idx = t - window + 1
+    r_idx = t + 1
+    cnt = s._p_ret_cnt[r_idx] - s._p_ret_cnt[l_idx]
     if cnt < window - 1:
         return None
+    losses = s._p_loss_sum[r_idx] - s._p_loss_sum[l_idx]
     if losses <= 1e-12:
         return 100.0
-    rs = (gains / cnt) / (losses / cnt)
-    return 100.0 - 100.0 / (1.0 + rs)
+    gains = s._p_gain_sum[r_idx] - s._p_gain_sum[l_idx]
+    return 100.0 - 100.0 / (1.0 + gains / losses)
 
 
 def _series_atr(s: _Series, t: int, window: int = 14) -> float | None:
     if t < window:
         return None
-    trs: list[float] = []
-    for i in range(t - window + 1, t + 1):
-        hi = s.adj_high[i]
-        lo = s.adj_low[i]
-        pc = s.adj_close[i - 1]
-        if hi is None or lo is None or pc is None or pc <= 0.0:
-            continue
-        tr = max(hi - lo, abs(hi - pc), abs(lo - pc))
-        trs.append(tr)
-    if len(trs) < max(5, window // 2):
+    if not s._p_ready:
+        _build_series_prefixes(s)
+    l_idx = t - window + 1
+    r_idx = t + 1
+    cnt = s._p_tr_cnt[r_idx] - s._p_tr_cnt[l_idx]
+    if cnt < max(5, window // 2):
         return None
-    return sum(trs) / len(trs)
+    return (s._p_tr_sum[r_idx] - s._p_tr_sum[l_idx]) / cnt
 
 
 def _series_avg_volume(s: _Series, t: int, window: int = 20) -> float | None:
     if t < window:
         return None
-    vols = [s.volume[i] for i in range(t - window, t) if s.volume[i] > 0.0]
-    if len(vols) < max(5, window // 2):
+    if not s._p_ready:
+        _build_series_prefixes(s)
+    cnt = s._p_vol_cnt[t] - s._p_vol_cnt[t - window]
+    if cnt < max(5, window // 2):
         return None
-    return sum(vols) / len(vols)
+    return (s._p_vol_sum[t] - s._p_vol_sum[t - window]) / cnt
 
 
 def _series_avg_turnover(s: _Series, t: int, window: int = 20) -> float | None:
     if t < window:
         return None
-    vals = [s.turnover[i] for i in range(t - window + 1, t + 1) if s.turnover[i] is not None and s.turnover[i] > 0.0]
-    if len(vals) < max(5, window // 2):
+    if not s._p_ready:
+        _build_series_prefixes(s)
+    l_idx = t - window + 1
+    r_idx = t + 1
+    cnt = s._p_turn_cnt[r_idx] - s._p_turn_cnt[l_idx]
+    if cnt < max(5, window // 2):
         return None
-    return sum(vals) / len(vals)
+    return (s._p_turn_sum[r_idx] - s._p_turn_sum[l_idx]) / cnt
 
 
 def _load_research_pg_panel(db) -> _MarketPanel | None:
@@ -611,6 +833,9 @@ def _load_research_pg_panel(db) -> _MarketPanel | None:
             if idx is not None and s is not None:
                 s.in_universe[idx] = True
 
+    for s_item in series_map.values():
+        _build_series_prefixes(s_item)
+
     bench = series_map.get(BENCHMARK_CODE)
     rsrs_mod, ma20, ma60 = _compute_benchmark_regime(bench, n_days)
     panel = _MarketPanel(
@@ -718,6 +943,7 @@ def _build_panel_from_charts(
             s.tradable[idx] = cl is not None and cl > 0.0 and vol > 0.0
             if cl is not None and cl > 0.0:
                 prev_c = cl
+        _build_series_prefixes(s)
         series_map[code] = s
 
     bench = series_map.get(bench_code)
@@ -2514,20 +2740,20 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
     return get_bot_detail(db, int(bot_id), feed=feed)
 
 
-def update_bot_status(db, bot_id: int, status: str) -> dict:
+def update_bot_status(db, bot_id: int, status: str, *, feed: market_feed.MarketFeed | None = None) -> dict:
     if status not in ("active", "paused"):
         raise ValueError("策略舱状态仅支持 active 或 paused")
-    workbench_v2.ensure_v2_schema(db)
+    workbench_v2.ensure_v2_schema(db, feed=feed)
     with db_backend.transaction(db):
         row = db.execute("SELECT id FROM v2_quant_bots WHERE id = ?", (int(bot_id),)).fetchone()
         if row is None:
             raise KeyError(f"未找到自动策略舱 #{bot_id}")
         db.execute("UPDATE v2_quant_bots SET status = ? WHERE id = ?", (status, int(bot_id)))
-    return get_bot_detail(db, int(bot_id))
+    return get_bot_detail(db, int(bot_id), feed=feed)
 
 
-def delete_bot(db, bot_id: int) -> dict:
-    workbench_v2.ensure_v2_schema(db)
+def delete_bot(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -> dict:
+    workbench_v2.ensure_v2_schema(db, feed=feed)
     with db_backend.transaction(db):
         row = db.execute("SELECT id FROM v2_quant_bots WHERE id = ?", (int(bot_id),)).fetchone()
         if row is None:
@@ -2539,21 +2765,33 @@ def delete_bot(db, bot_id: int) -> dict:
     return {"ok": True, "deleted_id": int(bot_id)}
 
 
-def _format_bot_row(db, row, quotes: dict[str, dict], *, include_orders: bool = False) -> dict:
+def _format_bot_row(
+    db,
+    row,
+    quotes: dict[str, dict],
+    *,
+    include_orders: bool = False,
+    pos_rows: list | None = None,
+    nav_rows: list | None = None,
+    order_rows: list | None = None,
+) -> dict:
     bot_id = int(row["id"])
     strategy_id = str(row["strategy_id"])
     spec = STRATEGY_BY_ID.get(strategy_id, {"name": strategy_id, "category": "量化", "category_tone": "neutral"})
     initial_cash = float(row["initial_cash"])
     cash = float(row["cash"])
-    pos_rows = db.execute(
-        "SELECT * FROM v2_quant_positions WHERE bot_id = ? ORDER BY opened_date DESC, code ASC",
-        (bot_id,),
-    ).fetchall()
+    if pos_rows is None:
+        pos_rows = db.execute(
+            "SELECT * FROM v2_quant_positions WHERE bot_id = ? ORDER BY opened_date DESC, code ASC",
+            (bot_id,),
+        ).fetchall()
 
     positions: list[dict] = []
     mv = 0.0
     for pr in pos_rows:
         code = str(pr["code"])
+        is_etf = market_feed.is_etf_code(code)
+        digits = 3 if is_etf else 2
         qty = int(pr["quantity"])
         avg_cost = float(pr["avg_cost"])
         px, _, _, _ = _bot_quote_price(code, quotes, avg_cost)
@@ -2566,13 +2804,13 @@ def _format_bot_row(db, row, quotes: dict[str, dict], *, include_orders: bool = 
                 "code": code,
                 "name": str(pr["name"]),
                 "quantity": qty,
-                "avg_cost": round(avg_cost, 3 if market_feed.is_etf_code(code) else 2),
-                "price": round(px, 3 if market_feed.is_etf_code(code) else 2),
+                "avg_cost": round(avg_cost, digits),
+                "price": round(px, digits),
                 "market_value": round(val, 2),
                 "pnl": round(pnl, 2),
                 "pnl_pct": round(pnl_pct, 2),
                 "opened_date": str(pr["opened_date"]),
-                "stop_price": round(float(pr["stop_price"]), 3 if market_feed.is_etf_code(code) else 2) if pr["stop_price"] is not None else None,
+                "stop_price": round(float(pr["stop_price"]), digits) if pr["stop_price"] is not None else None,
                 "entry_reason": str(pr["entry_reason"]),
             }
         )
@@ -2583,10 +2821,11 @@ def _format_bot_row(db, row, quotes: dict[str, dict], *, include_orders: bool = 
     for p in positions:
         p["weight_pct"] = round(p["market_value"] / equity * 100.0, 1) if equity > 0.0 else 0.0
 
-    nav_rows = db.execute(
-        "SELECT day, equity, return_pct, benchmark_return_pct, position_count, regime_note FROM v2_quant_nav WHERE bot_id = ? ORDER BY day ASC",
-        (bot_id,),
-    ).fetchall()
+    if nav_rows is None:
+        nav_rows = db.execute(
+            "SELECT day, equity, return_pct, benchmark_return_pct, position_count, regime_note FROM v2_quant_nav WHERE bot_id = ? ORDER BY day ASC",
+            (bot_id,),
+        ).fetchall()
     nav_curve = [
         {
             "date": str(nr["day"]),
@@ -2635,10 +2874,11 @@ def _format_bot_row(db, row, quotes: dict[str, dict], *, include_orders: bool = 
         "nav_curve": nav_curve,
     }
     if include_orders:
-        order_rows = db.execute(
-            "SELECT * FROM v2_quant_orders WHERE bot_id = ? ORDER BY id DESC LIMIT 60",
-            (bot_id,),
-        ).fetchall()
+        if order_rows is None:
+            order_rows = db.execute(
+                "SELECT * FROM v2_quant_orders WHERE bot_id = ? ORDER BY id DESC LIMIT 60",
+                (bot_id,),
+            ).fetchall()
         out["orders"] = [
             {
                 "id": int(o["id"]),
@@ -2666,26 +2906,79 @@ def _format_bot_row(db, row, quotes: dict[str, dict], *, include_orders: bool = 
 def get_bot_detail(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -> dict:
     feed = feed or market_feed.default_feed()
     workbench_v2.ensure_v2_schema(db, feed=feed)
-    row = db.execute("SELECT * FROM v2_quant_bots WHERE id = ?", (int(bot_id),)).fetchone()
+    bid = int(bot_id)
+    row = db.execute("SELECT * FROM v2_quant_bots WHERE id = ?", (bid,)).fetchone()
     if row is None:
         raise KeyError(f"未找到自动策略舱 #{bot_id}")
-    pos_codes = [str(r["code"]) for r in db.execute("SELECT code FROM v2_quant_positions WHERE bot_id = ?", (int(bot_id),)).fetchall()]
+    pos_rows = db.execute(
+        "SELECT * FROM v2_quant_positions WHERE bot_id = ? ORDER BY opened_date DESC, code ASC",
+        (bid,),
+    ).fetchall()
+    pos_codes = [str(r["code"]) for r in pos_rows]
     quotes = feed.batch_quotes(pos_codes) if pos_codes else {}
-    return _format_bot_row(db, row, quotes, include_orders=True)
+    return _format_bot_row(db, row, quotes, include_orders=True, pos_rows=pos_rows)
 
 
 def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dict:
-    """返回量化自动模拟总览：7 套成熟策略体检卡、用户所有策略舱实盘态与手动账户同场 PK 榜。"""
+    """返回量化自动模拟总览：7 套成熟策略体检卡、用户所有策略舱实盘态与手动账户同场 PK 榜。
+
+    性能优化：将原先 1 + 3B 次 N+1 策略舱逐表查询合并为 4 次常数级批量读取（窗口函数分区限流 Top 60 日志）。
+    """
     feed = feed or market_feed.default_feed()
     workbench_v2.ensure_v2_schema(db, feed=feed)
 
     strategies = _strategy_showcase_metrics(db, feed=feed)
     bot_rows = db.execute("SELECT * FROM v2_quant_bots ORDER BY id DESC").fetchall()
-    all_pos_codes = [
-        str(r["code"]) for r in db.execute("SELECT DISTINCT code FROM v2_quant_positions").fetchall()
-    ]
-    quotes = feed.batch_quotes(all_pos_codes) if all_pos_codes else {}
-    bots = [_format_bot_row(db, r, quotes, include_orders=True) for r in bot_rows]
+    if bot_rows:
+        all_pos_rows = db.execute(
+            "SELECT * FROM v2_quant_positions ORDER BY bot_id ASC, opened_date DESC, code ASC"
+        ).fetchall()
+        pos_by_bot: dict[int, list] = {}
+        seen_codes: dict[str, None] = {}
+        for pr in all_pos_rows:
+            pos_by_bot.setdefault(int(pr["bot_id"]), []).append(pr)
+            seen_codes[str(pr["code"])] = None
+
+        all_nav_rows = db.execute(
+            "SELECT bot_id, day, equity, return_pct, benchmark_return_pct, position_count, regime_note FROM v2_quant_nav ORDER BY bot_id ASC, day ASC"
+        ).fetchall()
+        nav_by_bot: dict[int, list] = {}
+        for nr in all_nav_rows:
+            nav_by_bot.setdefault(int(nr["bot_id"]), []).append(nr)
+
+        all_order_rows = db.execute(
+            """
+            SELECT id, bot_id, trade_date, signal_date, code, name, side, quantity,
+                   exec_price, amount, fee, status, realized_pnl, reason, created_at
+            FROM (
+                SELECT id, bot_id, trade_date, signal_date, code, name, side, quantity,
+                       exec_price, amount, fee, status, realized_pnl, reason, created_at,
+                       ROW_NUMBER() OVER (PARTITION BY bot_id ORDER BY id DESC) AS _rn
+                FROM v2_quant_orders
+            ) _q
+            WHERE _rn <= 60
+            ORDER BY bot_id ASC, id DESC
+            """
+        ).fetchall()
+        orders_by_bot: dict[int, list] = {}
+        for orow in all_order_rows:
+            orders_by_bot.setdefault(int(orow["bot_id"]), []).append(orow)
+
+        quotes = feed.batch_quotes(list(seen_codes)) if seen_codes else {}
+        bots = [
+            _format_bot_row(
+                db,
+                r,
+                quotes,
+                include_orders=True,
+                pos_rows=pos_by_bot.get(int(r["id"]), []),
+                nav_rows=nav_by_bot.get(int(r["id"]), []),
+                order_rows=orders_by_bot.get(int(r["id"]), []),
+            )
+            for r in bot_rows
+        ]
+    else:
+        bots = []
 
     manual = workbench_v2.get_account_overview(db, feed=feed)
     ms = manual["summary"]

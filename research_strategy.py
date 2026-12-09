@@ -1,12 +1,11 @@
 """沪深300周名单历史研究；账户、前瞻证据和模型采纳均由独立模块管理。"""
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import deque
 from datetime import date
 from itertools import groupby
-from math import floor, isfinite
+from math import floor, fsum, isfinite, sqrt
 from operator import itemgetter
-from statistics import pstdev
 
 from live_ledger import FEE_BPS, _fee_cents, _min_buy_lot, _size_buy, _to_cents, open_trade_block
 
@@ -35,96 +34,182 @@ ASSUMPTIONS = (
 
 
 def _positive(value):
-    return value is not None and isfinite(value) and value > 0
+    return value is not None and isfinite(value) and value > 0.0
 
 
 def _usable(bar):
-    return (bar is not None and _positive(bar['close']) and _positive(bar['adjusted_close'])
-            and _positive(bar['back_adjust_factor']) and _positive(bar['open']))
+    if bar is None:
+        return False
+    c = bar['close']
+    ac = bar['adjusted_close']
+    baf = bar['back_adjust_factor']
+    op = bar['open']
+    return (
+        c is not None and c > 0.0 and isfinite(c)
+        and ac is not None and ac > 0.0 and isfinite(ac)
+        and baf is not None and baf > 0.0 and isfinite(baf)
+        and op is not None and op > 0.0 and isfinite(op)
+    )
 
 
 def _drawdown(values):
     peak = values[0]
-    worst = 0.
+    worst = 0.0
     for value in values:
-        peak = max(peak, value)
-        worst = max(worst, 1 - value/peak)
+        if value > peak:
+            peak = value
+        else:
+            dd = 1.0 - value / peak
+            if dd > worst:
+                worst = dd
     return worst
+
+
+def _pstdev5(p0: float, p1: float, p2: float, p3: float, p4: float, p5: float) -> float:
+    """5日次日收益高精度总体标准差计算（fsum 精确累加 + 等值短路防浮点残差）。"""
+    r0 = p1 / p0 - 1.0
+    r1 = p2 / p1 - 1.0
+    r2 = p3 / p2 - 1.0
+    r3 = p4 / p3 - 1.0
+    r4 = p5 / p4 - 1.0
+    if r0 == r1 == r2 == r3 == r4:
+        return 0.0
+    m = fsum((r0, r1, r2, r3, r4)) / 5.0
+    d0 = r0 - m
+    d1 = r1 - m
+    d2 = r2 - m
+    d3 = r3 - m
+    d4 = r4 - m
+    return sqrt(fsum((d0 * d0, d1 * d1, d2 * d2, d3 * d3, d4 * d4)) / 5.0)
 
 
 class _History:
     def __init__(self):
-        self.prices = {}
-        self.amounts = {}
-        self.turnovers = {}
-        self.last = {}
+        # 每个槽位保存 [prices_list, amounts_deque20, turnovers_deque20, last_seen_idx]，超过 256 项摊还 O(1) 截断。
+        self._slots = {}
         self.index = -1
         self.date = None
 
     def append_day(self, day, bars):
         self.index += 1
+        idx = self.index
+        prev_idx = idx - 1
         self.date = day
+        slots = self._slots
         for b in bars:
-            code = b['code']
-            if not _positive(b['adjusted_close']):
+            ac = b['adjusted_close']
+            if ac is None or ac <= 0.0 or not isfinite(ac):
                 continue
-            if self.last.get(code) != self.index-1 or code not in self.prices:
-                self.prices[code] = deque(maxlen=121)
-                self.amounts[code] = deque(maxlen=20)
-                self.turnovers[code] = deque(maxlen=20)
-            self.prices[code].append(b['adjusted_close'])
-            if b['tradable'] and b['volume'] > 0:
-                amt = b['amount'] if 'amount' in b else None
-                turn = b['turnover'] if 'turnover' in b else None
-                self.amounts[code].append(amt if _positive(amt) else None)
-                self.turnovers[code].append(turn if _positive(turn) else None)
+            code = b['code']
+            slot = slots.get(code)
+            if slot is None or slot[3] != prev_idx:
+                p_list = [ac]
+                a_dq = deque(maxlen=20)
+                t_dq = deque(maxlen=20)
+                slot = [p_list, a_dq, t_dq, idx]
+                slots[code] = slot
             else:
-                self.amounts[code].append(None)
-                self.turnovers[code].append(None)
-            self.last[code] = self.index
+                p_list = slot[0]
+                p_list.append(ac)
+                if len(p_list) > 256:
+                    del p_list[:-121]
+                a_dq = slot[1]
+                t_dq = slot[2]
+                slot[3] = idx
+            if b['tradable'] and b['volume'] > 0:
+                amt = b.get('amount')
+                turn = b.get('turnover')
+                a_dq.append(amt if (amt is not None and amt > 0.0 and isfinite(amt)) else None)
+                t_dq.append(turn if (turn is not None and turn > 0.0 and isfinite(turn)) else None)
+            else:
+                a_dq.append(None)
+                t_dq.append(None)
 
     def rank(self, session, horizon):
-        ranked = {'momentum': [], 'candidate': []}
-        excluded = Counter()
+        mom_rows = []
+        cand_rows = []
+        excl_halt = 0
+        excl_quote = 0
+        excl_hist = 0
+        idx = self.index
+        same_date = self.date == session['date']
+        slots = self._slots
+        need_len = horizon + 1
+
         for bar in session['stocks']:
-            code = bar['code']
             if bar['is_st'] or not bar['tradable'] or bar['volume'] <= 0:
-                excluded['风险警示、停牌或无成交量'] += 1
+                excl_halt += 1
                 continue
             if not _usable(bar):
-                excluded['当日报价或复权缺失'] += 1
+                excl_quote += 1
                 continue
-            if (self.date != session['date'] or self.last.get(code) != self.index or
-                    len(self.prices[code]) < horizon+1):
-                excluded['截至信号日连续复权收盘不足'] += 1
+            code = bar['code']
+            slot = slots.get(code)
+            if not same_date or slot is None or slot[3] != idx or len(slot[0]) < need_len:
+                excl_hist += 1
                 continue
-            prices = list(self.prices[code])[-horizon-1:]
-            momentum = prices[-1]/prices[0]-1
-            for name in ranked:
-                if name == 'momentum':
-                    score, factors = momentum, {'momentum':momentum}
-                    reason = f'{horizon}日后复权涨幅 {momentum:+.2%}'
-                elif horizon == 5:
-                    vol = pstdev(b/a-1 for a,b in zip(prices,prices[1:]))
-                    score, factors = momentum-vol, {'momentum':momentum,'daily_volatility':vol}
-                    reason = f'5日涨幅 {momentum:+.2%}，日收益波动 {vol:.2%}'
-                else:
-                    window = prices if horizon == 20 else prices[:-20]
-                    trend = window[-1]/window[0]-1
-                    dd = _drawdown(window)
-                    score, factors = trend-dd, {'momentum':trend, 'max_drawdown':dd}
-                    period = '20日' if horizon == 20 else '120日前至20日前'
-                    reason = f'{period}涨幅 {trend:+.2%}，区间收盘最大回撤 {dd:.2%}'
-                ranked[name].append(dict(code=code,name=bar['name'],score=score,factors=factors,reason=reason))
+            p_all = slot[0]
+            p_end = p_all[-1]
+            p_base = p_all[-need_len]
+            momentum = p_end / p_base - 1.0
+            name = bar['name']
+            mom_rows.append({
+                'code': code,
+                'name': name,
+                'score': momentum,
+                'factors': {'momentum': momentum},
+                'reason': f'{horizon}日后复权涨幅 {momentum:+.2%}',
+            })
+            if horizon == 5:
+                vol = _pstdev5(p_all[-6], p_all[-5], p_all[-4], p_all[-3], p_all[-2], p_end)
+                cand_rows.append({
+                    'code': code,
+                    'name': name,
+                    'score': momentum - vol,
+                    'factors': {'momentum': momentum, 'daily_volatility': vol},
+                    'reason': f'5日涨幅 {momentum:+.2%}，日收益波动 {vol:.2%}',
+                })
+            elif horizon == 20:
+                dd = _drawdown(p_all[-21:])
+                cand_rows.append({
+                    'code': code,
+                    'name': name,
+                    'score': momentum - dd,
+                    'factors': {'momentum': momentum, 'max_drawdown': dd},
+                    'reason': f'20日涨幅 {momentum:+.2%}，区间收盘最大回撤 {dd:.2%}',
+                })
+            else:
+                window = p_all[-121:-20]
+                trend = window[-1] / window[0] - 1.0
+                dd = _drawdown(window)
+                cand_rows.append({
+                    'code': code,
+                    'name': name,
+                    'score': trend - dd,
+                    'factors': {'momentum': trend, 'max_drawdown': dd},
+                    'reason': f'120日前至20日前涨幅 {trend:+.2%}，区间收盘最大回撤 {dd:.2%}',
+                })
+
+        excluded = {}
+        if excl_halt:
+            excluded['风险警示、停牌或无成交量'] = excl_halt
+        if excl_quote:
+            excluded['当日报价或复权缺失'] = excl_quote
+        if excl_hist:
+            excluded['截至信号日连续复权收盘不足'] = excl_hist
         delisted = session['delisted_members']
         if delisted:
-            excluded['已终止上市（周快照待调出）'] += len(delisted)
-        for name, rows in ranked.items():
-            rows.sort(key=lambda row:(-row['score'],row['code']))
-            ranked[name] = [dict(row,rank=i) for i,row in enumerate(rows[:3],1)]
+            excluded['已终止上市（周快照待调出）'] = len(delisted)
+
+        mom_rows.sort(key=lambda row: (-row['score'], row['code']))
+        cand_rows.sort(key=lambda row: (-row['score'], row['code']))
+        ranked = {
+            'momentum': [dict(row, rank=i) for i, row in enumerate(mom_rows[:3], 1)],
+            'candidate': [dict(row, rank=i) for i, row in enumerate(cand_rows[:3], 1)],
+        }
         total_members = len(session['stocks']) + len(session['missing_members']) + len(delisted)
-        eligible = len(session['stocks']) - (sum(excluded.values()) - len(delisted))
-        return ranked, dict(members=total_members, eligible=eligible, excluded=dict(excluded))
+        eligible = len(session['stocks']) - (excl_halt + excl_quote + excl_hist)
+        return ranked, {'members': total_members, 'eligible': eligible, 'excluded': excluded}
 
 
 def _open_block(bar, side, day=None):

@@ -270,6 +270,7 @@ def v2_personal_ddl(schema_prefix: str = "", *, pg: bool = False) -> tuple[str, 
             PRIMARY KEY(bot_id, day)
         )
         """,
+        f"CREATE INDEX IF NOT EXISTS idx_v2_quant_orders_bot_id ON {p}v2_quant_orders(bot_id, id DESC)",
     )
 
 
@@ -290,6 +291,9 @@ def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
         with db_backend.transaction(db):
             for sql in v2_personal_ddl("", pg=is_pg):
                 db.execute(sql)
+    else:
+        with db_backend.transaction(db):
+            db.execute("CREATE INDEX IF NOT EXISTS idx_v2_quant_orders_bot_id ON v2_quant_orders(bot_id, id DESC)")
     row = db.execute("SELECT initial_cash, cash, seeded_watchlist FROM v2_account WHERE id = 1").fetchone()
     if row is None:
         stamp = _now_iso(feed)
@@ -950,14 +954,15 @@ def get_account_overview(
             {c: quotes[c] for c in {str(r["code"]) for r in pending_rows} if c in quotes},
             feed=feed,
         )
-        pos_rows = db.execute("SELECT * FROM v2_positions ORDER BY updated_at DESC").fetchall()
 
-    acc = db.execute("SELECT initial_cash, cash, created_at FROM v2_account WHERE id = 1").fetchone()
+    # 网络 I/O 后在同一事务内紧邻重读现金、待撮合挂单与持仓，彻底消除并发下单 TOCTOU 导致的冻结资金蒸发与脏净值写入。
+    with db_backend.transaction(db):
+        acc = db.execute("SELECT initial_cash, cash, created_at FROM v2_account WHERE id = 1").fetchone()
+        pending_orders = db.execute("SELECT * FROM v2_orders WHERE status = 'pending' ORDER BY id DESC").fetchall()
+        pos_rows = db.execute("SELECT * FROM v2_positions ORDER BY updated_at DESC").fetchall()
+        order_rows = db.execute("SELECT * FROM v2_orders ORDER BY id DESC LIMIT 60").fetchall()
     initial_cash = float(acc["initial_cash"])
     available_cash = round(float(acc["cash"]), 2)
-    # 独立查询全部待成交挂单（不加 LIMIT），防止超过 60 笔历史单后漏算冻结资金与可卖股数。
-    pending_orders = db.execute("SELECT * FROM v2_orders WHERE status = 'pending' ORDER BY id DESC").fetchall()
-    order_rows = db.execute("SELECT * FROM v2_orders ORDER BY id DESC LIMIT 60").fetchall()
 
     frozen_cash = round(sum(float(r["frozen_cash"]) for r in pending_orders if str(r["side"]) == "buy"), 2)
     pending_sell_by_code: dict[str, int] = {}
@@ -1418,7 +1423,13 @@ def reset_account(db, *, initial_cash: float = DEFAULT_INITIAL_CASH, feed: marke
 
 
 _SCORED_POOL_LOCK = threading.Lock()
-_SCORED_POOL_CACHE: dict[tuple[int, str, str], tuple[object, list[dict], dict[str, int]]] = {}
+_SCORED_POOL_CACHE: dict[
+    tuple[int, str, str],
+    tuple[object, list[dict], list[tuple[dict, str]], dict[str, int]],
+] = {}
+_POOL_OPTIONS: tuple[dict[str, str], ...] = tuple(
+    {"id": k, "label": v["label"]} for k, v in market_feed.POOL_DEFS.items()
+)
 
 
 SCREENER_SORT_FIELDS = frozenset({"total_score", "price", "pct_change", "chg_5d", "chg_60d"})
@@ -1430,6 +1441,36 @@ def _screener_sort_key(row: dict, sort_by: str, sort_dir: str) -> tuple:
     valid = raw is not None and math.isfinite(raw)
     primary = 0.0 if not valid else (-float(raw) if sort_dir == "desc" else float(raw))
     return (0 if valid else 1, primary, -float(row["total_score"]), row["code"])
+
+
+def _pool_snapshot_token(feed: market_feed.MarketFeed, raw_items: list[dict]) -> object:
+    """真实 MarketFeed 采用 O(1) SWR 缓存首元素对象引用判定；自定义数据源采用全评分字段元组指纹确保变更即时失效。"""
+    if type(feed) is market_feed.MarketFeed:
+        return raw_items[0]
+    return tuple(
+        (
+            it.get("code"),
+            it.get("name"),
+            it.get("industry"),
+            it.get("price"),
+            it.get("pct_change"),
+            it.get("chg_5d"),
+            it.get("chg_60d"),
+            it.get("volume_ratio"),
+            it.get("turnover_rate"),
+            it.get("high"),
+            it.get("low"),
+            it.get("pe_dynamic"),
+            it.get("pb"),
+            it.get("roe"),
+            it.get("revenue_yoy"),
+            it.get("net_profit_yoy"),
+            it.get("total_mv_yi"),
+            it.get("is_st"),
+            it.get("tradable"),
+        )
+        for it in raw_items
+    )
 
 
 def screen_pool(
@@ -1445,7 +1486,7 @@ def screen_pool(
     sort_dir: str = "desc",
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
-    """运行 0-100 多维量化选股雷达，按指定指标全池排序并支持关键字过滤与分页。"""
+    """运行 0-100 多维量化选股雷达，按指定指标全池排序并支持关键字过滤与分页（预计算小写检索索引）。"""
     feed = market_feed.default_feed() if feed is None else feed
     ensure_v2_schema(db, feed=feed)
     if mode not in quant_v2.MODES:
@@ -1463,58 +1504,71 @@ def screen_pool(
     watch_set = set(watch_codes)
     raw_items = feed.pool_snapshot(pool, watch_codes=watch_codes)
 
-    # 对真实 MarketFeed 的同一批 SWR 缓存快照复用四维打分与排序结果，避免 500 股热请求重复打分
-    can_cache = pool != "watchlist" and type(feed) is market_feed.MarketFeed and len(raw_items) > 0
+    can_cache = pool != "watchlist" and len(raw_items) > 0
+    is_real_feed = type(feed) is market_feed.MarketFeed
     cache_key = (id(feed), pool, mode)
     cached_scored: list[dict] | None = None
+    search_pairs: list[tuple[dict, str]] | None = None
     counts: dict[str, int] | None = None
+    snap_token: object = None
     if can_cache:
-        anchor = raw_items[0]
+        snap_token = _pool_snapshot_token(feed, raw_items)
         with _SCORED_POOL_LOCK:
             hit = _SCORED_POOL_CACHE.get(cache_key)
-            if hit is not None and hit[0] is anchor:
+            if hit is not None and (hit[0] is snap_token if is_real_feed else hit[0] == snap_token):
                 cached_scored = hit[1]
-                counts = dict(hit[2])
+                search_pairs = hit[2]
+                counts = dict(hit[3])
 
-    if cached_scored is None or counts is None:
-        base_scored = [quant_v2.score_pool_item(item, mode=mode) for item in raw_items]
+    if cached_scored is None or search_pairs is None or counts is None:
+        score_fn = quant_v2.score_pool_item
+        base_scored = [score_fn(item, mode=mode) for item in raw_items]
         base_scored.sort(
             key=lambda x: (-x["total_score"], -(x["pct_change"] if x["pct_change"] is not None else 0.0), x["code"])
         )
         computed_counts = {"strong_bull": 0, "pullback_watch": 0, "neutral": 0, "avoid": 0}
+        built_pairs: list[tuple[dict, str]] = []
+        append_pair = built_pairs.append
         for s in base_scored:
             computed_counts[s["rating"]] += 1
+            append_pair((s, f"{s['code']} {s['name']} {s['industry']}".lower()))
         if can_cache:
             with _SCORED_POOL_LOCK:
-                _SCORED_POOL_CACHE[cache_key] = (raw_items[0], base_scored, computed_counts)
+                if len(_SCORED_POOL_CACHE) >= 64 and cache_key not in _SCORED_POOL_CACHE:
+                    _SCORED_POOL_CACHE.clear()
+                _SCORED_POOL_CACHE[cache_key] = (snap_token, base_scored, built_pairs, computed_counts)
         cached_scored = base_scored
+        search_pairs = built_pairs
         counts = dict(computed_counts)
 
-    filtered: list[dict] = []
-    for s in cached_scored:
-        if rating_filter != "all" and s["rating"] != rating_filter:
-            continue
-        if q_norm:
-            hay = f"{s['code']} {s['name']} {s['industry']}".lower()
-            if q_norm not in hay:
-                continue
-        filtered.append(s)
+    if rating_filter == "all" and not q_norm:
+        filtered = list(cached_scored) if (sort_by, sort_dir) != ("total_score", "desc") else cached_scored
+    elif not q_norm:
+        filtered = [s for s in cached_scored if s["rating"] == rating_filter]
+    elif rating_filter == "all":
+        filtered = [s for s, hay in search_pairs if q_norm in hay]
+    else:
+        filtered = [s for s, hay in search_pairs if s["rating"] == rating_filter and q_norm in hay]
 
     if (sort_by, sort_dir) != ("total_score", "desc"):
         filtered.sort(key=lambda row: _screener_sort_key(row, sort_by, sort_dir))
 
     matched_count = len(filtered)
     sliced = filtered[safe_offset : safe_offset + safe_limit]
-    rows = []
-    for s in sliced:
-        row = dict(s)
-        row["in_watchlist"] = s["code"] in watch_set
-        rows.append(row)
+    rows = [
+        {
+            **s,
+            "dimensions": dict(s["dimensions"]),
+            "levels": dict(s["levels"]),
+            "in_watchlist": s["code"] in watch_set,
+        }
+        for s in sliced
+    ]
 
     return {
         "pool": pool,
         "pool_label": market_feed.POOL_DEFS[pool]["label"],
-        "pools": [{"id": k, "label": v["label"]} for k, v in market_feed.POOL_DEFS.items()],
+        "pools": [dict(p) for p in _POOL_OPTIONS],
         "mode": mode,
         "mode_label": "短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
         "sort_by": sort_by,

@@ -1,4 +1,6 @@
 """仅从个人数据库提供页面和 JSON 数据。"""
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
@@ -30,6 +32,10 @@ import quant_auto
 import workbench_v2
 
 SYMBOL = re.compile(r"(?:sh|sz)\.[0-9]{6}")
+_RE_LLM_PROVIDER_DEL = re.compile(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]{0,39}")
+_RE_DECISION_ACK = re.compile(r"/api/decisions/[0-9]+/ack")
+_RE_WATCHLIST_DEL = re.compile(r"/api/watchlist/(?:sh|sz)\.[0-9]{6}")
+_RE_ORDER_CANCEL = re.compile(r"/api/orders/[0-9]+/cancel")
 ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 GZIP_MIN_BYTES = 512
@@ -45,6 +51,15 @@ _LLM_PG_SUMMARY_CACHE: dict[tuple[str, str | None], tuple[float, str, str | None
 def _accepts_gzip(accept_encoding: str | None) -> bool:
     if not accept_encoding:
         return False
+    # 热路径：标准浏览器/客户端头（如 "gzip, deflate, br" 或 "gzip"，无分号权重参数）零分配 C 层匹配
+    if ";" not in accept_encoding:
+        if (
+            accept_encoding == "gzip"
+            or accept_encoding.startswith("gzip,")
+            or ", gzip," in accept_encoding
+            or accept_encoding.endswith(", gzip")
+        ):
+            return True
     for part in accept_encoding.split(","):
         tokens = [t.strip() for t in part.lower().split(";") if t.strip()]
         if not tokens or tokens[0] not in ("gzip", "x-gzip"):
@@ -157,14 +172,17 @@ class _SessionAuthCache:
     def resolve_get(self, cookie_header: str | None) -> tuple[bool, dict | None] | None:
         env_flag = os.environ.get("GUANSHI_AUTH_REQUIRED", "").strip()
         now_m = time.monotonic()
-        token = auth_service.extract_session_token(cookie_header)
+        active_entry = self._active_entry
+        if active_entry is None or now_m >= active_entry[0] or active_entry[1] != env_flag:
+            return None
+        token = auth_service.extract_session_token(cookie_header) if cookie_header else None
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest() if token is not None else None
         with self._lock:
             if self._active_entry is None or now_m >= self._active_entry[0] or self._active_entry[1] != env_flag:
                 return None
             active = True if self.force_auth_required else self._active_entry[2]
-            if token is None:
+            if token_hash is None:
                 return active, None
-            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
             sess_hit = self._sessions.get(token_hash)
             if sess_hit is None or now_m >= sess_hit[0]:
                 self._sessions.pop(token_hash, None)
@@ -174,20 +192,24 @@ class _SessionAuthCache:
     def query_and_store(self, db, cookie_header: str | None) -> tuple[bool, dict | None]:
         env_flag = os.environ.get("GUANSHI_AUTH_REQUIRED", "").strip()
         active = True if self.force_auth_required else auth_service.is_auth_active(db)
-        token = auth_service.extract_session_token(cookie_header)
-        session_user = auth_service.authenticate_cookie(db, cookie_header) if token is not None else None
+        token = auth_service.extract_session_token(cookie_header) if cookie_header else None
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest() if token is not None else None
+        session_user = (
+            auth_service.authenticate_cookie(db, cookie_header, _token=token, _token_hash=token_hash)
+            if token is not None
+            else None
+        )
         now_m = time.monotonic()
         exp = now_m + self.ttl_seconds
         with self._lock:
             self._active_entry = (exp, env_flag, active)
-            if token is not None and session_user is not None:
+            if token_hash is not None and session_user is not None:
                 if len(self._sessions) >= self.max_sessions:
                     expired = [k for k, v in self._sessions.items() if now_m >= v[0]]
                     for k in expired:
                         self._sessions.pop(k, None)
                     while len(self._sessions) >= self.max_sessions:
                         self._sessions.pop(next(iter(self._sessions)), None)
-                token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
                 self._sessions[token_hash] = (exp, dict(session_user))
         return active, session_user
 
@@ -393,11 +415,11 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             if action == "rebalance":
                 return quant_auto.sync_bot(db, raw_id, force_rebalance=True, feed=feed)
             if action == "pause":
-                return quant_auto.update_bot_status(db, raw_id, "paused")
+                return quant_auto.update_bot_status(db, raw_id, "paused", feed=feed)
             if action == "resume":
-                return quant_auto.update_bot_status(db, raw_id, "active")
+                return quant_auto.update_bot_status(db, raw_id, "active", feed=feed)
             if action == "delete":
-                return quant_auto.delete_bot(db, raw_id)
+                return quant_auto.delete_bot(db, raw_id, feed=feed)
         except KeyError as exc:
             raise app.NotFound(str(exc)) from exc
         raise ValueError("action 仅支持 sync / rebalance / pause / resume / delete / sync_all")
@@ -454,7 +476,7 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
         cfg_path = llm_provider.db_config_path(db)
         test_cfg = llm_provider.resolve_test_config(cfg_path, body)
         return llm_provider.build_adapter(test_cfg).test_connection()
-    if method == "DELETE" and re.fullmatch(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]{0,39}", path):
+    if method == "DELETE" and _RE_LLM_PROVIDER_DEL.fullmatch(path):
         _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
         if cfg_path is None:
@@ -532,10 +554,10 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
                 db, report_date=day, code=code, horizon=horizon,
                 stance=stance, reason_tag=reason_tag, note=note,
             )
-    if re.fullmatch(r"/api/decisions/[0-9]+/ack", path) and method == "POST":
+    if method == "POST" and _RE_DECISION_ACK.fullmatch(path):
         with app.transaction(db):
             return app.ack_decision_note(db, int(path.split("/")[3]))
-    if method == "DELETE" and re.fullmatch(r"/api/watchlist/(?:sh|sz)\.[0-9]{6}", path):
+    if method == "DELETE" and _RE_WATCHLIST_DEL.fullmatch(path):
         db.execute("DELETE FROM watchlist WHERE code=?", (path.rsplit("/", 1)[1],))
         return {"removed": True}
     if path == "/api/allocation" and method == "GET":
@@ -566,7 +588,7 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None)
             return app.summary(db, horizon, through=query.get("date"),
                                method=query.get("method", "momentum"), start=query.get("start"))
         return live_ledger.auto_summary(db, horizon)
-    if re.fullmatch(r"/api/orders/[0-9]+/cancel", path) and method == "POST":
+    if method == "POST" and _RE_ORDER_CANCEL.fullmatch(path):
         with app.transaction(db):
             return live_ledger.cancel_order(db, int(path.split("/")[3]))
     if path.startswith("/api/reports/") and method == "GET":

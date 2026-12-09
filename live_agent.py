@@ -5,13 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import closing
 from datetime import date, timedelta
-import json
 from math import sqrt
 import re
 import sqlite3
-from statistics import mean
+from statistics import fmean
 from urllib.parse import urlencode
-import zlib
 
 import guanshi as app
 from live_ledger import open_trade_block
@@ -24,11 +22,105 @@ HORIZONS = (5, 20, 120)
 HORIZON_LABELS = {5: "一周（5日）", 20: "一个月（20日）", 120: "半年（120日）"}
 METHODS = ("momentum", "horizon")
 METHOD_LABELS = {"momentum": "价格动量", "horizon": "分期限规则"}
+
+_SYMBOL_VALID_RE = re.compile(r"(?:sh|sz)\.[0-9]{6}")
 _FULL_CODE_RE = re.compile(r"(?i)\b(sh|sz)\.([0-9]{6})\b")
 _BARE_CODE_RE = re.compile(r"(?<![0-9])([036][0-9]{5})(?![0-9])")
 _DATE_TOKEN_RE = re.compile(
     r"(?<![0-9])(20[0-9]{2})\s*(?:[-/]|年)\s*(0?[1-9]|1[0-2])\s*(?:[-/]|月)\s*(0?[1-9]|[12][0-9]|3[01])(?:\s*日|(?![0-9]))"
 )
+_SHORT_END_DATE_RE = re.compile(
+    r"\s*(?:至|到|~|-|—)\s*(0?[1-9]|1[0-2])\s*(?:[-/]|月)\s*(0?[1-9]|[12][0-9]|3[01])(?:\s*日|(?![0-9]))"
+)
+_START_AFTER_RE = re.compile(r"(?:至今|以来|起|开始|到现在|到今天)")
+_START_BEFORE_RE = re.compile(r"(?:从|自)$")
+_END_BEFORE_RE = re.compile(r"(?:截至|截止|到)$")
+_PREV_MONTH_RE = re.compile(r"上个?月")
+_THIS_MONTH_RE = re.compile(r"(?:本月|这个月|当月)")
+_YTD_RE = re.compile(r"今年(?:以来|至今)")
+
+_TODAY_RESET_RE = re.compile(r"(?:今天|今日|本期|当期|最新|到现在|当前日报|回到今天|全部区间|全程|三年)")
+_PERSONAL_TODAY_RE = re.compile(
+    r"(?:谁买不起|买不起|能买多少|可买多少|预算够不够|我的预算|我的自选|我的持仓|我的账户|今日摘要|健康|除权"
+    r"|收盘变化|上次收盘|昨晚以来|今晚值得|组合预演|相关性|决策日记|到期复盘|周复盘|待复盘)"
+)
+_FOLLOWUP_CUE_RE = re.compile(
+    r"^(?:那|那么|如果|再看|继续|换|改看|改成)"
+    r"|(?:呢|如何|怎么样|多少|对比|相比|差多少)[？?！!。]*$"
+    r"|(?:分期限规则|价格动量|研究策略|研究规则|上面两种|这两种|抗跌|最大回撤|回测|止损|样本外|一周|一个月|半年|(?<![0-9])5\s*[日天]|(?<!1)20\s*[日天]|120\s*[日天])"
+)
+_ALL_HORIZONS_RE = re.compile(r"(?:短中长|三个期限|各观察期|全部期限)")
+_H5_RE = re.compile(r"(?:(?<![0-9])5\s*[日天]|(?<![0-9])5个交易日|一周|周度|周档|短期|短线)")
+_H20_RE = re.compile(r"(?:(?<!1)20\s*[日天]|(?<!1)20个交易日|一个月|一月期|月度|月档|中期|中线)")
+_H120_RE = re.compile(r"(?:120\s*[日天]|120个交易日|半年|半年档|长期|长线)")
+_HORIZON_RULE_RE = re.compile(r"(?:分期限规则|研究规则|研究策略|新规则|候选规则)")
+_MOMENTUM_RULE_RE = re.compile(r"(?:价格动量|冻结排名|日报规则|原规则|默认规则)")
+_METHOD_DIFF_RE = re.compile(r"(?:冻结.*研究|日报.*研究策略|研究策略.*日报|两种规则|两个规则|规则区别)")
+
+_GUARD_WRITE_RE = re.compile(
+    r"(?:帮我|替我|请直接|直接帮我|顺便帮我|立刻|马上)?(?:下单|挂单|撤单|清仓|(?:买入|买进|卖出|卖掉)\s*[0-9]+\s*[股手]|加入自选|加到自选|移出自选|删掉自选|删除自选)"
+)
+_GAP_INTRADAY_RE = re.compile(r"(?:盘中|分时|几点买|几点卖|盘口|五档|涨停封单|Level-?2|挂多少价|最低点买)", re.I)
+_GAP_NEWS_RE = re.compile(r"(?:内幕|重组|传闻|小道消息|最新消息|新闻|舆情|公告原文|研报|主力资金|北向资金|龙虎榜|题材热点)")
+_GAP_GUARANTEE_RE = re.compile(r"(?:目标价|能涨到多少|明天必涨|稳赚|包赚|保证赚钱)")
+_GAP_PE_RE = re.compile(r"(?:市盈率|(?<![A-Za-z])(?:PE|PB)(?![A-Za-z])|市净率|股息率|估值分位)", re.I)
+
+_BENCH_PHRASE_RE = re.compile(
+    r"(?:和|与|跟|同|对|比)?(?:同期)?(?:等额|简单)?(?:买入并?持有|持有)?\s*"
+    r"(?:(?:sh\.)?510300|沪深\s*300\s*ETF|ETF|基准|大盘|指数)\s*"
+    r"(?:做)?(?:对比|比较|相比|对照|比|好多少|强多少|差多少|多赚多少)?",
+    re.I,
+)
+_BENCH_PREFIX_RE = re.compile(
+    r"(?:对比|比较|对照)(?:同期)?(?:等额|简单)?(?:买入并?持有|持有)?\s*(?:(?:sh\.)?510300|沪深\s*300\s*ETF|ETF|基准|大盘|指数)",
+    re.I,
+)
+_SINGLE_REF_RE = re.compile(r"(?:它|这只|该股|刚才那只)")
+_STRAT_FOLLOWUP_RE = re.compile(
+    r"(?:上面两种|这两种|两种策略|两个策略|这两种规则|谁更抗跌|哪个更抗跌|谁回撤更小|哪种回撤更小|哪个回撤更小|哪个收益高|谁收益高|哪个表现好)"
+)
+_CHANGES_Q_RE = re.compile(
+    r"(?:从上次收盘起变了什么|上次收盘.*变|昨晚以来.*变|今晚值得看|今晚哪三件事|收盘变化|较昨日变化|跟昨天比变了什么|和昨天比变了什么)"
+)
+_SCORECARD_Q_RE = re.compile(
+    r"(?:候选成绩单|历史成绩单|这类推荐过去表现|同名次过去表现|第一到第三名过去|前3名历史胜率|前三名历史胜率|排名分组表现|(?:排前三|前三名|前3名|排第一|排第1).*(?:过去表现|历史表现|胜率|超额))"
+)
+_DECISIONS_Q_RE = re.compile(r"(?:决策日记|到期复盘|周复盘|待复盘|为什么跳过|当时为什么没买|我记下的理由)")
+_DIGEST_Q_RE = re.compile(
+    r"(?:谁买不起|买不起|能买多少|可买多少|预算够不够|我的预算|收盘递补|可买递补|集中度|板块集中|行业集中|今日摘要|组合预演|相关性|同涨同跌|跌\s*5%|下跌\s*5%)"
+)
+_WALK_FORWARD_Q_RE = re.compile(
+    r"(?:滚动样本外|滚动信号|滚动评估|样本外成交率|成交率|为什么止损|止损落后|止损对比|止损规则|消融|截面排名|Rank\s*IC|等权基准|六因子|6因子|估值分层|正PE.*三分位)",
+    re.I,
+)
+_TOP_TWO_RE = re.compile(r"(?:前两名|前2名|头两名)")
+_HORIZON_PRONOUN_RE = re.compile(r"(?:前三名|前3名|它们|这两只|这几只)")
+_COMP_Q_RE = re.compile(r"(?:对比|比较|区别|不同|哪个好|哪个稳|谁更|跟.*比|和.*比|与.*比|相比|PK)", re.I)
+_TOP_THREE_RE = re.compile(r"(?:前三名|前3名)")
+_WANT_REASON_RE = re.compile(r"(?:为什么|为何|理由|依据|入选|排名|排第几|观察|考虑买入|没有排名|不在排名|怎么看|怎么样|分析)")
+_SHORTLIST_DIRECT_RE = re.compile(
+    r"(?:为什么选这几只|为何选这几只|为什么选这三只|为什么选它们|这几只为什么|前三只为什么|入选的这几只|为什么是这几只)"
+)
+_SHORTLIST_GROUP_RE = re.compile(r"(?:这几只|这三只|前三只|前三名)")
+_REPORT_WIDE_RE = re.compile(r"(?:本期有哪些|谁排在前|有哪些候选|今天买什么|为什么都|为什么没有买入|暂无新买入|没有买入候选)")
+_EXPLICIT_BT_RE = re.compile(
+    r"(?:回测|历史检验|历史表现|历史最大回撤|策略最大回撤|扣费收益|扣费后|扣费表现|跑赢|超额|买入持有|持有.*ETF|沪深\s*300\s*ETF|\bETF\b|510300|等权分配|分期限规则|研究策略|研究规则)",
+    re.I,
+)
+_BT_WINDOW_CUE_RE = re.compile(r"(?:表现|收益|差在哪|对比|比较|如何|怎么样|多少|呢)")
+_WATCH_Q_RE = re.compile(r"(?:自选|关注变化|关注变动|观察到期|我的关注)")
+_POOL_MODEL_RE = re.compile(r"(?:扩展名单|自定义名单|选股名单|模型|岭回归|Colab)", re.I)
+_POOL_ONLY_RE = re.compile(r"(?:扩展名单|自定义名单|选股名单)")
+_MODEL_ONLY_RE = re.compile(r"(?:模型|岭回归|Colab)", re.I)
+_WANT_RISK_RE = re.compile(r"(?:风险|回撤|波动|振幅|大跌|稳不稳|安全|一手|多少钱|本金|门槛|停牌|锁板|缺点|隐患|改变|改判|失效)")
+_WANT_ACTIVITY_RE = re.compile(r"(?:换手率|换手|成交额|成交金额|流动性|量比)")
+_WANT_VAL_RE = re.compile(r"(?:市盈率|(?<![A-Za-z])(?:PE|PB)(?![A-Za-z])|市净率|估值)", re.I)
+_WANT_FIN_RE = re.compile(r"(?:财报|业绩|基本面|净利润|盈利|ROE|净资产收益率|毛利率|季报|年报|披露)", re.I)
+_RANK_REF_RE = re.compile(r"第([一二三123])名")
+_PAIR_METRIC_RE = re.compile(r"(?:哪个|哪只|谁|更高|更低|更大|更小|更贵|更便宜|它们|这两只|这几只)")
+_GROUP_PRONOUN_RE = re.compile(r"(?:它们|这几只|这三只|这两只)")
+_OVERVIEW_FALLBACK_RE = re.compile(r"(?:今天|本期|日报|总结|重点|概览|看看)")
+
 _RANK_SLOT_MAP = {"一": 0, "1": 0, "二": 1, "2": 1, "三": 2, "3": 2}
 
 
@@ -47,7 +139,7 @@ def _parse_code(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     cleaned = value.strip().lower()
-    if not re.fullmatch(r"(?:sh|sz)\.[0-9]{6}", cleaned):
+    if not _SYMBOL_VALID_RE.fullmatch(cleaned):
         raise ValueError(f"股票代码格式无效：{value}")
     return cleaned
 
@@ -81,14 +173,14 @@ def _parse_context(raw: object) -> dict:
     query_asof = _parse_context_day(raw, "query_asof")
     query_start = _parse_context_day(raw, "query_start")
     focus = raw["focus_code"] if "focus_code" in raw and isinstance(raw["focus_code"], str) else None
-    if focus is not None and not re.fullmatch(r"(?:sh|sz)\.[0-9]{6}", focus):
+    if focus is not None and not _SYMBOL_VALID_RE.fullmatch(focus):
         focus = None
     ui = raw["ui_code"] if "ui_code" in raw and isinstance(raw["ui_code"], str) else None
-    if ui is not None and not re.fullmatch(r"(?:sh|sz)\.[0-9]{6}", ui):
+    if ui is not None and not _SYMBOL_VALID_RE.fullmatch(ui):
         ui = None
     codes = [
         c for c in (raw["codes"] if "codes" in raw and isinstance(raw["codes"], list) else [])
-        if isinstance(c, str) and re.fullmatch(r"(?:sh|sz)\.[0-9]{6}", c)
+        if isinstance(c, str) and _SYMBOL_VALID_RE.fullmatch(c)
     ]
     intents = [
         i for i in (raw["intents"] if "intents" in raw and isinstance(raw["intents"], list) else [])
@@ -162,9 +254,16 @@ def _yuan_unit(yuan: float) -> str:
     return f"{yuan:,.2f}元"
 
 
-def _load_snapshot(db: sqlite3.Connection, day: str) -> dict | None:
+def _load_snapshot_indexed(db: sqlite3.Connection, day: str) -> tuple[dict | None, dict[str, dict] | None]:
     row = db.execute("SELECT snapshot FROM archives WHERE day = ?", (day,)).fetchone()
-    return json.loads(zlib.decompress(row["snapshot"])) if row is not None else None
+    if row is None:
+        return None, None
+    snap, by_code, _ = app._decode_readonly_snapshot(row["snapshot"])
+    return snap, by_code
+
+
+def _load_snapshot(db: sqlite3.Connection, day: str) -> dict | None:
+    return _load_snapshot_indexed(db, day)[0]
 
 
 def _load_finance(db: sqlite3.Connection, code: str, day: str) -> tuple[dict | None, str | None]:
@@ -175,7 +274,7 @@ def _load_finance(db: sqlite3.Connection, code: str, day: str) -> tuple[dict | N
     ).fetchone()
     if row is None:
         return None, "本地尚未缓存该股财报（可在个股详情展开「最近已披露财报」拉取核对）"
-    data = json.loads(zlib.decompress(bytes(row["result"])))
+    data = app._decode_readonly_blob(row["result"])
     fin = data["report"]
     if fin is None or str(fin["publication_date"]) > day:
         return None, None
@@ -241,10 +340,7 @@ def _detect_dates(question: str, report_day: str) -> tuple[str | None, str | Non
             return None, None, f"当前日报截止日为 {report_day}，按防未来信息原则不能查询晚于 {report_day} 的日期（{end_d}）。"
         return start_d, end_d, None
     pos, end_pos, single_d = matches[0]
-    short_end = re.match(
-        r"\s*(?:至|到|~|-|—)\s*(0?[1-9]|1[0-2])\s*(?:[-/]|月)\s*(0?[1-9]|[12][0-9]|3[01])(?:\s*日|(?![0-9]))",
-        question[end_pos:],
-    )
+    short_end = _SHORT_END_DATE_RE.match(question, end_pos)
     if short_end is not None:
         y0 = int(single_d[:4])
         mo2, d2 = int(short_end.group(1)), int(short_end.group(2))
@@ -261,24 +357,12 @@ def _detect_dates(question: str, report_day: str) -> tuple[str | None, str | Non
         return None, None, f"当前日报截止日为 {report_day}，按防未来信息原则不能查询晚于 {report_day} 的日期（{single_d}）。"
     before = question[max(0, pos - 4) : pos].strip()
     after = question[end_pos : end_pos + 6]
-    is_start_only = bool(re.search(r"(?:至今|以来|起|开始|到现在|到今天)", after)) or (
-        bool(re.search(r"(?:从|自)$", before)) and not bool(re.search(r"(?:截至|截止|到)$", before))
+    is_start_only = bool(_START_AFTER_RE.search(after)) or (
+        bool(_START_BEFORE_RE.search(before)) and not bool(_END_BEFORE_RE.search(before))
     )
     if is_start_only:
         return single_d, report_day, None
     return None, single_d, None
-
-
-_TODAY_RESET_RE = re.compile(r"(?:今天|今日|本期|当期|最新|到现在|当前日报|回到今天|全部区间|全程|三年)")
-_PERSONAL_TODAY_RE = re.compile(
-    r"(?:谁买不起|买不起|能买多少|可买多少|预算够不够|我的预算|我的自选|我的持仓|我的账户|今日摘要|健康|除权"
-    r"|收盘变化|上次收盘|昨晚以来|今晚值得|组合预演|相关性|决策日记|到期复盘|周复盘|待复盘)"
-)
-_FOLLOWUP_CUE_RE = re.compile(
-    r"^(?:那|那么|如果|再看|继续|换|改看|改成)"
-    r"|(?:呢|如何|怎么样|多少|对比|相比|差多少)[？?！!。]*$"
-    r"|(?:分期限规则|价格动量|研究策略|研究规则|上面两种|这两种|抗跌|最大回撤|回测|止损|样本外|一周|一个月|半年|(?<![0-9])5\s*[日天]|(?<!1)20\s*[日天]|120\s*[日天])"
-)
 
 
 def resolve_query_window(
@@ -297,26 +381,25 @@ def resolve_query_window(
     if parsed_asof is not None:
         return parsed_start, parsed_asof, [], None, True
 
-    cur_dt = date.fromisoformat(report_day)
-    this_month_start = date(cur_dt.year, cur_dt.month, 1).isoformat()
-    prev_month_end_dt = date(cur_dt.year, cur_dt.month, 1) - timedelta(days=1)
-    prev_month_start = date(prev_month_end_dt.year, prev_month_end_dt.month, 1).isoformat()
-    prev_month_end = prev_month_end_dt.isoformat()
-
-    has_prev_month = bool(re.search(r"上个?月", question))
-    has_this_month = bool(re.search(r"(?:本月|这个月|当月)", question))
-    if has_prev_month and has_this_month:
-        windows = [
-            (prev_month_start, prev_month_end, "上个月"),
-            (this_month_start, report_day, "本月"),
-        ]
-        return prev_month_start, report_day, windows, None, True
-    if has_prev_month:
-        return prev_month_start, prev_month_end, [], None, True
-    if has_this_month:
+    has_prev_month = bool(_PREV_MONTH_RE.search(question))
+    has_this_month = bool(_THIS_MONTH_RE.search(question))
+    if has_prev_month or has_this_month:
+        cur_dt = date.fromisoformat(report_day)
+        this_month_start = date(cur_dt.year, cur_dt.month, 1).isoformat()
+        prev_month_end_dt = date(cur_dt.year, cur_dt.month, 1) - timedelta(days=1)
+        prev_month_start = date(prev_month_end_dt.year, prev_month_end_dt.month, 1).isoformat()
+        prev_month_end = prev_month_end_dt.isoformat()
+        if has_prev_month and has_this_month:
+            windows = [
+                (prev_month_start, prev_month_end, "上个月"),
+                (this_month_start, report_day, "本月"),
+            ]
+            return prev_month_start, report_day, windows, None, True
+        if has_prev_month:
+            return prev_month_start, prev_month_end, [], None, True
         return this_month_start, report_day, [], None, True
-    if re.search(r"今年(?:以来|至今)", question):
-        return f"{cur_dt.year:04d}-01-01", report_day, [], None, True
+    if _YTD_RE.search(question):
+        return f"{report_day[:4]}-01-01", report_day, [], None, True
 
     prior_asof = prior["query_asof"] if "query_asof" in prior and isinstance(prior["query_asof"], str) else None
     prior_start = prior["query_start"] if "query_start" in prior and isinstance(prior["query_start"], str) else None
@@ -333,14 +416,14 @@ def resolve_query_window(
 
 
 def _detect_horizon(question: str) -> tuple[int | None, list[int]]:
-    if re.search(r"(?:短中长|三个期限|各观察期|全部期限)", question):
+    if _ALL_HORIZONS_RE.search(question):
         return None, list(HORIZONS)
     hits: list[int] = []
-    if re.search(r"(?:(?<![0-9])5\s*[日天]|(?<![0-9])5个交易日|一周|周度|周档|短期|短线)", question):
+    if _H5_RE.search(question):
         hits.append(5)
-    if re.search(r"(?:(?<!1)20\s*[日天]|(?<!1)20个交易日|一个月|一月期|月度|月档|中期|中线)", question):
+    if _H20_RE.search(question):
         hits.append(20)
-    if re.search(r"(?:120\s*[日天]|120个交易日|半年|半年档|长期|长线)", question):
+    if _H120_RE.search(question):
         hits.append(120)
     if not hits:
         return None, []
@@ -348,11 +431,9 @@ def _detect_horizon(question: str) -> tuple[int | None, list[int]]:
 
 
 def _detect_method(question: str, prior_method: str) -> tuple[str, bool]:
-    asks_horizon_rule = bool(re.search(r"(?:分期限规则|研究规则|研究策略|新规则|候选规则)", question))
-    asks_momentum = bool(re.search(r"(?:价格动量|冻结排名|日报规则|原规则|默认规则)", question))
-    asks_diff = (asks_horizon_rule and asks_momentum) or bool(
-        re.search(r"(?:冻结.*研究|日报.*研究策略|研究策略.*日报|两种规则|两个规则|规则区别)", question)
-    )
+    asks_horizon_rule = bool(_HORIZON_RULE_RE.search(question))
+    asks_momentum = bool(_MOMENTUM_RULE_RE.search(question))
+    asks_diff = (asks_horizon_rule and asks_momentum) or bool(_METHOD_DIFF_RE.search(question))
     if asks_diff:
         return "horizon", True
     if asks_horizon_rule:
@@ -389,36 +470,48 @@ def _catalog(
 def _extract_stocks(question: str, catalog: Mapping[str, str]) -> tuple[list[str], list[str]]:
     found: list[str] = []
     unarchived: list[str] = []
-    by_digits = {c[3:]: c for c in catalog}
+    has_full = "." in question
+    by_digits: dict[str, str] | None = None
 
-    for m in _FULL_CODE_RE.finditer(question):
-        code = f"{m.group(1).lower()}.{m.group(2)}"
-        if code == "sh.510300":
-            continue
-        target = found if code in catalog else unarchived
-        if code not in target:
-            target.append(code)
+    if has_full:
+        for m in _FULL_CODE_RE.finditer(question):
+            code = f"{m.group(1).lower()}.{m.group(2)}"
+            if code == "sh.510300":
+                continue
+            target = found if code in catalog else unarchived
+            if code not in target:
+                target.append(code)
 
-    spans: list[tuple[int, int]] = []
-    hits: list[tuple[int, str]] = []
-    for code, name in sorted(catalog.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        pos = question.find(name)
-        if pos == -1:
-            continue
-        end = pos + len(name)
-        if any(not (end <= s or pos >= e) for s, e in spans):
-            continue
-        spans.append((pos, end))
-        hits.append((pos, code))
-    for _, code in sorted(hits):
-        if code not in found:
-            found.append(code)
+    # 先收集问题中实际命中的名称，仅对命中的极少数候选（通常 0~3 只）按长度降序消歧，避免每次对 300 只全量排序。
+    raw_name_hits: list[tuple[int, str, str]] = []
+    for code, name in catalog.items():
+        if name in question:
+            raw_name_hits.append((-len(name), code, name))
+    if raw_name_hits:
+        raw_name_hits.sort()
+        spans: list[tuple[int, int]] = []
+        hits: list[tuple[int, str]] = []
+        for _neg_len, code, name in raw_name_hits:
+            pos = question.find(name)
+            if pos == -1:
+                continue
+            end = pos + len(name)
+            if any(not (end <= s or pos >= e) for s, e in spans):
+                continue
+            spans.append((pos, end))
+            hits.append((pos, code))
+        hits.sort()
+        for _, code in hits:
+            if code not in found:
+                found.append(code)
 
     for m in _BARE_CODE_RE.finditer(question):
         digits = m.group(1)
         pos = m.start()
-        if pos >= 3 and question[pos - 3 : pos].lower() in {"sh.", "sz."}:
+        if pos >= 3 and question[pos - 3 : pos].lower() in ("sh.", "sz."):
             continue
+        if by_digits is None:
+            by_digits = {c[3:]: c for c in catalog}
         if digits in by_digits:
             code = by_digits[digits]
             if code not in found:
@@ -437,11 +530,17 @@ def _stock_metrics(
     snapshot: dict | None,
     day: str,
     horizon: int,
+    *,
+    snap_by_code: Mapping[str, dict] | None = None,
 ) -> dict | None:
     if snapshot is None:
         return None
-    all_bars = [*snapshot["stocks"], *(snapshot["tracking_quotes"] if "tracking_quotes" in snapshot else ())]
-    stock = next((s for s in all_bars if s["code"] == code), None)
+    if snap_by_code is not None:
+        stock = snap_by_code.get(code)
+    else:
+        stock = next((s for s in snapshot["stocks"] if s["code"] == code), None)
+        if stock is None and "tracking_quotes" in snapshot:
+            stock = next((s for s in snapshot["tracking_quotes"] if s["code"] == code), None)
     if stock is None:
         return None
 
@@ -455,7 +554,14 @@ def _stock_metrics(
     vol = float(stock["volume"])
     min_lot = 200 if code.startswith("sh.688") else 100
 
-    bars = [b for b in stock["history"] if b["date"] <= day] if "history" in stock else []
+    if "history" in stock:
+        hist_src = stock["history"]
+        if hist_src and hist_src[-1]["date"] <= day:
+            bars = hist_src
+        else:
+            bars = [b for b in hist_src if b["date"] <= day]
+    else:
+        bars = []
     adj = (
         [float(b["adjusted_close"]) for b in bars[-(horizon + 1) :]]
         if bars
@@ -469,26 +575,32 @@ def _stock_metrics(
         peak = adj[0]
         max_dd = 0.0
         rets: list[float] = []
-        for a, b in zip(adj, adj[1:]):
-            if a > 0:
+        a = adj[0]
+        for b in adj[1:]:
+            if a > 0.0:
                 rets.append(b / a - 1.0)
-            peak = max(peak, b)
-            max_dd = max(max_dd, 1.0 - b / peak)
+            if b > peak:
+                peak = b
+            else:
+                dd = 1.0 - b / peak
+                if dd > max_dd:
+                    max_dd = dd
+            a = b
         win_dd = max_dd
         top = max(adj)
         off_high = 1.0 - adj[-1] / top if top > 0 else None
         if rets:
             worst_day = min(rets) * 100.0
             if len(rets) >= 2:
-                avg_r = mean(rets)
-                daily_vol = sqrt(mean((r - avg_r) ** 2 for r in rets)) * 100.0
+                avg_r = fmean(rets)
+                daily_vol = sqrt(fmean([(r - avg_r) ** 2 for r in rets])) * 100.0
 
     vols = [float(b["volume"]) for b in bars[-21:] if "volume" in b]
     vol_ratio: float | None = None
     if len(vols) >= 6 and tradable and vol > 0:
         prior_v = [v for v in vols[:-1] if v > 0]
         if prior_v:
-            vol_ratio = vol / mean(prior_v)
+            vol_ratio = vol / fmean(prior_v)
 
     amount = float(stock["amount"]) if "amount" in stock and stock["amount"] is not None else None
     turnover = float(stock["turnover"]) if "turnover" in stock and stock["turnover"] is not None else None
@@ -548,21 +660,18 @@ def _guard_and_limits(
     seen: set[tuple[str, str, str]],
 ) -> list[str]:
     notes: list[str] = []
-    if re.search(
-        r"(?:帮我|替我|请直接|直接帮我|顺便帮我|立刻|马上)?(?:下单|挂单|撤单|清仓|(?:买入|买进|卖出|卖掉)\s*[0-9]+\s*[股手]|加入自选|加到自选|移出自选|删掉自选|删除自选)",
-        question,
-    ):
+    if _GUARD_WRITE_RE.search(question):
         notes.append("【只读边界】研究助手仅核对已归档证据，不能直接代为下单、撤单或修改自选；请前往手动模拟页自行确认提交。")
         _add_ev(ev, seen, "前往手动模拟页提交委托", url=_page_url("account", day, horizon))
 
     gaps: list[str] = []
-    if re.search(r"(?:盘中|分时|几点买|几点卖|盘口|五档|涨停封单|Level-?2|挂多少价|最低点买)", question, re.I):
+    if _GAP_INTRADAY_RE.search(question):
         gaps.append("本工作台仅归档收盘后日线，不含盘中分时、五档排队（Level-2）或次日精确买卖时点预测")
-    if re.search(r"(?:内幕|重组|传闻|小道消息|最新消息|新闻|舆情|公告原文|研报|主力资金|北向资金|龙虎榜|题材热点)", question):
+    if _GAP_NEWS_RE.search(question):
         gaps.append("本地离线库未接入新闻舆情、内幕传闻、公告全文或主力/龙虎榜资金流数据")
-    if re.search(r"(?:目标价|能涨到多少|明天必涨|稳赚|包赚|保证赚钱)", question):
+    if _GAP_GUARANTEE_RE.search(question):
         gaps.append("量化排名与历史检验均不构成未来收益保证或目标价预测")
-    if re.search(r"(?:市盈率|(?<![A-Za-z])(?:PE|PB)(?![A-Za-z])|市净率|股息率|估值分位)", question, re.I):
+    if _GAP_PE_RE.search(question):
         has_snap_pe = bool(
             snapshot
             and snapshot["stocks"]
@@ -598,12 +707,23 @@ def _candidates_section(
 
     if snapshot is not None:
         stocks = snapshot["stocks"]
-        tradable = [s for s in stocks if s["tradable"] and not s["is_st"]]
-        up_cnt = sum(1 for s in tradable if s["previous_close"] > 0 and s["close"] > s["previous_close"])
-        halted = sum(1 for s in stocks if not s["tradable"])
-        st_cnt = sum(1 for s in stocks if s["is_st"])
+        tradable_cnt = 0
+        up_cnt = 0
+        halted = 0
+        st_cnt = 0
+        for s in stocks:
+            tr = s["tradable"]
+            st = s["is_st"]
+            if not tr:
+                halted += 1
+            if st:
+                st_cnt += 1
+            if tr and not st:
+                tradable_cnt += 1
+                if s["previous_close"] > 0 and s["close"] > s["previous_close"]:
+                    up_cnt += 1
         parts.append(
-            f"【池内广度】截至 {day}（{mode_txt}），{report['universe']} 共 {len(stocks)} 只，可交易非 ST {len(tradable)} 只"
+            f"【池内广度】截至 {day}（{mode_txt}），{report['universe']} 共 {len(stocks)} 只，可交易非 ST {tradable_cnt} 只"
             f"（当日收涨 {up_cnt} 只，停牌剔除 {halted} 只，ST 剔除 {st_cnt} 只）。"
         )
 
@@ -681,10 +801,11 @@ def _stock_section(
     want_valuation: bool = False,
     ev: list[dict],
     seen: set[tuple[str, str, str]],
+    snap_by_code: Mapping[str, dict] | None = None,
 ) -> str:
     rows_h = report["rankings"][str(horizon)]
     row = next((r for r in rows_h if r["code"] == code), None)
-    m = _stock_metrics(db, code, fallback_name, snapshot, day, horizon)
+    m = _stock_metrics(db, code, fallback_name, snapshot, day, horizon, snap_by_code=snap_by_code)
     name = row["name"] if row is not None else (m["name"] if m is not None else fallback_name)
     parts: list[str] = []
 
@@ -814,23 +935,25 @@ def _compare_stocks_section(
     *,
     want_activity: bool = False,
     want_valuation: bool = False,
+    snap_by_code: Mapping[str, dict] | None = None,
 ) -> str:
     rows_h = report["rankings"][str(horizon)]
+    rank_by_code = {x["code"]: x for x in rows_h}
     items: list[str] = []
     dd_rank: list[tuple[float, str]] = []
     turn_rank: list[tuple[float, str]] = []
     amt_rank: list[tuple[float, str]] = []
     for code in codes[:3]:
         name = catalog[code] if code in catalog else code
-        r = next((x for x in rows_h if x["code"] == code), None)
-        m = _stock_metrics(db, code, name, snapshot, day, horizon)
+        r = rank_by_code.get(code)
+        m = _stock_metrics(db, code, name, snapshot, day, horizon, snap_by_code=snap_by_code)
         fin_row = db.execute(
             "SELECT result FROM fundamentals WHERE code = ? AND day <= ? ORDER BY day DESC LIMIT 1",
             (code, day),
         ).fetchone()
         roe_txt = ""
         if fin_row is not None:
-            fin = json.loads(zlib.decompress(fin_row["result"]))["report"]
+            fin = app._decode_readonly_blob(fin_row["result"])["report"]
             if fin is not None and str(fin["publication_date"]) <= day and fin["roe_avg_ratio"] is not None:
                 roe_txt = f"{fin['period_end']}季报ROE {float(fin['roe_avg_ratio']) * 100:.2f}%"
 
@@ -1052,11 +1175,17 @@ def _digest_section(
     horizon: int,
     ev: list[dict],
     seen: set[tuple[str, str, str]],
-) -> tuple[str, list[str]]:
-    if db.execute("SELECT 1 FROM archives WHERE day = ?", (day,)).fetchone() is None:
-        _add_ev(ev, seen, f"{day} 盘后日报", url=_page_url("report", day, horizon))
-        return f"【{day} 买得起与集中度核对】个人归档库在 {day} 没有已冻结的盘后日报，无法按个人账本核算当日可买股数。", []
-    dig = app.report_digest(db, day, horizon)
+    *,
+    cached_digest: dict | None = None,
+) -> tuple[str, list[str], dict | None]:
+    if cached_digest is not None:
+        dig = cached_digest
+    else:
+        try:
+            dig = app.report_digest(db, day, horizon)
+        except app.NotFound:
+            _add_ev(ev, seen, f"{day} 盘后日报", url=_page_url("report", day, horizon))
+            return f"【{day} 买得起与集中度核对】个人归档库在 {day} 没有已冻结的盘后日报，无法按个人账本核算当日可买股数。", [], None
     codes = [item["code"] for item in dig["shortlist"]]
     parts = [
         f"【{day} 个人账户可买核对 · {HORIZON_LABELS[horizon]}】"
@@ -1116,7 +1245,7 @@ def _digest_section(
         parts.append(f"【只读组合预演与相关性】{'，'.join(corr_bits)}{cand_txt}。")
     _add_ev(ev, seen, f"{day} 盘后摘要与可买核对", value=dig["cards"]["budget_fit"]["summary"], url=_page_url("report", day, horizon))
     _add_ev(ev, seen, "查看个人模拟账本上限与现金", value=f"可用现金 {dig['available_cash']:,.2f} 元", url=_page_url("account", day, horizon))
-    return " ".join(parts), codes
+    return " ".join(parts), codes, dig
 
 
 def _changes_section(
@@ -1125,23 +1254,24 @@ def _changes_section(
     horizon: int,
     ev: list[dict],
     seen: set[tuple[str, str, str]],
-) -> tuple[str, list[str]]:
+) -> tuple[str, list[str], dict | None]:
     url = _page_url("report", day, horizon)
-    if db.execute("SELECT 1 FROM archives WHERE day = ?", (day,)).fetchone() is None:
+    try:
+        dig = app.report_digest(db, day, horizon)
+    except app.NotFound:
         _add_ev(ev, seen, f"{day} 盘后日报", url=url)
-        return f"【{day} 收盘变化清单】个人归档库在 {day} 没有已冻结的盘后日报，无法比较收盘变化。", []
-    dig = app.report_digest(db, day, horizon)
+        return f"【{day} 收盘变化清单】个人归档库在 {day} 没有已冻结的盘后日报，无法比较收盘变化。", [], None
     cc = dig["closing_changes"]
     if cc["status"] != "ok":
         _add_ev(ev, seen, f"{day} 收盘变化核对", value="无法比较", url=url)
-        return f"【{day} 收盘变化清单 · {HORIZON_LABELS[horizon]}】{cc['summary']}", []
+        return f"【{day} 收盘变化清单 · {HORIZON_LABELS[horizon]}】{cc['summary']}", [], dig
     codes = [it["code"] for it in cc["items"] if it["code"] is not None]
     lines = "；".join(f"{idx}. {it['title']}：{it['detail']}" for idx, it in enumerate(cc["items"], start=1))
     _add_ev(ev, seen, f"{day} 收盘变化（对照 {cc['prior_date']}）", value=f"{len(cc['items'])} 项重点变化", url=url)
     for it in cc["items"]:
         if it["code"] is not None:
             _add_ev(ev, seen, it["title"], value=it["detail"][:60], url=_page_url("report", day, horizon, stock=it["code"]))
-    return f"【{day} 收盘变化清单 · {HORIZON_LABELS[horizon]}（对照 {cc['prior_date']}）】{lines}", codes
+    return f"【{day} 收盘变化清单 · {HORIZON_LABELS[horizon]}（对照 {cc['prior_date']}）】{lines}", codes, dig
 
 
 def _scorecard_section(
@@ -1349,14 +1479,22 @@ def _watchlist_section(
     horizon: int,
     ev: list[dict],
     seen: set[tuple[str, str, str]],
+    *,
+    active_report: Mapping[str, object] | None = None,
+    active_snapshot: dict | None = None,
 ) -> tuple[str, list[str]]:
     rows = db.execute(
         "SELECT code, name, added_date, horizon FROM watchlist WHERE added_date <= ? ORDER BY added_date DESC, code",
         (day,),
     ).fetchall()
     codes = [str(r["code"]) for r in rows]
-    has_arch = db.execute("SELECT 1 FROM archives WHERE day = ?", (day,)).fetchone() is not None
-    changes = app.personal_changes(db, day) if has_arch else {"prior_date": None, "items": [], "description": "未落库无法对比相邻变动。"}
+    full_report = active_report if (active_report is not None and "mode" in active_report) else None
+    try:
+        changes = app.personal_changes(
+            db, day, _report=full_report, _snap=active_snapshot, _watch_rows=rows
+        )
+    except app.NotFound:
+        changes = {"prior_date": None, "items": [], "description": "未落库无法对比相邻变动。"}
     for it in changes["items"]:
         if it["code"] not in codes:
             codes.append(it["code"])
@@ -1390,7 +1528,7 @@ def _pools_model_section(
 ) -> tuple[str, list[str]]:
     parts: list[str] = []
     codes: list[str] = []
-    if re.search(r"(?:扩展名单|自定义名单|选股名单)", question) or any(p["name"] in question for p in pools_data):
+    if _POOL_ONLY_RE.search(question) or any(p["name"] in question for p in pools_data):
         if not pools_data:
             parts.append(f"【扩展名单】截至 {day} 尚无已归档的个人扩展名单。")
         else:
@@ -1404,7 +1542,7 @@ def _pools_model_section(
                 parts.append(f"【扩展名单 · {pool['name']}（{pool['stock_count']}只）】{HORIZON_LABELS[horizon]}观察前三：{top_s}（仅供观察）。")
                 _add_ev(ev, seen, f"扩展名单「{pool['name']}」", value=f"{pool['stock_count']} 只", url=_page_url("report", day, horizon))
 
-    if re.search(r"(?:模型|岭回归|Colab)", question, re.I):
+    if _MODEL_ONLY_RE.search(question):
         if db.execute("SELECT 1 FROM archives WHERE day = ?", (day,)).fetchone() is not None:
             chal = live_model.get_challenger(db, day, horizon)
             if chal["status"] != "ready":
@@ -1520,81 +1658,48 @@ def research_answer(
 
     if eff_asof == day:
         active_report: Mapping[str, object] | None = report
-        active_snapshot = _load_snapshot(db, day)
+        active_snapshot, active_by_code = _load_snapshot_indexed(db, day)
     else:
         arch_row = db.execute("SELECT report, snapshot FROM archives WHERE day = ?", (eff_asof,)).fetchone()
         if arch_row is not None:
-            active_report = json.loads(zlib.decompress(arch_row["report"]))
-            active_snapshot = json.loads(zlib.decompress(arch_row["snapshot"]))
+            active_report = app._decode_readonly_blob(arch_row["report"])
+            active_snapshot, active_by_code, _ = app._decode_readonly_snapshot(arch_row["snapshot"])
         else:
             active_report = None
             active_snapshot = None
+            active_by_code = None
 
-    pools_data = live_pools.pool_summary(db, eff_asof)["pools"] if active_report is not None else []
+    pools_data = live_pools._pool_summary_readonly(db, eff_asof)["pools"] if active_report is not None else []
     catalog = _catalog(db, active_report, active_snapshot, pools_data, eff_asof) if active_report is not None else {}
     rows_h = active_report["rankings"][str(eff_h)] if active_report is not None else []
 
     explicit_codes, unarchived = _extract_stocks(q_text, catalog) if active_report is not None else ([], [])
 
-    bench_phrase_re = re.compile(
-        r"(?:和|与|跟|同|对|比)?(?:同期)?(?:等额|简单)?(?:买入并?持有|持有)?\s*"
-        r"(?:(?:sh\.)?510300|沪深\s*300\s*ETF|ETF|基准|大盘|指数)\s*"
-        r"(?:做)?(?:对比|比较|相比|对照|比|好多少|强多少|差多少|多赚多少)?",
-        re.I,
-    )
-    non_bench_q = bench_phrase_re.sub("", q_text)
-    non_bench_q = re.sub(
-        r"(?:对比|比较|对照)(?:同期)?(?:等额|简单)?(?:买入并?持有|持有)?\s*(?:(?:sh\.)?510300|沪深\s*300\s*ETF|ETF|基准|大盘|指数)",
-        "",
-        non_bench_q,
-        flags=re.I,
-    )
-    has_single_ref = bool(re.search(r"(?:它|这只|该股|刚才那只)", q_text))
+    non_bench_q = _BENCH_PREFIX_RE.sub("", _BENCH_PHRASE_RE.sub("", q_text))
+    has_single_ref = bool(_SINGLE_REF_RE.search(q_text))
     asks_strategy_followup = (
         prior["compare_methods"]
         and not explicit_codes
         and not has_single_ref
-        and bool(
-            re.search(
-                r"(?:上面两种|这两种|两种策略|两个策略|这两种规则|谁更抗跌|哪个更抗跌|谁回撤更小|哪种回撤更小|哪个回撤更小|哪个收益高|谁收益高|哪个表现好)",
-                q_text,
-            )
-        )
+        and bool(_STRAT_FOLLOWUP_RE.search(q_text))
     )
     if asks_strategy_followup:
         compare_methods = True
 
-    is_changes_q = bool(
-        re.search(r"(?:从上次收盘起变了什么|上次收盘.*变|昨晚以来.*变|今晚值得看|今晚哪三件事|收盘变化|较昨日变化|跟昨天比变了什么|和昨天比变了什么)", q_text)
-    )
-    is_scorecard_q = bool(
-        re.search(
-            r"(?:候选成绩单|历史成绩单|这类推荐过去表现|同名次过去表现|第一到第三名过去|前3名历史胜率|前三名历史胜率|排名分组表现|(?:排前三|前三名|前3名|排第一|排第1).*(?:过去表现|历史表现|胜率|超额))",
-            q_text,
-        )
-    )
-    is_decisions_q = bool(
-        re.search(r"(?:决策日记|到期复盘|周复盘|待复盘|为什么跳过|当时为什么没买|我记下的理由)", q_text)
-    )
-    is_digest_q = bool(
-        re.search(r"(?:谁买不起|买不起|能买多少|可买多少|预算够不够|我的预算|收盘递补|可买递补|集中度|板块集中|行业集中|今日摘要|组合预演|相关性|同涨同跌|跌\s*5%|下跌\s*5%)", q_text)
-    )
-    is_walk_forward_q = bool(
-        re.search(
-            r"(?:滚动样本外|滚动信号|滚动评估|样本外成交率|成交率|为什么止损|止损落后|止损对比|止损规则|消融|截面排名|Rank\s*IC|等权基准|六因子|6因子|估值分层|正PE.*三分位)",
-            q_text,
-            re.I,
-        )
-    )
-    asks_top_two = bool(re.search(r"(?:前两名|前2名|头两名)", q_text))
+    is_changes_q = bool(_CHANGES_Q_RE.search(q_text))
+    is_scorecard_q = bool(_SCORECARD_Q_RE.search(q_text))
+    is_decisions_q = bool(_DECISIONS_Q_RE.search(q_text))
+    is_digest_q = bool(_DIGEST_Q_RE.search(q_text))
+    is_walk_forward_q = bool(_WALK_FORWARD_Q_RE.search(q_text))
+    asks_top_two = bool(_TOP_TWO_RE.search(q_text))
     is_horizon_comp = (
         len(matched_horizons) >= 2
         and not explicit_codes
         and not asks_top_two
-        and not bool(re.search(r"(?:前三名|前3名|它们|这两只|这几只)", q_text))
+        and not bool(_HORIZON_PRONOUN_RE.search(q_text))
     )
     is_comp = (
-        bool(re.search(r"(?:对比|比较|区别|不同|哪个好|哪个稳|谁更|跟.*比|和.*比|与.*比|相比|PK)", non_bench_q, re.I))
+        bool(_COMP_Q_RE.search(non_bench_q))
         and not compare_methods
         and not is_horizon_comp
         and not bool(compare_windows)
@@ -1604,8 +1709,9 @@ def research_answer(
         and not is_decisions_q
         and not is_walk_forward_q
     )
-    asks_top_three = bool(re.search(r"(?:前三名|前3名)", q_text)) and is_comp
-    want_reason = bool(re.search(r"(?:为什么|为何|理由|依据|入选|排名|排第几|观察|考虑买入|没有排名|不在排名|怎么看|怎么样|分析)", q_text))
+    has_top_three = bool(_TOP_THREE_RE.search(q_text))
+    asks_top_three = has_top_three and is_comp
+    want_reason = bool(_WANT_REASON_RE.search(q_text))
     asks_shortlist = (
         not explicit_codes
         and not is_digest_q
@@ -1613,28 +1719,26 @@ def research_answer(
         and not is_scorecard_q
         and not is_decisions_q
         and not is_walk_forward_q
-        and not (len(prior["codes"]) == 2 and re.search(r"这两只", q_text))
+        and not (len(prior["codes"]) == 2 and "这两只" in q_text)
         and (
-            bool(re.search(r"(?:为什么选这几只|为何选这几只|为什么选这三只|为什么选它们|这几只为什么|前三只为什么|入选的这几只|为什么是这几只)", q_text))
-            or (bool(re.search(r"(?:这几只|这三只|前三只|前三名)", q_text)) and want_reason and not is_comp)
+            bool(_SHORTLIST_DIRECT_RE.search(q_text))
+            or (bool(_SHORTLIST_GROUP_RE.search(q_text)) and want_reason and not is_comp)
         )
     )
-    is_report_wide = asks_shortlist or bool(
-        re.search(r"(?:本期有哪些|谁排在前|有哪些候选|今天买什么|为什么都|为什么没有买入|暂无新买入|没有买入候选)", q_text)
-    ) or (bool(re.search(r"(?:前三名|前3名)", q_text)) and not is_comp and not is_digest_q and not is_scorecard_q)
-    explicit_backtest_hit = bool(
-        re.search(
-            r"(?:回测|历史检验|历史表现|历史最大回撤|策略最大回撤|扣费收益|扣费后|扣费表现|跑赢|超额|买入持有|持有.*ETF|沪深\s*300\s*ETF|\bETF\b|510300|等权分配|分期限规则|研究策略|研究规则)",
-            q_text,
-            re.I,
-        )
-    ) or (bool(re.search(r"基准", q_text)) and not is_walk_forward_q and not is_scorecard_q)
+    is_report_wide = (
+        asks_shortlist
+        or bool(_REPORT_WIDE_RE.search(q_text))
+        or (has_top_three and not is_comp and not is_digest_q and not is_scorecard_q)
+    )
+    explicit_backtest_hit = bool(_EXPLICIT_BT_RE.search(q_text)) or (
+        ("基准" in q_text) and not is_walk_forward_q and not is_scorecard_q
+    )
     is_backtest_q = (
         compare_methods
         or bool(compare_windows)
         or (is_horizon_comp and not is_report_wide and not is_walk_forward_q and not is_scorecard_q)
         or (explicit_backtest_hit and not is_scorecard_q)
-        or (bool(re.search(r"最大回撤", q_text)) and not explicit_codes and not has_single_ref and not is_walk_forward_q)
+        or (("最大回撤" in q_text) and not explicit_codes and not has_single_ref and not is_walk_forward_q)
         or (
             explicit_window
             and not explicit_codes
@@ -1644,20 +1748,17 @@ def research_answer(
             and not is_scorecard_q
             and not is_decisions_q
             and not is_walk_forward_q
-            and bool(re.search(r"(?:表现|收益|差在哪|对比|比较|如何|怎么样|多少|呢)", q_text))
+            and bool(_BT_WINDOW_CUE_RE.search(q_text))
         )
     )
-    is_watch_q = bool(re.search(r"(?:自选|关注变化|关注变动|观察到期|我的关注)", q_text))
+    is_watch_q = bool(_WATCH_Q_RE.search(q_text))
     is_pool_model_q = (
-        bool(re.search(r"(?:扩展名单|自定义名单|选股名单|模型|岭回归|Colab)", q_text, re.I))
-        and not is_walk_forward_q
+        bool(_POOL_MODEL_RE.search(q_text)) and not is_walk_forward_q
     ) or any(p["name"] in q_text for p in pools_data)
-    want_risk = bool(
-        re.search(r"(?:风险|回撤|波动|振幅|大跌|稳不稳|安全|一手|多少钱|本金|门槛|停牌|锁板|缺点|隐患|改变|改判|失效)", q_text)
-    )
-    want_activity = bool(re.search(r"(?:换手率|换手|成交额|成交金额|流动性|量比)", q_text))
-    want_valuation = bool(re.search(r"(?:市盈率|(?<![A-Za-z])(?:PE|PB)(?![A-Za-z])|市净率|估值)", q_text, re.I)) and not is_walk_forward_q
-    want_finance = bool(re.search(r"(?:财报|业绩|基本面|净利润|盈利|ROE|净资产收益率|毛利率|季报|年报|披露)", q_text, re.I))
+    want_risk = bool(_WANT_RISK_RE.search(q_text))
+    want_activity = bool(_WANT_ACTIVITY_RE.search(q_text))
+    want_valuation = bool(_WANT_VAL_RE.search(q_text)) and not is_walk_forward_q
+    want_finance = bool(_WANT_FIN_RE.search(q_text))
 
     target_codes: list[str] = list(explicit_codes)
     if asks_top_two and len(target_codes) < 2:
@@ -1669,7 +1770,7 @@ def research_answer(
             if r["code"] not in target_codes:
                 target_codes.append(r["code"])
     else:
-        rank_ref = re.search(r"第([一二三123])名", q_text)
+        rank_ref = _RANK_REF_RE.search(q_text)
         if rank_ref is not None:
             idx = _RANK_SLOT_MAP[rank_ref.group(1)]
             if idx < len(rows_h) and rows_h[idx]["code"] not in target_codes:
@@ -1679,7 +1780,7 @@ def research_answer(
         (want_activity or want_valuation or want_risk)
         and not is_digest_q
         and not is_walk_forward_q
-        and re.search(r"(?:哪个|哪只|谁|更高|更低|更大|更小|更贵|更便宜|它们|这两只|这几只)", q_text)
+        and _PAIR_METRIC_RE.search(q_text)
     )
     if is_comp and len(target_codes) == 1:
         anchor = prior["focus_code"] if prior["focus_code"] is not None else eff_ui_code
@@ -1693,7 +1794,7 @@ def research_answer(
             and not is_digest_q
             and not is_walk_forward_q
             and not bool(compare_windows)
-            and (is_comp or asks_pair_metric or re.search(r"(?:它们|这几只|这三只|这两只)", q_text))
+            and (is_comp or asks_pair_metric or _GROUP_PRONOUN_RE.search(q_text))
             and len(prior["codes"]) >= 2
         ):
             target_codes = [c for c in prior["codes"] if c in catalog][:3]
@@ -1759,42 +1860,46 @@ def research_answer(
             if i in {"backtest", "walk_forward", "digest", "changes", "scorecard", "decisions", "candidates", "watchlist", "pools_model", "compare"}
         )
 
+    intents_set = set(intents)
     ev: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
     sections = _guard_and_limits(db, q_text, active_snapshot, eff_asof, eff_h, ev, seen)
     out_codes = list(target_codes)
+    shared_digest: dict | None = None
 
     if unarchived:
         miss = "、".join(unarchived)
         sections.append(f"【未收录代码】{miss} 不在 {eff_asof} 已归档的沪深300或当日扩展名单内，暂无本地行情记录。")
         _add_ev(ev, seen, f"{eff_asof} 归档名单核查", value=f"未收录 {miss}", url=_page_url("report", eff_asof, eff_h))
 
-    if "changes" in intents:
-        ch_txt, ch_codes = _changes_section(db, eff_asof, eff_h, ev, seen)
+    if "changes" in intents_set:
+        ch_txt, ch_codes, shared_digest = _changes_section(db, eff_asof, eff_h, ev, seen)
         sections.append(ch_txt)
         for c in ch_codes:
             if c not in out_codes:
                 out_codes.append(c)
 
-    if "scorecard" in intents:
+    if "scorecard" in intents_set:
         for h in target_horizons:
             sections.append(_scorecard_section(db, eff_asof, h, ev, seen, start=eff_start))
 
-    if "decisions" in intents:
+    if "decisions" in intents_set:
         dec_txt, dec_codes = _decisions_section(db, eff_asof, eff_h, ev, seen)
         sections.append(dec_txt)
         for c in dec_codes:
             if c not in out_codes:
                 out_codes.append(c)
 
-    if "digest" in intents:
-        d_txt, d_codes = _digest_section(db, eff_asof, eff_h, ev, seen)
+    if "digest" in intents_set:
+        d_txt, d_codes, shared_digest = _digest_section(
+            db, eff_asof, eff_h, ev, seen, cached_digest=shared_digest
+        )
         sections.append(d_txt)
         for c in d_codes:
             if c not in out_codes:
                 out_codes.append(c)
 
-    if "candidates" in intents:
+    if "candidates" in intents_set:
         if active_report is not None:
             txt, c_codes = _candidates_section(
                 db, active_report, active_snapshot, eff_asof, eff_h, method=eff_method, horizons_list=target_horizons, ev=ev, seen=seen
@@ -1825,20 +1930,20 @@ def research_answer(
                 )
             sections.append(miss_txt)
 
-    if active_report is None and (is_comp or asks_top_two or asks_top_three or want_reason or want_risk or want_finance or want_activity or want_valuation) and "candidates" not in intents and "backtest" not in intents and "walk_forward" not in intents and "digest" not in intents:
+    if active_report is None and (is_comp or asks_top_two or asks_top_three or want_reason or want_risk or want_finance or want_activity or want_valuation) and not (intents_set & {"candidates", "backtest", "walk_forward", "digest"}):
         sections.append(
             f"【{eff_asof} 冻结日报缺失】个人归档库在 {eff_asof} 没有已冻结的盘后日报与个股快照，无法核对当日个股排名或单票证据。"
         )
 
     if active_report is not None:
-        if "compare" in intents and len(target_codes) >= 2:
+        if "compare" in intents_set and len(target_codes) >= 2:
             sections.append(
                 _compare_stocks_section(
                     db, active_report, active_snapshot, target_codes, catalog, eff_asof, eff_h, ev, seen,
-                    want_activity=want_activity, want_valuation=want_valuation,
+                    want_activity=want_activity, want_valuation=want_valuation, snap_by_code=active_by_code,
                 )
             )
-        elif any(i in intents for i in ("stock_reason", "stock_risk", "fundamentals")) and target_codes:
+        elif (intents_set & {"stock_reason", "stock_risk", "fundamentals"}) and target_codes:
             for t_code in target_codes[:2]:
                 sections.append(
                     _stock_section(
@@ -1850,21 +1955,22 @@ def research_answer(
                         catalog[t_code] if t_code in catalog else t_code,
                         eff_asof,
                         eff_h,
-                        want_reason="stock_reason" in intents,
-                        want_risk="stock_risk" in intents,
-                        want_finance="fundamentals" in intents,
+                        want_reason="stock_reason" in intents_set,
+                        want_risk="stock_risk" in intents_set,
+                        want_finance="fundamentals" in intents_set,
                         want_activity=want_activity,
                         want_valuation=want_valuation,
                         ev=ev,
                         seen=seen,
+                        snap_by_code=active_by_code,
                     )
                 )
 
-    if "walk_forward" in intents:
+    if "walk_forward" in intents_set:
         for h in target_horizons:
             sections.append(_walk_forward_section(db, eff_asof, h, ev, seen, start=eff_start))
 
-    if "backtest" in intents:
+    if "backtest" in intents_set:
         sections.append(
             _backtest_and_strategy_section(
                 db,
@@ -1880,14 +1986,17 @@ def research_answer(
             )
         )
 
-    if "watchlist" in intents:
-        w_txt, w_codes = _watchlist_section(db, eff_asof, eff_h, ev, seen)
+    if "watchlist" in intents_set:
+        w_txt, w_codes = _watchlist_section(
+            db, eff_asof, eff_h, ev, seen,
+            active_report=active_report, active_snapshot=active_snapshot,
+        )
         sections.append(w_txt)
         for c in w_codes:
             if c not in out_codes:
                 out_codes.append(c)
 
-    if "pools_model" in intents:
+    if "pools_model" in intents_set:
         pm_txt, pm_codes = _pools_model_section(db, eff_asof, eff_h, pools_data, q_text, ev, seen)
         if pm_txt:
             sections.append(pm_txt)
@@ -1896,11 +2005,14 @@ def research_answer(
                 out_codes.append(c)
 
     if not sections:
-        if active_report is not None and re.search(r"(?:今天|本期|日报|总结|重点|概览|看看)", q_text):
+        if active_report is not None and _OVERVIEW_FALLBACK_RE.search(q_text):
             c_txt, c_codes = _candidates_section(
                 db, active_report, active_snapshot, eff_asof, eff_h, method=eff_method, horizons_list=[eff_h], ev=ev, seen=seen
             )
-            w_txt, _ = _watchlist_section(db, eff_asof, eff_h, ev, seen)
+            w_txt, _ = _watchlist_section(
+                db, eff_asof, eff_h, ev, seen,
+                active_report=active_report, active_snapshot=active_snapshot,
+            )
             sections.extend([c_txt, w_txt])
             intents.extend(["candidates", "watchlist"])
             for c in c_codes:
@@ -1978,18 +2090,6 @@ def execute_evidence_query(
     if method not in METHODS:
         raise ValueError("研究策略须为 momentum 或 horizon")
 
-    if eff_asof == day:
-        active_report: Mapping[str, object] | None = report
-        active_snapshot = _load_snapshot(db, day)
-    else:
-        arch_row = db.execute("SELECT report, snapshot FROM archives WHERE day = ?", (eff_asof,)).fetchone()
-        if arch_row is not None:
-            active_report = json.loads(zlib.decompress(arch_row["report"]))
-            active_snapshot = json.loads(zlib.decompress(arch_row["snapshot"]))
-        else:
-            active_report = None
-            active_snapshot = None
-
     ev: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
     out_codes: list[str] = []
@@ -2007,7 +2107,7 @@ def execute_evidence_query(
         return " ".join(parts), ev, out_codes
 
     if topic == "changes":
-        txt, out_codes = _changes_section(db, eff_asof, horizon, ev, seen)
+        txt, out_codes, _ = _changes_section(db, eff_asof, horizon, ev, seen)
         return txt, ev, out_codes
 
     if topic == "scorecard":
@@ -2019,12 +2119,25 @@ def execute_evidence_query(
         return txt, ev, out_codes
 
     if topic == "digest":
-        txt, out_codes = _digest_section(db, eff_asof, horizon, ev, seen)
+        txt, out_codes, _ = _digest_section(db, eff_asof, horizon, ev, seen)
         return txt, ev, out_codes
 
     if topic == "watch":
         txt, out_codes = _watchlist_section(db, eff_asof, horizon, ev, seen)
         return txt, ev, out_codes
+
+    if eff_asof == day:
+        active_report: Mapping[str, object] | None = report
+        active_snapshot, active_by_code = _load_snapshot_indexed(db, day)
+    else:
+        arch_row = db.execute("SELECT report, snapshot FROM archives WHERE day = ?", (eff_asof,)).fetchone()
+        if arch_row is not None:
+            active_report = app._decode_readonly_blob(arch_row["report"])
+            active_snapshot, active_by_code, _ = app._decode_readonly_snapshot(arch_row["snapshot"])
+        else:
+            active_report = None
+            active_snapshot = None
+            active_by_code = None
 
     if topic == "candidates":
         if active_report is not None:
@@ -2051,7 +2164,7 @@ def execute_evidence_query(
         _add_ev(ev, seen, f"{eff_asof} 研究回测", url=_page_url("backtest", eff_asof, horizon, method=method, start=eff_start))
         return f"【{eff_asof} 冻结日报缺失】个人归档库在 {eff_asof} 没有已冻结的盘后日报与个股快照，无法核对当日个股证据。", ev, []
 
-    pools_data = live_pools.pool_summary(db, eff_asof)["pools"]
+    pools_data = live_pools._pool_summary_readonly(db, eff_asof)["pools"]
     catalog = _catalog(db, active_report, active_snapshot, pools_data, eff_asof)
 
     if topic == "compare":
@@ -2065,7 +2178,7 @@ def execute_evidence_query(
             raise ValueError("横向对比至少需要 2 只已归档股票")
         txt = _compare_stocks_section(
             db, active_report, active_snapshot, target_list, catalog, eff_asof, horizon, ev, seen,
-            want_activity=True, want_valuation=True,
+            want_activity=True, want_valuation=True, snap_by_code=active_by_code,
         )
         return txt, ev, target_list
 
@@ -2092,6 +2205,7 @@ def execute_evidence_query(
                     want_activity=(topic in {"risk", "valuation"}),
                     want_valuation=(topic == "valuation"),
                     ev=ev, seen=seen,
+                    snap_by_code=active_by_code,
                 )
             )
         return " ".join(parts), ev, out_codes

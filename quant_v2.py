@@ -452,30 +452,102 @@ def compute_price_levels(bars: list[dict], current_price: float, mode: str = "sw
             "risk_reward": round((resistance - price) / max(price - stop_loss, 0.01), 2),
         }
 
+    n_bars = len(bars)
     last = bars[-1]
-    atr_raw = last["atr14"] if "atr14" in last and last["atr14"] is not None else price * 0.028
-    atr = max(float(atr_raw), price * 0.012)
+    atr_raw = last.get("atr14")
+    atr_f = float(atr_raw) if atr_raw is not None else price * 0.028
+    min_atr = price * 0.012
+    atr = atr_f if atr_f >= min_atr else min_atr
 
+    # 单遍原地索引区间扫描求近期高低点，彻底消除切片拷贝与多层 map 迭代器分配
     if mode == "swing":
-        look_low = min(map(float, map(_GET_LOW, bars[-12:])))
-        look_high = max(map(float, map(_GET_HIGH, bars[-20:])))
-        anchors = [v for v in (last.get("ma10"), last.get("ma20"), look_low) if v is not None and float(v) <= price * 1.01]
-        raw_support = max(anchors) if anchors else price - 1.0 * atr
-        support = _clamp(float(raw_support), price * 0.91, price * 0.985)
-        stop_loss = _clamp(min(support - 0.75 * atr, price - 1.45 * atr), price * 0.89, price * 0.972)
-        resistance = min(max(look_high, price + 2.15 * atr), price * 1.24)
+        low_start = n_bars - 12 if n_bars > 12 else 0
+        high_start = n_bars - 20 if n_bars > 20 else 0
+        look_high = -math.inf
+        look_low = math.inf
+        for i in range(high_start, low_start):
+            bh = float(bars[i]["high"])
+            if bh > look_high:
+                look_high = bh
+        for i in range(low_start, n_bars):
+            b = bars[i]
+            bh = float(b["high"])
+            bl = float(b["low"])
+            if bh > look_high:
+                look_high = bh
+            if bl < look_low:
+                look_low = bl
+        cap = price * 1.01
+        best_anchor = -math.inf
+        ma10 = last.get("ma10")
+        if ma10 is not None:
+            f10 = float(ma10)
+            if f10 <= cap and f10 > best_anchor:
+                best_anchor = f10
+        ma20 = last.get("ma20")
+        if ma20 is not None:
+            f20 = float(ma20)
+            if f20 <= cap and f20 > best_anchor:
+                best_anchor = f20
+        if look_low <= cap and look_low > best_anchor:
+            best_anchor = look_low
+        raw_support = best_anchor if best_anchor > -math.inf else price - 1.0 * atr
+        support = _clamp(raw_support, price * 0.91, price * 0.985)
+        s1 = support - 0.75 * atr
+        s2 = price - 1.45 * atr
+        stop_loss = _clamp(s1 if s1 < s2 else s2, price * 0.89, price * 0.972)
+        r_cand = price + 2.15 * atr
+        r_high = look_high if look_high > r_cand else r_cand
+        r_cap = price * 1.24
+        resistance = r_high if r_high < r_cap else r_cap
         entry_low = support
-        entry_high = min(price * 1.012, support + 0.75 * atr)
+        e_cand = support + 0.75 * atr
+        e_cap = price * 1.012
+        entry_high = e_cap if e_cap < e_cand else e_cand
     else:
-        look_low = min(map(float, map(_GET_LOW, bars[-45:])))
-        look_high = max(map(float, map(_GET_HIGH, bars[-60:])))
-        anchors = [v for v in (last.get("ma20"), last.get("ma60"), look_low) if v is not None and float(v) <= price * 1.015]
-        raw_support = max(anchors) if anchors else price - 1.8 * atr
-        support = _clamp(float(raw_support), price * 0.84, price * 0.965)
-        stop_loss = _clamp(min(support - 1.15 * atr, price - 2.35 * atr), price * 0.80, price * 0.945)
-        resistance = min(max(look_high, price + 3.8 * atr), price * 1.42)
+        low_start = n_bars - 45 if n_bars > 45 else 0
+        high_start = n_bars - 60 if n_bars > 60 else 0
+        look_high = -math.inf
+        look_low = math.inf
+        for i in range(high_start, low_start):
+            bh = float(bars[i]["high"])
+            if bh > look_high:
+                look_high = bh
+        for i in range(low_start, n_bars):
+            b = bars[i]
+            bh = float(b["high"])
+            bl = float(b["low"])
+            if bh > look_high:
+                look_high = bh
+            if bl < look_low:
+                look_low = bl
+        cap = price * 1.015
+        best_anchor = -math.inf
+        ma20 = last.get("ma20")
+        if ma20 is not None:
+            f20 = float(ma20)
+            if f20 <= cap and f20 > best_anchor:
+                best_anchor = f20
+        ma60 = last.get("ma60")
+        if ma60 is not None:
+            f60 = float(ma60)
+            if f60 <= cap and f60 > best_anchor:
+                best_anchor = f60
+        if look_low <= cap and look_low > best_anchor:
+            best_anchor = look_low
+        raw_support = best_anchor if best_anchor > -math.inf else price - 1.8 * atr
+        support = _clamp(raw_support, price * 0.84, price * 0.965)
+        s1 = support - 1.15 * atr
+        s2 = price - 2.35 * atr
+        stop_loss = _clamp(s1 if s1 < s2 else s2, price * 0.80, price * 0.945)
+        r_cand = price + 3.8 * atr
+        r_high = look_high if look_high > r_cand else r_cand
+        r_cap = price * 1.42
+        resistance = r_high if r_high < r_cap else r_cap
         entry_low = support
-        entry_high = min(price * 1.015, support + 1.1 * atr)
+        e_cand = support + 1.1 * atr
+        e_cap = price * 1.015
+        entry_high = e_cap if e_cap < e_cand else e_cand
 
     if entry_high < entry_low:
         entry_high = entry_low
@@ -790,26 +862,33 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
         raise ValueError("评分周期须为 swing 或 trend")
     _round = round
     isfinite = math.isfinite
+    item_get = item.get
 
-    is_st = bool(item.get("is_st", False))
-    tradable = bool(item.get("tradable", True))
-    p_raw = item.get("price")
+    is_st = bool(item_get("is_st", False))
+    tradable = bool(item_get("tradable", True))
+    p_raw = item_get("price")
     price = float(p_raw) if p_raw is not None else 0.0
-    pct_raw = item.get("pct_change")
+    pct_raw = item_get("pct_change")
     pct = float(pct_raw) if pct_raw is not None else 0.0
-    c5_raw = item.get("chg_5d")
-    has_c5 = c5_raw is not None and isfinite(float(c5_raw))
-    chg5 = float(c5_raw) if has_c5 else None
-    c60_raw = item.get("chg_60d")
-    has_c60 = c60_raw is not None and isfinite(float(c60_raw))
-    chg60 = float(c60_raw) if has_c60 else None
-    vr_raw = item.get("volume_ratio")
+    c5_raw = item_get("chg_5d")
+    if c5_raw is not None:
+        c5_f = float(c5_raw)
+        chg5 = c5_f if isfinite(c5_f) else None
+    else:
+        chg5 = None
+    c60_raw = item_get("chg_60d")
+    if c60_raw is not None:
+        c60_f = float(c60_raw)
+        chg60 = c60_f if isfinite(c60_f) else None
+    else:
+        chg60 = None
+    vr_raw = item_get("volume_ratio")
     vr = float(vr_raw) if vr_raw is not None else 1.0
-    tr_raw = item.get("turnover_rate")
+    tr_raw = item_get("turnover_rate")
     tr = float(tr_raw) if tr_raw is not None else 1.5
-    h_raw = item.get("high")
+    h_raw = item_get("high")
     high_p = float(h_raw) if h_raw is not None else price
-    l_raw = item.get("low")
+    l_raw = item_get("low")
     low_p = float(l_raw) if l_raw is not None else price
 
     # 1. 趋势分（仅使用真实多日涨幅，缺失时按当日强弱温和估算，不造假多日收益字段）
@@ -867,17 +946,21 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
     momentum_score = _round(0.0 if mom < 0.0 else (100.0 if mom > 100.0 else mom))
 
     # 4. 基本面分
-    pe_val = item.get("pe_dynamic")
-    pb_val = item.get("pb")
-    roe_val = item.get("roe")
-    mv_val = item.get("total_mv_yi")
+    pe_raw = item_get("pe_dynamic")
+    pe_f = float(pe_raw) if pe_raw is not None else None
+    pb_raw = item_get("pb")
+    pb_f = float(pb_raw) if pb_raw is not None else None
+    roe_raw = item_get("roe")
+    roe_f = float(roe_raw) if roe_raw is not None else None
+    mv_raw = item_get("total_mv_yi")
+    mv_f = float(mv_raw) if mv_raw is not None else None
     fund_raw, bulls, risks = _score_fundamental(
-        roe=roe_val,
-        pe=pe_val,
-        pb=pb_val,
-        revenue_yoy=item.get("revenue_yoy"),
-        profit_yoy=item.get("net_profit_yoy"),
-        total_mv_yi=mv_val,
+        roe=roe_f,
+        pe=pe_f,
+        pb=pb_f,
+        revenue_yoy=item_get("revenue_yoy"),
+        profit_yoy=item_get("net_profit_yoy"),
+        total_mv_yi=mv_f,
         is_st=is_st,
     )
     fundamental_score = _round(fund_raw)
@@ -922,7 +1005,7 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
         "stop_loss_price": stop_loss,
         "risk_reward": _round(max(resistance - price, 0.01) / risk_amt, 2) if price > 0.0 else None,
     }
-    ind_val = item.get("industry")
+    ind_val = item_get("industry")
     return {
         "code": item["code"],
         "name": item["name"],
@@ -933,10 +1016,10 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
         "chg_60d": _round(chg60, 2) if chg60 is not None else None,
         "turnover_rate": _round(tr, 2) if isfinite(tr) else None,
         "volume_ratio": _round(vr, 2) if isfinite(vr) else None,
-        "pe_dynamic": _round(float(pe_val), 2) if (pe_val is not None and isfinite(float(pe_val))) else None,
-        "pb": _round(float(pb_val), 2) if (pb_val is not None and isfinite(float(pb_val))) else None,
-        "roe": _round(float(roe_val), 2) if (roe_val is not None and isfinite(float(roe_val))) else None,
-        "total_mv_yi": _round(float(mv_val), 2) if (mv_val is not None and isfinite(float(mv_val))) else None,
+        "pe_dynamic": _round(pe_f, 2) if (pe_f is not None and isfinite(pe_f)) else None,
+        "pb": _round(pb_f, 2) if (pb_f is not None and isfinite(pb_f)) else None,
+        "roe": _round(roe_f, 2) if (roe_f is not None and isfinite(roe_f)) else None,
+        "total_mv_yi": _round(mv_f, 2) if (mv_f is not None and isfinite(mv_f)) else None,
         "mode": mode,
         "total_score": total_score,
         "rating": rating,
@@ -998,6 +1081,8 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
     stop_price = 0.0
     held = 0
     last_entry_idx = n - 1
+    hold_exit_reason = f"满{hold_days}日止盈/轮换"
+    bench_get = bench_by_date.get
 
     prev_bar = enriched_bars[start_idx - 1]
     prev_c = float(prev_bar["close"])
@@ -1008,26 +1093,17 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
         high = float(bar["high"])
         low = float(bar["low"])
         open_p = float(bar["open"])
-        vol = float(bar.get("volume", 1.0)) if bar.get("volume") is not None else 1.0
+        v_raw = bar.get("volume")
+        vol = float(v_raw) if v_raw is not None else 1.0
         b_date = bar["date"]
         is_halted = vol <= 0.0 or open_p <= 0.0 or close <= 0.0
-        one_word_up = (
-            not is_halted
-            and prev_c > 0.0
-            and abs(high - low) <= 1e-6
-            and open_p >= prev_c * 1.095
-        )
-        one_word_dn = (
-            not is_halted
-            and prev_c > 0.0
-            and abs(high - low) <= 1e-6
-            and open_p <= prev_c * 0.905
-        )
+        is_flat_bar = -1e-6 <= (high - low) <= 1e-6
 
         if in_pos:
             held += 1
             exit_reason = None
             exit_price = close
+            one_word_dn = not is_halted and prev_c > 0.0 and is_flat_bar and open_p <= prev_c * 0.905
             if not is_halted and not one_word_dn:
                 # 严格按时间因果顺序：盘前已知昨日跌破 MA20 先在 09:30 开盘离场，其次盘中止损，最后收盘满期离场。
                 p_ma20 = prev_bar["ma20"]
@@ -1038,7 +1114,7 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
                     exit_price = open_p if open_p < stop_price else stop_price
                     exit_reason = "触及止损"
                 elif held >= hold_days:
-                    exit_reason = f"满{hold_days}日止盈/轮换"
+                    exit_reason = hold_exit_reason
 
             if exit_reason is not None and entry_price > 0.0 and exit_price > 0.0:
                 ret = (exit_price / entry_price - 1.0) - fee_roundtrip
@@ -1054,7 +1130,7 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
                     }
                 )
                 in_pos = False
-        elif idx < last_entry_idx and not is_halted and not one_word_up:
+        elif idx < last_entry_idx and not is_halted and not (prev_c > 0.0 and is_flat_bar and open_p >= prev_c * 1.095):
             ma20 = prev_bar["ma20"]
             ma5 = prev_bar["ma5"]
             if ma20 is not None and ma5 is not None and prev_c > 0.0:
@@ -1082,7 +1158,7 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
             if dd > max_dd:
                 max_dd = dd
 
-        b_close = bench_by_date.get(b_date)
+        b_close = bench_get(b_date)
         if b_close is not None and has_bench and bench_base is not None:
             last_b_nav = b_close / bench_base
         b_nav = last_b_nav

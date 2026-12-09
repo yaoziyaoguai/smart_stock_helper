@@ -1,5 +1,6 @@
 """观市个人版，真实行情的收盘归档和本地服务。"""
 import argparse
+from collections import OrderedDict
 import csv
 import io
 import hashlib
@@ -26,6 +27,20 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = Path.home() / ".guanshi" / "personal.sqlite3"
 
+_COMPACT_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=False, allow_nan=False, separators=(",", ":")
+).encode
+
+# 归档表由触发器保证不可变（archive_immutable_update / archive_immutable_delete）；
+# 内部严格只读路径按压缩 BLOB 字节直接寻址复用，并将轻量 compact 与重型 report/snapshot 分池管理防跨尺度 LRU 驱逐。
+_RO_CACHE_LOCK = threading.Lock()
+_RO_BLOB_CACHE: OrderedDict[bytes, dict] = OrderedDict()
+_RO_COMPACT_CACHE: OrderedDict[bytes, dict] = OrderedDict()
+_RO_SNAP_CACHE: OrderedDict[bytes, tuple[dict, dict[str, dict], dict[str, dict[str, float]]]] = OrderedDict()
+_RO_BLOB_MAX = 512
+_RO_COMPACT_MAX = 2048
+_RO_SNAP_MAX = 24
+
 
 def now():
     return datetime.now(SHANGHAI)
@@ -41,11 +56,101 @@ def iso_day(value):
 
 
 def encoded(value):
-    return zlib.compress(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(), 3)
+    return zlib.compress(_COMPACT_JSON_ENCODE(value).encode("utf-8"), 3)
 
 
 def decoded(blob):
-    return json.loads(zlib.decompress(bytes(blob)))
+    raw = blob if isinstance(blob, (bytes, bytearray, memoryview)) else bytes(blob)
+    return json.loads(zlib.decompress(raw))
+
+
+def _decode_readonly_blob(blob) -> dict:
+    """按压缩字节寻址解码不可变 report/fundamentals BLOB（仅供内部只读路径使用）。"""
+    key = blob if type(blob) is bytes else bytes(blob)
+    with _RO_CACHE_LOCK:
+        hit = _RO_BLOB_CACHE.get(key)
+        if hit is not None:
+            _RO_BLOB_CACHE.move_to_end(key)
+            return hit
+    parsed = json.loads(zlib.decompress(key))
+    with _RO_CACHE_LOCK:
+        _RO_BLOB_CACHE[key] = parsed
+        _RO_BLOB_CACHE.move_to_end(key)
+        while len(_RO_BLOB_CACHE) > _RO_BLOB_MAX:
+            _RO_BLOB_CACHE.popitem(last=False)
+    return parsed
+
+
+def _decode_readonly_compact(blob) -> dict:
+    """大容量独立 LRU 缓存解码不可变 compact BLOB（支持 >=2000 交易日连续扫描 100% 命中不颠簸）。"""
+    key = blob if type(blob) is bytes else bytes(blob)
+    with _RO_CACHE_LOCK:
+        hit = _RO_COMPACT_CACHE.get(key)
+        if hit is not None:
+            _RO_COMPACT_CACHE.move_to_end(key)
+            return hit
+    parsed = json.loads(zlib.decompress(key))
+    with _RO_CACHE_LOCK:
+        _RO_COMPACT_CACHE[key] = parsed
+        _RO_COMPACT_CACHE.move_to_end(key)
+        while len(_RO_COMPACT_CACHE) > _RO_COMPACT_MAX:
+            _RO_COMPACT_CACHE.popitem(last=False)
+    return parsed
+
+
+def _index_snapshot_by_code(snap: dict) -> dict[str, dict]:
+    by_code = {s["code"]: s for s in snap["stocks"]}
+    tracking = snap.get("tracking_quotes")
+    if tracking:
+        for s in tracking:
+            c = s["code"]
+            if c not in by_code:
+                by_code[c] = s
+    return by_code
+
+
+def _build_immutable_adj_by_code(snap: dict, by_code: dict[str, dict]) -> dict[str, dict[str, float]]:
+    snap_day = snap.get("date")
+    adj_by_code: dict[str, dict[str, float]] = {}
+    for c_code, s_bar in by_code.items():
+        m: dict[str, float] = {}
+        hist = s_bar.get("history")
+        if isinstance(hist, list):
+            for item in hist:
+                adj = item.get("adjusted_close")
+                if adj is not None:
+                    f_adj = float(adj)
+                    if f_adj > 0.0:
+                        m[item["date"]] = f_adj
+        bar_day = s_bar.get("date") or snap_day
+        if bar_day and bar_day not in m:
+            adj_top = s_bar.get("adjusted_close")
+            if adj_top is not None:
+                f_top = float(adj_top)
+                if f_top > 0.0:
+                    m[bar_day] = f_top
+        adj_by_code[c_code] = m
+    return adj_by_code
+
+
+def _decode_readonly_snapshot(blob) -> tuple[dict, dict[str, dict], dict[str, dict[str, float]]]:
+    """按内容寻址解码不可变 300 股日线快照，在入池前一次性构建固定只读代码索引与复权价格映射（零运行期共享字典写竞态）。"""
+    key = blob if type(blob) is bytes else bytes(blob)
+    with _RO_CACHE_LOCK:
+        hit = _RO_SNAP_CACHE.get(key)
+        if hit is not None:
+            _RO_SNAP_CACHE.move_to_end(key)
+            return hit
+    snap = json.loads(zlib.decompress(key))
+    by_code = _index_snapshot_by_code(snap)
+    adj_by_code = _build_immutable_adj_by_code(snap, by_code)
+    entry = (snap, by_code, adj_by_code)
+    with _RO_CACHE_LOCK:
+        _RO_SNAP_CACHE[key] = entry
+        _RO_SNAP_CACHE.move_to_end(key)
+        while len(_RO_SNAP_CACHE) > _RO_SNAP_MAX:
+            _RO_SNAP_CACHE.popitem(last=False)
+    return entry
 
 
 def connect(path, *, user_schema=None):
@@ -185,19 +290,37 @@ def save_calendar(db, cal_map, *, source="BaoStock", overwrite=True):
     )
 
 
-def _seed_calendar_from_market_dates(db, market_dates):
-    if not market_dates or not _has_table(db, "trading_calendar"):
+def _seed_calendar_from_market_dates(db, market_dates, *, has_calendar_table=None):
+    if not market_dates:
+        return
+    if has_calendar_table is None:
+        has_calendar_table = _has_table(db, "trading_calendar")
+    if not has_calendar_table:
         return
     open_set = {iso_day(d) for d in market_dates}
-    start_d = date.fromisoformat(min(open_set))
-    end_d = date.fromisoformat(max(open_set))
-    cal_map = {}
+    min_s = min(open_set)
+    max_s = max(open_set)
+    start_d = date.fromisoformat(min_s)
+    end_d = date.fromisoformat(max_s)
+    expected = (end_d - start_d).days + 1
+    existing_cnt = int(db.execute(
+        "SELECT COUNT(*) FROM trading_calendar WHERE day BETWEEN ? AND ?",
+        (min_s, max_s),
+    ).fetchone()[0])
+    if existing_cnt == expected:
+        return
+    stamp = now().isoformat(timespec="seconds")
+    rows = []
     cur = start_d
+    one_day = timedelta(days=1)
     while cur <= end_d:
         key = cur.isoformat()
-        cal_map[key] = key in open_set
-        cur += timedelta(days=1)
-    save_calendar(db, cal_map, source="snapshot_market_dates", overwrite=False)
+        rows.append((key, 1 if key in open_set else 0, "snapshot_market_dates", stamp))
+        cur += one_day
+    db.executemany(
+        "INSERT INTO trading_calendar(day,is_open,source,updated_at) VALUES(?,?,?,?) ON CONFLICT(day) DO NOTHING",
+        rows,
+    )
 
 
 def _calendar_covers(db, start_day, end_day):
@@ -431,6 +554,7 @@ def register_holdout(db, start, end):
     iso_day(end)
     if start > end:
         raise ValueError("验证起止日期颠倒")
+    fp = fingerprint()
     with transaction(db):
         research = live_research.status(live_research.research_path(db))
         if research.get("warmup_start") is not None and start <= research["end"] and end >= research["warmup_start"]:
@@ -441,17 +565,18 @@ def register_holdout(db, start, end):
         if exists or attempted or overlaps:
             raise ValueError("所选期间已采集、尝试采集或登记，不能事后设为独立验证区间")
         db.execute("INSERT INTO holdouts(starts,ends,registered,fingerprint) VALUES(?,?,?,?)",
-                   (start, end, now().isoformat(), fingerprint()))
-    return {"starts": start, "ends": end, "fingerprint": fingerprint()}
+                   (start, end, now().isoformat(), fp))
+    return {"starts": start, "ends": end, "fingerprint": fp}
 
 
-def study_inputs(db, through):
+def _load_study_inputs(db, through, *, readonly: bool):
     rows = db.execute("SELECT day,compact,mode,strategy,verified,fingerprint,created,origin FROM archives WHERE day<=? ORDER BY day", (through,))
     series, forward, independent = [], [], []
     lock = fingerprint()
     windows = db.execute("SELECT starts,ends,registered FROM holdouts WHERE fingerprint=?", (lock,)).fetchall()
+    decode_fn = _decode_readonly_compact if readonly else decoded
     for row in rows:
-        point = decoded(row["compact"])
+        point = decode_fn(row["compact"])
         series.append(point)
         if row["fingerprint"] != lock or not row["verified"]:
             continue
@@ -463,8 +588,16 @@ def study_inputs(db, through):
     return series, forward, independent
 
 
+def _study_inputs_readonly(db, through):
+    return _load_study_inputs(db, through, readonly=True)
+
+
+def study_inputs(db, through):
+    return _load_study_inputs(db, through, readonly=False)
+
+
 def study(db, through):
-    series, forward, independent = study_inputs(db, through)
+    series, forward, independent = _study_inputs_readonly(db, through)
     return live_quant.backtest(series, forward_dates=forward, independent_dates=independent)
 
 
@@ -475,7 +608,7 @@ def allocation(db, horizon, through=None):
     if day is None:
         return {"available": False, "description": "尚无可用于比较的真实归档。"}
     try:
-        series, forward, independent = study_inputs(db, day)
+        series, forward, independent = _study_inputs_readonly(db, day)
     except ArchiveGap as exc:
         return {"available": False, "description": str(exc)}
     result = live_quant.compare_allocation(series, horizon=horizon, forward_dates=forward, independent_dates=independent)
@@ -492,6 +625,7 @@ def persist(db, snapshot, *, mode, membership, at, origin="provider"):
     stocks = snapshot["stocks"]
     if len(stocks) != 300 or len({s["code"] for s in stocks}) != 300:
         raise ValueError("沪深300行情不完整，本次未归档")
+    fp = fingerprint()
     with transaction(db):
         existing = db.execute("SELECT report FROM archives WHERE day=?", (day,)).fetchone()
         if existing:
@@ -499,9 +633,12 @@ def persist(db, snapshot, *, mode, membership, at, origin="provider"):
         previous = db.execute("SELECT MAX(day) FROM archives WHERE day<?", (day,)).fetchone()[0]
         evidence = None
         evidence_note = "尚无已完成的独立验证期"
+        prior_inputs = None
         if membership is not None and origin == "provider" and previous is not None and previous == snapshot["previous_trading_date"]:
             try:
-                evidence = study(db, previous)
+                prior_inputs = _study_inputs_readonly(db, previous)
+                series_p, forward_p, independent_p = prior_inputs
+                evidence = live_quant.backtest(series_p, forward_dates=forward_p, independent_dates=independent_p)
                 evidence_note = "按已归档的连续交易日核验"
             except ArchiveGap as exc:
                 evidence_note = str(exc)
@@ -518,8 +655,8 @@ def persist(db, snapshot, *, mode, membership, at, origin="provider"):
         setting = db.execute("SELECT budget FROM strategy_settings WHERE id=1").fetchone()
         if setting is not None and mode == "forward":
             if previous is not None and previous == snapshot["previous_trading_date"] and evidence is not None:
-                series, forward, independent = study_inputs(db, previous)
-                frozen = {r["day"]: decoded(r["report"])["rankings"] for r in db.execute(
+                series, forward, independent = prior_inputs if prior_inputs is not None else _study_inputs_readonly(db, previous)
+                frozen = {r["day"]: _decode_readonly_blob(r["report"])["rankings"] for r in db.execute(
                     "SELECT day,report FROM archives WHERE day<? ORDER BY day",(day,))}
             else:
                 series, forward, independent, frozen = [], [], [], {}
@@ -548,14 +685,18 @@ def persist(db, snapshot, *, mode, membership, at, origin="provider"):
             live_ledger.advance(db, snapshot, report, forward=mode == "forward", consecutive=continuous)
             if setting is not None and mode == "forward":
                 report["planned_buys"] = live_ledger.planned_buys(db, day)
+        snap_blob = encoded(snapshot)
+        compact_blob = encoded(compact)
+        report_blob = encoded(report)
         db.execute("INSERT INTO archives VALUES(?,?,?,?,?,?,?,?,?,?)", (day, mode, live_quant.STRATEGY_VERSION,
-                   at.isoformat(), fingerprint(), int(membership is not None), origin, encoded(snapshot), encoded(compact), encoded(report)))
-        if _has_table(db, "pending_backfill_days"):
+                   at.isoformat(), fp, int(membership is not None), origin, snap_blob, compact_blob, report_blob))
+        tables = db_backend.list_tables(db)
+        if "pending_backfill_days" in tables:
             db.execute("DELETE FROM pending_backfill_days WHERE day=?", (day,))
         if "market_dates" in snapshot and snapshot["market_dates"]:
-            _seed_calendar_from_market_dates(db, snapshot["market_dates"])
+            _seed_calendar_from_market_dates(db, snapshot["market_dates"], has_calendar_table=("trading_calendar" in tables))
         attempt(db, day, "ready", "已归档" if mode == "forward" else "已归档历史回填")
-        return get_blob(db, day, "report")
+        return decoded(report_blob)
 
 
 class ArchiveGap(ValueError):
@@ -665,58 +806,103 @@ def summary(db, horizon, through=None, method="momentum", start=None):
                 details=result)
 
 
-def personal_changes(db, day):
-    current = get_blob(db, day, "report")
-    snap = get_blob(db, day, "snapshot")
+_UNSET = object()
+
+
+def personal_changes(db, day, *, _report=None, _snap=None, _prior_report=_UNSET, _watch_rows=None):
+    if _report is None or _snap is None:
+        arch_row = db.execute("SELECT report, snapshot FROM archives WHERE day=?", (day,)).fetchone()
+        if arch_row is None:
+            raise NotFound("该日没有完整归档")
+        current = _decode_readonly_blob(arch_row["report"]) if _report is None else _report
+        snap = _decode_readonly_snapshot(arch_row["snapshot"])[0] if _snap is None else _snap
+    else:
+        current = _report
+        snap = _snap
     previous = snap["previous_trading_date"]
-    saved = db.execute("SELECT report FROM archives WHERE day=?", (previous,)).fetchone()
     answer = dict(date=day, prior_date=previous, items=[], description="按当前自选和当日收盘模拟持仓，对照相邻两份日报。")
-    if saved is None:
-        answer.update(prior_date=None, description="上一交易日没有完整日报，无法比较变动。")
-        return answer
-    old = decoded(saved[0])
-    items = db.execute("SELECT code,horizon,name,added_date FROM watchlist WHERE added_date<=?", (day,)).fetchall()
+    if _prior_report is _UNSET:
+        saved = db.execute("SELECT report FROM archives WHERE day=?", (previous,)).fetchone()
+        if saved is None:
+            answer.update(prior_date=None, description="上一交易日没有完整日报，无法比较变动。")
+            return answer
+        old = _decode_readonly_blob(saved[0])
+    else:
+        if _prior_report is None:
+            answer.update(prior_date=None, description="上一交易日没有完整日报，无法比较变动。")
+            return answer
+        old = _prior_report
+
+    items = (
+        _watch_rows
+        if _watch_rows is not None
+        else db.execute(
+            "SELECT code,horizon,name,added_date FROM watchlist WHERE added_date<=? ORDER BY added_date DESC, code",
+            (day,),
+        ).fetchall()
+    )
     calendar = snap["market_dates"]
+    cal_len = len(calendar)
     for item in items:
         h = item["horizon"]
-        if len(calendar) > h and calendar[-h-1] == item["added_date"]:
+        if cal_len > h and calendar[-h-1] == item["added_date"]:
             answer["items"].append(dict(code=item["code"],name=item["name"],horizon=h,kind="观察到期",detail=f"自选时设定的{h}个交易日观察期今日到期"))
-    watched = {(r["code"],r["horizon"]): r["name"] for r in items}
+    watched_by_h: dict[int, list[tuple[str, str]]] = {}
+    seen_watched: dict[tuple[str, int], str] = {}
+    for r in items:
+        seen_watched[(r["code"], r["horizon"])] = r["name"]
     for r in db.execute("""SELECT code,name FROM manual_orders WHERE status='filled' AND settled_date<=?
             GROUP BY code,name HAVING SUM(CASE side WHEN 'buy' THEN quantity ELSE -quantity END)>0""",(day,)):
+        c_code = r["code"]
+        c_name = r["name"]
         for horizon in live_quant.HORIZONS:
-            watched[(r["code"],horizon)] = r["name"]
-    for horizon in live_quant.HORIZONS:
-        def states(report):
-            return {r["code"]:(r["rank"] <= 3, r["decision"]) for r in report["rankings"][str(horizon)]}
-        before, after = states(old), states(current)
-        for (code,h), name in watched.items():
-            if h != horizon or before.get(code) == after.get(code):
+            seen_watched[(c_code, horizon)] = c_name
+    for (c_code, h), c_name in seen_watched.items():
+        bucket = watched_by_h.get(h)
+        if bucket is None:
+            bucket = []
+            watched_by_h[h] = bucket
+        bucket.append((c_code, c_name))
+
+    if watched_by_h:
+        for horizon in live_quant.HORIZONS:
+            h_list = watched_by_h.get(horizon)
+            if not h_list:
                 continue
-            if code not in after:
-                detail = "今日退出可比较名单"
-            elif code not in before:
-                detail = "今日重新进入可比较名单"
-            elif before[code][1] != after[code][1]:
-                detail = "今日通过买入门槛" if after[code][1] == "consider" else "今日降为观察"
-            else:
-                detail = "今日进入前三" if after[code][0] else "今日跌出前三"
-            answer["items"].append(dict(code=code,name=name,horizon=h,kind="判断变化",detail=detail))
-    import live_pools
-    subscribed = {r[0] for r in db.execute("SELECT name FROM subscriptions")}
-    if subscribed and current["mode"] == "forward":
-        today_pools = [current, *live_pools.pool_summary(db,day)["pools"]]
-        prior_pools = [old, *live_pools.pool_summary(db,previous)["pools"]]
-        by_name = {(p["name"] if "name" in p else p["universe"]):p for p in prior_pools}
-        for pool in today_pools:
-            name = pool["name"] if "name" in pool else pool["universe"]
-            if name not in subscribed or name not in by_name:
-                continue
-            for h in live_quant.HORIZONS:
-                prior = {r["code"] for r in by_name[name]["rankings"][str(h)][:3]}
-                for r in pool["rankings"][str(h)][:3]:
-                    if r["code"] not in prior:
-                        answer["items"].append(dict(code=r["code"],name=r["name"],horizon=h,kind="订阅名单",detail=f"{name}本期新进入前三"))
+            h_key = str(horizon)
+            before = {r["code"]: (r["rank"] <= 3, r["decision"]) for r in old["rankings"][h_key]}
+            after = {r["code"]: (r["rank"] <= 3, r["decision"]) for r in current["rankings"][h_key]}
+            for code, name in h_list:
+                b_st = before.get(code)
+                a_st = after.get(code)
+                if b_st == a_st:
+                    continue
+                if a_st is None:
+                    detail = "今日退出可比较名单"
+                elif b_st is None:
+                    detail = "今日重新进入可比较名单"
+                elif b_st[1] != a_st[1]:
+                    detail = "今日通过买入门槛" if a_st[1] == "consider" else "今日降为观察"
+                else:
+                    detail = "今日进入前三" if a_st[0] else "今日跌出前三"
+                answer["items"].append(dict(code=code,name=name,horizon=horizon,kind="判断变化",detail=detail))
+
+    if current["mode"] == "forward":
+        subscribed = {r[0] for r in db.execute("SELECT name FROM subscriptions")}
+        if subscribed:
+            import live_pools
+            today_pools = [current, *live_pools._pool_summary_readonly(db,day)["pools"]]
+            prior_pools = [old, *live_pools._pool_summary_readonly(db,previous)["pools"]]
+            by_name = {(p["name"] if "name" in p else p["universe"]):p for p in prior_pools}
+            for pool in today_pools:
+                name = pool["name"] if "name" in pool else pool["universe"]
+                if name not in subscribed or name not in by_name:
+                    continue
+                for h in live_quant.HORIZONS:
+                    prior = {r["code"] for r in by_name[name]["rankings"][str(h)][:3]}
+                    for r in pool["rankings"][str(h)][:3]:
+                        if r["code"] not in prior:
+                            answer["items"].append(dict(code=r["code"],name=r["name"],horizon=h,kind="订阅名单",detail=f"{name}本期新进入前三"))
     return answer
 
 
@@ -732,9 +918,9 @@ def _board_label(code):
     return "其他板块"
 
 
-def _industries_map_for_day(db, day):
+def _industries_map_for_day(db, day, *, has_table=None):
     """单次查询加载截至 day 已生效且已观测的行业分类，消除摘要循环中的逐股查库。"""
-    if not _has_table(db, "industry_classifications"):
+    if has_table is False or (has_table is None and not _has_table(db, "industry_classifications")):
         return {}
     rows = db.execute(
         """
@@ -788,8 +974,9 @@ def _watchlist_adjusted_metrics(db, w_code, w_added, day, snap, by_code):
         return {"status": "added_today", "return_since_added": None, "drawdown_from_peak": None}
     points = {}
     cur_bar = by_code[w_code]
-    if "history" in cur_bar and isinstance(cur_bar["history"], list):
-        for b in cur_bar["history"]:
+    hist = cur_bar.get("history")
+    if isinstance(hist, list):
+        for b in hist:
             d = b["date"]
             if w_added <= d <= day:
                 points[d] = b
@@ -802,9 +989,10 @@ def _watchlist_adjusted_metrics(db, w_code, w_added, day, snap, by_code):
             d = r["day"]
             if d in points:
                 continue
-            comp = decoded(r["compact"])
-            all_s = [*comp["stocks"], *(comp["tracking_quotes"] if "tracking_quotes" in comp else ())]
-            hit = next((s for s in all_s if s["code"] == w_code), None)
+            comp = _decode_readonly_compact(r["compact"])
+            hit = next((s for s in comp["stocks"] if s["code"] == w_code), None)
+            if hit is None and "tracking_quotes" in comp:
+                hit = next((s for s in comp["tracking_quotes"] if s["code"] == w_code), None)
             if hit is not None:
                 points[d] = hit
     if day not in points:
@@ -817,16 +1005,17 @@ def _watchlist_adjusted_metrics(db, w_code, w_added, day, snap, by_code):
     prev_bar = None
     for d in ordered_days:
         b = points[d]
-        adj = b["adjusted_close"] if "adjusted_close" in b and b["adjusted_close"] is not None else None
-        raw_c = b["close"] if "close" in b and b["close"] is not None else None
+        adj = b.get("adjusted_close")
+        raw_c = b.get("close")
         if adj is None or float(adj) <= 0 or raw_c is None or float(raw_c) <= 0:
             return {"status": "missing", "return_since_added": None, "drawdown_from_peak": None}
         if prev_bar is not None:
             prev_raw = float(prev_bar["close"])
-            cur_pre = float(b["previous_close"]) if "previous_close" in b and b["previous_close"] is not None else prev_raw
+            pre_v = b.get("previous_close")
+            cur_pre = float(pre_v) if pre_v is not None else prev_raw
             if live_ledger._to_cents(cur_pre) != live_ledger._to_cents(prev_raw):
-                f_prev = prev_bar["back_adjust_factor"] if "back_adjust_factor" in prev_bar else None
-                f_cur = b["back_adjust_factor"] if "back_adjust_factor" in b else None
+                f_prev = prev_bar.get("back_adjust_factor")
+                f_cur = b.get("back_adjust_factor")
                 prev_ratio = float(prev_bar["adjusted_close"]) / prev_raw
                 cur_ratio = float(adj) / float(raw_c)
                 factor_changed = (
@@ -848,14 +1037,15 @@ def _watchlist_adjusted_metrics(db, w_code, w_added, day, snap, by_code):
     }
 
 
-def _collect_watchlist_statuses(db, day, snap, by_code):
+def _collect_watchlist_statuses(db, day, snap, by_code, *, watch_rows=None, has_table=None):
     """统一核算自选池截至 day 的复权涨跌、除权待核对与缺报价状态，供日报摘要与健康检查共用。"""
-    if not _has_table(db, "watchlist"):
-        return []
-    watch_rows = db.execute(
-        "SELECT code, name, added_date, horizon FROM watchlist WHERE added_date <= ? ORDER BY added_date DESC, code",
-        (day,),
-    ).fetchall()
+    if watch_rows is None:
+        if has_table is False or (has_table is None and not _has_table(db, "watchlist")):
+            return []
+        watch_rows = db.execute(
+            "SELECT code, name, added_date, horizon FROM watchlist WHERE added_date <= ? ORDER BY added_date DESC, code",
+            (day,),
+        ).fetchall()
     statuses = []
     for w in watch_rows:
         w_code = str(w["code"])
@@ -871,57 +1061,91 @@ def _collect_watchlist_statuses(db, day, snap, by_code):
     return statuses
 
 
-def _adj_map_for_stock(bar, up_to_day):
+def _adj_map_for_stock(bar, up_to_day, *, adj_cache=None, include_top_fallback=True):
+    if adj_cache is not None and include_top_fallback:
+        pre = adj_cache.get(bar["code"])
+        if pre is not None:
+            if not pre or max(pre) <= up_to_day:
+                return pre
+            return {d: v for d, v in pre.items() if d <= up_to_day}
     out = {}
-    if "history" in bar and isinstance(bar["history"], list):
-        for item in bar["history"]:
+    hist = bar.get("history")
+    if isinstance(hist, list):
+        for item in hist:
             d = item["date"]
-            adj = item["adjusted_close"] if "adjusted_close" in item else None
-            if d <= up_to_day and adj is not None and float(adj) > 0:
-                out[d] = float(adj)
-    if up_to_day not in out and "adjusted_close" in bar and bar["adjusted_close"] is not None and float(bar["adjusted_close"]) > 0:
-        out[up_to_day] = float(bar["adjusted_close"])
+            if d <= up_to_day:
+                adj = item.get("adjusted_close")
+                if adj is not None:
+                    f_adj = float(adj)
+                    if f_adj > 0.0:
+                        out[d] = f_adj
+    if include_top_fallback:
+        bar_day = bar.get("date")
+        fallback_day = bar_day if bar_day else (up_to_day if not hist else None)
+        if fallback_day and fallback_day <= up_to_day and fallback_day not in out:
+            adj_top = bar.get("adjusted_close")
+            if adj_top is not None and float(adj_top) > 0.0:
+                out[fallback_day] = float(adj_top)
     return out
 
 
 def _pair_pearson_corr(map_a, map_b, window_returns=60, min_returns=20):
-    common = sorted(set(map_a) & set(map_b))
+    common = sorted(map_a.keys() & map_b.keys())
     if len(common) < min_returns + 1:
         return None, max(0, len(common) - 1)
     tail = common[-(window_returns + 1):]
     rx = []
     ry = []
+    d0 = tail[0]
+    p0a = map_a[d0]
+    p0b = map_b[d0]
     for idx in range(1, len(tail)):
-        d0, d1 = tail[idx - 1], tail[idx]
-        p0a, p1a = map_a[d0], map_a[d1]
-        p0b, p1b = map_b[d0], map_b[d1]
-        if p0a <= 0 or p0b <= 0:
-            continue
-        rx.append(p1a / p0a - 1.0)
-        ry.append(p1b / p0b - 1.0)
+        d1 = tail[idx]
+        p1a = map_a[d1]
+        p1b = map_b[d1]
+        if p0a > 0.0 and p0b > 0.0:
+            rx.append(p1a / p0a - 1.0)
+            ry.append(p1b / p0b - 1.0)
+        p0a = p1a
+        p0b = p1b
     n = len(rx)
     if n < min_returns:
         return None, n
     mx = sum(rx) / n
     my = sum(ry) / n
-    vx = sum((x - mx) ** 2 for x in rx)
-    vy = sum((y - my) ** 2 for y in ry)
+    vx = 0.0
+    vy = 0.0
+    cov = 0.0
+    for x, y in zip(rx, ry):
+        dx = x - mx
+        dy = y - my
+        vx += dx * dx
+        vy += dy * dy
+        cov += dx * dy
     if vx <= 1e-18 or vy <= 1e-18:
         return None, n
-    cov = sum((x - mx) * (y - my) for x, y in zip(rx, ry))
     return round(cov / math.sqrt(vx * vy), 4), n
 
 
-def _group_correlation_summary(codes, by_code, day, window_returns=60):
-    adj_maps = {c: _adj_map_for_stock(by_code[c], day) for c in codes if c in by_code}
+def _group_correlation_summary(codes, by_code, day, window_returns=60, *, adj_cache=None, pair_corr_cache=None):
+    adj_maps = {c: _adj_map_for_stock(by_code[c], day, adj_cache=adj_cache) for c in codes if c in by_code}
     pairs = []
     valid = []
     for i in range(len(codes)):
+        c1 = codes[i]
+        if c1 not in adj_maps:
+            continue
         for j in range(i + 1, len(codes)):
-            c1, c2 = codes[i], codes[j]
-            if c1 not in adj_maps or c2 not in adj_maps:
+            c2 = codes[j]
+            if c2 not in adj_maps:
                 continue
-            corr, n_ret = _pair_pearson_corr(adj_maps[c1], adj_maps[c2], window_returns=window_returns)
+            pk = (c1, c2) if c1 <= c2 else (c2, c1)
+            if pair_corr_cache is not None and pk in pair_corr_cache:
+                corr, n_ret = pair_corr_cache[pk]
+            else:
+                corr, n_ret = _pair_pearson_corr(adj_maps[c1], adj_maps[c2], window_returns=window_returns)
+                if pair_corr_cache is not None:
+                    pair_corr_cache[pk] = (corr, n_ret)
             pairs.append({
                 "code_a": c1,
                 "name_a": str(by_code[c1]["name"]),
@@ -943,12 +1167,17 @@ def _group_correlation_summary(codes, by_code, day, window_returns=60):
     }
 
 
-def _top3_streak(db, day, horizon, code, market_dates):
-    rows = db.execute(
-        "SELECT day, report FROM archives WHERE day <= ? ORDER BY day DESC LIMIT 30",
-        (day,),
-    ).fetchall()
+def _top3_streak(db, day, horizon, code, market_dates, *, _recent_rows=None):
+    rows = (
+        _recent_rows
+        if _recent_rows is not None
+        else db.execute(
+            "SELECT day, report FROM archives WHERE day <= ? ORDER BY day DESC LIMIT 30",
+            (day,),
+        ).fetchall()
+    )
     streak = 0
+    h_key = str(horizon)
     md_pos = len(market_dates) - 1 if (market_dates and market_dates[-1] == day) else None
     for row in rows:
         r_day = str(row["day"])
@@ -956,18 +1185,18 @@ def _top3_streak(db, day, horizon, code, market_dates):
             if md_pos < 0 or market_dates[md_pos] != r_day:
                 break
             md_pos -= 1
-        rep = decoded(row["report"])
-        top3_codes = {item["code"] for item in rep["rankings"][str(horizon)][:3]}
-        if code in top3_codes:
+        rep = _decode_readonly_blob(row["report"])
+        top3 = rep["rankings"][h_key][:3]
+        if any(item["code"] == code for item in top3):
             streak += 1
         else:
             break
     return streak
 
 
-def _window_bar_attribution(cur_bar, prior_bar, cur_md, prior_md, horizon, day, prior_day):
-    cur_adj = _adj_map_for_stock(cur_bar, day)
-    prior_adj = _adj_map_for_stock(prior_bar, prior_day)
+def _window_bar_attribution(cur_bar, prior_bar, cur_md, prior_md, horizon, day, prior_day, *, cur_adj_cache=None, prior_adj_cache=None):
+    cur_adj = _adj_map_for_stock(cur_bar, day, adj_cache=cur_adj_cache)
+    prior_adj = _adj_map_for_stock(prior_bar, prior_day, adj_cache=prior_adj_cache)
     today_ret = None
     if day in cur_adj and prior_day in cur_adj and cur_adj[prior_day] > 0:
         today_ret = round((cur_adj[day] / cur_adj[prior_day] - 1.0) * 100.0, 2)
@@ -985,10 +1214,17 @@ def _window_bar_attribution(cur_bar, prior_bar, cur_md, prior_md, horizon, day, 
     return today_ret, rolled_date, rolled_ret
 
 
-def _closing_changes(db, day, horizon, report, snap, by_code, shortlist, affordable_shortlist, personal_events):
+def _closing_changes(
+    db, day, horizon, report, snap, by_code, shortlist, affordable_shortlist, personal_events,
+    *, _prior_row=_UNSET, _prior_report=None, _has_ca_table=None, _cur_adj_cache=None,
+):
     """对比同期限相邻两份冻结日报，生成首页最多三项「今晚值得知道的变化」清单。"""
     prior_day = snap["previous_trading_date"]
-    prior_row = db.execute("SELECT report, snapshot FROM archives WHERE day = ?", (prior_day,)).fetchone()
+    prior_row = (
+        db.execute("SELECT report, snapshot FROM archives WHERE day = ?", (prior_day,)).fetchone()
+        if _prior_row is _UNSET
+        else _prior_row
+    )
     if prior_row is None:
         return {
             "status": "unavailable",
@@ -999,19 +1235,32 @@ def _closing_changes(db, day, horizon, report, snap, by_code, shortlist, afforda
             "items": [],
         }
 
-    prior_report = decoded(prior_row["report"])
-    prior_snap = decoded(prior_row["snapshot"])
-    prior_by_code = {s["code"]: s for s in prior_snap["stocks"]}
-    if "tracking_quotes" in prior_snap:
-        for s in prior_snap["tracking_quotes"]:
-            if s["code"] not in prior_by_code:
-                prior_by_code[s["code"]] = s
-    cur_md = snap["market_dates"] if "market_dates" in snap else None
-    prior_md = prior_snap["market_dates"] if "market_dates" in prior_snap else None
+    prior_report = _prior_report if _prior_report is not None else _decode_readonly_blob(prior_row["report"])
+    cur_md = snap.get("market_dates")
+
+    # 惰性加载 prior_snap（36,300 根日线 JSON）：仅当第 2 步命中前三名内名次跃升时才按内容寻址解码。
+    prior_snap_state = [None]
+    recent_reports_state = [None]
+
+    def _get_prior_snap():
+        st = prior_snap_state[0]
+        if st is None:
+            st = _decode_readonly_snapshot(prior_row["snapshot"])
+            prior_snap_state[0] = st
+        return st
+
+    def _get_recent_reports():
+        rows = recent_reports_state[0]
+        if rows is None:
+            rows = db.execute(
+                "SELECT day, report FROM archives WHERE day <= ? ORDER BY day DESC LIMIT 30",
+                (day,),
+            ).fetchall()
+            recent_reports_state[0] = rows
+        return rows
 
     cur_ranked = report["rankings"][str(horizon)]
     prior_ranked = prior_report["rankings"][str(horizon)]
-    cur_rank_map = {r["code"]: r for r in cur_ranked}
     prior_rank_map = {r["code"]: r for r in prior_ranked}
     cur_top3 = cur_ranked[:3]
     prior_top3 = prior_ranked[:3]
@@ -1044,7 +1293,8 @@ def _closing_changes(db, day, horizon, report, snap, by_code, shortlist, afforda
             "detail": ev["detail"],
             "evidence_date": day,
         })
-    if _has_table(db, "corporate_actions"):
+    has_ca = _has_table(db, "corporate_actions") if _has_ca_table is None else _has_ca_table
+    if len(items) < 3 and has_ca:
         ca_rows = db.execute(
             """
             SELECT code, announce_date, ex_date, pay_date, cash_per_10_cents, bonus_per_10, transfer_per_10, source_note
@@ -1076,142 +1326,150 @@ def _closing_changes(db, day, horizon, report, snap, by_code, shortlist, afforda
             })
 
     # 2. 前三名内名次跃升 + 连续在榜天数 + 滚出窗口日线归因（如生益电子升至第 1）。
-    for r in cur_top3:
-        code = r["code"]
-        if code not in prior_top3_codes:
-            continue
-        pr = prior_rank_map[code]
-        if r["rank"] >= pr["rank"]:
-            continue
-        streak = _top3_streak(db, day, horizon, code, cur_md)
-        today_ret, rolled_date, rolled_ret = (None, None, None)
-        if code in by_code and code in prior_by_code:
-            today_ret, rolled_date, rolled_ret = _window_bar_attribution(
-                by_code[code], prior_by_code[code], cur_md, prior_md, horizon, day, prior_day
-            )
-        score_cur = float(r["score"])
-        score_prev = float(pr["score"])
-        detail_parts = [f"昨日第 {pr['rank']}，已连续 {streak} 个交易日在前三。"]
-        if today_ret is not None:
-            dir_word = "涨" if today_ret >= 0 else "跌"
-            detail_parts.append(
-                f"当日{dir_word} {abs(today_ret):.2f}%，近 {horizon} 日涨幅从 {score_prev:+.2f}% 变为 {score_cur:+.2f}%。"
-            )
-        else:
-            detail_parts.append(f"近 {horizon} 日涨幅从 {score_prev:+.2f}% 变为 {score_cur:+.2f}%。")
-        if rolled_date is not None and rolled_ret is not None:
-            rolled_dir = "上涨" if rolled_ret >= 0 else "下跌"
-            detail_parts.append(f"{rolled_date} 那根{rolled_dir} {abs(rolled_ret):.2f}% 的日线刚滚出计算窗口。")
-        _add({
-            "kind": "名次变化",
-            "code": code,
-            "name": r["name"],
-            "title": f"{r['name']}升至第 {r['rank']}",
-            "detail": "".join(detail_parts),
-            "rank_from": pr["rank"],
-            "rank_to": r["rank"],
-            "streak_days": streak,
-            "today_return_pct": today_ret,
-            "prior_score_pct": round(score_prev, 2),
-            "score_pct": round(score_cur, 2),
-            "rolled_out_date": rolled_date,
-            "rolled_out_return_pct": rolled_ret,
-            "evidence_date": day,
-        })
+    if len(items) < 3:
+        for r in cur_top3:
+            if len(items) >= 3:
+                break
+            code = r["code"]
+            if code in used_codes or code not in prior_top3_codes:
+                continue
+            pr = prior_rank_map[code]
+            if r["rank"] >= pr["rank"]:
+                continue
+            streak = _top3_streak(db, day, horizon, code, cur_md, _recent_rows=_get_recent_reports())
+            prior_snap, prior_by_code, prior_adj_cache = _get_prior_snap()
+            prior_md = prior_snap.get("market_dates")
+            today_ret, rolled_date, rolled_ret = (None, None, None)
+            if code in by_code and code in prior_by_code:
+                today_ret, rolled_date, rolled_ret = _window_bar_attribution(
+                    by_code[code], prior_by_code[code], cur_md, prior_md, horizon, day, prior_day,
+                    cur_adj_cache=_cur_adj_cache, prior_adj_cache=prior_adj_cache,
+                )
+            score_cur = float(r["score"])
+            score_prev = float(pr["score"])
+            detail_parts = [f"昨日第 {pr['rank']}，已连续 {streak} 个交易日在前三。"]
+            if today_ret is not None:
+                dir_word = "涨" if today_ret >= 0 else "跌"
+                detail_parts.append(
+                    f"当日{dir_word} {abs(today_ret):.2f}%，近 {horizon} 日涨幅从 {score_prev:+.2f}% 变为 {score_cur:+.2f}%。"
+                )
+            else:
+                detail_parts.append(f"近 {horizon} 日涨幅从 {score_prev:+.2f}% 变为 {score_cur:+.2f}%。")
+            if rolled_date is not None and rolled_ret is not None:
+                rolled_dir = "上涨" if rolled_ret >= 0 else "下跌"
+                detail_parts.append(f"{rolled_date} 那根{rolled_dir} {abs(rolled_ret):.2f}% 的日线刚滚出计算窗口。")
+            _add({
+                "kind": "名次变化",
+                "code": code,
+                "name": r["name"],
+                "title": f"{r['name']}升至第 {r['rank']}",
+                "detail": "".join(detail_parts),
+                "rank_from": pr["rank"],
+                "rank_to": r["rank"],
+                "streak_days": streak,
+                "today_return_pct": today_ret,
+                "prior_score_pct": round(score_prev, 2),
+                "score_pct": round(score_cur, 2),
+                "rolled_out_date": rolled_date,
+                "rolled_out_return_pct": rolled_ret,
+                "evidence_date": day,
+            })
 
     # 3. 新进前三 + 退出前三 + 整手预算阻断（如寒武纪新进前三）。
-    for r in cur_top3:
-        code = r["code"]
-        if code in prior_top3_codes:
-            continue
-        pr = prior_rank_map[code] if code in prior_rank_map else None
-        prev_txt = f"昨日第 {pr['rank']}" if pr is not None else "昨日未入可比较名单"
-        exit_txt = f"，{'、'.join(e['name'] for e in exited)}退出" if exited else ""
-        sl = shortlist_by_code[code]
-        if sl["budget_status"] != "affordable":
-            budget_txt = f"{r['name']}以收盘价买最低 {sl['min_lot']} 股需 {sl['min_amount']:,.0f} 元（{sl['budget_label']}）。"
-        else:
-            budget_txt = f"以收盘价买最低 {sl['min_lot']} 股约 {sl['min_amount']:,.0f} 元（上限内最多 {sl['max_affordable_shares']} 股）。"
-        _add({
-            "kind": "新进前三",
-            "code": code,
-            "name": r["name"],
-            "title": f"{r['name']}新进前三",
-            "detail": f"{prev_txt}，今日第 {r['rank']}{exit_txt}。{budget_txt}",
-            "rank_from": pr["rank"] if pr is not None else None,
-            "rank_to": r["rank"],
-            "exited": [{"code": e["code"], "name": e["name"], "prior_rank": e["rank"]} for e in exited],
-            "min_lot": sl["min_lot"],
-            "min_amount": sl["min_amount"],
-            "budget_status": sl["budget_status"],
-            "evidence_date": day,
-        })
+    if len(items) < 3:
+        for r in cur_top3:
+            code = r["code"]
+            if code in prior_top3_codes:
+                continue
+            pr = prior_rank_map.get(code)
+            prev_txt = f"昨日第 {pr['rank']}" if pr is not None else "昨日未入可比较名单"
+            exit_txt = f"，{'、'.join(e['name'] for e in exited)}退出" if exited else ""
+            sl = shortlist_by_code[code]
+            if sl["budget_status"] != "affordable":
+                budget_txt = f"{r['name']}以收盘价买最低 {sl['min_lot']} 股需 {sl['min_amount']:,.0f} 元（{sl['budget_label']}）。"
+            else:
+                budget_txt = f"以收盘价买最低 {sl['min_lot']} 股约 {sl['min_amount']:,.0f} 元（上限内最多 {sl['max_affordable_shares']} 股）。"
+            _add({
+                "kind": "新进前三",
+                "code": code,
+                "name": r["name"],
+                "title": f"{r['name']}新进前三",
+                "detail": f"{prev_txt}，今日第 {r['rank']}{exit_txt}。{budget_txt}",
+                "rank_from": pr["rank"] if pr is not None else None,
+                "rank_to": r["rank"],
+                "exited": [{"code": e["code"], "name": e["name"], "prior_rank": e["rank"]} for e in exited],
+                "min_lot": sl["min_lot"],
+                "min_amount": sl["min_amount"],
+                "budget_status": sl["budget_status"],
+                "evidence_date": day,
+            })
 
     # 4. 跨期限上升与预算内递补候选（如锐捷网络月档 6->4、120日档 19->3 且为月档预算内递补）。
-    other_horizons = [h for h in live_quant.HORIZONS if h != horizon]
-    other_cur = {h: {r["code"]: r for r in report["rankings"][str(h)]} for h in other_horizons}
-    other_prior = {h: {r["code"]: r for r in prior_report["rankings"][str(h)]} for h in other_horizons}
-    cross_candidates = []
-    for r in cur_ranked[:20]:
-        code = r["code"]
-        if code in used_codes or code not in prior_rank_map:
-            continue
-        pr = prior_rank_map[code]
-        if r["rank"] >= pr["rank"]:
-            continue
-        best_other = None
-        for oh in other_horizons:
-            if code in other_cur[oh] and code in other_prior[oh]:
-                oc = other_cur[oh][code]
-                op = other_prior[oh][code]
-                if oc["rank"] < op["rank"]:
+    if len(items) < 3:
+        other_horizons = [h for h in live_quant.HORIZONS if h != horizon]
+        other_cur = {h: {r["code"]: r for r in report["rankings"][str(h)]} for h in other_horizons}
+        other_prior = {h: {r["code"]: r for r in prior_report["rankings"][str(h)]} for h in other_horizons}
+        cross_candidates = []
+        for r in cur_ranked[:20]:
+            code = r["code"]
+            if code in used_codes or code not in prior_rank_map:
+                continue
+            pr = prior_rank_map[code]
+            if r["rank"] >= pr["rank"]:
+                continue
+            best_other = None
+            for oh in other_horizons:
+                oc = other_cur[oh].get(code)
+                op = other_prior[oh].get(code)
+                if oc is not None and op is not None and oc["rank"] < op["rank"]:
                     entered_top3 = oc["rank"] <= 3 and op["rank"] > 3
                     jump = op["rank"] - oc["rank"]
                     cand_key = (not entered_top3, oc["rank"], -jump)
                     if best_other is None or cand_key < best_other[0]:
                         best_other = (cand_key, oh, op["rank"], oc["rank"], entered_top3, jump)
-        is_aff_rep = code in affordable_replaced_map
-        if best_other is None and not is_aff_rep:
-            continue
-        entered_top3 = best_other[4] if best_other is not None else False
-        jump = best_other[5] if best_other is not None else 0
-        if not entered_top3 and jump < 5 and not is_aff_rep:
-            continue
-        cross_candidates.append((
-            (not is_aff_rep, not entered_top3, r["rank"], -jump, code),
-            r, pr, best_other, is_aff_rep,
-        ))
-    cross_candidates.sort(key=lambda row: row[0])
-    for _, r, pr, best_other, is_aff_rep in cross_candidates:
-        code = r["code"]
-        parts = [f"{horizon}日档从第 {pr['rank']} 升至第 {r['rank']}"]
-        other_info = None
-        if best_other is not None:
-            _, oh, op_r, oc_r, _, _ = best_other
-            parts.append(f"{oh}日档从第 {op_r} 升至第 {oc_r}")
-            other_info = {"horizon": oh, "rank_from": op_r, "rank_to": oc_r}
-        if is_aff_rep:
-            aff = affordable_replaced_map[code]
-            parts.append(f"也是{horizon}日档收盘预算内递补候选（第 {aff['affordable_rank']} 位）")
-        is_cross = other_info is not None
-        _add({
-            "kind": "跨期限上升" if is_cross else "预算递补上升",
-            "code": code,
-            "name": r["name"],
-            "title": f"{r['name']}跨期限上升" if is_cross else f"{r['name']}升入预算递补",
-            "detail": "，".join(parts) + "。",
-            "rank_from": pr["rank"],
-            "rank_to": r["rank"],
-            "other_horizon": other_info,
-            "affordable_replacement": is_aff_rep,
-            "evidence_date": day,
-        })
+            is_aff_rep = code in affordable_replaced_map
+            if best_other is None and not is_aff_rep:
+                continue
+            entered_top3 = best_other[4] if best_other is not None else False
+            jump = best_other[5] if best_other is not None else 0
+            if not entered_top3 and jump < 5 and not is_aff_rep:
+                continue
+            cross_candidates.append((
+                (not is_aff_rep, not entered_top3, r["rank"], -jump, code),
+                r, pr, best_other, is_aff_rep,
+            ))
+        cross_candidates.sort(key=lambda row: row[0])
+        for _, r, pr, best_other, is_aff_rep in cross_candidates:
+            code = r["code"]
+            parts = [f"{horizon}日档从第 {pr['rank']} 升至第 {r['rank']}"]
+            other_info = None
+            if best_other is not None:
+                _, oh, op_r, oc_r, _, _ = best_other
+                parts.append(f"{oh}日档从第 {op_r} 升至第 {oc_r}")
+                other_info = {"horizon": oh, "rank_from": op_r, "rank_to": oc_r}
+            if is_aff_rep:
+                aff = affordable_replaced_map[code]
+                parts.append(f"也是{horizon}日档收盘预算内递补候选（第 {aff['affordable_rank']} 位）")
+            is_cross = other_info is not None
+            _add({
+                "kind": "跨期限上升" if is_cross else "预算递补上升",
+                "code": code,
+                "name": r["name"],
+                "title": f"{r['name']}跨期限上升" if is_cross else f"{r['name']}升入预算递补",
+                "detail": "，".join(parts) + "。",
+                "rank_from": pr["rank"],
+                "rank_to": r["rank"],
+                "other_horizon": other_info,
+                "affordable_replacement": is_aff_rep,
+                "evidence_date": day,
+            })
 
     # 5. 若前三成员与名次无变化且无个人/跨期限显著变化，合并为一条连续在榜提醒避免重复刷屏。
     all_unchanged = [r["code"] for r in cur_top3] == [r["code"] for r in prior_top3]
     if not items and cur_top3:
+        rec_rows = _get_recent_reports()
         names_streak = [
-            f"{r['name']}（连续{_top3_streak(db, day, horizon, r['code'], cur_md)}日）"
+            f"{r['name']}（连续{_top3_streak(db, day, horizon, r['code'], cur_md, _recent_rows=rec_rows)}日）"
             for r in cur_top3
         ]
         items.append({
@@ -1244,14 +1502,29 @@ def _closing_changes(db, day, horizon, report, snap, by_code, shortlist, afforda
 def _build_portfolio_preview(
     db, day, horizon, snap, by_code, shortlist, affordable_shortlist,
     *, is_latest, acct, available_cash, cap_pct, equity_basis,
-    evaluate_buyable=None, code=None, quantity=None,
+    evaluate_buyable=None, code=None, quantity=None, adj_cache=None,
 ):
     """严格只读的小账户组合预演：60日收益两两相关性、单股买入占用、剩余现金与 -5% 单股独立情景亏损。"""
     import live_ledger
     raw_codes = [item["code"] for item in shortlist]
     aff_codes = [item["code"] for item in affordable_shortlist]
-    raw_corr = _group_correlation_summary(raw_codes, by_code, day, window_returns=60)
-    aff_corr = _group_correlation_summary(aff_codes, by_code, day, window_returns=60)
+    pair_corr_cache: dict[tuple[str, str], tuple[float | None, int]] = {}
+    raw_corr = _group_correlation_summary(
+        raw_codes, by_code, day, window_returns=60,
+        adj_cache=adj_cache, pair_corr_cache=pair_corr_cache,
+    )
+    if aff_codes == raw_codes:
+        aff_corr = {
+            **raw_corr,
+            "codes": list(raw_corr["codes"]),
+            "names": list(raw_corr["names"]),
+            "pairs": [dict(p) for p in raw_corr["pairs"]],
+        }
+    else:
+        aff_corr = _group_correlation_summary(
+            aff_codes, by_code, day, window_returns=60,
+            adj_cache=adj_cache, pair_corr_cache=pair_corr_cache,
+        )
 
     target_code = code
     if target_code is None:
@@ -1319,8 +1592,8 @@ def _build_portfolio_preview(
             or budget_status != "affordable"
         )
 
-        # 查找与该股最同涨同跌的已有持仓或同榜候选。
-        target_adj = _adj_map_for_stock(bar, day)
+        # 查找与该股最同涨同跌的已有持仓或同榜候选，复用已计算的区间相关性避免重复扫描日线。
+        target_adj = _adj_map_for_stock(bar, day, adj_cache=adj_cache)
         held_codes = [p["code"] for p in acct["positions"] if p["code"] != target_code and p["code"] in by_code] if acct is not None else []
         peer_codes = []
         for c in (*raw_codes, *aff_codes):
@@ -1330,7 +1603,17 @@ def _build_portfolio_preview(
         def _most_corr(candidates):
             best = None
             for other in candidates:
-                corr, n_ret = _pair_pearson_corr(target_adj, _adj_map_for_stock(by_code[other], day), window_returns=60)
+                pk = (target_code, other) if target_code <= other else (other, target_code)
+                cached_pair = pair_corr_cache.get(pk)
+                if cached_pair is not None:
+                    corr, n_ret = cached_pair
+                else:
+                    corr, n_ret = _pair_pearson_corr(
+                        target_adj,
+                        _adj_map_for_stock(by_code[other], day, adj_cache=adj_cache),
+                        window_returns=60,
+                    )
+                    pair_corr_cache[pk] = (corr, n_ret)
                 if corr is None:
                     continue
                 if best is None or corr > best["correlation"]:
@@ -1382,15 +1665,15 @@ def portfolio_preview(db, day, horizon=20, code=None, quantity=None):
     day = iso_day(day)
     if type(horizon) is not int or horizon not in live_quant.HORIZONS:
         raise ValueError("观察期应为 5、20 或 120 个交易日")
-    report = get_blob(db, day, "report")
-    snap = get_blob(db, day, "snapshot")
-    by_code = {s["code"]: s for s in snap["stocks"]}
-    if "tracking_quotes" in snap:
-        for s in snap["tracking_quotes"]:
-            if s["code"] not in by_code:
-                by_code[s["code"]] = s
-    latest_day = latest(db)
-    is_latest = day == latest_day
+    arch_row = db.execute(
+        "SELECT report, snapshot, (SELECT MAX(day) FROM archives) AS latest_day FROM archives WHERE day=?",
+        (day,),
+    ).fetchone()
+    if arch_row is None:
+        raise NotFound("该日没有完整归档")
+    report = _decode_readonly_blob(arch_row["report"])
+    snap, by_code, adj_cache = _decode_readonly_snapshot(arch_row["snapshot"])
+    is_latest = day == arch_row["latest_day"]
     acct_row = db.execute("SELECT cash_cents, position_cap_pct FROM manual_account WHERE id=1").fetchone()
     cap_pct = int(acct_row["position_cap_pct"]) if acct_row is not None else live_ledger.DEFAULT_POSITION_CAP_PCT
     acct = None
@@ -1428,6 +1711,7 @@ def portfolio_preview(db, day, horizon=20, code=None, quantity=None):
         is_latest=is_latest, acct=acct, available_cash=available_cash,
         cap_pct=cap_pct, equity_basis=equity_basis,
         evaluate_buyable=evaluate_buyable, code=code, quantity=quantity,
+        adj_cache=adj_cache,
     )
 
 
@@ -1437,16 +1721,18 @@ def report_digest(db, day, horizon=20):
     day = iso_day(day)
     if type(horizon) is not int or horizon not in live_quant.HORIZONS:
         raise ValueError("观察期应为 5、20 或 120 个交易日")
-    report = get_blob(db, day, "report")
-    snap = get_blob(db, day, "snapshot")
-    by_code = {s["code"]: s for s in snap["stocks"]}
-    if "tracking_quotes" in snap:
-        for s in snap["tracking_quotes"]:
-            if s["code"] not in by_code:
-                by_code[s["code"]] = s
-
-    latest_day = latest(db)
+    arch_row = db.execute(
+        "SELECT report, snapshot, (SELECT MAX(day) FROM archives) AS latest_day FROM archives WHERE day=?",
+        (day,),
+    ).fetchone()
+    if arch_row is None:
+        raise NotFound("该日没有完整归档")
+    report = _decode_readonly_blob(arch_row["report"])
+    snap, by_code, adj_cache = _decode_readonly_snapshot(arch_row["snapshot"])
+    latest_day = arch_row["latest_day"]
     is_latest = day == latest_day
+
+    tables = db_backend.list_tables(db)
     acct_row = db.execute("SELECT cash_cents, position_cap_pct FROM manual_account WHERE id=1").fetchone()
     cap_pct = int(acct_row["position_cap_pct"]) if acct_row is not None else live_ledger.DEFAULT_POSITION_CAP_PCT
     account_unresolved = False
@@ -1464,7 +1750,7 @@ def report_digest(db, day, horizon=20):
         equity_basis = available_cash
         budget_basis = "historical_reference"
     cap_yuan = round(equity_basis * cap_pct / 100.0, 2) if equity_basis is not None else None
-    industries_map = _industries_map_for_day(db, day)
+    industries_map = _industries_map_for_day(db, day, has_table=("industry_classifications" in tables))
     unknown_ind = {"industry": "未知（未导入带生效日行业分类）", "source": None, "effective_date": None}
 
     def _evaluate_candidate(row):
@@ -1505,7 +1791,7 @@ def report_digest(db, day, horizon=20):
                 recheck_rule = "历史回填仅供研究；须改为收盘前瞻归档并积累至少20个非重叠独立验证期且扣费均值显著为正"
             else:
                 recheck_rule = "需在同名次与市场方向下积累至少20个非重叠独立验证期且扣费均值显著为正，且维持前3名非停牌/非ST"
-        ind = industries_map[code] if code in industries_map else unknown_ind
+        ind = industries_map.get(code, unknown_ind)
         return {
             "rank": row["rank"],
             "code": code,
@@ -1609,8 +1895,24 @@ def report_digest(db, day, horizon=20):
         for item in shortlist
     )
 
+    # 单次查取上一交易日归档与截至当日的自选列表，供 personal_changes、_collect_watchlist_statuses 与 _closing_changes 零拷贝复用。
+    prior_day = snap["previous_trading_date"]
+    prior_row = db.execute("SELECT report, snapshot FROM archives WHERE day = ?", (prior_day,)).fetchone()
+    prior_report = _decode_readonly_blob(prior_row["report"]) if prior_row is not None else None
+    has_watch = "watchlist" in tables
+    watch_rows = (
+        db.execute(
+            "SELECT code, name, added_date, horizon FROM watchlist WHERE added_date <= ? ORDER BY added_date DESC, code",
+            (day,),
+        ).fetchall()
+        if has_watch
+        else []
+    )
+
     events = []
-    changes = personal_changes(db, day)
+    changes = personal_changes(
+        db, day, _report=report, _snap=snap, _prior_report=prior_report, _watch_rows=watch_rows
+    )
     for ch in changes["items"]:
         events.append({
             "code": ch["code"],
@@ -1619,7 +1921,7 @@ def report_digest(db, day, horizon=20):
             "detail": ch["detail"],
         })
 
-    all_watch = _collect_watchlist_statuses(db, day, snap, by_code)
+    all_watch = _collect_watchlist_statuses(db, day, snap, by_code, watch_rows=watch_rows, has_table=has_watch)
     watchlist_status = [s for s in all_watch if s["status"] != "added_today"]
     for metrics in watchlist_status:
         w_code = metrics["code"]
@@ -1671,11 +1973,16 @@ def report_digest(db, day, horizon=20):
     else:
         since_summary = f"截至 {day} 暂无自选股票、持仓变动或当日模拟委托结算。"
 
-    closing = _closing_changes(db, day, horizon, report, snap, by_code, shortlist, affordable_shortlist, events)
+    closing = _closing_changes(
+        db, day, horizon, report, snap, by_code, shortlist, affordable_shortlist, events,
+        _prior_row=prior_row, _prior_report=prior_report,
+        _has_ca_table=("corporate_actions" in tables), _cur_adj_cache=adj_cache,
+    )
     preview = _build_portfolio_preview(
         db, day, horizon, snap, by_code, shortlist, affordable_shortlist,
         is_latest=is_latest, acct=acct, available_cash=available_cash,
         cap_pct=cap_pct, equity_basis=equity_basis, evaluate_buyable=evaluate_buyable,
+        adj_cache=adj_cache,
     )
 
     return {
@@ -1740,13 +2047,8 @@ def daily_health(db, day=None):
     row = db.execute("SELECT mode, created, report, snapshot FROM archives WHERE day=?", (target,)).fetchone()
     if row is None:
         raise NotFound("没有找到这一天的归档")
-    report = decoded(row["report"])
-    snap = decoded(row["snapshot"])
-    by_code = {s["code"]: s for s in snap["stocks"]}
-    if "tracking_quotes" in snap:
-        for s in snap["tracking_quotes"]:
-            if s["code"] not in by_code:
-                by_code[s["code"]] = s
+    report = _decode_readonly_blob(row["report"])
+    snap, by_code, _ = _decode_readonly_snapshot(row["snapshot"])
     membership = report["membership"] if "membership" in report else None
     membership_verified = (
         isinstance(membership, dict)
@@ -1757,14 +2059,21 @@ def daily_health(db, day=None):
         and membership["date"] == target
     )
     latest_day = latest(db)
-    acct_snap = snap if target == latest_day else get_blob(db, latest_day, "snapshot")
+    if target == latest_day:
+        acct_snap = snap
+    else:
+        latest_row = db.execute("SELECT snapshot FROM archives WHERE day=?", (latest_day,)).fetchone()
+        if latest_row is None:
+            raise NotFound("该日没有完整归档")
+        acct_snap = _decode_readonly_snapshot(latest_row["snapshot"])[0]
     acct = live_ledger.account(db, acct_snap)
+    tables = db_backend.list_tables(db)
     pending_divs = 0
-    if _has_table(db, "dividend_settlements"):
+    if "dividend_settlements" in tables:
         pending_divs = int(db.execute(
             "SELECT COUNT(*) FROM dividend_settlements WHERE cash_settled = 0 AND gross_dividend_cents > 0"
         ).fetchone()[0])
-    elif _has_table(db, "ledger_events"):
+    elif "ledger_events" in tables:
         pending_divs = int(db.execute(
             "SELECT COUNT(*) FROM ledger_events WHERE cash_settled = 0 AND gross_dividend_cents > 0"
         ).fetchone()[0])
@@ -1772,7 +2081,7 @@ def daily_health(db, day=None):
     ex_rights_jumps = []
     missing_watchlist_quotes = []
     seen_jump = set()
-    for ws in _collect_watchlist_statuses(db, target, snap, by_code):
+    for ws in _collect_watchlist_statuses(db, target, snap, by_code, has_table=("watchlist" in tables)):
         if ws["status"] == "ex_rights_unverified" and ws["code"] not in seen_jump:
             seen_jump.add(ws["code"])
             ex_rights_jumps.append({
@@ -1788,7 +2097,7 @@ def daily_health(db, day=None):
                 "added_date": ws["added_date"],
                 "detail": f"{target} 缺失该自选股行情（如已调出成分且无跟踪报价）",
             })
-    if _has_table(db, "manual_lots"):
+    if "manual_lots" in tables:
         tainted_lots = db.execute(
             "SELECT DISTINCT code, name FROM manual_lots WHERE quantity > 0 AND ex_rights_tainted = 1 ORDER BY code"
         ).fetchall()
@@ -1872,24 +2181,16 @@ def save_decision_note(db, *, report_date, code, horizon, stance, reason_tag, no
         raise NotFound(f"{day} 没有已封存的盘后日报")
     report_blob = arch["report"]
     report_sha = hashlib.sha256(report_blob).hexdigest()
-    report = decoded(report_blob)
-    snap = decoded(arch["snapshot"])
+    report = _decode_readonly_blob(report_blob)
+    _, snap_by_code, _ = _decode_readonly_snapshot(arch["snapshot"])
 
     name = None
     for r in report["rankings"][str(horizon)]:
         if r["code"] == symbol:
             name = str(r["name"])
             break
-    if name is None:
-        for s in snap["stocks"]:
-            if s["code"] == symbol:
-                name = str(s["name"])
-                break
-    if name is None and "tracking_quotes" in snap:
-        for s in snap["tracking_quotes"]:
-            if s["code"] == symbol:
-                name = str(s["name"])
-                break
+    if name is None and symbol in snap_by_code:
+        name = str(snap_by_code[symbol]["name"])
     if name is None:
         raise ValueError(f"{symbol} 不在 {day} 的已归档股票名单内")
 
@@ -1974,7 +2275,8 @@ def decision_journal(db, as_of=None):
     if _has_table(db, "trading_calendar"):
         cal_set.update(r[0] for r in db.execute("SELECT day FROM trading_calendar WHERE is_open = 1 AND day <= ?", (view_day,)))
     latest_arch_row = db.execute("SELECT snapshot FROM archives WHERE day <= ? ORDER BY day DESC LIMIT 1", (view_day,)).fetchone()
-    latest_snap = decoded(latest_arch_row["snapshot"]) if latest_arch_row is not None else None
+    latest_snap_entry = _decode_readonly_snapshot(latest_arch_row["snapshot"]) if latest_arch_row is not None else None
+    latest_snap = latest_snap_entry[0] if latest_snap_entry is not None else None
     if latest_snap is not None and "market_dates" in latest_snap:
         cal_set.update(d for d in latest_snap["market_dates"] if d <= view_day)
 
@@ -1993,7 +2295,7 @@ def decision_journal(db, as_of=None):
                 if ar is None:
                     compact_cache[day_s] = None
                 else:
-                    comp = decoded(ar["compact"])
+                    comp = _decode_readonly_compact(ar["compact"])
                     mp = {s["code"]: s for s in comp["stocks"]}
                     if "tracking_quotes" in comp:
                         for s in comp["tracking_quotes"]:
@@ -2003,22 +2305,21 @@ def decision_journal(db, as_of=None):
             mp = compact_cache[day_s]
             return mp[code_s] if (mp is not None and code_s in mp) else None
 
-        latest_history_by_code = {}
-        if latest_snap is not None:
-            for s in [*latest_snap["stocks"], *(latest_snap["tracking_quotes"] if "tracking_quotes" in latest_snap else ())]:
-                if "history" in s:
-                    latest_history_by_code[s["code"]] = {
-                        b["date"]: float(b["adjusted_close"])
-                        for b in s["history"]
-                        if "adjusted_close" in b and b["adjusted_close"] is not None and float(b["adjusted_close"]) > 0
-                    }
+        latest_by_code = latest_snap_entry[1] if latest_snap_entry is not None else {}
+        local_hist_maps: dict[str, dict[str, float]] = {}
 
         def _adj_close(code_s, day_s):
             bar = _compact_bar(day_s, code_s)
             if bar is not None and "adjusted_close" in bar and bar["adjusted_close"] is not None and float(bar["adjusted_close"]) > 0:
                 return float(bar["adjusted_close"])
-            if code_s in latest_history_by_code and day_s in latest_history_by_code[code_s]:
-                return latest_history_by_code[code_s][day_s]
+            s_bar = latest_by_code.get(code_s)
+            if s_bar is not None:
+                hist_map = local_hist_maps.get(code_s)
+                if hist_map is None:
+                    hist_map = _adj_map_for_stock(s_bar, view_day, include_top_fallback=False)
+                    local_hist_maps[code_s] = hist_map
+                if day_s in hist_map:
+                    return hist_map[day_s]
             if research_db is not None:
                 rb = research_db.execute(
                     "SELECT adjusted_close FROM bars WHERE date = ? AND code = ?",
@@ -2160,10 +2461,14 @@ def export_csv(snapshot):
     file = io.StringIO(newline="")
     out = csv.writer(file)
     out.writerow(["asof", "code", "name", "date", "open", "high", "low", "close", "adjusted_close", "volume", "tradable"])
+    asof = snapshot["date"]
     for stock in snapshot["stocks"]:
-        for bar in stock["history"]:
-            out.writerow([snapshot["date"], stock["code"], stock["name"], bar["date"], bar["open"],
-                          bar["high"], bar["low"], bar["close"], bar["adjusted_close"], bar["volume"], bar["tradable"]])
+        code = stock["code"]
+        name = stock["name"]
+        out.writerows(
+            (asof, code, name, bar["date"], bar["open"], bar["high"], bar["low"], bar["close"], bar["adjusted_close"], bar["volume"], bar["tradable"])
+            for bar in stock["history"]
+        )
     return file.getvalue().encode("utf-8-sig")
 
 
@@ -2250,7 +2555,10 @@ def enable_pool(db, name, starts, source):
 def publish_named(db, name, day, members, extra=None):
     import live_pools
     name = live_pools.normalize_pool_name(name)
-    snapshot = get_blob(db, day, "snapshot")
+    arch_row = db.execute("SELECT snapshot FROM archives WHERE day=?", (day,)).fetchone()
+    if arch_row is None:
+        raise NotFound("该日没有完整归档")
+    snapshot, _, _ = _decode_readonly_snapshot(arch_row["snapshot"])
     if extra is None:
         known = {row["code"] for row in snapshot["stocks"]}
         missing = {k:v for k,v in members.items() if k not in known}
@@ -2268,7 +2576,7 @@ def pending_pools(db, day):
     rows = db.execute("""SELECT v.name,v.members FROM list_versions v WHERE v.starts=(
         SELECT MAX(w.starts) FROM list_versions w WHERE w.name=v.name AND w.starts<=?)""", (day,))
     import live_pools
-    archived = {pool["name"] for pool in live_pools.pool_summary(db,day)["pools"]}
+    archived = {pool["name"] for pool in live_pools._pool_summary_readonly(db,day)["pools"]}
     return [(r["name"],json.loads(r["members"])) for r in rows if r["name"] not in archived]
 
 

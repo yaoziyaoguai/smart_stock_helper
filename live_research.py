@@ -2,6 +2,7 @@
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
+from statistics import fmean
 from threading import Lock
 import hashlib
 import json
@@ -150,7 +151,6 @@ def walk_forward(account, day, horizon):
 
 def scorecard(account, day, horizon, start=None):
     """按信号日原始动量排名分组返回历史成绩单，可选按起始信号日过滤且绝不修改缓存副本。"""
-    from statistics import mean, median
     import research_model
     wf = walk_forward(account, day, horizon)
     sc = wf["rank_scorecard"]
@@ -181,9 +181,9 @@ def scorecard(account, day, horizon, start=None):
         period_beat_etf_count=sum(1 for p in matured_periods if p["beat_etf"]),
         stock_beat_etf_count=sum(1 for v in excess_vals if v > 0.0),
         executable_100k_count=sum(p["executable_100k_count"] for p in filtered_periods),
-        median_excess=round(median(period_means), 6) if period_means else None,
+        median_excess=round(research_model._fast_median(period_means), 6) if period_means else None,
         q25_excess=round(q25, 6) if q25 is not None else None,
-        mean_excess=round(mean(period_means), 6) if period_means else None,
+        mean_excess=round(fmean(period_means), 6) if period_means else None,
     )
     return dict(
         as_of=sc["as_of"],

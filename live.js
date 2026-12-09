@@ -1,9 +1,14 @@
 'use strict';
 
 const byId = id => document.getElementById(id);
-const escapeHtml = val => String(val ?? '').replace(/[&<>"']/g, ch => (
-  {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]
-));
+const HTML_ESCAPE_MAP = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'};
+const HTML_ESCAPE_TEST_RE = /[&<>"']/;
+const HTML_ESCAPE_REPLACE_RE = /[&<>"']/g;
+const replaceHtmlChar = ch => HTML_ESCAPE_MAP[ch];
+function escapeHtml(val) {
+  const s = typeof val === 'string' ? val : String(val ?? '');
+  return HTML_ESCAPE_TEST_RE.test(s) ? s.replace(HTML_ESCAPE_REPLACE_RE, replaceHtmlChar) : s;
+}
 
 function renderRichText(raw) {
   const safe = escapeHtml(raw ?? '');
@@ -254,14 +259,17 @@ function fmtPct(v, digits = 2) {
   return `${n > 0 ? '+' : ''}${n.toFixed(digits)}%`;
 }
 
+const CNY_NUMBER_FMT = new Intl.NumberFormat('zh-CN', {
+  style: 'currency',
+  currency: 'CNY',
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 function fmtMoney(v) {
-  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
-  return new Intl.NumberFormat('zh-CN', {
-    style: 'currency',
-    currency: 'CNY',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(Number(v));
+  if (v === null || v === undefined) return '—';
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isNaN(n) ? '—' : CNY_NUMBER_FMT.format(n);
 }
 
 function signClass(v) {
@@ -1456,20 +1464,22 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     const yMin = prevC - maxDiff;
     const yOf = val => padT + (1 - (val - yMin) / (yMax - yMin)) * mainH;
     const totalSlots = Math.max(241, points.length);
-    const xOf = idx => padL + (idx / (totalSlots - 1)) * plotW;
 
     baseCtx.strokeStyle = pal.grid;
     baseCtx.lineWidth = 1;
+    baseCtx.beginPath();
     for (let i = 0; i <= 4; i++) {
       const y = padT + (mainH / 4) * i;
-      baseCtx.beginPath();
       baseCtx.moveTo(padL, y);
       baseCtx.lineTo(W - padR, y);
-      baseCtx.stroke();
+    }
+    baseCtx.stroke();
+    baseCtx.font = '11px Inter, sans-serif';
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (mainH / 4) * i;
       const val = yMax - ((yMax - yMin) / 4) * i;
       const pct = (val / prevC - 1) * 100;
       baseCtx.fillStyle = i < 2 ? pal.up : i > 2 ? pal.down : pal.axis;
-      baseCtx.font = '11px Inter, sans-serif';
       baseCtx.textAlign = 'right';
       baseCtx.fillText(val.toFixed(2), padL - 6, y + 4);
       baseCtx.textAlign = 'left';
@@ -1485,27 +1495,34 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     baseCtx.stroke();
     baseCtx.restore();
 
+    const nPts = points.length;
+    const xStep = plotW / (totalSlots - 1);
+    const ySpan = yMax - yMin;
+    const yBottom = padT + mainH;
+    const yMult = mainH / ySpan;
     baseCtx.beginPath();
-    for (let idx = 0; idx < points.length; idx++) {
-      const x = xOf(idx), y = yOf(points[idx].price);
+    for (let idx = 0; idx < nPts; idx++) {
+      const x = padL + idx * xStep;
+      const y = yBottom - (points[idx].price - yMin) * yMult;
       if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
     }
     baseCtx.strokeStyle = pal.res;
     baseCtx.lineWidth = 1.8;
     baseCtx.stroke();
 
-    const grad = baseCtx.createLinearGradient(0, padT, 0, padT + mainH);
+    const grad = baseCtx.createLinearGradient(0, padT, 0, yBottom);
     grad.addColorStop(0, 'rgba(37, 99, 235, 0.22)');
     grad.addColorStop(1, 'rgba(37, 99, 235, 0.01)');
-    baseCtx.lineTo(xOf(points.length - 1), padT + mainH);
-    baseCtx.lineTo(xOf(0), padT + mainH);
+    baseCtx.lineTo(padL + (nPts - 1) * xStep, yBottom);
+    baseCtx.lineTo(padL, yBottom);
     baseCtx.closePath();
     baseCtx.fillStyle = grad;
     baseCtx.fill();
 
     baseCtx.beginPath();
-    for (let idx = 0; idx < points.length; idx++) {
-      const x = xOf(idx), y = yOf(points[idx].avg_price);
+    for (let idx = 0; idx < nPts; idx++) {
+      const x = padL + idx * xStep;
+      const y = yBottom - (points[idx].avg_price - yMin) * yMult;
       if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
     }
     baseCtx.strokeStyle = '#e67e22';
@@ -1513,16 +1530,43 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     baseCtx.stroke();
 
     let maxVol = 1;
-    for (let i = 0; i < points.length; i++) {
+    for (let i = 0; i < nPts; i++) {
       if (points[i].volume > maxVol) maxVol = points[i].volume;
     }
     const barW = Math.max(1, plotW / totalSlots * 0.72);
-    for (let idx = 0; idx < points.length; idx++) {
+    const halfBarW = barW * 0.5;
+    const volBaseY = subTop + subH;
+    const volScale = subH / maxVol;
+    // 按红涨绿跌分两路 Path 批量填充成交量柱，将 241 次 fillRect 压缩为 2 次 fill
+    baseCtx.beginPath();
+    let hasUpVol = false;
+    for (let idx = 0; idx < nPts; idx++) {
       const pt = points[idx];
       const prevP = idx > 0 ? points[idx - 1].price : prevC;
-      baseCtx.fillStyle = pt.price >= prevP ? pal.up : pal.down;
-      const bh = (pt.volume / maxVol) * subH;
-      baseCtx.fillRect(xOf(idx) - barW / 2, subTop + subH - bh, barW, bh);
+      if (pt.price >= prevP) {
+        const bh = pt.volume * volScale;
+        baseCtx.rect(padL + idx * xStep - halfBarW, volBaseY - bh, barW, bh);
+        hasUpVol = true;
+      }
+    }
+    if (hasUpVol) {
+      baseCtx.fillStyle = pal.up;
+      baseCtx.fill();
+    }
+    baseCtx.beginPath();
+    let hasDnVol = false;
+    for (let idx = 0; idx < nPts; idx++) {
+      const pt = points[idx];
+      const prevP = idx > 0 ? points[idx - 1].price : prevC;
+      if (pt.price < prevP) {
+        const bh = pt.volume * volScale;
+        baseCtx.rect(padL + idx * xStep - halfBarW, volBaseY - bh, barW, bh);
+        hasDnVol = true;
+      }
+    }
+    if (hasDnVol) {
+      baseCtx.fillStyle = pal.down;
+      baseCtx.fill();
     }
 
     return {
@@ -1568,18 +1612,18 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     const subH = H - subTop - padB;
     const plotW = W - padL - padR;
 
+    const nBars = bars.length;
     let yMax = -Infinity;
     let yMin = Infinity;
-    for (let i = 0; i < bars.length; i++) {
+    for (let i = 0; i < nBars; i++) {
       const b = bars[i];
       if (b.high > yMax) yMax = b.high;
       if (b.low < yMin) yMin = b.low;
-      for (const k of ['ma5', 'ma10', 'ma20', 'ma60']) {
-        if (b[k] !== null && b[k] !== undefined) {
-          if (b[k] > yMax) yMax = b[k];
-          if (b[k] < yMin) yMin = b[k];
-        }
-      }
+      const m5 = b.ma5, m10 = b.ma10, m20 = b.ma20, m60 = b.ma60;
+      if (m5 !== null && m5 !== undefined) { if (m5 > yMax) yMax = m5; if (m5 < yMin) yMin = m5; }
+      if (m10 !== null && m10 !== undefined) { if (m10 > yMax) yMax = m10; if (m10 < yMin) yMin = m10; }
+      if (m20 !== null && m20 !== undefined) { if (m20 > yMax) yMax = m20; if (m20 < yMin) yMin = m20; }
+      if (m60 !== null && m60 !== undefined) { if (m60 > yMax) yMax = m60; if (m60 < yMin) yMin = m60; }
     }
     if (levels && chartData.period === 'day') {
       for (const lvKey of ['resistance_price', 'support_price', 'stop_loss_price']) {
@@ -1594,23 +1638,31 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     yMax += span * 0.06;
     yMin = Math.max(0, yMin - span * 0.06);
 
-    const yOf = val => padT + (1 - (val - yMin) / (yMax - yMin)) * mainH;
-    const stepX = plotW / bars.length;
+    const ySpan = yMax - yMin;
+    const yBottom = padT + mainH;
+    const yScale = mainH / ySpan;
+    const stepX = plotW / nBars;
+    const xBase = padL + stepX * 0.5;
     const candleW = Math.max(2, Math.min(13, stepX * 0.68));
-    const xOf = idx => padL + stepX * (idx + 0.5);
+    const halfCandleW = candleW * 0.5;
+    const xOf = idx => xBase + stepX * idx;
 
+    // 合并主图 5 条水平网格线为单次 Path Stroke
     baseCtx.strokeStyle = pal.grid;
     baseCtx.lineWidth = 1;
-    baseCtx.font = '11px Inter, sans-serif';
+    baseCtx.beginPath();
     for (let i = 0; i <= 4; i++) {
       const y = padT + (mainH / 4) * i;
-      baseCtx.beginPath();
       baseCtx.moveTo(padL, y);
       baseCtx.lineTo(W - padR, y);
-      baseCtx.stroke();
-      const val = yMax - ((yMax - yMin) / 4) * i;
-      baseCtx.fillStyle = pal.axis;
-      baseCtx.textAlign = 'right';
+    }
+    baseCtx.stroke();
+    baseCtx.font = '11px Inter, sans-serif';
+    baseCtx.fillStyle = pal.axis;
+    baseCtx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (mainH / 4) * i;
+      const val = yMax - (ySpan / 4) * i;
       baseCtx.fillText(val.toFixed(2), padL - 6, y + 4);
     }
 
@@ -1622,7 +1674,7 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
       ];
       for (const ov of overlays) {
         if (ov.price === null || ov.price === undefined || ov.price <= 0 || ov.price < yMin || ov.price > yMax) continue;
-        const y = yOf(ov.price);
+        const y = yBottom - (ov.price - yMin) * yScale;
         baseCtx.save();
         baseCtx.setLineDash([5, 4]);
         baseCtx.strokeStyle = ov.color;
@@ -1639,29 +1691,77 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
       }
     }
 
-    for (let idx = 0; idx < bars.length; idx++) {
+    // K 线蜡烛图按 Z-Order（影线 -> 实体）与颜色分批构建 Path，将 ~280 次独立绘制指令压缩至 <=5 次
+    baseCtx.lineWidth = 1.1;
+    let hasUp = false;
+    let hasDown = false;
+    baseCtx.beginPath();
+    for (let idx = 0; idx < nBars; idx++) {
       const b = bars[idx];
-      const cx = xOf(idx);
-      const isUp = b.close >= b.open;
-      const color = isUp ? pal.up : pal.down;
-      baseCtx.strokeStyle = color;
-      baseCtx.fillStyle = color;
-      baseCtx.lineWidth = 1.1;
-      baseCtx.beginPath();
-      baseCtx.moveTo(cx, yOf(b.high));
-      baseCtx.lineTo(cx, yOf(b.low));
-      baseCtx.stroke();
-
-      const topY = yOf(Math.max(b.open, b.close));
-      const botY = yOf(Math.min(b.open, b.close));
-      const bodyH = Math.max(1.4, botY - topY);
-      if (isUp && candleW >= 5) {
-        baseCtx.fillStyle = pal.bg;
-        baseCtx.fillRect(cx - candleW / 2, topY, candleW, bodyH);
-        baseCtx.strokeRect(cx - candleW / 2, topY, candleW, bodyH);
-      } else {
-        baseCtx.fillRect(cx - candleW / 2, topY, candleW, bodyH);
+      if (b.close >= b.open) {
+        const cx = xBase + stepX * idx;
+        baseCtx.moveTo(cx, yBottom - (b.high - yMin) * yScale);
+        baseCtx.lineTo(cx, yBottom - (b.low - yMin) * yScale);
+        hasUp = true;
       }
+    }
+    if (hasUp) {
+      baseCtx.strokeStyle = pal.up;
+      baseCtx.stroke();
+    }
+
+    baseCtx.beginPath();
+    for (let idx = 0; idx < nBars; idx++) {
+      const b = bars[idx];
+      if (b.close < b.open) {
+        const cx = xBase + stepX * idx;
+        baseCtx.moveTo(cx, yBottom - (b.high - yMin) * yScale);
+        baseCtx.lineTo(cx, yBottom - (b.low - yMin) * yScale);
+        hasDown = true;
+      }
+    }
+    if (hasDown) {
+      baseCtx.strokeStyle = pal.down;
+      baseCtx.stroke();
+    }
+
+    if (hasUp) {
+      baseCtx.beginPath();
+      for (let idx = 0; idx < nBars; idx++) {
+        const b = bars[idx];
+        if (b.close >= b.open) {
+          const cx = xBase + stepX * idx;
+          const topY = yBottom - (b.close - yMin) * yScale;
+          const botY = yBottom - (b.open - yMin) * yScale;
+          const bodyH = botY - topY > 1.4 ? botY - topY : 1.4;
+          baseCtx.rect(cx - halfCandleW, topY, candleW, bodyH);
+        }
+      }
+      if (candleW >= 5) {
+        baseCtx.fillStyle = pal.bg;
+        baseCtx.fill();
+        baseCtx.strokeStyle = pal.up;
+        baseCtx.stroke();
+      } else {
+        baseCtx.fillStyle = pal.up;
+        baseCtx.fill();
+      }
+    }
+
+    if (hasDown) {
+      baseCtx.beginPath();
+      for (let idx = 0; idx < nBars; idx++) {
+        const b = bars[idx];
+        if (b.close < b.open) {
+          const cx = xBase + stepX * idx;
+          const topY = yBottom - (b.open - yMin) * yScale;
+          const botY = yBottom - (b.close - yMin) * yScale;
+          const bodyH = botY - topY > 1.4 ? botY - topY : 1.4;
+          baseCtx.rect(cx - halfCandleW, topY, candleW, bodyH);
+        }
+      }
+      baseCtx.fillStyle = pal.down;
+      baseCtx.fill();
     }
 
     const maSpecs = [
@@ -1673,10 +1773,11 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     for (const [key, color] of maSpecs) {
       baseCtx.beginPath();
       let started = false;
-      for (let idx = 0; idx < bars.length; idx++) {
+      for (let idx = 0; idx < nBars; idx++) {
         const v = bars[idx][key];
         if (v === null || v === undefined) continue;
-        const x = xOf(idx), y = yOf(v);
+        const x = xBase + stepX * idx;
+        const y = yBottom - (v - yMin) * yScale;
         if (!started) { baseCtx.moveTo(x, y); started = true; } else baseCtx.lineTo(x, y);
       }
       if (started) {
@@ -1687,6 +1788,7 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
     }
 
     baseCtx.strokeStyle = pal.grid;
+    baseCtx.lineWidth = 1;
     baseCtx.beginPath();
     baseCtx.moveTo(padL, subTop);
     baseCtx.lineTo(W - padR, subTop);
@@ -1702,20 +1804,46 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
 
     if (subInd === 'vol') {
       let maxV = 1;
-      for (let i = 0; i < bars.length; i++) {
+      for (let i = 0; i < nBars; i++) {
         const v = numOr(bars[i].volume, 0);
         if (v > maxV) maxV = v;
       }
-      for (let idx = 0; idx < bars.length; idx++) {
+      const maxBarH = subH - 6;
+      const vScale = maxBarH / maxV;
+      const vBaseY = subTop + subH;
+      baseCtx.beginPath();
+      let hasUpV = false;
+      for (let idx = 0; idx < nBars; idx++) {
         const b = bars[idx];
-        const isUp = b.close >= b.open;
-        baseCtx.fillStyle = isUp ? pal.up : pal.down;
-        const bh = Math.min(subH - 6, (numOr(b.volume, 0) / maxV) * (subH - 6));
-        baseCtx.fillRect(xOf(idx) - candleW / 2, subTop + subH - bh, candleW, bh);
+        if (b.close >= b.open) {
+          const rawH = numOr(b.volume, 0) * vScale;
+          const bh = rawH < maxBarH ? rawH : maxBarH;
+          baseCtx.rect(xBase + stepX * idx - halfCandleW, vBaseY - bh, candleW, bh);
+          hasUpV = true;
+        }
+      }
+      if (hasUpV) {
+        baseCtx.fillStyle = pal.up;
+        baseCtx.fill();
+      }
+      baseCtx.beginPath();
+      let hasDnV = false;
+      for (let idx = 0; idx < nBars; idx++) {
+        const b = bars[idx];
+        if (b.close < b.open) {
+          const rawH = numOr(b.volume, 0) * vScale;
+          const bh = rawH < maxBarH ? rawH : maxBarH;
+          baseCtx.rect(xBase + stepX * idx - halfCandleW, vBaseY - bh, candleW, bh);
+          hasDnV = true;
+        }
+      }
+      if (hasDnV) {
+        baseCtx.fillStyle = pal.down;
+        baseCtx.fill();
       }
     } else if (subInd === 'macd') {
       let maxAbs = 0.05;
-      for (let i = 0; i < bars.length; i++) {
+      for (let i = 0; i < nBars; i++) {
         const b = bars[i];
         const ad = Math.abs(numOr(b.macd_dif, 0));
         const ae = Math.abs(numOr(b.macd_dea, 0));
@@ -1725,29 +1853,50 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
         if (ah > maxAbs) maxAbs = ah;
       }
       const mBound = maxAbs * 1.12;
-      const myOf = v => subTop + (1 - (v + mBound) / (2 * mBound)) * subH;
-      const zeroY = myOf(0);
+      const mScale = subH / (2 * mBound);
+      const zeroY = subTop + subH * 0.5;
       baseCtx.strokeStyle = pal.grid;
       baseCtx.beginPath();
       baseCtx.moveTo(padL, zeroY);
       baseCtx.lineTo(W - padR, zeroY);
       baseCtx.stroke();
 
-      for (let idx = 0; idx < bars.length; idx++) {
+      const histHalfW = Math.max(1.5, candleW * 0.35);
+      const histW = Math.max(3, candleW * 0.7);
+      baseCtx.beginPath();
+      let hasPosH = false;
+      for (let idx = 0; idx < nBars; idx++) {
         const h = numOr(bars[idx].macd_hist, 0);
-        baseCtx.fillStyle = h >= 0 ? pal.up : pal.down;
-        const y = myOf(h);
-        baseCtx.fillRect(
-          xOf(idx) - Math.max(1.5, candleW * 0.35),
-          Math.min(y, zeroY),
-          Math.max(3, candleW * 0.7),
-          Math.max(1, Math.abs(y - zeroY)),
-        );
+        if (h >= 0) {
+          const y = zeroY - h * mScale;
+          const hh = zeroY - y > 1 ? zeroY - y : 1;
+          baseCtx.rect(xBase + stepX * idx - histHalfW, y, histW, hh);
+          hasPosH = true;
+        }
+      }
+      if (hasPosH) {
+        baseCtx.fillStyle = pal.up;
+        baseCtx.fill();
+      }
+      baseCtx.beginPath();
+      let hasNegH = false;
+      for (let idx = 0; idx < nBars; idx++) {
+        const h = numOr(bars[idx].macd_hist, 0);
+        if (h < 0) {
+          const y = zeroY - h * mScale;
+          const hh = y - zeroY > 1 ? y - zeroY : 1;
+          baseCtx.rect(xBase + stepX * idx - histHalfW, zeroY, histW, hh);
+          hasNegH = true;
+        }
+      }
+      if (hasNegH) {
+        baseCtx.fillStyle = pal.down;
+        baseCtx.fill();
       }
       for (const [k, col] of [['macd_dif', pal.ma5], ['macd_dea', pal.ma10]]) {
         baseCtx.beginPath();
-        for (let idx = 0; idx < bars.length; idx++) {
-          const x = xOf(idx), y = myOf(numOr(bars[idx][k], 0));
+        for (let idx = 0; idx < nBars; idx++) {
+          const x = xBase + stepX * idx, y = zeroY - numOr(bars[idx][k], 0) * mScale;
           if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
         }
         baseCtx.strokeStyle = col;
@@ -1758,8 +1907,8 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
       const kyOf = v => subTop + (1 - Math.max(-10, Math.min(110, v)) / 120) * subH;
       for (const [k, col] of [['kdj_k', pal.ma5], ['kdj_d', pal.ma10], ['kdj_j', pal.ma20]]) {
         baseCtx.beginPath();
-        for (let idx = 0; idx < bars.length; idx++) {
-          const x = xOf(idx), y = kyOf(numOr(bars[idx][k], 50));
+        for (let idx = 0; idx < nBars; idx++) {
+          const x = xBase + stepX * idx, y = kyOf(numOr(bars[idx][k], 50));
           if (idx === 0) baseCtx.moveTo(x, y); else baseCtx.lineTo(x, y);
         }
         baseCtx.strokeStyle = col;
@@ -1771,13 +1920,13 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
       baseCtx.save();
       baseCtx.setLineDash([3, 3]);
       baseCtx.strokeStyle = pal.grid;
+      baseCtx.beginPath();
       for (const lv of [30, 70]) {
         const y = ryOf(lv);
-        baseCtx.beginPath();
         baseCtx.moveTo(padL, y);
         baseCtx.lineTo(W - padR, y);
-        baseCtx.stroke();
       }
+      baseCtx.stroke();
       baseCtx.restore();
       baseCtx.beginPath();
       for (let idx = 0; idx < bars.length; idx++) {
@@ -2026,32 +2175,58 @@ function mountStockChart(container, hudEl, chartData, levels, subInd) {
 
 /* 净值对比 SVG 曲线（模拟盘 & 回测抽屉共用） */
 function renderDualCurveSvg(points, stratKey, benchKey, stratLabel, benchLabel) {
-  if (!points || points.length < 2) {
+  const n = points ? points.length : 0;
+  if (n < 2) {
     return '<div style="padding:24px;text-align:center;color:var(--text-sub);font-size:12.5px">净值记录建立中，完成首个交易日结算后自动绘制对比曲线</div>';
   }
   const W = 680, H = 180, padX = 48, padY = 18;
-  const vals = points.flatMap(p => [Number(p[stratKey] || 0), Number(p[benchKey] || 0)]);
-  let minV = Math.min(0, ...vals);
-  let maxV = Math.max(0.5, ...vals);
+  // 单遍提取 Float64Array 并求极值，消除 flatMap 子数组与 Math.min/max(...vals) 栈展开开销
+  const stratVals = new Float64Array(n);
+  const benchVals = new Float64Array(n);
+  let minV = 0;
+  let maxV = 0.5;
+  for (let i = 0; i < n; i++) {
+    const p = points[i];
+    const sv = Number(p[stratKey] || 0);
+    const bv = Number(p[benchKey] || 0);
+    stratVals[i] = sv;
+    benchVals[i] = bv;
+    if (sv < minV) minV = sv;
+    if (bv < minV) minV = bv;
+    if (sv > maxV) maxV = sv;
+    if (bv > maxV) maxV = bv;
+  }
   const span = Math.max(0.5, maxV - minV);
   minV -= span * 0.14;
   maxV += span * 0.14;
-  const xOf = i => padX + (i / (points.length - 1)) * (W - padX - 20);
-  const yOf = v => padY + (1 - (v - minV) / (maxV - minV)) * (H - padY - 26);
+  const xStep = (W - padX - 20) / (n - 1);
+  const plotH = H - padY - 26;
+  const yBottom = padY + plotH;
+  const yScale = plotH / (maxV - minV);
 
-  const stratPts = points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(Number(p[stratKey] || 0)).toFixed(1)}`).join(' ');
-  const benchPts = points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(Number(p[benchKey] || 0)).toFixed(1)}`).join(' ');
-  const zeroY = yOf(0).toFixed(1);
-  const midY = yOf((maxV + minV) / 2).toFixed(1);
-  const lastPt = points[points.length - 1];
-  const lastStrat = Number(lastPt[stratKey] || 0);
-  const lastBench = Number(lastPt[benchKey] || 0);
-  const dotsSvg = points.length <= 24
-    ? points.map((p, i) => {
-        const cx = xOf(i).toFixed(1);
-        return `<circle cx="${cx}" cy="${yOf(Number(p[benchKey] || 0)).toFixed(1)}" r="3.2" fill="#e67e22"/><circle cx="${cx}" cy="${yOf(Number(p[stratKey] || 0)).toFixed(1)}" r="3.6" fill="var(--brand-c)"/>`;
-      }).join('')
-    : '';
+  const stratArr = new Array(n);
+  const benchArr = new Array(n);
+  const withDots = n <= 24;
+  const dotsArr = withDots ? new Array(n) : null;
+  for (let i = 0; i < n; i++) {
+    const cx = (padX + i * xStep).toFixed(1);
+    const sy = (yBottom - (stratVals[i] - minV) * yScale).toFixed(1);
+    const by = (yBottom - (benchVals[i] - minV) * yScale).toFixed(1);
+    stratArr[i] = `${cx},${sy}`;
+    benchArr[i] = `${cx},${by}`;
+    if (withDots) {
+      dotsArr[i] = `<circle cx="${cx}" cy="${by}" r="3.2" fill="#e67e22"/><circle cx="${cx}" cy="${sy}" r="3.6" fill="var(--brand-c)"/>`;
+    }
+  }
+  const stratPts = stratArr.join(' ');
+  const benchPts = benchArr.join(' ');
+  const zeroNum = yBottom - (0 - minV) * yScale;
+  const zeroY = zeroNum.toFixed(1);
+  const midY = (yBottom - ((maxV + minV) * 0.5 - minV) * yScale).toFixed(1);
+  const lastPt = points[n - 1];
+  const lastStrat = stratVals[n - 1];
+  const lastBench = benchVals[n - 1];
+  const dotsSvg = withDots ? dotsArr.join('') : '';
 
   return `
     <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--text-sub);margin-bottom:4px">
@@ -2074,38 +2249,63 @@ function renderDualCurveSvg(points, stratKey, benchKey, stratLabel, benchLabel) 
 }
 
 function renderMultiCurveSvg(dates, seriesList) {
-  if (!dates || dates.length < 2 || !seriesList || !seriesList.length) {
+  const nDates = dates ? dates.length : 0;
+  const nSeries = seriesList ? seriesList.length : 0;
+  if (nDates < 2 || !nSeries) {
     return '<div style="padding:26px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">启动自动策略舱并经过 2 个以上交易日后，这里将实时绘制「手动账户 vs 自动量化策略 vs 沪深300」多线收益对比图</div>';
   }
   const W = 680, H = 200, padX = 48, padY = 18;
-  const allVals = seriesList.flatMap(s => s.values.map(v => Number(v || 0)));
-  let minV = Math.min(0, ...allVals);
-  let maxV = Math.max(0.5, ...allVals);
+  let minV = 0;
+  let maxV = 0.5;
+  for (let sIdx = 0; sIdx < nSeries; sIdx++) {
+    const vals = Array.isArray(seriesList[sIdx].values) ? seriesList[sIdx].values : [];
+    const m = Math.min(vals.length, nDates);
+    for (let i = 0; i < m; i++) {
+      const v = Number(vals[i] || 0);
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+  }
   const span = Math.max(0.5, maxV - minV);
   minV -= span * 0.14;
   maxV += span * 0.14;
-  const xOf = i => padX + (i / (dates.length - 1)) * (W - padX - 20);
-  const yOf = v => padY + (1 - (v - minV) / (maxV - minV)) * (H - padY - 26);
-  const zeroY = yOf(0).toFixed(1);
-  const midY = yOf((maxV + minV) / 2).toFixed(1);
+  const xStep = (W - padX - 20) / (nDates - 1);
+  const plotH = H - padY - 26;
+  const yBottom = padY + plotH;
+  const yScale = plotH / (maxV - minV);
+  const zeroY = (yBottom - (0 - minV) * yScale).toFixed(1);
+  const midY = (yBottom - ((maxV + minV) * 0.5 - minV) * yScale).toFixed(1);
 
-  const linesSvg = seriesList.map(s => {
-    const pts = s.values.map((v, i) => `${xOf(i).toFixed(1)},${yOf(Number(v || 0)).toFixed(1)}`).join(' ');
+  // 预生成全部日期的 X 轴坐标文本，多条曲线共享复用避免重复 toFixed(1)
+  const xCoords = new Array(nDates);
+  for (let i = 0; i < nDates; i++) {
+    xCoords[i] = (padX + i * xStep).toFixed(1);
+  }
+
+  const linesArr = new Array(nSeries);
+  const legendArr = new Array(nSeries);
+  for (let sIdx = 0; sIdx < nSeries; sIdx++) {
+    const s = seriesList[sIdx];
+    const vals = Array.isArray(s.values) ? s.values : [];
+    const m = Math.min(vals.length, nDates);
+    const ptArr = new Array(m);
+    for (let i = 0; i < m; i++) {
+      const v = Number(vals[i] || 0);
+      ptArr[i] = `${xCoords[i]},${(yBottom - (v - minV) * yScale).toFixed(1)}`;
+    }
     const dash = s.dashed ? ' stroke-dasharray="5 3"' : '';
     const w = s.dashed ? '1.8' : '2.3';
-    return `<polyline fill="none" stroke="${escapeHtml(s.color)}" stroke-width="${w}"${dash} points="${pts}"/>`;
-  }).join('');
-
-  const legendHtml = seriesList.map(s => {
-    const lastV = Number(s.values[s.values.length - 1] || 0);
-    return `<span class="q-legend-item" style="color:${escapeHtml(s.color)}">● ${escapeHtml(s.label)} ${fmtPct(lastV)}</span>`;
-  }).join('');
+    const safeColor = escapeHtml(s.color);
+    linesArr[sIdx] = `<polyline fill="none" stroke="${safeColor}" stroke-width="${w}"${dash} points="${ptArr.join(' ')}"/>`;
+    const lastV = m > 0 ? Number(vals[m - 1] || 0) : 0;
+    legendArr[sIdx] = `<span class="q-legend-item" style="color:${safeColor}">● ${escapeHtml(s.label)} ${fmtPct(lastV)}</span>`;
+  }
 
   return `
     <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--text-sub);margin-bottom:4px">
-      <span>${escapeHtml(dates[0])} 至 ${escapeHtml(dates[dates.length - 1])}</span>
+      <span>${escapeHtml(dates[0])} 至 ${escapeHtml(dates[nDates - 1])}</span>
     </div>
-    <div class="q-legend-row">${legendHtml}</div>
+    <div class="q-legend-row">${legendArr.join('')}</div>
     <div class="nav-svg-wrap">
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
         <line x1="${padX}" y1="${midY}" x2="${W - 20}" y2="${midY}" stroke="var(--border)" stroke-dasharray="2 3"/>
@@ -2113,7 +2313,7 @@ function renderMultiCurveSvg(dates, seriesList) {
         <text x="${padX - 6}" y="${Number(zeroY) + 4}" text-anchor="end" fill="var(--text-sub)" font-size="10">0%</text>
         <text x="${padX - 6}" y="${padY + 6}" text-anchor="end" fill="var(--text-sub)" font-size="10">${maxV.toFixed(1)}%</text>
         <text x="${padX - 6}" y="${H - 22}" text-anchor="end" fill="var(--text-sub)" font-size="10">${minV.toFixed(1)}%</text>
-        ${linesSvg}
+        ${linesArr.join('')}
       </svg>
     </div>
   `;

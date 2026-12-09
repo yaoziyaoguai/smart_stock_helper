@@ -28,10 +28,13 @@ _IN_FLIGHT_RESERVE_USD = 0.35
 _INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # 账号不存在时用于恒定时间校验的占位哈希，避免通过耗时差异枚举邮箱。
+_ZERO_SALT = bytes(16)
 _DUMMY_HASH = (
     f"pbkdf2_sha256${PBKDF2_ITERATIONS}$"
-    f"{'00' * 16}${hashlib.pbkdf2_hmac('sha256', b'dummy', b'\x00' * 16, PBKDF2_ITERATIONS).hex()}"
+    f"{'00' * 16}${hashlib.pbkdf2_hmac('sha256', b'dummy', _ZERO_SALT, PBKDF2_ITERATIONS).hex()}"
 )
+_COOKIE_PREFIX = f"{SESSION_COOKIE}="
+_COOKIE_PREFIX_LEN = len(_COOKIE_PREFIX)
 
 _AUTH_SCHEMA_LOCK = threading.Lock()
 _AUTH_SCHEMA_READY: set[str] = set()
@@ -610,8 +613,30 @@ def create_session(db, user_id: int, *, user_agent: str = "") -> tuple[str, dict
 
 
 def extract_session_token(cookie_header: str | None) -> str | None:
-    if not cookie_header:
+    """零分配快速提取会话 Token；仅在出现引号、转义、非常规空白或重复同名键时回退 SimpleCookie。"""
+    if not cookie_header or SESSION_COOKIE not in cookie_header:
         return None
+    if (
+        '"' not in cookie_header
+        and "\\" not in cookie_header
+        and "," not in cookie_header
+        and cookie_header.isascii()
+        and cookie_header.isprintable()
+    ):
+        idx = cookie_header.find(_COOKIE_PREFIX)
+        if (
+            idx >= 0
+            and (idx == 0 or cookie_header[:idx].rstrip(" \t").endswith(";"))
+            and cookie_header.find(SESSION_COOKIE, idx + _COOKIE_PREFIX_LEN) < 0
+        ):
+            val_start = idx + _COOKIE_PREFIX_LEN
+            end = cookie_header.find(";", val_start)
+            val = (cookie_header[val_start:end] if end >= 0 else cookie_header[val_start:]).strip(" \t")
+            if not val:
+                return None
+            if val.replace("-", "").replace("_", "").replace(".", "").isalnum():
+                return val
+
     jar = SimpleCookie()
     try:
         jar.load(cookie_header)
@@ -623,10 +648,17 @@ def extract_session_token(cookie_header: str | None) -> str | None:
     return morsel.value
 
 
-def authenticate_cookie(db, cookie_header: str | None) -> dict | None:
-    token = extract_session_token(cookie_header)
+def authenticate_cookie(
+    db,
+    cookie_header: str | None,
+    *,
+    _token: str | None = None,
+    _token_hash: str | None = None,
+) -> dict | None:
+    token = _token if _token is not None else extract_session_token(cookie_header)
     if not token or not db_backend.has_table(db, "auth_sessions"):
         return None
+    tok_hash = _token_hash if _token_hash is not None else _sha256_hex(token)
     prefix = _table_prefix(db)
     row = db.execute(
         f"""
@@ -635,13 +667,13 @@ def authenticate_cookie(db, cookie_header: str | None) -> dict | None:
         JOIN {prefix}auth_users u ON u.id = s.user_id
         WHERE s.token_hash = ?
         """,
-        (_sha256_hex(token),),
+        (tok_hash,),
     ).fetchone()
     if row is None:
         return None
     if str(row["expires_at"]) <= _utc_iso():
         with db_backend.transaction(db):
-            db.execute(f"DELETE FROM {prefix}auth_sessions WHERE token_hash = ?", (_sha256_hex(token),))
+            db.execute(f"DELETE FROM {prefix}auth_sessions WHERE token_hash = ?", (tok_hash,))
         return None
     user = _public_user(row)
     user["csrf_token"] = str(row["csrf_token"])

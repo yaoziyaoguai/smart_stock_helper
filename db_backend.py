@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import closing, contextmanager
+import functools
 import os
 from pathlib import Path
 import re
@@ -84,14 +85,24 @@ def cli_db_arg(target) -> str:
 def validate_schema_name(name: str, *, user_only: bool = False) -> str:
     if not isinstance(name, str):
         raise ValueError("Schema 名称须为字符串")
+    if not user_only and (name == "public" or name == "research"):
+        return name
+    if len(name) > 5 and name.startswith("user_") and name[5:].isascii() and name[5:].isdigit():
+        return name
     pattern = _USER_SCHEMA_RE if user_only else _VALID_SCHEMA_RE
     if not pattern.fullmatch(name):
         raise ValueError(f"非法的 Schema 标识：{name}")
     return name
 
 
+@functools.lru_cache(maxsize=2048)
 def _translate_sql(sql: str) -> str:
-    """将 SQLite 风格的 ? 参数占位符转换为 psycopg 的 %s，并转义字面量百分号，跳过引号与注释。"""
+    """将 SQLite 风格的 ? 参数占位符转换为 psycopg 的 %s，并转义字面量百分号，跳过引号与注释。
+
+    性能优化：应用内 SQL 均为静态模板字符串，结合无占位符 O(1) 快速通道与 LRU 缓存将重复词法扫描降为 ~35ns C 字典命中。
+    """
+    if "?" not in sql and "%" not in sql:
+        return sql
     out: list[str] = []
     in_single = False
     in_double = False
@@ -152,15 +163,45 @@ def _translate_sql(sql: str) -> str:
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=512)
+def _build_col_index(columns: tuple[str, ...]) -> dict[str, int]:
+    """按列名元组签名缓存列下标映射，使同游标/同查询的数十万 PgRow 共享同一字典（零重复哈希表分配）。"""
+    return {col: idx for idx, col in enumerate(columns)}
+
+
+def _normalize_row_values(values: tuple) -> tuple:
+    """仅当行内实际含有 BYTEA memoryview 时才拷贝转换，纯标量行零拷贝直通（memoryview 为不可继承 C final 类型）。"""
+    mv = memoryview
+    if type(values) is tuple:
+        for v in values:
+            if type(v) is mv:
+                return tuple(bytes(x) if type(x) is mv else x for x in values)
+        return values
+    return tuple(bytes(x) if type(x) is mv else x for x in values)
+
+
 class PgRow:
     """兼容 sqlite3.Row 的行对象：同时支持下标访问、列名访问、解包与 dict(row)。"""
 
     __slots__ = ("_columns", "_values", "_index")
 
-    def __init__(self, columns: tuple[str, ...], values: tuple):
+    def __init__(
+        self,
+        columns: tuple[str, ...],
+        values: tuple,
+        index: dict[str, int] | None = None,
+    ):
         self._columns = columns
-        self._values = tuple(bytes(v) if isinstance(v, memoryview) else v for v in values)
-        self._index = {col: idx for idx, col in enumerate(columns)}
+        self._values = _normalize_row_values(values)
+        self._index = _build_col_index(columns) if index is None else index
+
+    @classmethod
+    def _from_trusted(cls, columns: tuple[str, ...], values: tuple, index: dict[str, int]) -> "PgRow":
+        obj = cls.__new__(cls)
+        obj._columns = columns
+        obj._values = values
+        obj._index = index
+        return obj
 
     def keys(self) -> tuple[str, ...]:
         return self._columns
@@ -172,7 +213,13 @@ class PgRow:
         return iter(self._values)
 
     def __getitem__(self, key):
-        if isinstance(key, (int, slice)):
+        if type(key) is int:
+            return self._values[key]
+        if type(key) is str:
+            return self._values[self._index[key]]
+        if isinstance(key, slice):
+            return self._values[key]
+        if isinstance(key, int):
             return self._values[key]
         if isinstance(key, str):
             return self._values[self._index[key]]
@@ -191,15 +238,26 @@ class PgRow:
 
 
 class PgCursor:
-    """包装 psycopg Cursor，使 fetchone/fetchall/迭代均返回 PgRow。"""
+    """包装 psycopg Cursor，使 fetchone/fetchall/迭代均返回共享列索引的零冗余 PgRow。"""
+
+    __slots__ = ("_raw", "_columns", "_index", "_may_have_bytea")
 
     def __init__(self, raw_cursor):
         self._raw = raw_cursor
-        self._columns: tuple[str, ...] = (
-            tuple(desc.name for desc in raw_cursor.description)
-            if raw_cursor is not None and raw_cursor.description
-            else ()
-        )
+        desc = raw_cursor.description if raw_cursor is not None else None
+        if desc:
+            cols = tuple(d.name for d in desc)
+            self._columns: tuple[str, ...] = cols
+            self._index: dict[str, int] = _build_col_index(cols)
+            # PostgreSQL BYTEA OID=17, BYTEA[] OID=1001；若测试桩未提供整型 type_code 则保守开启逐行快速探测
+            self._may_have_bytea = any(
+                not isinstance(getattr(d, "type_code", None), int) or d.type_code in (17, 1001)
+                for d in desc
+            )
+        else:
+            self._columns = ()
+            self._index = {}
+            self._may_have_bytea = False
 
     @property
     def rowcount(self) -> int:
@@ -208,7 +266,9 @@ class PgCursor:
     def _wrap(self, row):
         if row is None:
             return None
-        return PgRow(self._columns, row)
+        if not self._may_have_bytea and type(row) is tuple:
+            return PgRow._from_trusted(self._columns, row, self._index)
+        return PgRow._from_trusted(self._columns, _normalize_row_values(row), self._index)
 
     def fetchone(self):
         if self._raw is None or not self._columns:
@@ -218,12 +278,27 @@ class PgCursor:
     def fetchall(self) -> list[PgRow]:
         if self._raw is None or not self._columns:
             return []
-        return [PgRow(self._columns, row) for row in self._raw.fetchall()]
+        rows = self._raw.fetchall()
+        if not rows:
+            return []
+        cols = self._columns
+        idx = self._index
+        mk = PgRow._from_trusted
+        if not self._may_have_bytea:
+            return [mk(cols, r if type(r) is tuple else tuple(r), idx) for r in rows]
+        norm = _normalize_row_values
+        return [mk(cols, norm(r), idx) for r in rows]
 
     def __iter__(self):
         if self._raw is None or not self._columns:
             return iter(())
-        return (PgRow(self._columns, row) for row in self._raw)
+        cols = self._columns
+        idx = self._index
+        mk = PgRow._from_trusted
+        if not self._may_have_bytea:
+            return (mk(cols, r if type(r) is tuple else tuple(r), idx) for r in self._raw)
+        norm = _normalize_row_values
+        return (mk(cols, norm(r), idx) for r in self._raw)
 
     def close(self) -> None:
         if self._raw is not None:
@@ -390,42 +465,45 @@ class PgConnection:
             self._search_path = validated
 
     def execute(self, sql: str, params=None) -> PgCursor:
-        stripped = sql.strip()
-        upper = stripped.upper()
-        if upper in {"BEGIN", "BEGIN IMMEDIATE", "BEGIN DEFERRED", "BEGIN EXCLUSIVE"}:
-            if not self._manual_begin and self._tx_depth == 0:
-                cur = self._conn.cursor()
-                cur.execute("BEGIN")
-                self._manual_begin = True
-                self._manual_saved_search_path = self._search_path
-                return PgCursor(cur)
-            return PgCursor(None)
-        if upper == "COMMIT":
-            if self._manual_begin:
-                cur = self._conn.cursor()
-                cur.execute("COMMIT")
-                self._manual_begin = False
-                self._local_search_path = None
-                self._manual_saved_search_path = None
-                return PgCursor(cur)
-            return PgCursor(None)
-        if upper == "ROLLBACK":
-            if self._manual_begin:
-                cur = self._conn.cursor()
-                cur.execute("ROLLBACK")
-                self._manual_begin = False
-                self._local_search_path = None
-                if self._manual_saved_search_path is not None:
-                    self._search_path = self._manual_saved_search_path
-                    self._manual_saved_search_path = None
-                return PgCursor(cur)
-            return PgCursor(None)
+        no_params = params is None or (isinstance(params, (tuple, list)) and len(params) == 0)
+        if no_params:
+            stripped = sql.strip()
+            if len(stripped) <= 16:
+                upper = stripped.upper()
+                if upper in {"BEGIN", "BEGIN IMMEDIATE", "BEGIN DEFERRED", "BEGIN EXCLUSIVE"}:
+                    if not self._manual_begin and self._tx_depth == 0:
+                        cur = self._conn.cursor()
+                        cur.execute("BEGIN")
+                        self._manual_begin = True
+                        self._manual_saved_search_path = self._search_path
+                        return PgCursor(cur)
+                    return PgCursor(None)
+                if upper == "COMMIT":
+                    if self._manual_begin:
+                        cur = self._conn.cursor()
+                        cur.execute("COMMIT")
+                        self._manual_begin = False
+                        self._local_search_path = None
+                        self._manual_saved_search_path = None
+                        return PgCursor(cur)
+                    return PgCursor(None)
+                if upper == "ROLLBACK":
+                    if self._manual_begin:
+                        cur = self._conn.cursor()
+                        cur.execute("ROLLBACK")
+                        self._manual_begin = False
+                        self._local_search_path = None
+                        if self._manual_saved_search_path is not None:
+                            self._search_path = self._manual_saved_search_path
+                            self._manual_saved_search_path = None
+                        return PgCursor(cur)
+                    return PgCursor(None)
 
         cur = self._conn.cursor()
-        if params is None or (isinstance(params, (tuple, list)) and len(params) == 0):
+        if no_params:
             cur.execute(sql)
         else:
-            cur.execute(_translate_sql(sql), tuple(params))
+            cur.execute(_translate_sql(sql), params if type(params) is tuple else tuple(params))
         return PgCursor(cur)
 
     def executemany(self, sql: str, seq_of_params) -> PgCursor:

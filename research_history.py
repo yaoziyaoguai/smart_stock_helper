@@ -10,8 +10,6 @@ import sys
 from bisect import bisect_left
 from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta
-from itertools import groupby
-from operator import itemgetter
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -734,14 +732,47 @@ def _ipo_free_dates(sec_rows, cal_dates):
     return free
 
 
+_BAR_SELECT_SQL = (
+    "SELECT date,code,open,high,low,close,previous_close,adjusted_close,"
+    "back_adjust_factor,amount,volume,turnover,pe_ttm,pb,tradable,is_st "
+    "FROM bars WHERE date BETWEEN ? AND ? ORDER BY date,code"
+)
+
+
+def _raw_tuple_cursor(db, sql, params):
+    """在 SQLite 上使用零包装原始元组游标避免 sqlite3.Row + dict(row) 双重物化开销；PostgreSQL 保持兼容。"""
+    if isinstance(db, sqlite3.Connection):
+        cur = sqlite3.Cursor(db)
+        cur.execute(sql, params)
+        return cur
+    return db.execute(sql, params)
+
+
 def iter_bars(db, start=None, end=None):
     _, through, warmup = _require_ready(db)
-    for row in db.execute("SELECT * FROM bars WHERE date BETWEEN ? AND ? ORDER BY date,code",
-                          (warmup if start is None else start, through if end is None else end)):
-        item = dict(row)
-        item["tradable"] = bool(item["tradable"])
-        item["is_st"] = bool(item["is_st"])
-        yield item
+    lo = warmup if start is None else start
+    hi = through if end is None else end
+    for (
+        d, c, o, h, l, cl, pc, ac, baf, amt, vol, turn, pe, pb, tr, st
+    ) in _raw_tuple_cursor(db, _BAR_SELECT_SQL, (lo, hi)):
+        yield {
+            "date": d,
+            "code": c,
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": cl,
+            "previous_close": pc,
+            "adjusted_close": ac,
+            "back_adjust_factor": baf,
+            "amount": amt,
+            "volume": vol,
+            "turnover": turn,
+            "pe_ttm": pe,
+            "pb": pb,
+            "tradable": bool(tr),
+            "is_st": bool(st),
+        }
 
 
 def iter_sessions(db, start=None, end=None, *, bars_by_date=None):
@@ -749,54 +780,150 @@ def iter_sessions(db, start=None, end=None, *, bars_by_date=None):
     start = first if start is None else max(first, start)
     end = last if end is None else min(last, end)
     memberships = {}
-    for stamp, code, name in db.execute("SELECT stamp,code,name FROM members"):
-        memberships.setdefault(stamp, {})[code] = name
+    for stamp, code, name in _raw_tuple_cursor(db, "SELECT stamp,code,name FROM members", ()):
+        bucket = memberships.get(stamp)
+        if bucket is None:
+            bucket = {}
+            memberships[stamp] = bucket
+        bucket[code] = name
     has_sec = db_backend.has_table(db, "securities")
-    sec_rows = db.execute("SELECT code,ipo_date,out_date FROM securities").fetchall() if has_sec else []
+    sec_rows = list(_raw_tuple_cursor(db, "SELECT code,ipo_date,out_date FROM securities", ())) if has_sec else []
     out_dates = {code: out_date for code, _, out_date in sec_rows if out_date}
     ipo_free = (
-        _ipo_free_dates(sec_rows, [r[0] for r in db.execute("SELECT date FROM calendar ORDER BY date")])
+        _ipo_free_dates(sec_rows, [r[0] for r in _raw_tuple_cursor(db, "SELECT date FROM calendar ORDER BY date", ())])
         if any(ipo_date for _, ipo_date, _ in sec_rows)
         else {}
     )
+    has_ipo_free = bool(ipo_free)
+    has_out_dates = bool(out_dates)
     if bars_by_date is None:
         bars_by_date = {}
-        for day_key, group in groupby(
-            db.execute("SELECT * FROM bars WHERE date BETWEEN ? AND ? ORDER BY date,code", (start, end)),
-            key=itemgetter("date"),
-        ):
-            day_bars = []
-            for row in group:
-                item = dict(row)
-                item["tradable"] = bool(item["tradable"])
-                item["is_st"] = bool(item["is_st"])
-                day_bars.append(item)
-            bars_by_date[day_key] = day_bars
+        cur_day = None
+        day_bars = None
+        for (
+            d, c, o, h, l, cl, pc, ac, baf, amt, vol, turn, pe, pb, tr, st
+        ) in _raw_tuple_cursor(db, _BAR_SELECT_SQL, (start, end)):
+            if d != cur_day:
+                cur_day = d
+                day_bars = []
+                bars_by_date[d] = day_bars
+            day_bars.append({
+                "date": d,
+                "code": c,
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": cl,
+                "previous_close": pc,
+                "adjusted_close": ac,
+                "back_adjust_factor": baf,
+                "amount": amt,
+                "volume": vol,
+                "turnover": turn,
+                "pe_ttm": pe,
+                "pb": pb,
+                "tradable": bool(tr),
+                "is_st": bool(st),
+            })
     seen = {}
-    for row in db.execute("SELECT date,previous,stamp FROM calendar JOIN weeks USING(week) WHERE date BETWEEN ? AND ? ORDER BY date",
-                          (first, end)):
-        day, previous, stamp = row
-        members = memberships[stamp]
-        seen.update(members)
+    last_stamp = object()
+    members = None
+    ex_member_codes = ()
+    for day, previous, stamp in _raw_tuple_cursor(
+        db,
+        "SELECT date,previous,stamp FROM calendar JOIN weeks USING(week) WHERE date BETWEEN ? AND ? ORDER BY date",
+        (first, end),
+    ):
+        if stamp != last_stamp:
+            last_stamp = stamp
+            members = memberships[stamp]
+            seen.update(members)
+            ex_member_codes = None
         if day < start:
             continue
-        day_bars = bars_by_date[day] if day in bars_by_date else ()
+        day_bars = bars_by_date.get(day, ())
         quotes = {r["code"]: r for r in day_bars}
-        stocks = [
-            dict(quotes[c], name=n, unbounded_ipo=(c in ipo_free and day in ipo_free[c]))
-            for c, n in members.items() if c in quotes
-        ]
-        tracked = [
-            dict(quotes[c], name=seen[c], unbounded_ipo=(c in ipo_free and day in ipo_free[c]))
-            for c in sorted(seen.keys() - members.keys()) if c in quotes
-        ]
-        absent = sorted(members.keys() - quotes.keys())
-        delisted = [c for c in absent if c in out_dates and day >= out_dates[c]]
-        delisted_set = set(delisted)
-        missing = [c for c in absent if c not in delisted_set]
-        delisted_details = [dict(code=c, name=members[c], out_date=out_dates[c]) for c in delisted]
-        yield dict(date=day, previous_trading_date=previous, snapshot_date=stamp, universe_precision="weekly_snapshot",
-                   stocks=stocks, tracking_quotes=tracked,
-                   benchmark=quotes[BENCHMARK] if BENCHMARK in quotes else None,
-                   missing_members=missing, delisted_members=delisted, delisted_details=delisted_details,
-                   tracking_missing=sorted(seen.keys() - members.keys() - quotes.keys()))
+        if has_ipo_free:
+            stocks = []
+            for c, n in members.items():
+                q = quotes.get(c)
+                if q is not None:
+                    b = q.copy()
+                    b["name"] = n
+                    free_days = ipo_free.get(c)
+                    b["unbounded_ipo"] = free_days is not None and day in free_days
+                    stocks.append(b)
+        else:
+            stocks = []
+            for c, n in members.items():
+                q = quotes.get(c)
+                if q is not None:
+                    b = q.copy()
+                    b["name"] = n
+                    b["unbounded_ipo"] = False
+                    stocks.append(b)
+
+        if len(seen) == len(members):
+            tracked = []
+            tracking_missing = []
+        else:
+            if ex_member_codes is None:
+                ex_member_codes = sorted(seen.keys() - members.keys())
+            tracked = []
+            tracking_missing = []
+            if has_ipo_free:
+                for c in ex_member_codes:
+                    q = quotes.get(c)
+                    if q is not None:
+                        b = q.copy()
+                        b["name"] = seen[c]
+                        free_days = ipo_free.get(c)
+                        b["unbounded_ipo"] = free_days is not None and day in free_days
+                        tracked.append(b)
+                    else:
+                        tracking_missing.append(c)
+            else:
+                for c in ex_member_codes:
+                    q = quotes.get(c)
+                    if q is not None:
+                        b = q.copy()
+                        b["name"] = seen[c]
+                        b["unbounded_ipo"] = False
+                        tracked.append(b)
+                    else:
+                        tracking_missing.append(c)
+
+        if len(stocks) == len(members):
+            missing = []
+            delisted = []
+            delisted_details = []
+        else:
+            absent = sorted(c for c in members if c not in quotes)
+            if has_out_dates:
+                delisted = [c for c in absent if c in out_dates and day >= out_dates[c]]
+                if delisted:
+                    delisted_set = set(delisted)
+                    missing = [c for c in absent if c not in delisted_set]
+                    delisted_details = [{"code": c, "name": members[c], "out_date": out_dates[c]} for c in delisted]
+                else:
+                    missing = absent
+                    delisted_details = []
+            else:
+                delisted = []
+                missing = absent
+                delisted_details = []
+
+        yield {
+            "date": day,
+            "previous_trading_date": previous,
+            "snapshot_date": stamp,
+            "universe_precision": "weekly_snapshot",
+            "stocks": stocks,
+            "tracking_quotes": tracked,
+            "benchmark": quotes.get(BENCHMARK),
+            "missing_members": missing,
+            "delisted_members": delisted,
+            "delisted_details": delisted_details,
+            "tracking_missing": tracking_missing,
+        }
+

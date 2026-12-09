@@ -1,4 +1,6 @@
 """可扩展的模型 Provider 适配与安全配置存储（支持 Gemini、OpenAI 兼容接口与本机 Ollama）。"""
+from __future__ import annotations
+
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -46,6 +48,7 @@ ALLOWED_API_KEY_ENVS = frozenset({
 })
 PROVIDER_TYPES = ("gemini", "openai_compat", "ollama")
 THINKING_LEVELS = ("", "low", "medium", "high", "xhigh")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_BASE_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -121,14 +124,14 @@ PRESETS = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolCall:
     call_id: str
     name: str
     arguments: dict
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UsageStats:
     """单次或累计模型调用的 Token 消耗明细（用于按用户核算 Gemini / 外部 API 美元额度）。"""
 
@@ -293,7 +296,7 @@ def _extract_openai_usage(data: dict, input_text: str, output_text: str) -> Usag
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ProviderConfig:
     id: str
     label: str
@@ -351,7 +354,7 @@ def _validate_base_url(raw: str, provider_type: str) -> str:
             raise ValueError("请填写接口地址（base_url）")
     parsed = urlsplit(url)
     host = (parsed.hostname or "").lower()
-    is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+    is_loopback = host in _LOOPBACK_HOSTS
     is_public_deploy = bool(os.environ.get("GUANSHI_PUBLIC_ORIGIN", "").strip())
     allow_local_llm = os.environ.get("GUANSHI_ALLOW_LOCAL_LLM", "").strip() == "1"
     if provider_type == "ollama":

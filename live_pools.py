@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 import csv
 from datetime import date, datetime, timezone
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import zlib
 
 import live_quant
@@ -20,6 +22,12 @@ import live_quant
 _SYMBOL_RE = re.compile(r"^(?:sh|sz)\.[0-9]{6}$")
 _DATE_IN_NAME_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 RESERVED_UNIVERSE_NAMES = frozenset({"沪深300"})
+_POOL_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=False, allow_nan=False, separators=(",", ":")
+).encode
+_POOL_CACHE_LOCK = threading.Lock()
+_POOL_RO_CACHE: OrderedDict[bytes, dict] = OrderedDict()
+_POOL_RO_MAX = 64
 
 
 def _utc_now_iso() -> str:
@@ -56,12 +64,29 @@ def normalize_pool_name(name: object, main_universe: str | None = None) -> str:
 
 
 def _encode_payload(data: dict) -> bytes:
-    raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    raw = _POOL_JSON_ENCODE(data).encode("utf-8")
     return zlib.compress(raw, 3)
 
 
 def _decode_payload(blob: bytes) -> dict:
-    return json.loads(zlib.decompress(bytes(blob)))
+    raw = blob if isinstance(blob, (bytes, bytearray, memoryview)) else bytes(blob)
+    return json.loads(zlib.decompress(raw))
+
+
+def _decode_readonly_pool(blob: bytes) -> dict:
+    key = blob if type(blob) is bytes else bytes(blob)
+    with _POOL_CACHE_LOCK:
+        hit = _POOL_RO_CACHE.get(key)
+        if hit is not None:
+            _POOL_RO_CACHE.move_to_end(key)
+            return hit
+    parsed = json.loads(zlib.decompress(key))
+    with _POOL_CACHE_LOCK:
+        _POOL_RO_CACHE[key] = parsed
+        _POOL_RO_CACHE.move_to_end(key)
+        while len(_POOL_RO_CACHE) > _POOL_RO_MAX:
+            _POOL_RO_CACHE.popitem(last=False)
+    return parsed
 
 
 def _parse_bool_token(value: object, label: str) -> bool:
@@ -589,8 +614,18 @@ def publish_pool(
     return normalized_record
 
 
+def _pool_summary_readonly(db: sqlite3.Connection, day: str) -> dict:
+    """内部只读快速路径：返回进程级缓存的不可变假定扩展名单字典（严禁调用方原地修改）。"""
+    target_day = _parse_iso_day(day, "查询日期")
+    rows = db.execute(
+        "SELECT payload FROM pool_archives WHERE day = ? ORDER BY id ASC",
+        (target_day,),
+    ).fetchall()
+    return {"pools": [_decode_readonly_pool(row["payload"]) for row in rows]}
+
+
 def pool_summary(db: sqlite3.Connection, day: str) -> dict:
-    """按指定交易日读取当日已完整归档的全部扩展名单及各自独立排序；绝不跨日回套其他日期名单。"""
+    """按指定交易日读取当日已完整归档的全部扩展名单及各自独立排序；返回隔离副本防跨库/跨请求污染。"""
     target_day = _parse_iso_day(day, "查询日期")
     rows = db.execute(
         "SELECT payload FROM pool_archives WHERE day = ? ORDER BY id ASC",

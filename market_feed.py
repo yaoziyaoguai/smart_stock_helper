@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import base64
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError
 from datetime import datetime, time as day_time
 from decimal import Decimal, ROUND_HALF_UP
+import functools
 import gzip
 from http.client import BadStatusLine, HTTPConnection, HTTPException, HTTPSConnection, RemoteDisconnected
 import json
+import logging
 import math
 import os
+from queue import SimpleQueue
 import re
 import socket
 import ssl
@@ -18,6 +21,7 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urljoin, urlsplit
+import urllib.request as _urllib_request
 from urllib.request import getproxies, proxy_bypass
 import zlib
 from zoneinfo import ZoneInfo
@@ -101,6 +105,11 @@ class MarketDataError(RuntimeError):
     """上游实时或历史行情服务暂不可用。"""
 
 
+_VALID_MARKETS = frozenset({"sh", "sz", "bj"})
+_ETF_PREFIXES_5 = frozenset({"sh.51", "sh.56", "sh.58", "sz.15", "sz.16"})
+_ETF_20PCT_PREFIXES_6 = frozenset({"sh.588", "sh.589"})
+_STAR_PREFIXES_6 = frozenset({"sh.688", "sh.689"})
+_CHINEXT_PREFIXES_6 = frozenset({"sz.300", "sz.301"})
 _ETF_20PCT_CODES = frozenset({
     "sz.159915", "sz.159949", "sz.159952", "sz.159977",
     "sz.159781", "sz.159782", "sz.159783", "sz.159967",
@@ -109,33 +118,57 @@ _MAIN_BOARD_ST_10PCT_START = "2026-07-06"
 _CHINEXT_20PCT_START = "2020-08-24"
 _TICK_STOCK = Decimal("0.01")
 _TICK_ETF = Decimal("0.001")
+_LIMIT_FACTORS: dict[float, tuple[Decimal, Decimal]] = {
+    0.05: (Decimal("0.95"), Decimal("1.05")),
+    0.10: (Decimal("0.90"), Decimal("1.10")),
+    0.20: (Decimal("0.80"), Decimal("1.20")),
+    0.30: (Decimal("0.70"), Decimal("1.30")),
+}
 
 
 def is_etf_code(code: str) -> bool:
-    """判断标准代码是否属于 A 股场内 ETF（沪市 51/56/58、深市 15/16 开头）。"""
-    return code.startswith(("sh.51", "sh.56", "sh.58", "sz.15", "sz.16"))
+    """判断标准代码是否属于 A 股场内 ETF（沪市 51/56/58、深市 15/16 开头），O(1) 哈希前缀匹配。"""
+    return len(code) >= 5 and code[:5] in _ETF_PREFIXES_5
 
 
 def is_20pct_etf_code(code: str) -> bool:
     """判断场内 ETF 是否执行 ±20% 涨跌幅（科创板 588/589 系列及创业板/双创核心 ETF）。"""
-    return code.startswith(("sh.588", "sh.589")) or code in _ETF_20PCT_CODES
+    return (len(code) >= 6 and code[:6] in _ETF_20PCT_PREFIXES_6) or code in _ETF_20PCT_CODES
 
 
 def price_limit_ratio(code: str, *, is_st: bool = False, day: str | None = None) -> float:
     """统一返回各板块与 ETF 的有效涨跌幅比例（严格对齐 2026-07-06 主板 ST 10% 与双创 20% 规则）。"""
-    if is_etf_code(code):
-        return 0.20 if is_20pct_etf_code(code) else 0.10
-    if code.startswith("bj."):
+    if len(code) >= 5 and code[:5] in _ETF_PREFIXES_5:
+        return 0.20 if ((len(code) >= 6 and code[:6] in _ETF_20PCT_PREFIXES_6) or code in _ETF_20PCT_CODES) else 0.10
+    if code[:3] == "bj.":
         return 0.30
-    if code.startswith(("sh.688", "sh.689")):
+    p6 = code[:6]
+    if p6 in _STAR_PREFIXES_6:
         return 0.20
-    if code.startswith(("sz.300", "sz.301")):
+    if p6 in _CHINEXT_PREFIXES_6:
         if day is None or day >= _CHINEXT_20PCT_START:
             return 0.20
         return 0.05 if is_st else 0.10
     if is_st and (day is None or day < _MAIN_BOARD_ST_10PCT_START):
         return 0.05
     return 0.10
+
+
+@functools.lru_cache(maxsize=16384)
+def _calc_limits_cached(prev_close: float, ratio_f: float, etf: bool) -> tuple[float, float]:
+    """预置 Decimal 乘子 + 有界 LRU 缓存，消除热循环中重复的 Decimal(str(...)) 构造与四舍五入量化开销。"""
+    factors = _LIMIT_FACTORS.get(ratio_f)
+    if factors is not None:
+        dn_mul, up_mul = factors
+    else:
+        r_dec = Decimal(str(ratio_f))
+        dn_mul = Decimal("1") - r_dec
+        up_mul = Decimal("1") + r_dec
+    tick = _TICK_ETF if etf else _TICK_STOCK
+    prev = Decimal(str(prev_close))
+    lim_dn = float((prev * dn_mul).quantize(tick, rounding=ROUND_HALF_UP))
+    lim_up = float((prev * up_mul).quantize(tick, rounding=ROUND_HALF_UP))
+    return lim_dn, lim_up
 
 
 def calc_price_limits(
@@ -148,66 +181,100 @@ def calc_price_limits(
     """按交易所四舍五入（ROUND_HALF_UP）与最小报价单位（ETF 0.001 / 股票 0.01）计算涨跌停价。"""
     if prev_close is None or not math.isfinite(prev_close) or prev_close <= 0.0:
         return None, None
-    ratio = Decimal(str(price_limit_ratio(code, is_st=is_st, day=day)))
-    tick = _TICK_ETF if is_etf_code(code) else _TICK_STOCK
-    prev = Decimal(str(prev_close))
-    lim_dn = float((prev * (Decimal("1") - ratio)).quantize(tick, rounding=ROUND_HALF_UP))
-    lim_up = float((prev * (Decimal("1") + ratio)).quantize(tick, rounding=ROUND_HALF_UP))
-    return lim_dn, lim_up
+    return _calc_limits_cached(
+        prev_close,
+        price_limit_ratio(code, is_st=is_st, day=day),
+        len(code) >= 5 and code[:5] in _ETF_PREFIXES_5,
+    )
 
 
 def _em_code_from_mkt(mkt, c6: str) -> str:
     if mkt == 1:
         return f"sh.{c6}"
-    if c6.startswith(("4", "8", "9")):
+    if c6 and c6[0] in ("4", "8", "9"):
         return f"bj.{c6}"
     return f"sz.{c6}"
 
 
 def normalize_symbol(raw: str) -> str:
-    """将各种股票或 ETF 代码输入标准化为 sh.600519 / sz.002594 / sh.510300 格式。"""
-    if not isinstance(raw, str):
+    """将各种股票或 ETF 代码输入标准化为 sh.600519 / sz.002594 / sh.510300 格式（9字符规范码零正则零分配直返）。"""
+    if type(raw) is not str and not isinstance(raw, str):
         raise ValueError("股票代码须为字符串")
+    n = len(raw)
+    if n == 9 and raw[2] == ".":
+        mkt = raw[:2]
+        d6 = raw[3:]
+        if mkt in _VALID_MARKETS and d6.isascii() and d6.isdigit():
+            return raw
+    if n == 6 and raw.isascii() and raw.isdigit():
+        c0 = raw[0]
+        if c0 in ("6", "5"):
+            return "sh." + raw
+        if c0 in ("0", "3", "1"):
+            return "sz." + raw
+        if c0 in ("4", "8", "9"):
+            return "bj." + raw
+        raise ValueError(f"无效的 A 股代码：{raw}")
+
     text = raw.strip().lower()
-    m = CANONICAL_RE.fullmatch(text)
-    if m:
-        return f"{m.group(1)}.{m.group(2)}"
-    m2 = PREFIXED_RE.fullmatch(text)
-    if m2:
-        return f"{m2.group(1).lower()}.{m2.group(2)}"
-    if BARE_RE.fullmatch(text):
-        if text.startswith(("6", "5")):
-            return f"sh.{text}"
-        if text.startswith(("0", "3", "1")):
-            return f"sz.{text}"
-        if text.startswith(("4", "8", "9")):
-            return f"bj.{text}"
+    tn = len(text)
+    if tn == 9 and text[2] == ".":
+        mkt = text[:2]
+        d6 = text[3:]
+        if mkt in _VALID_MARKETS and d6.isascii() and d6.isdigit():
+            return text
+    elif tn == 8:
+        mkt = text[:2]
+        d6 = text[2:]
+        if mkt in _VALID_MARKETS and d6.isascii() and d6.isdigit():
+            return f"{mkt}.{d6}"
+    elif tn == 6 and text.isascii() and text.isdigit():
+        c0 = text[0]
+        if c0 in ("6", "5"):
+            return "sh." + text
+        if c0 in ("0", "3", "1"):
+            return "sz." + text
+        if c0 in ("4", "8", "9"):
+            return "bj." + text
     raise ValueError(f"无效的 A 股代码：{raw}")
 
 
 def board_name(code: str) -> str:
-    if is_etf_code(code):
+    """基于固定偏移切片 O(1) 判定证券板块（非规范码自动走 normalize_symbol 校验标准化）。"""
+    if not (
+        type(code) is str
+        and len(code) == 9
+        and code[2] == "."
+        and code[:2] in _VALID_MARKETS
+        and code[3:].isascii()
+        and code[3:].isdigit()
+    ):
+        code = normalize_symbol(code)
+    if code[:5] in _ETF_PREFIXES_5:
         return "ETF"
-    market, digits = code.split(".")
-    if market == "sh" and digits.startswith(("688", "689")):
+    p6 = code[:6]
+    if p6 in _STAR_PREFIXES_6:
         return "科创板"
-    if market == "sz" and digits.startswith(("300", "301")):
+    if p6 in _CHINEXT_PREFIXES_6:
         return "创业板"
-    if market == "bj":
+    m2 = code[:2]
+    if m2 == "bj":
         return "北交所"
-    if market == "sh":
+    if m2 == "sh":
         return "沪主板"
     return "深主板"
 
 
 def _to_em_secid(code: str, *, is_index: bool = False) -> str:
+    if len(code) == 9 and code[2] == ".":
+        return ("1." if code[:2] == "sh" else "0.") + code[3:]
     market, digits = code.split(".")
-    if is_index:
-        return f"{'1' if market == 'sh' else '0'}.{digits}"
     return f"{'1' if market == 'sh' else '0'}.{digits}"
 
 
 def _to_qq_symbol(code: str) -> str:
+    if len(code) == 9 and code[2] == ".":
+        return code[:2] + code[3:]
     market, digits = code.split(".")
     return f"{market}{digits}"
 
@@ -259,52 +326,166 @@ def _list_node(obj: dict, key: str) -> list:
     return val if isinstance(val, list) else []
 
 
-class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
-    """守护线程有界工作池：继承 ThreadPoolExecutor，并将工作线程标记为 daemon 以免后台 SWR 刷新阻塞进程退出。"""
+_FUT_PENDING = 0
+_FUT_RUNNING = 1
+_FUT_FINISHED = 2
+_FUT_CANCELLED = 3
+_BG_LOGGER = logging.getLogger("guanshi.market_feed")
+
+
+class _DaemonFuture:
+    """线程安全状态机轻量 __slots__ Future：严格遵循 concurrent.futures 取消与异常契约。"""
+
+    __slots__ = ("_lock", "_event", "_state", "_result", "_exc")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._state = _FUT_PENDING
+        self._result: object = None
+        self._exc: BaseException | None = None
+
+    def _try_start(self) -> bool:
+        with self._lock:
+            if self._state != _FUT_PENDING:
+                return False
+            self._state = _FUT_RUNNING
+            return True
+
+    def _set_result(self, value: object) -> None:
+        with self._lock:
+            self._result = value
+            self._state = _FUT_FINISHED
+            self._event.set()
+
+    def _set_exception(self, exc: BaseException) -> None:
+        with self._lock:
+            self._exc = exc
+            self._state = _FUT_FINISHED
+            self._event.set()
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if self._state != _FUT_PENDING:
+                return False
+            self._state = _FUT_CANCELLED
+            self._event.set()
+            return True
+
+    def cancelled(self) -> bool:
+        return self._state == _FUT_CANCELLED
+
+    def done(self) -> bool:
+        return self._event.is_set()
+
+    def result(self, timeout: float | None = None):
+        if not self._event.wait(timeout):
+            raise TimeoutError("后台任务等待超时")
+        if self._state == _FUT_CANCELLED:
+            raise CancelledError("任务已取消")
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+
+
+class _DaemonThreadPoolExecutor:
+    """基于 SimpleQueue 的守护线程有界工作池：异常自愈保活 + 持锁关闭协调，兼容 Python 3.12–3.14+。"""
 
     def __init__(self, max_workers: int = 8, thread_name_prefix: str = "guanshi-swr"):
-        super().__init__(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
-        self._sem = threading.BoundedSemaphore(max_workers * 16)
+        self._max_workers = max(1, int(max_workers))
+        self._thread_name_prefix = thread_name_prefix
+        self._queue: SimpleQueue = SimpleQueue()
+        self._threads: set[threading.Thread] = set()
+        self._num_threads = 0
+        self._active_tasks = 0
+        self._worker_seq = 0
+        self._lock = threading.Lock()
+        self._sem = threading.BoundedSemaphore(self._max_workers * 16)
+        self._closed = False
 
-    def _adjust_thread_count(self) -> None:
-        if self._idle_semaphore.acquire(timeout=0):
-            return
-        num_threads = len(self._threads)
-        if num_threads < self._max_workers:
-            t = threading.Thread(
-                name=f"{self._thread_name_prefix}_{num_threads}",
-                target=self._daemon_worker,
-                daemon=True,
-            )
-            t.start()
-            self._threads.add(t)
+    def _spawn_worker_locked(self) -> None:
+        self._num_threads += 1
+        self._worker_seq += 1
+        t = threading.Thread(
+            name=f"{self._thread_name_prefix}_{self._worker_seq}",
+            target=self._daemon_worker,
+            daemon=True,
+        )
+        self._threads.add(t)
+        t.start()
 
     def _daemon_worker(self) -> None:
-        work_queue = self._work_queue
-        idle_sem = self._idle_semaphore
-        while True:
-            work_item = work_queue.get(block=True)
-            if work_item is None:
-                work_queue.put(None)
-                return
-            work_item.run()
-            del work_item
-            idle_sem.release()
+        work_q = self._queue
+        bg_sem = self._sem
+        cur_thread = threading.current_thread()
+        try:
+            while True:
+                item = work_q.get()
+                if item is None:
+                    work_q.put(None)
+                    return
+                fut, is_bg, fn, args, kwargs = item
+                try:
+                    if is_bg:
+                        try:
+                            fn()
+                        except Exception:
+                            _BG_LOGGER.debug("后台异步任务执行异常", exc_info=True)
+                        finally:
+                            bg_sem.release()
+                    elif fut is not None and fut._try_start():
+                        try:
+                            res = fn(*args, **kwargs)
+                        except BaseException as exc:
+                            fut._set_exception(exc)
+                        else:
+                            fut._set_result(res)
+                finally:
+                    del item, fut, fn, args, kwargs
+                    with self._lock:
+                        self._active_tasks -= 1
+        finally:
+            with self._lock:
+                self._num_threads -= 1
+                self._threads.discard(cur_thread)
+                if not self._closed and self._active_tasks > 0 and self._num_threads < self._max_workers:
+                    self._spawn_worker_locked()
+
+    def submit(self, fn, /, *args, **kwargs) -> _DaemonFuture:
+        fut = _DaemonFuture()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("线程池已关闭")
+            self._active_tasks += 1
+            if self._num_threads < self._max_workers and self._num_threads < self._active_tasks:
+                self._spawn_worker_locked()
+            self._queue.put((fut, False, fn, args, kwargs))
+        return fut
 
     def submit_bg(self, fn) -> bool:
         if not self._sem.acquire(blocking=False):
             return False
-        def _wrapped() -> None:
-            try:
-                fn()
-            finally:
+        with self._lock:
+            if self._closed:
                 self._sem.release()
-        try:
-            self.submit(_wrapped)
-            return True
-        except RuntimeError:
-            self._sem.release()
-            return False
+                return False
+            self._active_tasks += 1
+            if self._num_threads < self._max_workers and self._num_threads < self._active_tasks:
+                self._spawn_worker_locked()
+            self._queue.put((None, True, fn, (), {}))
+        return True
+
+    def shutdown(self, wait: bool = True) -> None:
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._queue.put(None)
+            threads = list(self._threads)
+        if wait:
+            cur = threading.current_thread()
+            for t in threads:
+                if t is not cur:
+                    t.join(timeout=2.0)
 
 
 _SWR_EXECUTOR = _DaemonThreadPoolExecutor(max_workers=8, thread_name_prefix="guanshi-swr")
@@ -561,10 +742,19 @@ def _shared_ssl_context() -> ssl.SSLContext:
         return ctx
 
 
-def _resolve_proxy(scheme: str, host: str) -> tuple[str, str, int, dict[str, str], str] | None:
-    if proxy_bypass(host):
+_STDLIB_GETPROXIES = getproxies
+_STDLIB_PROXY_BYPASS = proxy_bypass
+
+
+def _compute_proxy_info(
+    scheme: str,
+    host: str,
+    bypass_fn,
+    proxies_fn,
+) -> tuple[str, str, int, tuple[tuple[str, str], ...], str] | None:
+    if bypass_fn(host):
         return None
-    proxies = getproxies()
+    proxies = proxies_fn()
     raw_proxy = proxies.get(scheme)
     from_scheme = True
     if raw_proxy is None or not raw_proxy.strip():
@@ -589,16 +779,48 @@ def _resolve_proxy(scheme: str, host: str) -> tuple[str, str, int, dict[str, str
         raise MarketDataError(f"代理端口无效：{exc}") from exc
     p_port = raw_p_port if raw_p_port is not None else (443 if p_scheme == "https" else 80)
 
-    auth_headers: dict[str, str] = {}
+    auth_pairs: tuple[tuple[str, str], ...] = ()
     auth_tag = ""
     if p_parts.username is not None:
         user = unquote(p_parts.username)
         pwd = unquote(p_parts.password) if p_parts.password is not None else ""
         token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
-        auth_headers["Proxy-Authorization"] = f"Basic {token}"
+        auth_pairs = (("Proxy-Authorization", f"Basic {token}"),)
         auth_tag = f"{user}@"
     proxy_key = f"{p_scheme}://{auth_tag}{p_host}:{p_port}"
-    return p_scheme, p_host, p_port, auth_headers, proxy_key
+    return p_scheme, p_host, p_port, auth_pairs, proxy_key
+
+
+@functools.lru_cache(maxsize=512)
+def _resolve_proxy_cached(
+    scheme: str,
+    host: str,
+    env_snap: tuple[tuple[str, str], ...],
+    _sys_tick: int,
+) -> tuple[str, str, int, tuple[tuple[str, str], ...], str] | None:
+    """按大小写无关代理环境变量快照 + 短周期系统代理窗口缓存解析结果，兼顾高频连接复用与系统代理热切换。"""
+    return _compute_proxy_info(scheme, host, _STDLIB_PROXY_BYPASS, _STDLIB_GETPROXIES)
+
+
+def _resolve_proxy(scheme: str, host: str) -> tuple[str, str, int, dict[str, str], str] | None:
+    eff_bypass = proxy_bypass if proxy_bypass is not _STDLIB_PROXY_BYPASS else _urllib_request.proxy_bypass
+    eff_getproxies = getproxies if getproxies is not _STDLIB_GETPROXIES else _urllib_request.getproxies
+    if eff_bypass is not _STDLIB_PROXY_BYPASS or eff_getproxies is not _STDLIB_GETPROXIES:
+        hit = _compute_proxy_info(scheme, host, eff_bypass, eff_getproxies)
+    else:
+        env_snap = tuple(
+            sorted(
+                (k, v)
+                for k, v in os.environ.items()
+                if k.lower().endswith("_proxy") or k.lower() == "request_method"
+            )
+        )
+        sys_tick = int(time.monotonic() // 3.0)
+        hit = _resolve_proxy_cached(scheme, host, env_snap, sys_tick)
+    if hit is None:
+        return None
+    p_scheme, p_host, p_port, auth_pairs, proxy_key = hit
+    return p_scheme, p_host, p_port, (dict(auth_pairs) if auth_pairs else {}), proxy_key
 
 
 class _FastHTTPConnection(HTTPConnection):
@@ -2284,6 +2506,7 @@ def reset_em_circuit_breaker() -> None:
         _DEFAULT_IFZQ_COOLDOWN_UNTIL = 0.0
     _DEFAULT_FEED._em_cooldown_until = 0.0
     _DEFAULT_FEED._ifzq_cooldown_until = 0.0
+    _resolve_proxy_cached.cache_clear()
 
 
 def default_feed() -> MarketFeed:

@@ -1,6 +1,7 @@
 """可替换预测器的历史研究。服务端读取预测分数并从研究库独立撮合。"""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import csv
 import hashlib
 import io
@@ -8,10 +9,10 @@ import json
 from collections import Counter, defaultdict
 from datetime import date
 from itertools import groupby
-from math import isfinite
+from math import fsum, isfinite, sqrt
 from operator import itemgetter
 from pathlib import Path
-from statistics import mean, median, pstdev, quantiles
+from statistics import StatisticsError, fmean, quantiles
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from live_ledger import _min_buy_lot, _size_buy, _to_cents
@@ -50,17 +51,52 @@ NOTES = (
     '只复核上传分数及其对应的本地成交表现，不执行模型代码。个股和ETF都用涨跌幅后复权近似跨权息变化，实际分红、税费与配股现金会有差异。真实前瞻记录为0。'
 )
 
+_CANONICAL_JSON_ENCODE = json.JSONEncoder(
+    sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False
+).encode
+_REPLAY_ROW_GETTER = itemgetter(
+    'code', 'open', 'high', 'low', 'close', 'previous_close',
+    'adjusted_close', 'back_adjust_factor', 'tradable', 'is_st', 'volume',
+)
+_CODE_GETTER = itemgetter('code')
+_DATE_GETTER = itemgetter('date')
+
+
+def _fast_median(vals: list[float]) -> float:
+    s = sorted(vals)
+    n = len(s)
+    mid = n >> 1
+    return s[mid] if (n & 1) else (s[mid - 1] + s[mid]) / 2.0
+
+
+def _fast_pstdev(vals: list[float]) -> float:
+    """高精度总体标准差计算（对齐 statistics.pstdev 空序列异常、常量零方差与 fsum 精确求和）。"""
+    n = len(vals)
+    if n == 0:
+        raise StatisticsError('pstdev requires at least one data point')
+    x0 = vals[0]
+    if n == 1 or all(v == x0 for v in vals):
+        return 0.0
+    m = fsum(vals) / n
+    return sqrt(fsum((v - m) * (v - m) for v in vals) / n)
+
 
 def _csv(columns, rows):
     stream = io.StringIO(newline='')
-    writer = csv.DictWriter(stream,fieldnames=columns,lineterminator='\n')
-    writer.writeheader()
-    writer.writerows(rows)
+    writer = csv.writer(stream, lineterminator='\n')
+    writer.writerow(columns)
+    if rows:
+        if len(columns) == 1:
+            col0 = columns[0]
+            writer.writerows((r[col0],) for r in rows)
+        else:
+            getter = itemgetter(*columns)
+            writer.writerows(map(getter, rows))
     return stream.getvalue().encode()
 
 
 def _json(value):
-    return json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()
+    return _CANONICAL_JSON_ENCODE(value).encode()
 
 
 def _window(db, as_of, horizon):
@@ -80,52 +116,68 @@ def _window(db, as_of, horizon):
 
 def _feature_rows(session, history, *, stats=None):
     rows = []
-    for bar in sorted(session['stocks'], key=itemgetter('code')):
-        code = bar['code']
+    hist_idx = history.index
+    slots = history._slots
+    day = session['date']
+    inc_tradable = 0
+    inc_insuff = 0
+    inc_miss_liq = 0
+    inc_included = 0
+
+    for bar in sorted(session['stocks'], key=_CODE_GETTER):
         if bar['is_st'] or not bar['tradable'] or bar['volume'] <= 0 or not _usable(bar):
             continue
-        if stats is not None:
-            stats['tradable_non_st'] += 1
-        if history.last.get(code) != history.index or len(history.prices[code]) < 121:
-            if stats is not None:
-                stats['insufficient_history'] += 1
+        inc_tradable += 1
+        code = bar['code']
+        slot = slots.get(code)
+        if slot is None or slot[3] != hist_idx or len(slot[0]) < 121:
+            inc_insuff += 1
             continue
-        amt_today = bar['amount'] if 'amount' in bar else None
-        turn_today = bar['turnover'] if 'turnover' in bar else None
+        amt_today = bar.get('amount')
+        turn_today = bar.get('turnover')
         if not _positive(amt_today) or not _positive(turn_today):
-            if stats is not None:
-                stats['missing_liquidity'] += 1
+            inc_miss_liq += 1
             continue
-        if len(history.amounts[code]) < 20 or len(history.turnovers[code]) < 20:
-            if stats is not None:
-                stats['insufficient_history'] += 1
+        a_dq = slot[1]
+        t_dq = slot[2]
+        if len(a_dq) < 20 or len(t_dq) < 20:
+            inc_insuff += 1
             continue
-        active_amounts = [x for x in history.amounts[code] if x is not None]
-        active_turns = [x for x in history.turnovers[code] if x is not None]
+        active_amounts = [x for x in a_dq if x is not None]
+        active_turns = [x for x in t_dq if x is not None]
         # 20日窗口内至少需 10 个有效可交易日，避免刚复牌首日扭曲中位数基准。
         if len(active_amounts) < 10 or len(active_turns) < 10:
-            if stats is not None:
-                stats['insufficient_history'] += 1
+            inc_insuff += 1
             continue
-        if stats is not None:
-            stats['included'] += 1
-        p = list(history.prices[code])
-        pe_val = bar['pe_ttm'] if 'pe_ttm' in bar else None
-        pb_val = bar['pb'] if 'pb' in bar else None
-        rows.append(dict(
-            date=session['date'],
-            code=code,
-            name=bar['name'],
-            mom5=p[-1]/p[-6]-1,
-            mom20=p[-1]/p[-21]-1,
-            mom120=p[-1]/p[-121]-1,
-            drawdown20=_drawdown(p[-21:]),
-            amount_med20=median(active_amounts) / 1e8,
-            turnover_rel20=turn_today / median(active_turns),
-            pe_ttm='' if pe_val is None else pe_val,
-            pb='' if pb_val is None else pb_val,
-            pe_negative='' if pe_val is None else (1 if pe_val < 0 else 0),
-        ))
+        inc_included += 1
+        p = slot[0]
+        p_end = p[-1]
+        pe_val = bar.get('pe_ttm')
+        pb_val = bar.get('pb')
+        rows.append({
+            'date': day,
+            'code': code,
+            'name': bar['name'],
+            'mom5': p_end / p[-6] - 1.0,
+            'mom20': p_end / p[-21] - 1.0,
+            'mom120': p_end / p[-121] - 1.0,
+            'drawdown20': _drawdown(p[-21:]),
+            'amount_med20': _fast_median(active_amounts) / 1e8,
+            'turnover_rel20': turn_today / _fast_median(active_turns),
+            'pe_ttm': '' if pe_val is None else pe_val,
+            'pb': '' if pb_val is None else pb_val,
+            'pe_negative': '' if pe_val is None else (1 if pe_val < 0 else 0),
+        })
+
+    if stats is not None:
+        if inc_tradable:
+            stats['tradable_non_st'] += inc_tradable
+        if inc_insuff:
+            stats['insufficient_history'] += inc_insuff
+        if inc_miss_liq:
+            stats['missing_liquidity'] += inc_miss_liq
+        if inc_included:
+            stats['included'] += inc_included
     return rows
 
 
@@ -153,7 +205,7 @@ def _build(db, as_of, horizon):
     history = _History()
     bars_by_date = {
         day_key: list(group)
-        for day_key, group in groupby(iter_bars(db, end=effective_end), key=itemgetter('date'))
+        for day_key, group in groupby(iter_bars(db, end=effective_end), key=_DATE_GETTER)
     }
     bar_days = iter(bars_by_date.items())
     group = next(bar_days, None)
@@ -189,14 +241,13 @@ def _build(db, as_of, horizon):
             replay_rows = list(quotes.values())
             if reference is not None:
                 replay_rows.append(reference)
-            fields = ('code','open','high','low','close','previous_close','adjusted_close','back_adjust_factor',
-                      'tradable','is_st','volume')
-            replay_digest.update(_json([[b[k] for k in fields] for b in sorted(replay_rows,key=itemgetter('code'))]))
+            replay_rows.sort(key=_CODE_GETTER)
+            replay_digest.update(_json([_REPLAY_ROW_GETTER(b) for b in replay_rows]))
         if day < evaluation_start:
             ref_buy_ok = _usable(reference) and _open_block(reference, 'buy', day) is None
             for row, due in entries.pop(day, ()):
                 code = row['code']
-                stock = members[code] if code in members else None
+                stock = members.get(code)
                 if not ref_buy_ok:
                     row['label_status'] = 'benchmark_blocked'
                 elif stock is not None and _usable(stock) and _open_block(stock, 'buy', day) is None:
@@ -209,16 +260,17 @@ def _build(db, as_of, horizon):
             if carried_exits:
                 ref_usable = _usable(reference)
                 ref_sell_ok = ref_usable and _open_block(reference, 'sell', day) is None
+                ref_adj_open = _adj_open(reference) if ref_sell_ok else 0.0
                 still_open = []
                 for row, due, price, base in carried_exits:
                     code = row['code']
-                    stock = quotes[code] if code in quotes else None
+                    stock = quotes.get(code)
                     if stock is None or not _usable(stock):
                         row['label_status'] = 'exit_missing_quote'
                     elif not ref_usable:
                         row['label_status'] = 'benchmark_blocked'
                     elif ref_sell_ok and _open_block(stock, 'sell', day) is None:
-                        row['target_excess'] = (_adj_open(stock)/price - _adj_open(reference)/base)*.999/1.001
+                        row['target_excess'] = (_adj_open(stock)/price - ref_adj_open/base)*.999/1.001
                         row['label_end'] = day
                         row['label_status'] = 'settled' if day == due else 'delayed_exit'
                     else:
@@ -234,9 +286,12 @@ def _build(db, as_of, horizon):
             raise ValueError(f'{day} 无完整的当时可得特征')
         if day in train:
             entry,end = train[day]
+            day_entries = entries[entry]
             for row in rows:
-                row.update(label_end=end,label_status='',target_excess='')
-                entries[entry].append((row,end))
+                row['label_end'] = end
+                row['label_status'] = ''
+                row['target_excess'] = ''
+                day_entries.append((row,end))
             training.extend(rows)
         else:
             predictions.extend(rows)
@@ -321,6 +376,7 @@ def evaluate_predictions(db, payload):
     curve = []
     latest = []
     first,last=manifest['evaluation_start'],manifest['effective_end']
+    mom_col = f"mom{manifest['horizon']}"
     for session in iter_sessions(db,start=first,end=last):
         day = session['date']
         members = {r['code']:r for r in session['stocks']}
@@ -343,18 +399,24 @@ def evaluate_predictions(db, payload):
         elif not benchmark.holdings:
             raise ValueError('验证期首个开盘无法按冻结预算买入ETF基准')
         if day in dates or day == last:
+            day_scores = scores[day]
+            day_feats = features[day]
             for name,b in books.items():
+                is_model = name == 'model'
+                reason_txt = '上传模型分数排序' if is_model else '同一合格名单的期限涨幅排序'
                 picks = []
-                for row in features[day]:
-                    code=row['code']
-                    value=scores[day][code] if name=='model' else row[f"mom{manifest['horizon']}"]
-                    picks.append(dict(code=code,name=row['name'],score=value,factors={k:row[k] for k in FEATURES},
-                                      reason='上传模型分数排序' if name=='model' else '同一合格名单的期限涨幅排序'))
+                for row in day_feats:
+                    code = row['code']
+                    value = day_scores[code] if is_model else row[mom_col]
+                    picks.append(dict(
+                        code=code, name=row['name'], score=value,
+                        factors={k: row[k] for k in FEATURES}, reason=reason_txt,
+                    ))
                 picks.sort(key=lambda p:(-p['score'],p['code']))
                 picks=[dict(p,rank=i) for i,p in enumerate(picks[:3],1)]
                 if day in dates:
                     b.plan(day,picks,members,.25)
-                if day==last and name=='model':
+                if day==last and is_model:
                     latest = picks
     final = curve[-1]
     metrics = {n:b.metrics(final[n+'_equity']) for n,b in books.items()}
@@ -448,19 +510,25 @@ def _walk_forward_folds(dates, horizon):
 
 def _fit_linear(train_rows, feature_names):
     y = [float(r['target_excess']) for r in train_rows]
-    y_mean = mean(y)
+    y_mean = fmean(y)
+    yc = [t - y_mean for t in y]
     params = {}
     for name in feature_names:
         x = [float(r[name]) for r in train_rows]
-        center = mean(x)
-        var = mean((v - center) ** 2 for v in x)
-        slope = mean((v - center) * (t - y_mean) for v, t in zip(x, y)) / var if var > 0 else 0.0
+        x0 = x[0]
+        if all(v == x0 for v in x):
+            params[name] = (x0, 0.0)
+            continue
+        center = fmean(x)
+        var_acc = 0.0
+        cov_acc = 0.0
+        for v, t_c in zip(x, yc):
+            dx = v - center
+            var_acc += dx * dx
+            cov_acc += dx * t_c
+        slope = (cov_acc / var_acc) if var_acc > 0.0 else 0.0
         params[name] = (center, slope)
     return y_mean, params
-
-
-def _predict_linear(row, y_mean, params):
-    return y_mean + sum((float(row[name]) - center) * slope for name, (center, slope) in params.items())
 
 
 def _average_ranks(values):
@@ -471,30 +539,36 @@ def _average_ranks(values):
     i = 0
     while i < n:
         j = i + 1
-        while j < n and values[order[j]] == values[order[i]]:
+        vi = values[order[i]]
+        while j < n and values[order[j]] == vi:
             j += 1
-        avg = (i + j - 1) / 2.0
+        avg = (i + j - 1) * 0.5
         for k in range(i, j):
             ranks[order[k]] = avg
         i = j
     return ranks
 
 
-def _rank_transform_by_date(rows_by_date, feature_names):
-    """仅用当日截面将每个特征映射为居中百分位排名 [-0.5, +0.5]，不跨日借用分布。"""
-    ranked = {}
+def _rank_transform_6f_tuples(rows_by_date):
+    """零哈希查找版截面百分位排名：按 FEATURES 顺序直接生成紧凑 6 元组 float。"""
+    ranked_vecs = {}
+    f0, f1, f2, f3, f4, f5 = FEATURES
     for day, rows in rows_by_date.items():
         m = len(rows)
-        per_row = [{} for _ in range(m)]
-        denom = float(m - 1) if m > 1 else 1.0
-        for name in feature_names:
-            vals = [float(r[name]) for r in rows]
-            avg_r = _average_ranks(vals)
-            for idx in range(m):
-                per_row[idx][name] = (avg_r[idx] / denom - 0.5) if m > 1 else 0.0
-        for r, feat_map in zip(rows, per_row):
-            ranked[(day, r['code'])] = feat_map
-    return ranked
+        if m > 1:
+            denom = float(m - 1)
+            cols = []
+            for fname in (f0, f1, f2, f3, f4, f5):
+                avg_r = _average_ranks([float(r[fname]) for r in rows])
+                cols.append([rv / denom - 0.5 for rv in avg_r])
+            c0, c1, c2, c3, c4, c5 = cols
+            for idx, r in enumerate(rows):
+                ranked_vecs[(day, r['code'])] = (c0[idx], c1[idx], c2[idx], c3[idx], c4[idx], c5[idx])
+        else:
+            zero6 = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            for r in rows:
+                ranked_vecs[(day, r['code'])] = zero6
+    return ranked_vecs
 
 
 def _solve_linear_system(matrix, rhs):
@@ -507,48 +581,51 @@ def _solve_linear_system(matrix, rhs):
         if pivot != col:
             aug[col], aug[pivot] = aug[pivot], aug[col]
         piv_val = aug[col][col]
+        row_col = aug[col]
         for j in range(col, d + 1):
-            aug[col][j] /= piv_val
+            row_col[j] /= piv_val
         for r in range(d):
             if r == col:
                 continue
-            factor = aug[r][col]
+            row_r = aug[r]
+            factor = row_r[col]
             if factor == 0.0:
                 continue
             for j in range(col, d + 1):
-                aug[r][j] -= factor * aug[col][j]
+                row_r[j] -= factor * row_col[j]
     return [aug[i][d] for i in range(d)]
 
 
-def _fit_rank_ridge(train_rows, ranked_map, feature_names, *, l2=RIDGE_LAMBDA):
-    """预登记挑战模型：在训练折截面百分位排名特征上拟合联合 Ridge（固定 λ=0.1）。"""
+def _fit_rank_ridge_6f_vec(train_rows, ranked_vecs, *, l2=RIDGE_LAMBDA):
+    """展开式 6 维截面排名 Ridge 拟合：消除内层字典键哈希与临时列表分配。"""
     n = len(train_rows)
-    d = len(feature_names)
     y = [float(r['target_excess']) for r in train_rows]
-    y_mean = mean(y)
-    xtx = [[0.0] * d for _ in range(d)]
-    xty = [0.0] * d
+    y_mean = fmean(y)
+    xtx = [[0.0] * 6 for _ in range(6)]
+    r0, r1, r2, r3, r4, r5 = xtx
+    b0 = b1 = b2 = b3 = b4 = b5 = 0.0
     for r, yv in zip(train_rows, y):
-        fmap = ranked_map[(r['date'], r['code'])]
-        xv = [fmap[name] for name in feature_names]
+        x0, x1, x2, x3, x4, x5 = ranked_vecs[(r['date'], r['code'])]
         yc = yv - y_mean
-        for i in range(d):
-            xty[i] += xv[i] * yc
-            xi = xv[i]
-            for j in range(i, d):
-                xtx[i][j] += xi * xv[j]
+        b0 += x0 * yc
+        b1 += x1 * yc
+        b2 += x2 * yc
+        b3 += x3 * yc
+        b4 += x4 * yc
+        b5 += x5 * yc
+        r0[0] += x0 * x0; r0[1] += x0 * x1; r0[2] += x0 * x2; r0[3] += x0 * x3; r0[4] += x0 * x4; r0[5] += x0 * x5
+        r1[1] += x1 * x1; r1[2] += x1 * x2; r1[3] += x1 * x3; r1[4] += x1 * x4; r1[5] += x1 * x5
+        r2[2] += x2 * x2; r2[3] += x2 * x3; r2[4] += x2 * x4; r2[5] += x2 * x5
+        r3[3] += x3 * x3; r3[4] += x3 * x4; r3[5] += x3 * x5
+        r4[4] += x4 * x4; r4[5] += x4 * x5
+        r5[5] += x5 * x5
     reg = l2 * n
-    for i in range(d):
+    for i in range(6):
         xtx[i][i] += reg
         for j in range(i):
             xtx[i][j] = xtx[j][i]
-    weights = _solve_linear_system(xtx, xty)
-    return y_mean, tuple(zip(feature_names, weights))
-
-
-def _predict_rank_ridge(row, ranked_map, y_mean, weighted_features):
-    fmap = ranked_map[(row['date'], row['code'])]
-    return y_mean + sum(fmap[name] * w for name, w in weighted_features)
+    w = _solve_linear_system(xtx, [b0, b1, b2, b3, b4, b5])
+    return y_mean, (w[0], w[1], w[2], w[3], w[4], w[5])
 
 
 def _spearman_ic(scores_by_code, targets_by_code):
@@ -557,28 +634,71 @@ def _spearman_ic(scores_by_code, targets_by_code):
         return None
     rs = _average_ranks([scores_by_code[c] for c in codes])
     rt = _average_ranks([targets_by_code[c] for c in codes])
-    ms, mt = mean(rs), mean(rt)
-    num = sum((a - ms) * (b - mt) for a, b in zip(rs, rt))
-    ds = sum((a - ms) ** 2 for a in rs) ** 0.5
-    dt = sum((b - mt) ** 2 for b in rt) ** 0.5
-    if ds == 0.0 or dt == 0.0:
+    ms, mt = fmean(rs), fmean(rt)
+    num = 0.0
+    ds2 = 0.0
+    dt2 = 0.0
+    for a, b in zip(rs, rt):
+        da = a - ms
+        db = b - mt
+        num += da * db
+        ds2 += da * da
+        dt2 += db * db
+    if ds2 == 0.0 or dt2 == 0.0:
         return None
-    return num / (ds * dt)
+    return num / sqrt(ds2 * dt2)
 
 
-def _etf_regime(etf_series, eval_start):
-    upto = [px for d, px in etf_series if d <= eval_start]
-    if len(upto) < 21:
+def _precompute_etf_regime_table(etf_series):
+    """O(T) 一次性预计算 ETF 20 日涨幅与 20 日滚动日收益波动率序列，供各折 O(log T) 二分查找。"""
+    etf_dates = [d for d, _ in etf_series]
+    pxs = [px for _, px in etf_series]
+    n = len(pxs)
+    if n < 21:
+        return etf_dates, None, None
+    daily_rets = [pxs[i] / pxs[i - 1] - 1.0 for i in range(1, n)]
+    ret20_arr = [0.0] * n
+    vol20_arr = [0.0] * n
+    for j in range(20, n):
+        ret20_arr[j] = pxs[j] / pxs[j - 20] - 1.0
+        vol20_arr[j] = _fast_pstdev(daily_rets[j - 20 : j])
+    return etf_dates, ret20_arr, vol20_arr
+
+
+def _lookup_etf_regime(etf_table, target_day):
+    etf_dates, ret20_arr, vol20_arr = etf_table
+    if ret20_arr is None:
         return '样本不足', None, None
-    ret20 = upto[-1] / upto[-21] - 1
-    vol20 = pstdev(b / a - 1 for a, b in zip(upto[-21:-1], upto[-20:]))
-    hist_vols = [
-        pstdev(b / a - 1 for a, b in zip(upto[j - 20 : j], upto[j - 19 : j + 1]))
-        for j in range(20, len(upto))
-    ]
+    idx = bisect_right(etf_dates, target_day) - 1
+    if idx < 20:
+        return '样本不足', None, None
+    ret20 = ret20_arr[idx]
+    vol20 = vol20_arr[idx]
+    med_vol = _fast_median(vol20_arr[20 : idx + 1])
     trend = '上涨' if ret20 > 0.02 else ('下跌' if ret20 < -0.02 else '震荡')
-    vol_tag = '高波动' if vol20 > median(hist_vols) else '低波动'
+    vol_tag = '高波动' if vol20 > med_vol else '低波动'
     return f'{trend}·{vol_tag}', ret20, vol20
+
+
+def _prepare_sessions_for_replay(sessions):
+    """在多折多臂回放前一次性预构建每日字典与退市集合，消除百次重复构建开销。"""
+    s_dates = []
+    prepared = []
+    for session in sessions:
+        day = session['date']
+        members = {r['code']: r for r in session['stocks']}
+        if session['tracking_quotes']:
+            quotes = {r['code']: r for r in session['tracking_quotes']}
+            quotes.update(members)
+        else:
+            quotes = members
+        etf = session['benchmark']
+        etf_ok = _usable(etf)
+        etfs = {ETF: etf} if etf_ok else None
+        delisted_set = frozenset(session['delisted_members']) if session['delisted_members'] else frozenset()
+        s_dates.append(day)
+        prepared.append((day, members, quotes, etf_ok, etfs, delisted_set))
+    return s_dates, prepared
 
 
 def _replay_fold(
@@ -591,6 +711,8 @@ def _replay_fold(
     stop_drawdown=None,
     affordable_only=False,
     eval_until=None,
+    _prepared=None,
+    _preranked=None,
 ):
     """在单折或连续样本外信号上独立回放，严格保持共同估值终点、完整缺价状态与首次止损触发归因。"""
     book = _Book(horizon)
@@ -606,20 +728,37 @@ def _replay_fold(
     incomplete_reason = None
     last_exit_date = None
 
-    for session in sessions:
-        day = session['date']
-        if day < first_day:
-            continue
-        members = {r['code']: r for r in session['stocks']}
-        quotes = {r['code']: r for r in session['tracking_quotes']}
-        quotes.update(members)
-        etf = session['benchmark']
+    if _prepared is not None:
+        s_dates, prep_list = _prepared
+        start_pos = bisect_left(s_dates, first_day)
+        iter_items = prep_list[start_pos:]
+        use_prepared = True
+    else:
+        iter_items = sessions
+        use_prepared = False
+
+    for item in iter_items:
+        if use_prepared:
+            day, members, quotes, etf_ok, etfs, delisted_set = item
+        else:
+            day = item['date']
+            if day < first_day:
+                continue
+            members = {r['code']: r for r in item['stocks']}
+            if item['tracking_quotes']:
+                quotes = {r['code']: r for r in item['tracking_quotes']}
+                quotes.update(members)
+            else:
+                quotes = members
+            etf = item['benchmark']
+            etf_ok = _usable(etf)
+            etfs = {ETF: etf} if etf_ok else None
+            delisted_set = set(item['delisted_members'])
+
         missing_code = book.can_mark(quotes)
-        if not _usable(etf) or missing_code is not None:
+        if not etf_ok or missing_code is not None:
             incomplete_reason = f'{day} 持仓 {missing_code} 缺少有效跟踪报价' if missing_code is not None else f'{day} 缺少有效 ETF 基准报价'
             break
-        etfs = {ETF: etf}
-        delisted_set = set(session['delisted_members'])
 
         if stop_drawdown is not None and book.active is not None and book.active['status'] != 'pending':
             for code, pos in list(book.holdings.items()):
@@ -658,10 +797,15 @@ def _replay_fold(
                 book.active = None
         else:
             prev_active = book.active
-            prev_events = sum(len(pos['leg']['events']) for pos in book.holdings.values())
-            book.open(day, quotes, members, delisted_set)
-            after_events = sum(len(pos['leg']['events']) for pos in book.holdings.values())
-            deferred_exit_events += max(0, after_events - prev_events)
+            if book.holdings:
+                prev_events = sum(len(pos['leg']['events']) for pos in book.holdings.values())
+                book.open(day, quotes, members, delisted_set)
+                if book.holdings:
+                    after_events = sum(len(pos['leg']['events']) for pos in book.holdings.values())
+                    if after_events > prev_events:
+                        deferred_exit_events += after_events - prev_events
+            else:
+                book.open(day, quotes, members, delisted_set)
             if prev_active is not None and book.active is None:
                 last_exit_date = day
 
@@ -670,11 +814,12 @@ def _replay_fold(
         bench_eq = benchmark.close(etfs)
         curve.append(dict(date=day, strategy_equity=strat_eq, benchmark_equity=bench_eq))
 
-        if stop_drawdown is not None:
+        if stop_drawdown is not None and book.holdings:
             # 仅依据当日收盘后的后复权净值更新持仓高点并判定次日开盘止损触发，不读未来价格。
-            for code in list(book.holdings):
+            for code in book.holdings:
                 adj_c = quotes[code]['adjusted_close']
-                hi = max(peak_adj[code], adj_c) if code in peak_adj else adj_c
+                prev_hi = peak_adj.get(code)
+                hi = adj_c if (prev_hi is None or adj_c > prev_hi) else prev_hi
                 peak_adj[code] = hi
                 if hi > 0 and (1.0 - adj_c / hi) >= stop_drawdown and code not in stop_first_trigger:
                     stop_first_trigger[code] = day
@@ -686,21 +831,31 @@ def _replay_fold(
             break
 
         if day in signal_set and day in feature_by_date:
-            scored = []
-            for row in feature_by_date[day]:
-                scored.append(dict(code=row['code'], name=row['name'], score=scorer(row),
-                                   factors={k: row[k] for k in FEATURES}, reason='滚动样本外模型评分'))
-            scored.sort(key=lambda p: (-p['score'], p['code']))
+            if _preranked is not None and day in _preranked:
+                scored = _preranked[day]
+            else:
+                scored = [
+                    dict(
+                        code=row['code'],
+                        name=row['name'],
+                        score=scorer(row),
+                        factors=row['_factors'] if '_factors' in row else {k: row[k] for k in FEATURES},
+                        reason='滚动样本外模型评分',
+                    )
+                    for row in feature_by_date[day]
+                ]
+                scored.sort(key=lambda p: (-p['score'], p['code']))
             if affordable_only:
                 chosen = []
                 cash_cents = _to_cents(book.cash)
-                for item in scored:
-                    c = item['code']
-                    if c not in members:
+                for cand in scored:
+                    c = cand['code']
+                    m_bar = members.get(c)
+                    if m_bar is None:
                         continue
-                    _, q = _size_buy(cash_cents, 0.25, _to_cents(members[c]['close']), c)
+                    _, q = _size_buy(cash_cents, 0.25, _to_cents(m_bar['close']), c)
                     if q >= _min_buy_lot(c):
-                        chosen.append(item)
+                        chosen.append(cand)
                         if len(chosen) == 3:
                             break
                 picks = [dict(p, rank=i) for i, p in enumerate(chosen, 1)]
@@ -800,17 +955,20 @@ def _valuation_slices(rows):
     bucket_order = ('PE<0（亏损单列）', '正PE低位三分位', '正PE中位三分位', '正PE高位三分位')
     stats = {b: {'total': 0, 'matured': [], 'missing': 0} for b in bucket_order}
     pos_by_day = defaultdict(list)
+    neg_stat = stats['PE<0（亏损单列）']
     for r in rows:
-        if r['pe_ttm'] == '':
+        raw_pe = r['pe_ttm']
+        if raw_pe == '':
             continue
-        pe = float(r['pe_ttm'])
-        y = float(r['target_excess']) if r['target_excess'] != '' else None
+        pe = float(raw_pe)
+        raw_y = r['target_excess']
+        y = float(raw_y) if raw_y != '' else None
         if pe < 0:
-            stats['PE<0（亏损单列）']['total'] += 1
+            neg_stat['total'] += 1
             if y is None:
-                stats['PE<0（亏损单列）']['missing'] += 1
+                neg_stat['missing'] += 1
             else:
-                stats['PE<0（亏损单列）']['matured'].append(y)
+                neg_stat['matured'].append(y)
         elif pe > 0:
             pos_by_day[r['date']].append((pe, r['code'], y))
     for items in pos_by_day.values():
@@ -824,12 +982,13 @@ def _valuation_slices(rows):
             ('正PE中位三分位', items[c1:c2]),
             ('正PE高位三分位', items[c2:]),
         ):
+            st_b = stats[bucket_name]
             for _pe, _code, y in chunk:
-                stats[bucket_name]['total'] += 1
+                st_b['total'] += 1
                 if y is None:
-                    stats[bucket_name]['missing'] += 1
+                    st_b['missing'] += 1
                 else:
-                    stats[bucket_name]['matured'].append(y)
+                    st_b['matured'].append(y)
     out = []
     for label in bucket_order:
         s = stats[label]
@@ -840,7 +999,7 @@ def _valuation_slices(rows):
             total_count=s['total'],
             matured_count=len(vals),
             missing_label_count=s['missing'],
-            mean_excess=mean(vals) if vals else None,
+            mean_excess=fmean(vals) if vals else None,
         ))
     return out
 
@@ -887,7 +1046,7 @@ def _build_rank_scorecard(
     last_matured_signal = None
 
     for sig_d in all_scheduled_dates:
-        rows = feature_by_date[sig_d] if sig_d in feature_by_date else []
+        rows = feature_by_date.get(sig_d)
         if not rows:
             continue
         ranked = sorted(rows, key=lambda r: (-float(r[mom_key]), r['code']))
@@ -907,14 +1066,14 @@ def _build_rank_scorecard(
             for rank_no, row in enumerate(chunk, start=lo):
                 code = row['code']
                 st['total_slots'] += 1
-                clone = clones_for_day[code] if code in clones_for_day else None
+                clone = clones_for_day.get(code)
                 matured = (
                     clone is not None
                     and clone['target_excess'] != ''
                     and clone['label_end'] != ''
                     and clone['label_end'] <= effective_end
                 )
-                sig_bar = sig_members[code] if code in sig_members else None
+                sig_bar = sig_members.get(code)
                 qty_100k = 0
                 if sig_bar is not None:
                     _, qty_100k = _size_buy(10_000_000, 0.25, _to_cents(sig_bar['close']), code)
@@ -946,7 +1105,7 @@ def _build_rank_scorecard(
                     ))
             if period_excesses:
                 st['matured_periods'] += 1
-                p_mean = mean(period_excesses)
+                p_mean = fmean(period_excesses)
                 st['period_means'].append(p_mean)
                 if p_mean > 0.0:
                     st['period_beat_etf_count'] += 1
@@ -987,9 +1146,9 @@ def _build_rank_scorecard(
             period_beat_etf_count=st['period_beat_etf_count'],
             stock_beat_etf_count=st['stock_beat_etf_count'],
             executable_100k_count=st['executable_100k_count'],
-            median_excess=round(median(p_vals), 6) if p_vals else None,
+            median_excess=round(_fast_median(p_vals), 6) if p_vals else None,
             q25_excess=round(q25, 6) if q25 is not None else None,
-            mean_excess=round(mean(p_vals), 6) if p_vals else None,
+            mean_excess=round(fmean(p_vals), 6) if p_vals else None,
         ))
     return dict(
         as_of=effective_end,
@@ -1027,7 +1186,7 @@ def walk_forward_summary(db, *, as_of, horizon=20):
 
     bars_by_date = {
         day_key: list(group)
-        for day_key, group in groupby(iter_bars(db, end=effective_end), key=itemgetter('date'))
+        for day_key, group in groupby(iter_bars(db, end=effective_end), key=_DATE_GETTER)
     }
     etf_series = []
     for day_key, day_bars in bars_by_date.items():
@@ -1035,6 +1194,7 @@ def walk_forward_summary(db, *, as_of, horizon=20):
             if b['code'] == ETF and _positive(b['adjusted_close']):
                 etf_series.append((day_key, b['adjusted_close']))
                 break
+    etf_table = _precompute_etf_regime_table(etf_series)
 
     history = _History()
     bar_days = iter(bars_by_date.items())
@@ -1060,31 +1220,37 @@ def walk_forward_summary(db, *, as_of, horizon=20):
         if session['missing_members'] or session['snapshot_date'] > day:
             raise ValueError(f'{day} 名单或成分行情有缺口，无法运行滚动样本外评估')
         reference = session['benchmark']
-        quotes = {b['code']: b for b in session['tracking_quotes']}
-        members = {b['code']: b for b in session['stocks']}
-        quotes.update(members)
+        if session['tracking_quotes']:
+            quotes = {b['code']: b for b in session['tracking_quotes']}
+            members = {b['code']: b for b in session['stocks']}
+            quotes.update(members)
+        else:
+            members = {b['code']: b for b in session['stocks']}
+            quotes = members
 
         ref_buy_ok = _usable(reference) and _open_block(reference, 'buy', day) is None
+        ref_buy_adj_open = _adj_open(reference) if ref_buy_ok else 0.0
         for row, due in entries.pop(day, ()):
             code = row['code']
-            stock = members[code] if code in members else None
+            stock = members.get(code)
             if ref_buy_ok and stock is not None and _usable(stock) and _open_block(stock, 'buy', day) is None:
-                exits[due].append((row, due, _adj_open(stock), _adj_open(reference)))
+                exits[due].append((row, due, _adj_open(stock), ref_buy_adj_open))
         due_now = exits.pop(day, [])
         if due_now:
             carried_exits.extend(due_now)
         if carried_exits:
             ref_usable = _usable(reference)
             ref_sell_ok = ref_usable and _open_block(reference, 'sell', day) is None
+            ref_sell_adj_open = _adj_open(reference) if ref_sell_ok else 0.0
             still_open = []
             for row, due, price, base in carried_exits:
                 code = row['code']
-                stock = quotes[code] if code in quotes else None
+                stock = quotes.get(code)
                 if stock is None or not _usable(stock) or not ref_usable:
                     continue
                 if ref_sell_ok and _open_block(stock, 'sell', day) is None:
                     stock_ret = (_adj_open(stock) / price) * .999 / 1.001 - 1.0
-                    ref_ret = (_adj_open(reference) / base) * .999 / 1.001 - 1.0
+                    ref_ret = (ref_sell_adj_open / base) * .999 / 1.001 - 1.0
                     row['target_excess'] = stock_ret - ref_ret
                     row['raw_net_return'] = stock_ret
                     row['label_end'] = day
@@ -1099,19 +1265,49 @@ def walk_forward_summary(db, *, as_of, horizon=20):
         rows = _feature_rows(session, history, stats=feature_stats)
         if not rows:
             continue
+        # 预先绑定每行只读 factors 字典，避免 10 个消融/挑战臂在回放时重复构造字典。
+        for r in rows:
+            r['_factors'] = {
+                'mom5': r['mom5'],
+                'mom20': r['mom20'],
+                'mom120': r['mom120'],
+                'drawdown20': r['drawdown20'],
+                'amount_med20': r['amount_med20'],
+                'turnover_rel20': r['turnover_rel20'],
+            }
         feature_by_date[day] = rows
         idx = date_index[day]
         if idx + horizon + 1 < len(dates):
             entry_day = dates[idx + 1]
             due_day = dates[idx + horizon + 1]
+            in_train_stride = day in train_stride_dates
+            in_all_test = day in all_test_dates
+            day_entries = entries[entry_day]
+            day_clones = test_clones_by_date[day] if in_all_test else None
             for row in rows:
-                clone = dict(row, label_end='', target_excess='', raw_net_return='')
-                entries[entry_day].append((clone, due_day))
-                if day in train_stride_dates:
+                clone = {
+                    'date': row['date'],
+                    'code': row['code'],
+                    'name': row['name'],
+                    'mom5': row['mom5'],
+                    'mom20': row['mom20'],
+                    'mom120': row['mom120'],
+                    'drawdown20': row['drawdown20'],
+                    'amount_med20': row['amount_med20'],
+                    'turnover_rel20': row['turnover_rel20'],
+                    'pe_ttm': row['pe_ttm'],
+                    'pb': row['pb'],
+                    'pe_negative': row['pe_negative'],
+                    'label_end': '',
+                    'target_excess': '',
+                    'raw_net_return': '',
+                }
+                day_entries.append((clone, due_day))
+                if in_train_stride:
                     labeled_train_rows.append(clone)
-                if day in all_test_dates:
+                if in_all_test:
                     labeled_test_rows.append(clone)
-                    test_clones_by_date[day][clone['code']] = clone
+                    day_clones[clone['code']] = clone
 
     for row in labeled_test_rows:
         if row['target_excess'] != '':
@@ -1119,7 +1315,12 @@ def walk_forward_summary(db, *, as_of, horizon=20):
             test_raw_returns_by_date[row['date']].append(float(row['raw_net_return']))
 
     sessions_by_date = {s['date']: s for s in sessions}
-    ranked_map = _rank_transform_by_date(feature_by_date, FEATURES)
+    prepared_sessions = _prepare_sessions_for_replay(sessions)
+    ranked_vecs = _rank_transform_6f_tuples(feature_by_date)
+    matured_train_rows = [r for r in labeled_train_rows if r['target_excess'] != '']
+    # 按实际结算日排序以便每折通过二分切片 O(log N) 提取 label_end < eval_start 的成熟样本。
+    matured_train_rows.sort(key=itemgetter('label_end'))
+    matured_train_ends = [r['label_end'] for r in matured_train_rows]
 
     extra_arm_specs = (
         ('rank_ridge_6f', f'预登记挑战：截面百分位排名+联合Ridge(λ={RIDGE_LAMBDA})'),
@@ -1135,9 +1336,9 @@ def walk_forward_summary(db, *, as_of, horizon=20):
     ic_all_scheduled = {'full_6f': [], 'rank_ridge_6f': [], 'momentum_raw': []}
     fold_reports = []
     incomplete_folds = []
-    combined_scores = {}
+    combined_preranked_6f = {}
     combined_test_dates = []
-    all_scheduled_scores_6f = {}
+    all_scheduled_preranked_6f = {}
     all_scheduled_dates = []
     all_scheduled_max_end = None
     mom_key = f'mom{horizon}'
@@ -1149,34 +1350,94 @@ def walk_forward_summary(db, *, as_of, horizon=20):
         if not test_dates:
             continue
         # 严格过滤：仅使用实际卖出结算日 label_end < eval_start 的训练行，标准化与排名参数只在当前训练折内估算。
-        train_k = [r for r in labeled_train_rows if r['target_excess'] != '' and r['label_end'] < eval_start]
-        if not train_k:
+        cut_pos = bisect_left(matured_train_ends, eval_start)
+        if cut_pos == 0:
             continue
-        train_through = max(r['label_end'] for r in train_k)
+        train_k = matured_train_rows[:cut_pos]
+        train_through = matured_train_ends[cut_pos - 1]
         if all_scheduled_max_end is None or nominal_end > all_scheduled_max_end:
             all_scheduled_max_end = nominal_end
-        start_regime, etf_ret20, etf_vol20 = _etf_regime(etf_series, eval_start)
+        start_regime, etf_ret20, etf_vol20 = _lookup_etf_regime(etf_table, eval_start)
         signal_regimes = []
         regime_counter = Counter()
         for sig_d in test_dates:
-            sig_reg, _, _ = _etf_regime(etf_series, sig_d)
+            sig_reg, _, _ = _lookup_etf_regime(etf_table, sig_d)
             signal_regimes.append(dict(date=sig_d, regime=sig_reg))
             regime_counter[sig_reg] += 1
         regime_summary = ' / '.join(f'{k}×{v}' for k, v in regime_counter.most_common())
 
-        fitted_arms = {arm_id: _fit_linear(train_k, feats) for arm_id, _, feats in ABLATION_ARMS}
-        y_m6, p6 = fitted_arms['full_6f']
-        rr_mean, rr_weights = _fit_rank_ridge(train_k, ranked_map, FEATURES, l2=RIDGE_LAMBDA)
+        # 单变量 OLS 各特征彼此独立：仅对 FEATURES 6 个特征拟合 1 次，7 个消融臂直接切片复用参数（22 遍降至 6 遍）。
+        y_m_all, full_params = _fit_linear(train_k, FEATURES)
+        rr_mean, (rw0, rw1, rw2, rw3, rw4, rw5) = _fit_rank_ridge_6f_vec(train_k, ranked_vecs, l2=RIDGE_LAMBDA)
 
-        fold_scores_6f = {}
+        arm_preranked = {arm_id: {} for arm_id in all_arm_labels}
         fold_ic_vals = {'full_6f': [], 'rank_ridge_6f': [], 'momentum_raw': []}
+
+        arm_specs_tuples = [
+            (arm_id, tuple((f, full_params[f][0], full_params[f][1]) for f in feats))
+            for arm_id, _lbl, feats in ABLATION_ARMS
+        ]
+
         for d in test_dates:
-            scores_6f = {r['code']: _predict_linear(r, y_m6, p6) for r in feature_by_date[d]}
-            scores_rr = {r['code']: _predict_rank_ridge(r, ranked_map, rr_mean, rr_weights) for r in feature_by_date[d]}
-            scores_mom = {r['code']: float(r[mom_key]) for r in feature_by_date[d]}
-            fold_scores_6f[d] = scores_6f
-            all_scheduled_scores_6f[d] = scores_6f
+            day_rows = feature_by_date[d]
+            # 1) 一次性计算各消融臂分数与预排序列表
+            scores_6f = {}
+            for arm_id, param_tuples in arm_specs_tuples:
+                is_full = arm_id == 'full_6f'
+                scored_list = []
+                for r in day_rows:
+                    sc = y_m_all
+                    for fname, center, slope in param_tuples:
+                        sc += (r[fname] - center) * slope
+                    code = r['code']
+                    if is_full:
+                        scores_6f[code] = sc
+                    scored_list.append({
+                        'code': code,
+                        'name': r['name'],
+                        'score': sc,
+                        'factors': r['_factors'],
+                        'reason': '滚动样本外模型评分',
+                    })
+                scored_list.sort(key=lambda p: (-p['score'], p['code']))
+                arm_preranked[arm_id][d] = scored_list
+
+            # affordable_6f 与 full_6f 评分及排序完全相同，零拷贝复用同一预排序列表
+            arm_preranked['affordable_6f'][d] = arm_preranked['full_6f'][d]
+            all_scheduled_preranked_6f[d] = arm_preranked['full_6f'][d]
             all_scheduled_dates.append(d)
+
+            # 2) Rank-Ridge 与原始动量预排序列表
+            scores_rr = {}
+            rr_list = []
+            scores_mom = {}
+            mom_list = []
+            for r in day_rows:
+                code = r['code']
+                x0, x1, x2, x3, x4, x5 = ranked_vecs[(d, code)]
+                sc_rr = rr_mean + x0 * rw0 + x1 * rw1 + x2 * rw2 + x3 * rw3 + x4 * rw4 + x5 * rw5
+                scores_rr[code] = sc_rr
+                rr_list.append({
+                    'code': code,
+                    'name': r['name'],
+                    'score': sc_rr,
+                    'factors': r['_factors'],
+                    'reason': '滚动样本外模型评分',
+                })
+                sc_mom = float(r[mom_key])
+                scores_mom[code] = sc_mom
+                mom_list.append({
+                    'code': code,
+                    'name': r['name'],
+                    'score': sc_mom,
+                    'factors': r['_factors'],
+                    'reason': '滚动样本外模型评分',
+                })
+            rr_list.sort(key=lambda p: (-p['score'], p['code']))
+            mom_list.sort(key=lambda p: (-p['score'], p['code']))
+            arm_preranked['rank_ridge_6f'][d] = rr_list
+            arm_preranked['momentum_raw'][d] = mom_list
+
             targets = test_targets_by_date[d]
             if targets:
                 for key_ic, sc_map in (('full_6f', scores_6f), ('rank_ridge_6f', scores_rr), ('momentum_raw', scores_mom)):
@@ -1185,20 +1446,13 @@ def walk_forward_summary(db, *, as_of, horizon=20):
                         ic_all_scheduled[key_ic].append(ic_val)
                         fold_ic_vals[key_ic].append(ic_val)
 
-        scorers = {}
-        for arm_id, _label, _feats in ABLATION_ARMS:
-            ym, pm = fitted_arms[arm_id]
-            scorers[arm_id] = (lambda r, y0=ym, p0=pm: _predict_linear(r, y0, p0), False)
-        scorers['rank_ridge_6f'] = (lambda r, rm=rr_mean, rw=rr_weights: _predict_rank_ridge(r, ranked_map, rm, rw), False)
-        scorers['affordable_6f'] = (lambda r, y0=y_m6, p0=p6: _predict_linear(r, y0, p0), True)
-        scorers['momentum_raw'] = (lambda r: float(r[mom_key]), False)
-
         pass1 = {
             arm_id: _replay_fold(
-                sessions, test_dates, feature_by_date, fn, horizon,
-                affordable_only=aff, eval_until=nominal_end,
+                sessions, test_dates, feature_by_date, None, horizon,
+                affordable_only=(arm_id == 'affordable_6f'), eval_until=nominal_end,
+                _prepared=prepared_sessions, _preranked=arm_preranked[arm_id],
             )
-            for arm_id, (fn, aff) in scorers.items()
+            for arm_id in all_arm_labels
         }
         valid_ends = [
             res['settled_end'] for res in pass1.values()
@@ -1231,10 +1485,10 @@ def walk_forward_summary(db, *, as_of, horizon=20):
             if res['status'] == 'incomplete':
                 aligned[arm_id] = res
             elif res['settled_end'] != common_end:
-                fn, aff = scorers[arm_id]
                 aligned[arm_id] = _replay_fold(
-                    sessions, test_dates, feature_by_date, fn, horizon,
-                    affordable_only=aff, eval_until=common_end,
+                    sessions, test_dates, feature_by_date, None, horizon,
+                    affordable_only=(arm_id == 'affordable_6f'), eval_until=common_end,
+                    _prepared=prepared_sessions, _preranked=arm_preranked[arm_id],
                 )
             else:
                 aligned[arm_id] = res
@@ -1256,7 +1510,7 @@ def walk_forward_summary(db, *, as_of, horizon=20):
             continue
 
         for d in test_dates:
-            combined_scores[d] = fold_scores_6f[d]
+            combined_preranked_6f[d] = arm_preranked['full_6f'][d]
             combined_test_dates.append(d)
         for key_ic, vals in fold_ic_vals.items():
             ic_completed_folds[key_ic].extend(vals)
@@ -1270,7 +1524,7 @@ def walk_forward_summary(db, *, as_of, horizon=20):
         for d in test_dates:
             vals = test_raw_returns_by_date[d]
             if vals:
-                ew_factor *= 1.0 + mean(vals)
+                ew_factor *= 1.0 + fmean(vals)
                 ew_periods += 1
         equal_weight_ret = (ew_factor - 1.0) if ew_periods > 0 else None
 
@@ -1323,11 +1577,11 @@ def walk_forward_summary(db, *, as_of, horizon=20):
             filled_legs=filled,
             positive_folds=sum(1 for x in items if x['net_return'] > 0),
             beat_benchmark_folds=sum(1 for x in items if x['excess_return'] > 0),
-            mean_net_return=mean(x['net_return'] for x in items),
-            mean_benchmark_return=mean(x['benchmark_return'] for x in items),
-            mean_excess_return=mean(x['excess_return'] for x in items),
+            mean_net_return=fmean([x['net_return'] for x in items]),
+            mean_benchmark_return=fmean([x['benchmark_return'] for x in items]),
+            mean_excess_return=fmean([x['excess_return'] for x in items]),
             worst_drawdown=max(x['max_drawdown'] for x in items),
-            mean_fill_rate=mean(x['fill_rate'] for x in items),
+            mean_fill_rate=fmean([x['fill_rate'] for x in items]),
             pooled_fill_rate=(filled / planned) if planned else 0.0,
         )
 
@@ -1340,11 +1594,13 @@ def walk_forward_summary(db, *, as_of, horizon=20):
     all_scheduled_dates_sorted = sorted(set(all_scheduled_dates))
     exit_fixed = _replay_fold(
         sessions, combined_test_dates, feature_by_date,
-        lambda r: combined_scores[r['date']][r['code']], horizon, stop_drawdown=None, eval_until=max_nominal_end,
+        None, horizon, stop_drawdown=None, eval_until=max_nominal_end,
+        _prepared=prepared_sessions, _preranked=combined_preranked_6f,
     )
     exit_stop = _replay_fold(
         sessions, combined_test_dates, feature_by_date,
-        lambda r: combined_scores[r['date']][r['code']], horizon, stop_drawdown=0.10, eval_until=max_nominal_end,
+        None, horizon, stop_drawdown=0.10, eval_until=max_nominal_end,
+        _prepared=prepared_sessions, _preranked=combined_preranked_6f,
     )
     if (exit_fixed['status'] != 'incomplete' and exit_stop['status'] != 'incomplete'
             and exit_fixed['settled_end'] is not None and exit_stop['settled_end'] is not None):
@@ -1352,12 +1608,14 @@ def walk_forward_summary(db, *, as_of, horizon=20):
         if exit_fixed['settled_end'] != common_exit_end:
             exit_fixed = _replay_fold(
                 sessions, combined_test_dates, feature_by_date,
-                lambda r: combined_scores[r['date']][r['code']], horizon, stop_drawdown=None, eval_until=common_exit_end,
+                None, horizon, stop_drawdown=None, eval_until=common_exit_end,
+                _prepared=prepared_sessions, _preranked=combined_preranked_6f,
             )
         if exit_stop['settled_end'] != common_exit_end:
             exit_stop = _replay_fold(
                 sessions, combined_test_dates, feature_by_date,
-                lambda r: combined_scores[r['date']][r['code']], horizon, stop_drawdown=0.10, eval_until=common_exit_end,
+                None, horizon, stop_drawdown=0.10, eval_until=common_exit_end,
+                _prepared=prepared_sessions, _preranked=combined_preranked_6f,
             )
     else:
         common_exit_end = max_nominal_end
@@ -1369,11 +1627,13 @@ def walk_forward_summary(db, *, as_of, horizon=20):
     else:
         all_sched_fixed = _replay_fold(
             sessions, all_scheduled_dates_sorted, feature_by_date,
-            lambda r: all_scheduled_scores_6f[r['date']][r['code']], horizon, stop_drawdown=None, eval_until=all_scheduled_max_end,
+            None, horizon, stop_drawdown=None, eval_until=all_scheduled_max_end,
+            _prepared=prepared_sessions, _preranked=all_scheduled_preranked_6f,
         )
         all_sched_stop = _replay_fold(
             sessions, all_scheduled_dates_sorted, feature_by_date,
-            lambda r: all_scheduled_scores_6f[r['date']][r['code']], horizon, stop_drawdown=0.10, eval_until=all_scheduled_max_end,
+            None, horizon, stop_drawdown=0.10, eval_until=all_scheduled_max_end,
+            _prepared=prepared_sessions, _preranked=all_scheduled_preranked_6f,
         )
         all_sched_end = all_scheduled_max_end
 
@@ -1410,16 +1670,16 @@ def walk_forward_summary(db, *, as_of, horizon=20):
         matured_label_rows=matured_test_rows,
         missing_label_rows=len(labeled_test_rows) - matured_test_rows,
         rank_ic_by_arm={
-            k: (round(mean(v), 6) if v else None) for k, v in ic_completed_folds.items()
+            k: (round(fmean(v), 6) if v else None) for k, v in ic_completed_folds.items()
         },
         rank_ic_signal_counts={k: len(v) for k, v in ic_completed_folds.items()},
         rank_ic_all_scheduled={
-            k: (round(mean(v), 6) if v else None) for k, v in ic_all_scheduled.items()
+            k: (round(fmean(v), 6) if v else None) for k, v in ic_all_scheduled.items()
         },
         rank_ic_all_scheduled_counts={k: len(v) for k, v in ic_all_scheduled.items()},
         equal_weight_benchmark=dict(
             label='本地计算的当期合格成分等权（每期全额等权复利）',
-            mean_fold_return=mean(ew_fold_rets) if ew_fold_rets else None,
+            mean_fold_return=fmean(ew_fold_rets) if ew_fold_rets else None,
         ),
         feature_coverage=dict(
             tradable_non_st=feature_stats['tradable_non_st'],
