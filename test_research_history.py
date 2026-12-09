@@ -343,3 +343,34 @@ class HistoryTests(unittest.TestCase):
                 self.assertAlmostEqual(row[2], 1.32, places=6)
             ret_after = after_b[2][1] / after_b[1][1] - 1.0
             self.assertAlmostEqual(ret_after, ret_before, places=6)
+
+    def test_price_tuple_casts_flags_to_int_for_postgres(self):
+        raw = {
+            "date": "2026-12-09",
+            "code": A,
+            "open": "10.0",
+            "high": "10.5",
+            "low": "9.8",
+            "close": "10.2",
+            "preclose": "10.0",
+            "volume": "100000",
+            "adjustflag": "3",
+            "tradestatus": "1",
+            "isST": "0",
+            "amount": "1020000",
+            "turn": "1.2",
+            "peTTM": "12.0",
+            "pbMRQ": "1.1",
+        }
+        row = h._price_tuple(raw, 1.0)
+        tr_idx = h.COLUMNS.index("tradable")
+        st_idx = h.COLUMNS.index("is_st")
+        self.assertIs(type(row[tr_idx]), int)
+        self.assertIs(type(row[st_idx]), int)
+        self.assertEqual((row[tr_idx], row[st_idx]), (1, 0))
+
+        halted_st = dict(raw, tradestatus="0", isST="1", volume="0", amount="0", turn="0")
+        row2 = h._price_tuple(halted_st, 1.0)
+        self.assertIs(type(row2[tr_idx]), int)
+        self.assertIs(type(row2[st_idx]), int)
+        self.assertEqual((row2[tr_idx], row2[st_idx]), (0, 1))

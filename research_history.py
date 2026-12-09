@@ -133,6 +133,9 @@ def _store_members(db, api, week, day):
 def _price_tuple(row, factor):
     bar = bs_source._bar(row, factor)
     bar["code"] = row["code"]
+    # PostgreSQL 严格拒绝向 INTEGER 列写入 Python bool，统一转为 0/1 保持双引擎一致。
+    bar["tradable"] = int(bar["tradable"])
+    bar["is_st"] = int(bar["is_st"])
     for field, col in zip(EXTRA, ("amount", "turnover", "pe_ttm", "pb"), strict=True):
         bar[col] = None if row[field] == "" else bs_source._number(row, field)
     for field in ("amount", "turnover"):

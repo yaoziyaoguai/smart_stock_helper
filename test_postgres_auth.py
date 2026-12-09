@@ -944,6 +944,30 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
             with closing(research_history.open_research(self.dsn)) as pg_res:
                 sessions = list(research_history.iter_sessions(pg_res))
                 self.assertEqual(len(sessions), 2)
+                # 回归验证：_price_tuple 产出的 tradable/is_st 必须为 int(0/1)，可直接写入 PG research.bars。
+                raw_bar = {
+                    "date": "2026-12-04",
+                    "code": "sh.600000",
+                    "open": "10.2",
+                    "high": "10.6",
+                    "low": "10.1",
+                    "close": "10.4",
+                    "preclose": "10.2",
+                    "volume": "1000000",
+                    "adjustflag": "3",
+                    "tradestatus": "1",
+                    "isST": "0",
+                    "amount": "10400000",
+                    "turn": "1.1",
+                    "peTTM": "12.2",
+                    "pbMRQ": "1.12",
+                }
+                with pg_res:
+                    pg_res.execute(research_history.INSERT_BAR, research_history._price_tuple(raw_bar, 1.0))
+                chk = pg_res.execute(
+                    "SELECT tradable, is_st FROM bars WHERE date = '2026-12-04' AND code = 'sh.600000'"
+                ).fetchone()
+                self.assertEqual((int(chk[0]), int(chk[1])), (1, 0))
 
 
 if __name__ == "__main__":
