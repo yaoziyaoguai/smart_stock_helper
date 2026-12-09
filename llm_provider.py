@@ -216,25 +216,37 @@ def estimate_cost_usd(provider_type: str, model: str, usage: UsageStats) -> floa
     return round(cost, 6)
 
 
+def estimate_steps_cost_usd(provider_type: str, model: str, steps: list[UsageStats]) -> float:
+    """按每轮独立 API 请求分别计算美元成本并汇总，避免多轮合并 prompt_tokens 误触发单请求 >200k 的 2× 长上下文费率。"""
+    if not is_metered_provider(provider_type) or not steps:
+        return 0.0
+    return round(sum(estimate_cost_usd(provider_type, model, u) for u in steps), 6)
+
+
 def estimate_max_call_cost_usd(
     config: "ProviderConfig",
     *,
     input_chars: int = 8000,
+    tool_schema_chars: int = 0,
     max_output_tokens: int | None = None,
     max_turns: int = 1,
 ) -> float:
-    """按模型单价与最大输出 Token 上限计算单次请求的并发预扣上限（美元）。"""
+    """按模型单价、工具 Schema 开销与实际最大输出 Token 上限计算单次请求的并发预扣上限（美元）。"""
     if not is_metered_provider(config.type):
         return 0.0
     if max_output_tokens is None:
         if config.type == "gemini":
-            max_output_tokens = 16384 if config.effective_thinking_level() is not None else 2048
+            max_output_tokens = 16384 if config.effective_thinking_level() is not None else 4096
         else:
-            max_output_tokens = 1200
+            max_output_tokens = 4096
     turns = max(1, int(max_turns))
-    est_prompt = max(500, int(input_chars)) * turns
+    per_turn_prompt = max(500, int(input_chars) + max(0, int(tool_schema_chars)))
+    est_prompt = per_turn_prompt * turns
     est_out = max(256, int(max_output_tokens)) * turns
     in_rate, out_rate, _ = _pricing_per_million_usd(config.type, config.model)
+    if ("gemini" in config.model.strip().lower() or config.type == "gemini") and per_turn_prompt > 200_000:
+        in_rate *= 2.0
+        out_rate *= 2.0
     return round(max(0.05, (est_prompt * in_rate + est_out * out_rate) / 1_000_000.0), 4)
 
 
@@ -723,10 +735,59 @@ def _http_json(url: str, payload: dict, headers: dict[str, str], timeout: int = 
     return data
 
 
+def sanitize_chat_history(
+    history: list[dict] | None,
+    *,
+    max_turns: int | None = None,
+    max_chars: int | None = None,
+) -> list[dict]:
+    """清洗外部多轮对话历史：严格白名单角色过滤（丢弃 system/tool 等注入），支持单条长度与轮数截断并保持严格交替。"""
+    if not isinstance(history, (list, tuple)):
+        return []
+    char_cap = int(max_chars) if (type(max_chars) is int and max_chars > 0) else None
+    turn_cap = int(max_turns) if (type(max_turns) is int and max_turns > 0) else None
+    cleaned: list[dict] = []
+    for m in history:
+        if not isinstance(m, dict):
+            continue
+        raw_role = m.get("role")
+        if raw_role == "user":
+            role = "user"
+        elif raw_role in ("assistant", "model"):
+            role = "assistant"
+        else:
+            continue
+        raw_content = m.get("content")
+        if not isinstance(raw_content, str):
+            continue
+        text = raw_content.strip()
+        if not text:
+            continue
+        if char_cap is not None and len(text) > char_cap:
+            text = text[:char_cap]
+        if not cleaned and role == "assistant":
+            continue
+        if cleaned and cleaned[-1]["role"] == role:
+            merged = f"{cleaned[-1]['content']}\n\n{text}"
+            cleaned[-1]["content"] = merged[:char_cap] if char_cap is not None else merged
+        else:
+            cleaned.append({"role": role, "content": text})
+    while cleaned and cleaned[-1]["role"] == "user":
+        cleaned.pop()
+    if turn_cap is not None and len(cleaned) > turn_cap * 2:
+        cleaned = cleaned[-(turn_cap * 2):]
+        while cleaned and cleaned[0]["role"] == "assistant":
+            cleaned.pop(0)
+    return cleaned
+
+
 class ChatSession:
-    """单次多轮工具调用会话，按各家协议原样保留轮次状态（如 Gemini thoughtSignature）。"""
+    """单次多轮工具调用会话，按各家协议原样保留轮次状态（如 Gemini thoughtSignature）与逐轮计费明细。"""
 
     total_usage: UsageStats = UsageStats()
+    last_step_usage: UsageStats = UsageStats()
+    step_usages: list[UsageStats]
+    last_text: str = ""
 
     def step(self) -> list[ToolCall]:
         raise NotImplementedError
@@ -740,7 +801,14 @@ class ProviderAdapter:
         self.config = config
         self.http_post = http_post if http_post is not None else _http_json
 
-    def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
+    def start_session(
+        self,
+        system_prompt: str,
+        user_text: str,
+        tools: list[dict],
+        *,
+        history: list[dict] | None = None,
+    ) -> ChatSession:
         raise NotImplementedError
 
     def generate_text_with_usage(
@@ -757,11 +825,29 @@ class ProviderAdapter:
 
 
 class _GeminiSession(ChatSession):
-    def __init__(self, adapter: "GeminiAdapter", system_prompt: str, user_text: str, tools: list[dict]):
+    def __init__(
+        self,
+        adapter: "GeminiAdapter",
+        system_prompt: str,
+        user_text: str,
+        tools: list[dict],
+        *,
+        history: list[dict] | None = None,
+    ):
         self.adapter = adapter
         self.system_prompt = system_prompt
-        self.contents: list[dict] = [{"role": "user", "parts": [{"text": user_text}]}]
+        prior = [
+            {
+                "role": "model" if m["role"] == "assistant" else "user",
+                "parts": [{"text": m["content"]}],
+            }
+            for m in sanitize_chat_history(history)
+        ]
+        self.contents: list[dict] = [*prior, {"role": "user", "parts": [{"text": user_text}]}]
         self.total_usage = UsageStats()
+        self.last_step_usage = UsageStats()
+        self.step_usages = []
+        self.last_text = ""
         self.declarations = [
             {
                 "name": t["function"]["name"],
@@ -787,29 +873,38 @@ class _GeminiSession(ChatSession):
         }
         data = self.adapter.http_post(endpoint, payload, {"x-goog-api-key": api_key})
         input_est = self.system_prompt + json.dumps(self.contents, ensure_ascii=False)
-        self.total_usage = self.total_usage + _extract_gemini_usage(
+        step_u = _extract_gemini_usage(
             data, input_est, json.dumps(data.get("candidates", []), ensure_ascii=False)
         )
+        self.last_step_usage = step_u
+        self.step_usages.append(step_u)
+        self.total_usage = self.total_usage + step_u
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
-            raise ProviderError("Gemini 未返回有效候选响应")
+            raise ProviderError("Gemini 未返回有效候选响应", usage=self.total_usage)
         content = candidates[0].get("content")
         if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
+            self.last_text = ""
             return []
         # 原样保留模型返回的 content（包含 Gemini 2.5/3 多轮必需的 thoughtSignature）。
         self.contents.append(content)
+        self.last_text = "".join(
+            str(p.get("text") or "")
+            for p in content["parts"]
+            if isinstance(p, dict) and "text" in p and p.get("thought") is not True
+        ).strip()
         calls: list[ToolCall] = []
         for idx, part in enumerate(content["parts"]):
             if not isinstance(part, dict) or "functionCall" not in part:
                 continue
             fc = part["functionCall"]
             if not isinstance(fc, dict) or not isinstance(fc.get("name"), str):
-                raise ProviderError("Gemini 返回的工具调用格式无效")
+                raise ProviderError("Gemini 返回的工具调用格式无效", usage=self.total_usage)
             args = fc.get("args")
             if args is None:
                 args = {}
             if not isinstance(args, dict):
-                raise ProviderError("Gemini 返回的工具参数不是 JSON 对象")
+                raise ProviderError("Gemini 返回的工具参数不是 JSON 对象", usage=self.total_usage)
             calls.append(ToolCall(call_id=f"gemini_{len(self.contents)}_{idx}", name=fc["name"], arguments=args))
         return calls
 
@@ -829,8 +924,15 @@ class GeminiAdapter(ProviderAdapter):
             raise ProviderError(f"未配置 Gemini API Key，请在模型配置中填写密钥{hint}")
         return key
 
-    def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
-        return _GeminiSession(self, system_prompt, user_text, tools)
+    def start_session(
+        self,
+        system_prompt: str,
+        user_text: str,
+        tools: list[dict],
+        *,
+        history: list[dict] | None = None,
+    ) -> ChatSession:
+        return _GeminiSession(self, system_prompt, user_text, tools, history=history)
 
     def generate_text_with_usage(
         self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25
@@ -914,12 +1016,25 @@ class GeminiAdapter(ProviderAdapter):
 
 
 class _OpenAICompatSession(ChatSession):
-    def __init__(self, adapter: "OpenAICompatAdapter", system_prompt: str, user_text: str, tools: list[dict]):
+    def __init__(
+        self,
+        adapter: "OpenAICompatAdapter",
+        system_prompt: str,
+        user_text: str,
+        tools: list[dict],
+        *,
+        history: list[dict] | None = None,
+    ):
         self.adapter = adapter
         self.tools = tools
         self.total_usage = UsageStats()
+        self.last_step_usage = UsageStats()
+        self.step_usages = []
+        self.last_text = ""
+        prior = sanitize_chat_history(history)
         self.messages: list[dict] = [
             {"role": "system", "content": system_prompt},
+            *prior,
             {"role": "user", "content": user_text},
         ]
 
@@ -934,43 +1049,61 @@ class _OpenAICompatSession(ChatSession):
             "max_tokens": 4096,
         }
         data = self.adapter.http_post(endpoint, payload, headers)
-        self.total_usage = self.total_usage + _extract_openai_usage(
+        step_u = _extract_openai_usage(
             data,
             json.dumps(self.messages, ensure_ascii=False),
             json.dumps(data.get("choices", []), ensure_ascii=False),
         )
+        self.last_step_usage = step_u
+        self.step_usages.append(step_u)
+        self.total_usage = self.total_usage + step_u
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ProviderError("模型服务未返回有效的 choices 结构")
+            raise ProviderError("模型服务未返回有效的 choices 结构", usage=self.total_usage)
         message = choices[0].get("message")
         if not isinstance(message, dict):
-            raise ProviderError("模型服务返回的 message 结构无效")
+            raise ProviderError("模型服务返回的 message 结构无效", usage=self.total_usage)
+        self.last_text = str(message.get("content") or "").strip()
         raw_calls = message.get("tool_calls")
         if not raw_calls:
             return []
         if not isinstance(raw_calls, list):
-            raise ProviderError("模型服务返回的 tool_calls 结构无效")
-        self.messages.append(message)
+            raise ProviderError("模型服务返回的 tool_calls 结构无效", usage=self.total_usage)
+        next_msg_idx = len(self.messages) + 1
         calls: list[ToolCall] = []
+        norm_raw_calls: list[dict] = []
         for idx, item in enumerate(raw_calls):
             if not isinstance(item, dict) or not isinstance(item.get("function"), dict):
-                raise ProviderError("模型服务返回的工具调用格式无效")
+                raise ProviderError("模型服务返回的工具调用格式无效", usage=self.total_usage)
             fn = item["function"]
             name = fn.get("name")
             raw_args = fn.get("arguments")
-            if isinstance(raw_args, str):
+            if raw_args is None:
+                args = {}
+            elif isinstance(raw_args, str):
                 try:
                     args = json.loads(raw_args) if raw_args.strip() else {}
                 except json.JSONDecodeError as exc:
-                    raise ProviderError("模型返回的工具参数 JSON 无效") from exc
+                    raise ProviderError("模型返回的工具参数 JSON 无效", usage=self.total_usage) from exc
             elif isinstance(raw_args, dict):
                 args = raw_args
             else:
-                raise ProviderError("模型返回的工具参数格式无效")
+                raise ProviderError("模型返回的工具参数格式无效", usage=self.total_usage)
             if not isinstance(name, str) or not isinstance(args, dict):
-                raise ProviderError("模型未返回有效的研究工具调用")
-            cid = str(item.get("id") or f"call_{len(self.messages)}_{idx}")
+                raise ProviderError("模型未返回有效的研究工具调用", usage=self.total_usage)
+            raw_id = item.get("id")
+            cid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else f"call_{next_msg_idx}_{idx}"
+            item_copy = dict(item)
+            item_copy["id"] = cid
+            if "type" not in item_copy:
+                item_copy["type"] = "function"
+            norm_raw_calls.append(item_copy)
             calls.append(ToolCall(call_id=cid, name=name, arguments=args))
+        msg_copy = dict(message)
+        if msg_copy.get("content") is None:
+            msg_copy["content"] = ""
+        msg_copy["tool_calls"] = norm_raw_calls
+        self.messages.append(msg_copy)
         return calls
 
     def add_tool_results(self, results: list[tuple[ToolCall, dict]]) -> None:
@@ -994,8 +1127,15 @@ class OpenAICompatAdapter(ProviderAdapter):
             raise ProviderError(f"未配置 API Key，请在模型配置中填写密钥{hint}")
         return {"Authorization": f"Bearer {key}"} if key else {}
 
-    def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
-        return _OpenAICompatSession(self, system_prompt, user_text, tools)
+    def start_session(
+        self,
+        system_prompt: str,
+        user_text: str,
+        tools: list[dict],
+        *,
+        history: list[dict] | None = None,
+    ) -> ChatSession:
+        return _OpenAICompatSession(self, system_prompt, user_text, tools, history=history)
 
     def generate_text_with_usage(
         self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25
@@ -1009,13 +1149,13 @@ class OpenAICompatAdapter(ProviderAdapter):
             headers,
             timeout=45,
         )
-        input_est = system_prompt + "".join(str(m["content"]) for m in messages)
+        input_est = system_prompt + "".join(str(m.get("content") or "") for m in messages)
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             usage = _extract_openai_usage(data, input_est, "")
             raise ProviderError("模型服务返回了空响应", usage=usage)
         msg = choices[0].get("message")
-        text = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
+        text = str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
         usage = _extract_openai_usage(data, input_est, text)
         if not text:
             raise ProviderError("模型服务返回了空文本", usage=usage)
@@ -1041,7 +1181,7 @@ class OpenAICompatAdapter(ProviderAdapter):
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ProviderError("接口返回了空响应")
         msg = choices[0].get("message", {})
-        reply = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
+        reply = str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
         return {
             "ok": True,
             "type": "openai_compat",
@@ -1052,12 +1192,25 @@ class OpenAICompatAdapter(ProviderAdapter):
 
 
 class _OllamaSession(ChatSession):
-    def __init__(self, adapter: "OllamaAdapter", system_prompt: str, user_text: str, tools: list[dict]):
+    def __init__(
+        self,
+        adapter: "OllamaAdapter",
+        system_prompt: str,
+        user_text: str,
+        tools: list[dict],
+        *,
+        history: list[dict] | None = None,
+    ):
         self.adapter = adapter
         self.tools = tools
         self.total_usage = UsageStats()
+        self.last_step_usage = UsageStats()
+        self.step_usages = []
+        self.last_text = ""
+        prior = sanitize_chat_history(history)
         self.messages: list[dict] = [
             {"role": "system", "content": system_prompt},
+            *prior,
             {"role": "user", "content": user_text},
         ]
 
@@ -1077,32 +1230,41 @@ class _OllamaSession(ChatSession):
         if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
             raise ProviderError("本机模型返回的响应结构无效")
         message = data["message"]
+        self.last_text = str(message.get("content") or "").strip()
+        prompt_tok = _nonneg_int(data.get("prompt_eval_count"))
+        output_tok = _nonneg_int(data.get("eval_count"))
+        step_u = UsageStats(prompt_tokens=prompt_tok, output_tokens=output_tok, estimated=False)
+        self.last_step_usage = step_u
+        self.step_usages.append(step_u)
+        self.total_usage = self.total_usage + step_u
         raw_calls = message.get("tool_calls")
         if raw_calls is None:
             return []
         if not isinstance(raw_calls, list):
-            raise ProviderError("本机模型返回的 tool_calls 结构无效")
+            raise ProviderError("本机模型返回的 tool_calls 结构无效", usage=self.total_usage)
         if not raw_calls:
             return []
         self.messages.append(message)
         calls: list[ToolCall] = []
         for idx, item in enumerate(raw_calls):
             if not isinstance(item, dict) or not isinstance(item.get("function"), dict):
-                raise ProviderError("本机模型返回的工具调用格式无效")
+                raise ProviderError("本机模型返回的工具调用格式无效", usage=self.total_usage)
             fn = item["function"]
             name = fn.get("name")
             raw_args = fn.get("arguments")
-            if isinstance(raw_args, str):
+            if raw_args is None:
+                args = {}
+            elif isinstance(raw_args, str):
                 try:
-                    args = json.loads(raw_args)
+                    args = json.loads(raw_args) if raw_args.strip() else {}
                 except json.JSONDecodeError as exc:
-                    raise ProviderError("本机模型返回的工具参数 JSON 无效") from exc
+                    raise ProviderError("本机模型返回的工具参数 JSON 无效", usage=self.total_usage) from exc
             elif isinstance(raw_args, dict):
                 args = raw_args
             else:
-                raise ProviderError("本机模型未返回有效的研究工具调用")
+                raise ProviderError("本机模型未返回有效的研究工具调用", usage=self.total_usage)
             if not isinstance(name, str) or not isinstance(args, dict):
-                raise ProviderError("本机模型未返回有效的研究工具调用")
+                raise ProviderError("本机模型未返回有效的研究工具调用", usage=self.total_usage)
             calls.append(ToolCall(call_id=f"ollama_{len(self.messages)}_{idx}", name=name, arguments=args))
         return calls
 
@@ -1118,8 +1280,15 @@ class _OllamaSession(ChatSession):
 
 
 class OllamaAdapter(ProviderAdapter):
-    def start_session(self, system_prompt: str, user_text: str, tools: list[dict]) -> ChatSession:
-        return _OllamaSession(self, system_prompt, user_text, tools)
+    def start_session(
+        self,
+        system_prompt: str,
+        user_text: str,
+        tools: list[dict],
+        *,
+        history: list[dict] | None = None,
+    ) -> ChatSession:
+        return _OllamaSession(self, system_prompt, user_text, tools, history=history)
 
     def generate_text_with_usage(
         self, system_prompt: str, messages: list[dict], *, temperature: float = 0.25
@@ -1133,7 +1302,7 @@ class OllamaAdapter(ProviderAdapter):
             timeout=45,
         )
         msg = data.get("message") if isinstance(data, dict) else None
-        text = str(msg.get("content", "")).strip() if isinstance(msg, dict) else ""
+        text = str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
         if not text:
             raise ProviderError("本机模型返回了空文本")
         prompt = _nonneg_int(data.get("prompt_eval_count")) if isinstance(data, dict) else 0

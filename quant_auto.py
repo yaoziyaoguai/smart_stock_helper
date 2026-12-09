@@ -1606,7 +1606,7 @@ def run_portfolio_backtest(
                 if adj_sell_p <= 0.0 or raw_sell_p <= 0.0:
                     still_sells[code] = reason
                     continue
-                amount = pos["adj_units"] * adj_sell_p
+                amount = round(pos["adj_units"] * adj_sell_p, 2)
                 fee = workbench_v2.calc_trade_fee(code, "sell", amount)
                 cash += amount - fee
                 pnl = amount - fee - pos["cost_basis"]
@@ -1657,7 +1657,7 @@ def run_portfolio_backtest(
                 sell_qty = _round_buy_qty(code, excess_val, raw_sell_p)
                 if sell_qty <= 0:
                     continue
-                sell_amount = min(cur_val, sell_qty * raw_sell_p)
+                sell_amount = round(min(cur_val, sell_qty * raw_sell_p), 2)
                 frac = min(1.0, sell_amount / cur_val) if cur_val > 0.0 else 0.0
                 if frac <= 0.0 or frac >= 0.999:
                     continue
@@ -2332,6 +2332,8 @@ def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None)
                 pos_count += 1
                 filled_count += 1
                 # 买入手续费计入持仓均价成本，使已实现盈亏与现金账本完全闭环。
+                q_day = str(q.get("trade_date") or "")
+                buy_day = q_day if (len(q_day) == 10 and q_day > latest_date) else latest_date
                 avg_cost_incl_fee = (amount + fee) / qty
                 stop_p = round(px * (1.0 - stop_ratio), 3 if market_feed.is_etf_code(code) else 2)
                 reason = f"初始建仓（第 {idx} 名）· {item['reason']}"
@@ -2343,10 +2345,10 @@ def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None)
                     )
                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (bot_id, code, name, qty, avg_cost_incl_fee, latest_date, latest_date, px, stop_p, reason[:180]),
+                    (bot_id, code, name, qty, avg_cost_incl_fee, buy_day, buy_day, px, stop_p, reason[:180]),
                 )
                 _record_bot_order(
-                    db, bot_id, trade_date=latest_date, signal_date=latest_date,
+                    db, bot_id, trade_date=buy_day, signal_date=latest_date,
                     code=code, name=name, side="buy", quantity=qty, exec_price=px,
                     amount=amount, fee=fee, status="filled", realized_pnl=None,
                     reason=reason, stamp=stamp,
@@ -2390,10 +2392,11 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
         for r in db.execute("SELECT code FROM v2_quant_positions WHERE bot_id = ?", (int(bot_id),)).fetchall()
     ]
 
-    # 网络行情与截面打分在事务锁外完成，避免持锁阻塞数据库连接池。
+    # 网络行情、截面打分与分红除权事件预取均在事务锁外完成，避免持锁阻塞数据库连接池。
     latest_date, regime, regime_note, ranked, quotes, bench_close, panel = _live_signals_for_bot(
         db, strategy_id, pool, params, held_codes, prev_regime=prev_regime, feed=feed
     )
+    corp_actions_map = workbench_v2.prefetch_corporate_actions(held_codes, feed=feed)
     stamp = _now_iso(feed)
     t_latest = len(panel.dates) - 1
     is_pg = db_backend.is_postgres_conn(db)
@@ -2403,6 +2406,8 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
     rebal_days = int(params["rebalance_days"])
     single_cap = float(params["single_cap_pct"]) / 100.0
     rank_buffer = int(round(max_pos * 1.8)) if strategy_id in ("low_vol_value", "multifactor_core") else max_pos
+    bot_name_for_notify = ""
+    new_trade_lines: list[str] = []
 
     with db_backend.transaction(db):
         # 写事务内对策略舱行加 FOR UPDATE 锁并重读最新持仓与现金，杜绝并发双击/定时任务叠加重复下单。
@@ -2411,6 +2416,7 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
         if row is None:
             raise KeyError(f"未找到自动策略舱 #{bot_id}")
 
+        bot_name_for_notify = str(row["name"])
         status = str(row["status"])
         initial_cash = float(row["initial_cash"])
         cash = float(row["cash"])
@@ -2439,6 +2445,17 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
             }
             for r in pos_rows
         }
+        if corp_actions_map and positions:
+            cash = workbench_v2.apply_quant_bot_corporate_actions_locked(
+                db,
+                int(bot_id),
+                positions,
+                cash,
+                latest_date,
+                actions_by_code=corp_actions_map,
+                stamp=stamp,
+                quotes=quotes,
+            )
 
         # 同交易日幂等：若当日已完成过自动同步且非手动强制调仓，仅刷新盯市净值，不重复发单。
         already_ran_today = last_run_date == latest_date
@@ -2529,7 +2546,7 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                     continue
 
                 qty = pos["quantity"]
-                amount = px * qty
+                amount = round(px * qty, 2)
                 fee = workbench_v2.calc_trade_fee(code, "sell", amount)
                 cash += amount - fee
                 pnl = (px - pos["avg_cost"]) * qty - fee
@@ -2545,6 +2562,10 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                     code=code, name=name, side="sell", quantity=qty, exec_price=px,
                     amount=amount, fee=fee, status="filled", realized_pnl=pnl,
                     reason=reason, stamp=stamp,
+                )
+                px_d = 3 if market_feed.is_etf_code(code) else 2
+                new_trade_lines.append(
+                    f"卖出 {name}({code}) {qty}股 @ {px:.{px_d}f}（盈亏 {pnl:+.2f}元 · {reason}）"
                 )
 
             # ETF 轮动：若国债ETF当前持仓权重高于目标权重（例如风险ETF转强需释放仓位），先减仓至目标权重。
@@ -2562,7 +2583,7 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                 if sh_trad and sh_px > 0.0 and sh_pos["last_buy_date"] < latest_date and (cur_sh_val - target_sh_val) > cur_eq_pre * 0.08:
                     trim_qty = _round_buy_qty(SAFE_HAVEN_ETF, cur_sh_val - target_sh_val, sh_px)
                     if 0 < trim_qty < sh_pos["quantity"]:
-                        trim_amt = sh_px * trim_qty
+                        trim_amt = round(sh_px * trim_qty, 2)
                         trim_fee = workbench_v2.calc_trade_fee(SAFE_HAVEN_ETF, "sell", trim_amt)
                         cash += trim_amt - trim_fee
                         trim_pnl = (sh_px - sh_pos["avg_cost"]) * trim_qty - trim_fee
@@ -2581,6 +2602,9 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                             code=SAFE_HAVEN_ETF, name=sh_name, side="sell", quantity=trim_qty, exec_price=sh_px,
                             amount=trim_amt, fee=trim_fee, status="filled", realized_pnl=trim_pnl,
                             reason="国债ETF避险减仓释放风险仓位", stamp=stamp,
+                        )
+                        new_trade_lines.append(
+                            f"减仓 {sh_name}({SAFE_HAVEN_ETF}) {trim_qty}股 @ {sh_px:.3f}（释放风险仓位）"
                         )
 
             # 再执行目标买入
@@ -2650,6 +2674,8 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                         continue
                     cash -= amount + fee
                     total_trades += 1
+                    q_day = str(q.get("trade_date") or "")
+                    buy_day = q_day if (len(q_day) == 10 and q_day > latest_date) else latest_date
                     stop_p = round(px * (1.0 - stop_ratio), 3 if market_feed.is_etf_code(code) else 2)
                     reason = f"自动调仓买入 · {item['reason']}"
                     if code in positions:
@@ -2658,7 +2684,7 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                         new_avg = (old["avg_cost"] * old["quantity"] + amount + fee) / new_qty
                         old["quantity"] = new_qty
                         old["avg_cost"] = new_avg
-                        old["last_buy_date"] = latest_date
+                        old["last_buy_date"] = max(str(old["last_buy_date"]), buy_day)
                         old["highest_price"] = max(old["highest_price"], px)
                         db.execute(
                             """
@@ -2666,7 +2692,7 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                             SET quantity = ?, avg_cost = ?, last_buy_date = ?, highest_price = ?
                             WHERE bot_id = ? AND code = ?
                             """,
-                            (new_qty, new_avg, latest_date, old["highest_price"], int(bot_id), code),
+                            (new_qty, new_avg, old["last_buy_date"], old["highest_price"], int(bot_id), code),
                         )
                     else:
                         avg_cost_incl_fee = (amount + fee) / qty
@@ -2675,8 +2701,8 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                             "name": name,
                             "quantity": qty,
                             "avg_cost": avg_cost_incl_fee,
-                            "opened_date": latest_date,
-                            "last_buy_date": latest_date,
+                            "opened_date": buy_day,
+                            "last_buy_date": buy_day,
                             "highest_price": px,
                             "stop_price": stop_p,
                             "entry_reason": reason[:180],
@@ -2689,13 +2715,17 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                             )
                             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (int(bot_id), code, name, qty, avg_cost_incl_fee, latest_date, latest_date, px, stop_p, reason[:180]),
+                            (int(bot_id), code, name, qty, avg_cost_incl_fee, buy_day, buy_day, px, stop_p, reason[:180]),
                         )
                     _record_bot_order(
-                        db, int(bot_id), trade_date=latest_date, signal_date=latest_date,
+                        db, int(bot_id), trade_date=buy_day, signal_date=latest_date,
                         code=code, name=name, side="buy", quantity=qty, exec_price=px,
                         amount=amount, fee=fee, status="filled", realized_pnl=None,
                         reason=reason, stamp=stamp,
+                    )
+                    px_d = 3 if market_feed.is_etf_code(code) else 2
+                    new_trade_lines.append(
+                        f"买入 {name}({code}) {qty}股 @ {px:.{px_d}f}（{item['reason']}）"
                     )
 
         # 更新持仓最高价并写入当日最新净值
@@ -2737,6 +2767,10 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
             initial_cash=initial_cash, bench_close=bench_close, pos_count=len(positions), regime_note=regime_note,
         )
 
+    if new_trade_lines:
+        workbench_v2.notify_quant_bot_trades(
+            db, int(bot_id), bot_name_for_notify, latest_date, new_trade_lines, feed=feed
+        )
     return get_bot_detail(db, int(bot_id), feed=feed)
 
 
@@ -2761,6 +2795,7 @@ def delete_bot(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -
         db.execute("DELETE FROM v2_quant_positions WHERE bot_id = ?", (int(bot_id),))
         db.execute("DELETE FROM v2_quant_orders WHERE bot_id = ?", (int(bot_id),))
         db.execute("DELETE FROM v2_quant_nav WHERE bot_id = ?", (int(bot_id),))
+        db.execute("DELETE FROM v2_corp_actions_applied WHERE scope_key = ?", (f"bot:{int(bot_id)}",))
         db.execute("DELETE FROM v2_quant_bots WHERE id = ?", (int(bot_id),))
     return {"ok": True, "deleted_id": int(bot_id)}
 
@@ -3199,11 +3234,18 @@ def run_scheduled_sync_all_users(db_target, *, feed: market_feed.MarketFeed | No
             try:
                 sync_bot(conn, bid, force_rebalance=False, feed=feed)
                 synced += 1
-            except (market_feed.MarketDataError, db_backend.OperationalError, db_backend.IntegrityError, KeyError, ValueError, RuntimeError) as exc:
+            except (
+                market_feed.MarketDataError,
+                *db_backend.OperationalError,
+                *db_backend.IntegrityError,
+                KeyError,
+                ValueError,
+                RuntimeError,
+            ) as exc:
                 failed += 1
                 try:
                     conn.rollback()
-                except db_backend.OperationalError:
+                except (*db_backend.OperationalError,):
                     pass
                 print(f"[quant_bg] 同步失败 schema={label} bot_id={bid}: {exc}", file=sys.stderr, flush=True)
 
@@ -3217,11 +3259,11 @@ def run_scheduled_sync_all_users(db_target, *, feed: market_feed.MarketFeed | No
                 try:
                     db.set_search_path(sch, "public")
                     _sync_schema_isolated(db, sch)
-                except (db_backend.OperationalError, RuntimeError, ValueError) as exc:
+                except (*db_backend.OperationalError, RuntimeError, ValueError) as exc:
                     failed += 1
                     try:
                         db.rollback()
-                    except db_backend.OperationalError:
+                    except (*db_backend.OperationalError,):
                         pass
                     print(f"[quant_bg] 切换用户 Schema 失败 schema={sch}: {exc}", file=sys.stderr, flush=True)
         else:

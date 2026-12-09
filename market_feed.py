@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 from concurrent.futures import CancelledError
-from datetime import datetime, time as day_time
+from datetime import date, datetime, time as day_time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import functools
 import gzip
@@ -61,6 +61,8 @@ POOL_DEFS = {
     "watchlist": {"label": "我的自选", "fs": "", "pages": 0},
 }
 
+SECTOR_BOARD_RE = re.compile(r"^BK[0-9]{4}$")
+
 EM_COOLDOWN_SECONDS = 180.0
 
 CSINDEX_URLS = {
@@ -85,6 +87,29 @@ _QQ_SECTOR_PROXIES = (
     ("BK0451", "房地产", "sh512200", "sh.600048", "sh600048", "保利发展"),
     ("BK0448", "通信算力", "sh515880", "sz.300308", "sz300308", "中际旭创"),
 )
+
+_QQ_SECTOR_NAME_MAP: dict[str, str] = {bcode: sname for bcode, sname, *_ in _QQ_SECTOR_PROXIES}
+_QQ_SECTOR_LEADER_MAP: dict[str, str] = {bcode: lcanon for bcode, _, _, lcanon, *_ in _QQ_SECTOR_PROXIES}
+
+
+def normalize_pool_key(pool: str) -> tuple[str, str | None]:
+    """校验并标准化选股池标识：支持常规股票池与 sector:BKxxxx / BKxxxx 行业板块穿透。"""
+    raw = str(pool or "").strip()
+    if raw in POOL_DEFS:
+        return raw, None
+    upper = raw.upper()
+    bcode = upper[7:].strip() if upper.startswith("SECTOR:") else upper
+    if SECTOR_BOARD_RE.fullmatch(bcode):
+        return f"sector:{bcode}", bcode
+    raise ValueError(f"不支持的股票池：{pool}")
+
+
+def pool_display_label(pool: str, sector_name: str | None = None) -> str:
+    norm_pool, bcode = normalize_pool_key(pool)
+    if bcode is None:
+        return POOL_DEFS[norm_pool]["label"]
+    resolved_name = (sector_name or "").strip() or _QQ_SECTOR_NAME_MAP.get(bcode) or bcode
+    return f"行业穿透 · {resolved_name}"
 
 # 科创创业官方成分文件异常时的 80 只高流动性双创龙头兜底名单
 _KCCY_FALLBACK_CODES = (
@@ -1252,7 +1277,7 @@ class MarketFeed:
         em_cooldown_seconds: float = EM_COOLDOWN_SECONDS,
         enable_datacenter_funda: bool | None = None,
     ):
-        self._uses_default_http = http_get is None
+        self._uses_default_http = http_get is None and type(self) is MarketFeed
         self._http_get = http_get if http_get is not None else _default_http_get
         self._clock = clock
         self._time = time_fn
@@ -1264,6 +1289,7 @@ class MarketFeed:
         self._enable_datacenter_funda = self._uses_default_http if enable_datacenter_funda is None else bool(enable_datacenter_funda)
         self._funda_cache = _SHARED_FUNDA_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
         self._ret_cache = _SHARED_RET_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
+        self._sector_name_map = _QQ_SECTOR_NAME_MAP if self._uses_default_http else dict(_QQ_SECTOR_NAME_MAP)
 
     def _now(self) -> datetime:
         return self._clock() if self._clock is not None else datetime.now(SHANGHAI)
@@ -2307,8 +2333,351 @@ class MarketFeed:
 
         _SWR_EXECUTOR.submit_bg(_task)
 
+    def list_sectors(self) -> list[dict]:
+        """返回可穿透选股的一级行业板块列表（含板块代码 BKxxxx、涨跌幅与领涨股）。"""
+        def _load_sectors() -> list[dict]:
+            rows_out: list[dict] = []
+            seen_codes: set[str] = set()
+            if not self._is_em_in_cooldown():
+                try:
+                    sectors_url = (
+                        "https://push2.eastmoney.com/api/qt/clist/get?"
+                        "pn=1&pz=86&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
+                        "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
+                    )
+                    raw_rows = _list_node(_dict_node(self._get_em_json(sectors_url, timeout=5.0), "data"), "diff")
+                    for r in raw_rows:
+                        if not isinstance(r, dict):
+                            continue
+                        fmt = _fmt_sector(r)
+                        bcode = fmt["board_code"].upper()
+                        if SECTOR_BOARD_RE.fullmatch(bcode) and bcode not in seen_codes:
+                            seen_codes.add(bcode)
+                            fmt["board_code"] = bcode
+                            if fmt["name"]:
+                                self._sector_name_map.setdefault(bcode, fmt["name"])
+                            rows_out.append(fmt)
+                except MarketDataError:
+                    rows_out = []
+            if not rows_out:
+                leading, lagging = self._fetch_qq_sectors()
+                for s in (*leading, *lagging):
+                    bcode = str(s.get("board_code", "")).upper()
+                    if SECTOR_BOARD_RE.fullmatch(bcode) and bcode not in seen_codes:
+                        seen_codes.add(bcode)
+                        rows_out.append(dict(s, board_code=bcode))
+                for bcode, sname, _, lead_canon, _, lead_name in _QQ_SECTOR_PROXIES:
+                    if bcode not in seen_codes:
+                        seen_codes.add(bcode)
+                        rows_out.append(
+                            {
+                                "board_code": bcode,
+                                "name": sname,
+                                "pct_change": None,
+                                "leader_name": lead_name,
+                                "leader_code": lead_canon,
+                                "leader_pct": None,
+                            }
+                        )
+            return rows_out
+
+        res = self._cache.get_or_load("sectors:list", _load_sectors, fresh_ttl=30.0, stale_ttl=300.0)
+        return [dict(item) for item in res]
+
+    def stock_events(self, code: str) -> dict:
+        """读取个股最新公告、分红送转除权、限售解禁与财报预约披露，并生成 K 线事件锚点与风险标签。"""
+        canon = normalize_symbol(code)
+        today_str = self._now().date().isoformat()
+        if is_etf_code(canon) or not self._enable_datacenter_funda:
+            return empty_stock_events(canon, today_str)
+
+        def _load_events() -> dict:
+            today_d = self._now().date()
+            digits = canon.split(".")[1]
+            secucode = _to_em_secucode(canon)
+            lift_start = (today_d - timedelta(days=60)).isoformat()
+            lift_end = (today_d + timedelta(days=180)).isoformat()
+
+            def _fetch_ann() -> tuple[list[dict], bool]:
+                url = (
+                    "https://np-anotice-stock.eastmoney.com/api/security/ann?"
+                    f"sr=-1&page_size=10&page_index=1&ann_type=A&client_source=web&stock_list={digits}"
+                )
+                try:
+                    payload = self._get_json(url, timeout=5.0)
+                except MarketDataError:
+                    return [], False
+                raw_list = _list_node(_dict_node(payload, "data"), "list")
+                anns: list[dict] = []
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    title = str(item.get("title") or item.get("title_ch") or "").strip()
+                    if not title:
+                        continue
+                    ndate = _valid_iso_date(item.get("notice_date") or item.get("display_time")) or ""
+                    art_code = str(item.get("art_code") or "").strip()
+                    safe_url = (
+                        f"https://data.eastmoney.com/notices/detail/{digits}/{art_code}.html"
+                        if _ART_CODE_RE.fullmatch(art_code)
+                        else None
+                    )
+                    cols = item.get("columns")
+                    col_txt = " ".join(
+                        str(c.get("column_name", "")) for c in cols if isinstance(c, dict)
+                    ) if isinstance(cols, list) else ""
+                    cat, tone, m_kind = _classify_announcement(title, col_txt)
+                    anns.append(
+                        {
+                            "date": ndate,
+                            "title": title,
+                            "category": cat,
+                            "tone": tone,
+                            "marker_kind": m_kind,
+                            "url": safe_url,
+                        }
+                    )
+                return anns, True
+
+            def _fetch_bonus() -> tuple[list[dict], bool]:
+                flt = quote(f'(SECUCODE="{secucode}")', safe="()=")
+                url = (
+                    "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+                    f"reportName=RPT_SHAREBONUS_DET&filter={flt}&pageSize=6&sortColumns=EX_DIVIDEND_DATE&sortTypes=-1"
+                )
+                try:
+                    payload = self._get_json(url, timeout=5.0)
+                except MarketDataError:
+                    return [], False
+                rows = _list_node(_dict_node(payload, "result"), "data")
+                actions: list[dict] = []
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    ex_date = _valid_iso_date(r.get("EX_DIVIDEND_DATE"))
+                    rep_date = _valid_iso_date(r.get("REPORT_DATE"))
+                    bonus_10 = _num(r.get("BONUS_IT_RATIO"))
+                    if bonus_10 is None:
+                        b_part = _num_or(r.get("BONUS_RATIO"), 0.0)
+                        it_part = _num_or(r.get("IT_RATIO"), 0.0)
+                        bonus_10 = round(b_part + it_part, 6)
+                    cash_10 = _num_or(r.get("PRETAX_BONUS_RMB"), 0.0)
+                    if bonus_10 <= 0.0 and cash_10 <= 0.0:
+                        continue
+                    plan_txt = str(r.get("IMPL_PLAN_PROFILE") or "").strip()
+                    if not plan_txt:
+                        bits = ["10"]
+                        if bonus_10 > 0:
+                            bits.append(f"送转{bonus_10:g}股")
+                        if cash_10 > 0:
+                            bits.append(f"派{cash_10:g}元")
+                        plan_txt = "".join(bits)
+                    actions.append(
+                        {
+                            "ex_date": ex_date,
+                            "report_date": rep_date,
+                            "bonus_share_per_10": round(float(bonus_10), 6),
+                            "cash_div_per_10": round(float(cash_10), 6),
+                            "plan_text": plan_txt,
+                            "progress": str(r.get("ASSIGN_PROGRESS") or "").strip(),
+                        }
+                    )
+                return actions, True
+
+            def _fetch_unlocks() -> tuple[list[dict], bool]:
+                flt = quote(
+                    f'(SECUCODE="{secucode}")(FREE_DATE>=\'{lift_start}\')(FREE_DATE<=\'{lift_end}\')',
+                    safe="()='><",
+                )
+                url = (
+                    "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+                    f"reportName=RPT_LIFT_STAGE&filter={flt}&pageSize=20&sortColumns=FREE_DATE&sortTypes=1"
+                )
+                try:
+                    payload = self._get_json(url, timeout=5.0)
+                except MarketDataError:
+                    return [], False
+                rows = _list_node(_dict_node(payload, "result"), "data")
+                unlocks: list[dict] = []
+                for r in rows:
+                    parsed_u = _parse_em_lift_row(r, today_d=today_d)
+                    if parsed_u is None:
+                        continue
+                    days_to = int(parsed_u["days_until"])
+                    if days_to < -60 or days_to > 180:
+                        continue
+                    unlocks.append(parsed_u)
+                unlocks.sort(key=lambda u: u["free_date"])
+                return unlocks, True
+
+            def _fetch_earnings() -> tuple[list[dict], bool]:
+                flt = quote(f'(SECUCODE="{secucode}")', safe="()=")
+                url = (
+                    "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+                    f"reportName=RPT_PUBLIC_OP_NEWPREDICT&filter={flt}&pageSize=4&sortColumns=APPOINT_PUBLISH_DATE&sortTypes=-1"
+                )
+                try:
+                    payload = self._get_json(url, timeout=4.5)
+                except MarketDataError:
+                    return [], False
+                rows = _list_node(_dict_node(payload, "result"), "data")
+                earnings: list[dict] = []
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    ap_d = _valid_iso_date(r.get("APPOINT_PUBLISH_DATE"))
+                    ac_d = _valid_iso_date(r.get("ACTUAL_PUBLISH_DATE"))
+                    rname = str(r.get("REPORT_TYPE_NAME") or r.get("REPORT_DATE") or "定期报告").strip()[:20]
+                    pub_d = ac_d if ac_d is not None else ap_d
+                    if not pub_d:
+                        continue
+                    earnings.append(
+                        {
+                            "report_name": rname,
+                            "publish_date": pub_d,
+                            "is_actual": ac_d is not None,
+                        }
+                    )
+                return earnings, True
+
+            f_bonus = _IO_EXECUTOR.submit(_fetch_bonus)
+            f_unlock = _IO_EXECUTOR.submit(_fetch_unlocks)
+            f_earn = _IO_EXECUTOR.submit(_fetch_earnings)
+            anns, ann_ok = _fetch_ann()
+            actions, bonus_ok = f_bonus.result()
+            unlocks, unlock_ok = f_unlock.result()
+            earnings, earn_ok = f_earn.result()
+            if not (ann_ok or bonus_ok or unlock_ok or earn_ok):
+                raise MarketDataError(f"暂时无法获取 {canon} 的公司事件数据")
+
+            assembled = _assemble_stock_events(
+                canon,
+                today_d=today_d,
+                announcements=anns,
+                corporate_actions=actions,
+                unlocks=unlocks,
+                earnings=earnings,
+            )
+            assembled["_unlocks_ok"] = unlock_ok
+            assembled["_all_ok"] = bool(ann_ok and bonus_ok and unlock_ok and earn_ok)
+            return assembled
+
+        try:
+            res = self._funda_cache.get_or_load(
+                f"events:{canon}",
+                _load_events,
+                fresh_ttl=1800.0,
+                stale_ttl=21600.0,
+                ttl_resolver=lambda ev: (1800.0, 21600.0) if ev.get("_all_ok", True) else (20.0, 45.0),
+            )
+        except MarketDataError:
+            return empty_stock_events(canon, today_str)
+        return _clone_stock_events(res)
+
+    def batch_event_risks(self, codes: list[str]) -> dict[str, list[str]]:
+        """批量检测未来 45 日大额限售解禁与已缓存减持/立案风险标签，供选股雷达一键排雷。"""
+        if not codes:
+            return {}
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in codes:
+            sym = normalize_symbol(raw)
+            if not is_etf_code(sym) and sym not in seen:
+                seen.add(sym)
+                normalized.append(sym)
+        if not normalized:
+            return {}
+
+        out: dict[str, list[str]] = {}
+        missing_lift: list[str] = []
+        for sym in normalized:
+            state, ev_cached = self._funda_cache.inspect(f"events:{sym}")
+            if state in ("fresh", "stale") and isinstance(ev_cached, dict):
+                flags = ev_cached.get("risk_flags")
+                if isinstance(flags, list) and flags:
+                    out[sym] = [str(x) for x in flags]
+                if ev_cached.get("_unlocks_ok", True):
+                    continue
+            l_state, l_cached = self._funda_cache.inspect(f"lift45:{sym}")
+            if l_state in ("fresh", "stale") and isinstance(l_cached, (list, tuple)):
+                if l_cached:
+                    bucket = out.setdefault(sym, [])
+                    for item in l_cached:
+                        s_item = str(item)
+                        if s_item not in bucket:
+                            bucket.append(s_item)
+            elif self._enable_datacenter_funda:
+                missing_lift.append(sym)
+
+        if not missing_lift:
+            return out
+
+        today_d = self._now().date()
+        start_s = today_d.isoformat()
+        end_s = (today_d + timedelta(days=45)).isoformat()
+        page_size = 200
+        for i in range(0, len(missing_lift), 75):
+            chunk = missing_lift[i : i + 75]
+            in_list = ",".join(f'"{_to_em_secucode(c)}"' for c in chunk)
+            flt = quote(f"(SECUCODE in ({in_list}))(FREE_DATE>='{start_s}')(FREE_DATE<='{end_s}')", safe="()='><")
+            rows: list[dict] = []
+            chunk_ok = True
+            page_num = 1
+            while True:
+                url = (
+                    "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+                    f"reportName=RPT_LIFT_STAGE&filter={flt}&pageSize={page_size}&pageNumber={page_num}&sortColumns=FREE_DATE&sortTypes=1"
+                )
+                try:
+                    payload = self._get_json(url, timeout=5.5)
+                except MarketDataError:
+                    chunk_ok = False
+                    break
+                page_rows = _list_node(_dict_node(payload, "result"), "data")
+                rows.extend(page_rows)
+                if len(page_rows) < page_size or page_num >= 5:
+                    break
+                page_num += 1
+            if not chunk_ok:
+                continue
+            chunk_hits: dict[str, list[str]] = {}
+            for r in rows:
+                parsed_u = _parse_em_lift_row(r, today_d=today_d)
+                if parsed_u is None:
+                    continue
+                canon_hit = parsed_u["code"]
+                if canon_hit is None:
+                    continue
+                fdate = parsed_u["free_date"]
+                days_to = int(parsed_u["days_until"])
+                if days_to < 0 or days_to > 45:
+                    continue
+                ratio_pct = parsed_u["ratio_pct"]
+                cap_yi = parsed_u["market_cap_yi"]
+                has_big_ratio = ratio_pct is not None and ratio_pct >= 3.0
+                has_big_cap = cap_yi is not None and cap_yi >= 8.0
+                if has_big_ratio or has_big_cap:
+                    tag = (
+                        f"{fdate} 限售解禁({ratio_pct:.1f}%)"
+                        if (ratio_pct is not None and ratio_pct > 0.0)
+                        else f"{fdate} 解禁约{(cap_yi or 0.0):.1f}亿"
+                    )
+                    bucket = chunk_hits.setdefault(canon_hit, [])
+                    if tag not in bucket:
+                        bucket.append(tag)
+            for sym in chunk:
+                tags = chunk_hits.get(sym, [])
+                self._funda_cache.set(f"lift45:{sym}", tuple(tags), ttl=21600.0, stale_ttl=86400.0)
+                if tags:
+                    bucket = out.setdefault(sym, [])
+                    for t_item in tags:
+                        if t_item not in bucket:
+                            bucket.append(t_item)
+        return out
+
     def _load_pool_tencent(self, pool: str) -> list[dict]:
         """东财不可达时，通过中证官方成份股名单 + 腾讯 55 股并发分片批量盘口完成选股池容灾。"""
+        norm_pool, bcode = normalize_pool_key(pool)
         codes: list[str] = []
         seen: set[str] = set()
 
@@ -2318,17 +2687,17 @@ class MarketFeed:
                     seen.add(c)
                     codes.append(c)
 
-        if pool == "hs300":
+        if norm_pool == "hs300":
             _extend_unique(self._get_csindex_codes("000300"))
-        elif pool == "zz500":
+        elif norm_pool == "zz500":
             _extend_unique(self._get_csindex_codes("000905"))
-        elif pool == "cyb":
+        elif norm_pool == "cyb":
             try:
                 _extend_unique(c for c in self._get_csindex_codes("931643") if c.startswith("sz.30"))
             except MarketDataError:
                 pass
             _extend_unique(c for c in _KCCY_FALLBACK_CODES if c.startswith("sz.30"))
-        elif pool == "kccy":
+        elif norm_pool == "kccy":
             fut_931 = _IO_EXECUTOR.submit(self._get_csindex_codes, "931643")
             got_any = False
             try:
@@ -2344,9 +2713,14 @@ class MarketFeed:
                     _extend_unique(_KCCY_FALLBACK_CODES)
                 else:
                     _extend_unique(_KCCY_FALLBACK_CODES[:40])
-        elif pool == "active":
+        elif norm_pool == "active" or bcode is not None:
+            if bcode is not None and bcode in _QQ_SECTOR_LEADER_MAP:
+                _extend_unique([_QQ_SECTOR_LEADER_MAP[bcode]])
             fut_688 = _IO_EXECUTOR.submit(self._get_csindex_codes, "000688")
-            _extend_unique(self._get_csindex_codes("000300"))
+            try:
+                _extend_unique(self._get_csindex_codes("000300"))
+            except MarketDataError:
+                _extend_unique(_KCCY_FALLBACK_CODES)
             try:
                 _extend_unique(fut_688.result())
             except MarketDataError:
@@ -2373,7 +2747,21 @@ class MarketFeed:
         if not items:
             raise MarketDataError(f"无法获取股票池 {pool} 的实时行情")
 
-        if pool == "active":
+        if bcode is not None:
+            self._enrich_items_meta(items, fetch_funda=self._enable_datacenter_funda)
+            sec_hint = self._sector_name_map.get(bcode, "")
+            leader_c = _QQ_SECTOR_LEADER_MAP.get(bcode)
+            if sec_hint:
+                key2 = sec_hint[:2]
+                matched = [
+                    it for it in items
+                    if it["code"] == leader_c or (key2 and key2 in str(it.get("industry", "")))
+                ]
+                if matched:
+                    return matched
+            return items[:60]
+
+        if norm_pool == "active":
             items.sort(
                 key=lambda x: float(x["amount_yuan"]) if x.get("amount_yuan") is not None else 0.0,
                 reverse=True,
@@ -2382,10 +2770,9 @@ class MarketFeed:
         return items
 
     def pool_snapshot(self, pool: str = "hs300", *, watch_codes: list[str] | None = None) -> list[dict]:
-        """拉取指定选股池截面行情与财务指标（每页 100 条并发分页，东财熔断时自动切中证+腾讯容灾）。"""
-        if pool not in POOL_DEFS:
-            raise ValueError(f"不支持的股票池：{pool}")
-        if pool == "watchlist":
+        """拉取指定选股池或行业板块 BKxxxx 截面行情与财务指标（每页 100 条并发分页，东财熔断时自动切中证+腾讯容灾）。"""
+        norm_pool, bcode = normalize_pool_key(pool)
+        if norm_pool == "watchlist":
             codes = watch_codes if watch_codes is not None else []
             if not codes:
                 return []
@@ -2394,11 +2781,15 @@ class MarketFeed:
 
         def _load_pool() -> list[dict]:
             if self._is_em_in_cooldown():
-                return self._load_pool_tencent(pool)
+                return self._load_pool_tencent(norm_pool)
 
-            spec = POOL_DEFS[pool]
-            fs = spec["fs"]
-            pages = int(spec["pages"])
+            if bcode is not None:
+                fs = f"b:{bcode}+f:!50"
+                pages = 2
+            else:
+                spec = POOL_DEFS[norm_pool]
+                fs = spec["fs"]
+                pages = int(spec["pages"])
             fields = "f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115"
 
             def _fetch_page(pn: int) -> list[dict]:
@@ -2424,7 +2815,7 @@ class MarketFeed:
                             fut.cancel()
                         raise
             except MarketDataError:
-                return self._load_pool_tencent(pool)
+                return self._load_pool_tencent(norm_pool)
 
             parsed: list[dict] = []
             seen: set[str] = set()
@@ -2451,12 +2842,15 @@ class MarketFeed:
                 is_st = "ST" in name.upper() or "退" in name
                 tradable = price is not None and price > 0 and ((vol_lots is not None and vol_lots > 0) or (open_p is not None and open_p > 0))
                 raw_ind = r.get("f100")
+                ind_name = str(raw_ind).strip() if raw_ind not in (None, "", "-") else "—"
+                if bcode is not None and ind_name != "—":
+                    self._sector_name_map.setdefault(bcode, ind_name)
                 parsed.append(
                     {
                         "code": canon,
                         "name": name,
                         "board": board_name(canon),
-                        "industry": str(raw_ind).strip() if raw_ind not in (None, "", "-") else "—",
+                        "industry": ind_name,
                         "price": eff_price,
                         "open": open_p,
                         "high": _num(r.get("f15")),
@@ -2482,7 +2876,7 @@ class MarketFeed:
                     }
                 )
             if not parsed:
-                return self._load_pool_tencent(pool)
+                return self._load_pool_tencent(norm_pool)
             return parsed
 
         def _load_pool_enriched() -> list[dict]:
@@ -2490,8 +2884,200 @@ class MarketFeed:
             self._enrich_items_meta(pool_rows, fetch_funda=self._enable_datacenter_funda)
             return pool_rows
 
-        res = self._cache.get_or_load(f"pool:{pool}", _load_pool_enriched, fresh_ttl=12.0, stale_ttl=90.0)
+        res = self._cache.get_or_load(f"pool:{norm_pool}", _load_pool_enriched, fresh_ttl=12.0, stale_ttl=90.0)
         return list(res)
+
+
+_ART_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{2,80}$")
+
+
+def _valid_iso_date(raw: object) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()[:10]
+    if len(s) != 10:
+        return None
+    try:
+        d = date.fromisoformat(s)
+    except ValueError:
+        return None
+    return s if d.isoformat() == s else None
+
+
+def _parse_em_lift_row(r: object, *, today_d: date) -> dict | None:
+    """统一解析东财 RPT_LIFT_STAGE 单行记录（比例固定为占总股本小数口径 0..1，市值优先按万股×最新价换算亿元，单列回退元/1e8）。"""
+    if not isinstance(r, dict):
+        return None
+    fdate = _valid_iso_date(r.get("FREE_DATE"))
+    if fdate is None:
+        return None
+    days_to = (date.fromisoformat(fdate) - today_d).days
+    raw_ratio = _num(r.get("TOTAL_RATIO"))
+    if raw_ratio is None:
+        raw_ratio = _num(r.get("TOTALSHARES_RATIO"))
+    if raw_ratio is None:
+        raw_ratio = _num(r.get("FREE_SHARES_RATIO"))
+    ratio_pct = round(raw_ratio * 100.0, 2) if (raw_ratio is not None and raw_ratio >= 0.0) else None
+
+    shares_wan = _num(r.get("CURRENT_FREE_SHARES"))
+    px_new = _num(r.get("NEW"))
+    if shares_wan is not None and shares_wan >= 0.0 and px_new is not None and px_new > 0.0:
+        cap_yi: float | None = round((shares_wan * px_new) / 1e4, 2)
+    else:
+        raw_cap = _num(r.get("LIFT_MARKET_CAP"))
+        if raw_cap is None:
+            raw_cap = _num(r.get("FREE_MARKET_CAP"))
+        cap_yi = round(raw_cap / 1e8, 2) if (raw_cap is not None and raw_cap >= 0.0) else None
+
+    return {
+        "code": _from_em_secucode(r.get("SECUCODE", "")),
+        "free_date": fdate,
+        "days_until": days_to,
+        "ratio_pct": ratio_pct,
+        "market_cap_yi": cap_yi,
+        "share_type": str(r.get("FREE_SHARES_TYPE") or r.get("SHARES_TYPE") or "限售股解禁").strip(),
+    }
+
+
+def _clone_stock_events(ev: dict) -> dict:
+    return {
+        "code": ev.get("code"),
+        "updated_date": ev.get("updated_date"),
+        "announcements": [dict(x) for x in ev.get("announcements", ())],
+        "corporate_actions": [dict(x) for x in ev.get("corporate_actions", ())],
+        "unlocks": [dict(x) for x in ev.get("unlocks", ())],
+        "earnings": [dict(x) for x in ev.get("earnings", ())],
+        "chart_markers": [dict(x) for x in ev.get("chart_markers", ())],
+        "risk_flags": [str(x) for x in ev.get("risk_flags", ())],
+        "has_event_risk": bool(ev.get("has_event_risk")),
+    }
+
+
+def empty_stock_events(code: str, updated_date: str | None = None) -> dict:
+    canon = normalize_symbol(code)
+    return {
+        "code": canon,
+        "updated_date": updated_date,
+        "announcements": [],
+        "corporate_actions": [],
+        "unlocks": [],
+        "earnings": [],
+        "chart_markers": [],
+        "risk_flags": [],
+        "has_event_risk": False,
+    }
+
+
+_ANN_RISK_WORDS = ("减持", "立案", "警示函", "监管函", "行政处罚", "退市", "违规", "冻结", "司法拍卖", "大额预亏", "业绩预亏")
+_ANN_BULL_WORDS = ("增持", "回购", "中标", "重大合同", "业绩预增", "大幅增长", "扭亏为盈", "战略合作")
+_ANN_DIV_WORDS = ("权益分派", "利润分配", "分红派息", "除权除息", "高送转")
+_ANN_EARN_WORDS = ("年度报告", "半年度报告", "一季度报告", "三季度报告", "业绩快报", "业绩预告")
+
+
+def _classify_announcement(title: str, col_txt: str = "") -> tuple[str, str, str]:
+    merged = f"{title} {col_txt}"
+    if "限售" in merged and ("解禁" in merged or "上市流通" in merged):
+        return "限售解禁", "bear", "U"
+    if any(w in merged for w in _ANN_RISK_WORDS):
+        return "风险/减持", "bear", "R"
+    if any(w in merged for w in _ANN_DIV_WORDS):
+        return "分红除权", "bull", "D"
+    if any(w in merged for w in _ANN_EARN_WORDS):
+        return "财报业绩", "watch", "E"
+    if any(w in merged for w in _ANN_BULL_WORDS):
+        return "利好催化", "bull", "N"
+    return "公司公告", "neutral", ""
+
+
+def _assemble_stock_events(
+    canon: str,
+    *,
+    today_d: date,
+    announcements: list[dict],
+    corporate_actions: list[dict],
+    unlocks: list[dict],
+    earnings: list[dict],
+) -> dict:
+    markers_by_day: dict[str, dict] = {}
+    risk_flags: list[str] = []
+
+    def _put_marker(day_s: str | None, kind: str, label: str, tone: str, detail: str, priority: int) -> None:
+        valid_day = _valid_iso_date(day_s)
+        if valid_day is None:
+            return
+        prev = markers_by_day.get(valid_day)
+        if prev is not None and int(prev["_prio"]) >= priority:
+            return
+        markers_by_day[valid_day] = {
+            "date": valid_day,
+            "kind": kind,
+            "label": label,
+            "tone": tone,
+            "detail": detail,
+            "_prio": priority,
+        }
+
+    for act in corporate_actions:
+        ex_d = act.get("ex_date")
+        if ex_d:
+            _put_marker(ex_d, "D", "除权除息", "bull", f"{ex_d} 除权除息：{act['plan_text']}", 4)
+
+    clean_unlocks: list[dict] = []
+    for u in unlocks:
+        u_clean = {k: v for k, v in u.items() if k != "code"}
+        clean_unlocks.append(u_clean)
+        fd = u_clean.get("free_date")
+        days_to = int(u_clean.get("days_until", 999))
+        ratio = u_clean.get("ratio_pct")
+        cap_yi = u_clean.get("market_cap_yi")
+        desc = f"{fd} {u_clean.get('share_type', '限售解禁')}"
+        if ratio is not None:
+            desc += f"（占股本 {ratio:.2f}%）"
+        elif cap_yi is not None:
+            desc += f"（约 {cap_yi:.2f} 亿元）"
+        _put_marker(fd, "U", "限售解禁", "bear", desc, 5)
+        if 0 <= days_to <= 45 and ((ratio is not None and ratio >= 3.0) or (cap_yi is not None and cap_yi >= 8.0)):
+            tag = (
+                f"{days_to}日后解禁({ratio:.1f}%)"
+                if (ratio is not None and ratio > 0.0)
+                else f"{days_to}日后解禁({(cap_yi or 0.0):.1f}亿)"
+            )
+            if tag not in risk_flags:
+                risk_flags.append(tag)
+
+    for e in earnings:
+        pd = e.get("publish_date")
+        tag_lbl = "财报披露" if e.get("is_actual") else "预约财报"
+        _put_marker(pd, "E", tag_lbl, "watch", f"{pd} {e.get('report_name', '定期报告')}{tag_lbl}", 3)
+
+    for ann in announcements:
+        nd = _valid_iso_date(ann.get("date"))
+        mk = ann.get("marker_kind")
+        title = str(ann.get("title", ""))
+        if mk and nd:
+            _put_marker(nd, mk, str(ann.get("category", "公告")), str(ann.get("tone", "neutral")), title[:72], 2)
+        if ann.get("category") == "风险/减持" and nd:
+            age = (today_d - date.fromisoformat(nd)).days
+            if -2 <= age <= 30:
+                short_flag = "近期减持计划" if "减持" in title else "近期监管/风险公告"
+                if short_flag not in risk_flags:
+                    risk_flags.append(short_flag)
+
+    chart_markers = [
+        {k: v for k, v in item.items() if k != "_prio"}
+        for item in sorted(markers_by_day.values(), key=lambda x: x["date"])
+    ]
+    return {
+        "code": canon,
+        "updated_date": today_d.isoformat(),
+        "announcements": announcements[:8],
+        "corporate_actions": corporate_actions[:6],
+        "unlocks": clean_unlocks[:6],
+        "earnings": earnings[:4],
+        "chart_markers": chart_markers,
+        "risk_flags": risk_flags,
+        "has_event_risk": bool(risk_flags),
+    }
 
 
 _DEFAULT_FEED = MarketFeed()

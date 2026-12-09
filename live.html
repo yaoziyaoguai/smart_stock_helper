@@ -39,7 +39,8 @@
         });
         dataUrl = '/api/v2/bootstrap?' + q;
       } else if (route === 'screener') {
-        dataUrl = '/api/v2/screener?pool=hs300&mode=swing&rating=all';
+        const scQ = new URLSearchParams({pool: params.get('pool') || 'hs300', mode: 'swing', rating: 'all'});
+        dataUrl = '/api/v2/screener?' + scQ;
       } else if (route === 'review') {
         dataUrl = '/api/v2/review?mode=swing';
       }
@@ -147,8 +148,8 @@
             <dd>选股雷达对 300–500 只股按盘口与财报快速初筛；点进「看盘」或「每日复盘」后会结合 160 日复权均线、MACD、KDJ、RSI 重算完整评分。</dd>
           </div>
           <div>
-            <dt>7×24 模拟盘与 T+1 规则</dt>
-            <dd>收盘或周末均可预埋限价/市价单，系统将在下一交易时段按开盘价与盘中高低点自动撮合，遵循 A 股 T+1、科创板 200 股起步及真实佣金印花税。</dd>
+            <dt>7×24 模拟盘、智能条件单 / OCO 与实盘导入</dt>
+            <dd>支持限价/市价预埋、破位止损、移动跟踪止盈、双边 OCO 保护单及除权除息自动校准；也可在「模拟交易」一键导入券商实盘持仓 CSV 做组合相关性诊断。</dd>
           </div>
         </dl>
       </div>
@@ -203,6 +204,16 @@
         <button type="button" class="v2-icon-btn" id="quant-bot-close" aria-label="关闭策略舱详情">✕</button>
       </div>
       <div id="quant-bot-body"></div>
+    </div>
+  </div>
+
+  <div id="import-pos-modal" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="import-pos-title" hidden>
+    <div class="v2-modal wide">
+      <div class="v2-modal-head">
+        <h2 id="import-pos-title">导入实盘券商持仓（CSV / 文本）</h2>
+        <button type="button" class="v2-icon-btn" id="import-pos-close" aria-label="关闭持仓导入弹窗">✕</button>
+      </div>
+      <div id="import-pos-body"></div>
     </div>
   </div>
 

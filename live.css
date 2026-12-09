@@ -1968,3 +1968,350 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ==================== 观市 2.1 新增产品能力样式 ==================== */
+.sector-chip .sector-jump-btn {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 750;
+  cursor: pointer;
+}
+.sector-chip .sector-jump-btn:hover {
+  color: var(--brand-c);
+  text-decoration: underline;
+}
+
+/* 个股事件、财报、解禁与除权雷达 */
+.event-radar-card {
+  padding: 13px 16px;
+}
+.event-radar-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 12px;
+  align-items: start;
+}
+.event-flag-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.event-box-stack {
+  display: grid;
+  gap: 7px;
+}
+.event-mini-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.event-mini-box b {
+  color: var(--text);
+}
+.event-ann-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  max-height: 165px;
+  overflow-y: auto;
+}
+.event-ann-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.event-ann-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.event-ann-title a {
+  color: var(--text);
+  text-decoration: none;
+}
+.event-ann-title a:hover {
+  color: var(--brand-c);
+  text-decoration: underline;
+}
+
+/* Tool-Calling AI 投研副驾快捷提示词与工具轨迹卡片 */
+.copilot-quick-chips {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.copilot-quick-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-sub);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  padding: 3px 9px;
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s;
+}
+.copilot-quick-btn:hover {
+  border-color: var(--brand-c);
+  color: var(--brand-c);
+}
+.copilot-trace-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.copilot-trace-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--brand-soft);
+  color: var(--brand-c);
+  font-size: 11px;
+  font-weight: 680;
+}
+.copilot-plan-card {
+  margin-top: 7px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 选股雷达：板块穿透条与多因子高级筛选面板 */
+.screener-sector-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.sector-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.sector-pill-btn:hover {
+  border-color: var(--brand-c);
+}
+.sector-pill-btn.active {
+  border-color: var(--brand-c);
+  background: var(--brand-soft);
+  color: var(--brand-c);
+}
+.screener-filter-panel {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: grid;
+  gap: 10px;
+}
+.screener-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+.screener-filter-grid > * {
+  min-width: 0;
+}
+.screener-filter-grid input,
+.screener-filter-grid select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  min-height: 31px;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: var(--surface);
+}
+.screener-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.screener-checks {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text);
+}
+.screener-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+/* 模拟委托台：普通单 / 智能条件单 & OCO 模式切换 */
+.ticket-mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.ticket-mode-tabs button {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 12.5px;
+  font-weight: 700;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+.ticket-mode-tabs button.active {
+  background: var(--surface);
+  color: var(--brand-c);
+  box-shadow: var(--shadow-sm);
+}
+.bracket-box {
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
+  display: grid;
+  gap: 6px;
+}
+
+/* 组合风险暴露与 60 日相关性热力矩阵 */
+.analytics-grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 14px;
+  align-items: start;
+}
+.exposure-list {
+  display: grid;
+  gap: 8px;
+}
+.exposure-row {
+  display: grid;
+  grid-template-columns: 98px minmax(0, 1fr) 54px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.exposure-track {
+  height: 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.exposure-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--brand-c);
+}
+.exposure-fill.high {
+  background: var(--up-c);
+}
+.corr-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 3px;
+  font-size: 11.5px;
+}
+.corr-table th,
+.corr-table td {
+  padding: 6px 5px;
+  text-align: center;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+.corr-table th {
+  color: var(--text-sub);
+  font-weight: 700;
+  background: var(--surface-2);
+}
+.corr-cell-hi {
+  background: var(--up-bg);
+  color: var(--up-c);
+  font-weight: 800;
+}
+.corr-cell-mid {
+  background: var(--brand-soft);
+  color: var(--brand-c);
+  font-weight: 700;
+}
+.corr-cell-neg {
+  background: var(--down-bg);
+  color: var(--down-c);
+  font-weight: 700;
+}
+.corr-cell-low {
+  background: var(--surface-2);
+  color: var(--text-sub);
+}
+
+@media (max-width: 980px) {
+  .event-radar-grid,
+  .analytics-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .screener-filter-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 640px) {
+  .screener-filter-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .trade-subnav {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .trade-subnav button {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+}

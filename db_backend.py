@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import functools
 import os
 from pathlib import Path
@@ -21,6 +21,10 @@ DEFAULT_DB = Path.home() / ".guanshi" / "personal.sqlite3"
 IntegrityError = (sqlite3.IntegrityError, psycopg.IntegrityError)
 InterfaceError = (sqlite3.InterfaceError, psycopg.InterfaceError)
 OperationalError = (sqlite3.OperationalError, psycopg.OperationalError, psycopg.InterfaceError)
+
+
+class TenantWorkspaceError(RuntimeError):
+    """多租户独立 Schema 尚未初始化或切换校验失败（安全向前端返回 503 提示，避免捕获裸 RuntimeError）。"""
 
 _USER_SCHEMA_RE = re.compile(r"^user_[0-9]+$")
 _VALID_SCHEMA_RE = re.compile(r"^(?:public|research|user_[0-9]+)$")
@@ -458,11 +462,40 @@ class PgConnection:
                 actual = cur.fetchone()
                 if actual is None or actual[0] != validated[0]:
                     cur.execute(f"{scope} search_path TO public")
-                    raise RuntimeError(f"用户独立空间 {validated[0]} 尚未就绪，已拒绝回退至共享空间")
+                    if local:
+                        self._local_search_path = ("public",)
+                    else:
+                        self._search_path = ("public",)
+                        self._local_search_path = None
+                    raise TenantWorkspaceError(f"用户独立空间 {validated[0]} 尚未就绪，已拒绝回退至共享空间")
         if local:
             self._local_search_path = validated
         else:
             self._search_path = validated
+            self._local_search_path = None
+
+    def rollback(self) -> None:
+        raw = getattr(self, "_conn", None)
+        saved_sp = None
+        if self._manual_saved_search_path is not None:
+            saved_sp = self._manual_saved_search_path
+        elif self._tx_search_paths:
+            saved_sp = self._tx_search_paths[0][0]
+        need_rb = self._manual_begin or self._tx_depth > 0
+        try:
+            if raw is not None and not raw.closed and not raw.broken:
+                tx_status = raw.info.transaction_status
+                if need_rb or tx_status in (TransactionStatus.INTRANS, TransactionStatus.INERROR):
+                    with raw.cursor() as cur:
+                        cur.execute("ROLLBACK")
+        finally:
+            self._manual_begin = False
+            self._tx_depth = 0
+            self._local_search_path = None
+            self._tx_search_paths.clear()
+            self._manual_saved_search_path = None
+            if saved_sp is not None:
+                self._search_path = saved_sp
 
     def execute(self, sql: str, params=None) -> PgCursor:
         no_params = params is None or (isinstance(params, (tuple, list)) and len(params) == 0)
@@ -527,6 +560,8 @@ class PgConnection:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._tx_depth <= 0:
+            return
         self._tx_depth -= 1
         saved_sp, saved_local = self._tx_search_paths.pop() if self._tx_search_paths else (self._search_path, None)
         if self._tx_depth == 0 and not self._manual_begin:
@@ -895,6 +930,27 @@ def _create_personal_tables_pg(db: PgConnection, schema: str) -> None:
     import workbench_v2
     for v2_sql in workbench_v2.v2_personal_ddl(s, pg=True):
         db.execute(v2_sql)
+    prev_local = db._local_search_path
+    prev_session = db._search_path
+    use_local = db.in_transaction
+    target_sp = (s, "public") if s != "public" else ("public",)
+    db.set_search_path(*target_sp, local=use_local)
+    try:
+        workbench_v2._ensure_v2_columns_locked(db, s, pg=True)
+    finally:
+        raw_conn = getattr(db, "_conn", None)
+        tx_in_error = (
+            raw_conn is not None
+            and not raw_conn.closed
+            and not raw_conn.broken
+            and raw_conn.info.transaction_status == TransactionStatus.INERROR
+        )
+        if not tx_in_error:
+            if use_local:
+                restore_sp = prev_local if prev_local is not None else prev_session
+                db.set_search_path(*restore_sp, local=True)
+            else:
+                db.set_search_path(*prev_session, local=False)
 
 
 def init_pg_core(db: PgConnection) -> None:

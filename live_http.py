@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -255,6 +256,26 @@ def _reject_nonfinite_json(token: str):
     raise ValueError(f"JSON 不支持非有限数值：{token}")
 
 
+def _opt_float_q(query: dict, key: str) -> float | None:
+    raw = query.get(key)
+    if raw is None:
+        return None
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    try:
+        val = float(txt)
+    except ValueError as exc:
+        raise ValueError(f"参数 {key} 须为有效数字") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"参数 {key} 须为有限数字")
+    return val
+
+
+def _bool_q(query: dict, key: str) -> bool:
+    return str(query.get(key, "")).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _is_trusted_proxy_peer(peer: str, *, allow_private_bridge: bool) -> bool:
     if peer in {"127.0.0.1", "::1"}:
         return True
@@ -291,6 +312,9 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         return boot
     if path == "/api/v2/overview" and method == "GET":
         return feed.market_overview()
+    if path == "/api/v2/sectors" and method == "GET":
+        sectors = feed.list_sectors()
+        return {"items": sectors, "sectors": sectors}
     if path == "/api/v2/search" and method == "GET":
         q = query.get("q", "").strip()
         return {"items": feed.search_stocks(q, limit=12) if q else []}
@@ -302,6 +326,9 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         return workbench_v2.inspect_stock_workspace(
             db, code, period=period, mode=mode, include_backtest=inc_bt, feed=feed
         )
+    if path == "/api/v2/stock/events" and method == "GET":
+        code = market_feed.normalize_symbol(string_field(query, "code"))
+        return feed.stock_events(code)
     if path == "/api/v2/watchlist" and method == "GET":
         return {"items": workbench_v2.get_watchlist(db, mode=query.get("mode", "swing"), feed=feed)}
     if path == "/api/v2/watchlist" and method == "POST":
@@ -328,10 +355,28 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             offset=offset_val,
             sort_by=query.get("sort_by", "total_score"),
             sort_dir=query.get("sort_dir", "desc"),
+            industry=query.get("industry", ""),
+            min_score=_opt_float_q(query, "min_score"),
+            min_roe=_opt_float_q(query, "min_roe"),
+            max_pe=_opt_float_q(query, "max_pe"),
+            min_mv=_opt_float_q(query, "min_mv"),
+            max_mv=_opt_float_q(query, "max_mv"),
+            min_turnover=_opt_float_q(query, "min_turnover"),
+            max_turnover=_opt_float_q(query, "max_turnover"),
+            min_vol_ratio=_opt_float_q(query, "min_vol_ratio"),
+            above_ma20=_bool_q(query, "above_ma20"),
+            exclude_st=_bool_q(query, "exclude_st"),
+            exclude_bse=_bool_q(query, "exclude_bse"),
+            exclude_event_risk=_bool_q(query, "exclude_event_risk"),
+            enrich_bars=_bool_q(query, "enrich_bars"),
             feed=feed,
         )
     if path == "/api/v2/account" and method == "GET":
         return workbench_v2.get_account_overview(db, feed=feed)
+    if path == "/api/v2/account/import" and method == "POST":
+        return workbench_v2.import_broker_positions(db, body, feed=feed)
+    if path == "/api/v2/analytics" and method == "GET":
+        return workbench_v2.get_trading_analytics(db, feed=feed)
     if path == "/api/v2/orders" and method == "POST":
         return workbench_v2.submit_order(db, body, feed=feed)
     if path == "/api/v2/orders/cancel" and method == "POST":
@@ -342,6 +387,29 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             return workbench_v2.cancel_order(db, raw_id, feed=feed)
         except KeyError as exc:
             raise app.NotFound(str(exc)) from exc
+    if path == "/api/v2/conditional-orders" and method == "GET":
+        return {"items": workbench_v2.list_conditional_orders(db, status_filter=query.get("status", "all"))}
+    if path == "/api/v2/conditional-orders" and method == "POST":
+        return workbench_v2.create_conditional_order(db, body, feed=feed)
+    if path == "/api/v2/conditional-orders/cancel" and method == "POST":
+        raw_cid = body.get("cond_id", body.get("id"))
+        if type(raw_cid) is not int or raw_cid <= 0:
+            raise ValueError("请提供有效的条件单编号")
+        try:
+            return workbench_v2.cancel_conditional_order(
+                db,
+                raw_cid,
+                cancel_oco_group=bool(body.get("cancel_oco_group")),
+                feed=feed,
+            )
+        except KeyError as exc:
+            raise app.NotFound(str(exc)) from exc
+    if path == "/api/v2/alerts/settings" and method == "GET":
+        return workbench_v2.get_alert_settings(db, feed=feed)
+    if path == "/api/v2/alerts/settings" and method == "POST":
+        return workbench_v2.save_alert_settings(db, body, feed=feed)
+    if path == "/api/v2/alerts/test" and method == "POST":
+        return workbench_v2.send_test_alert(db, body, feed=feed)
     if path == "/api/v2/account/reset" and method == "POST":
         return workbench_v2.reset_account(
             db, initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH), feed=feed
@@ -721,6 +789,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
     parsed_origin = parse_public_origin(public_origin)
     rate_limiter = auth_service.RateLimiter(max_attempts=10, window_seconds=300)
+    alert_test_limiter = auth_service.RateLimiter(max_attempts=6, window_seconds=60)
     # 反向代理公开部署（public_origin 非空）强制开启全站鉴权，杜绝空库或未设环境变量时 fail-open 匿名管理员。
     session_cache = _SessionAuthCache(ttl_seconds=5.0, force_auth_required=parsed_origin is not None)
     host_origin_cache: dict[int, dict[str, set[str]]] = {}
@@ -1119,8 +1188,13 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                         if self.headers.get_content_type() != "application/json":
                             raise ValueError("提交内容须为 JSON")
                         size = int(self.headers.get("Content-Length", "0"))
-                        max_bytes = {"/api/model": 512_000, "/api/pools": 512_000,
-                                     "/api/research/model": 4_000_000, "/api/v2/ai/chat": 32_768}.get(url.path, 8192)
+                        max_bytes = {
+                            "/api/model": 512_000,
+                            "/api/pools": 512_000,
+                            "/api/research/model": 4_000_000,
+                            "/api/v2/ai/chat": 32_768,
+                            "/api/v2/account/import": 655_360,
+                        }.get(url.path, 8192)
                         if not 0 < size <= max_bytes:
                             raise ValueError("提交内容长度无效")
                         raw_body = self.rfile.read(size)
@@ -1147,9 +1221,29 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                             raise auth_service.AuthenticationError("请先登录观市账户")
                         if self.command in {"POST", "DELETE"}:
                             self._verify_csrf(session_user)
-                    if session_user is not None and db_backend.is_postgres_conn(db) and session_user["schema_name"]:
-                        db.set_search_path(session_user["schema_name"], "public")
-                    data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user)
+                    alert_detached_schema: str | None = None
+                    run_detached_alert_test = False
+                    if session_user is not None and db_backend.is_postgres_conn(db):
+                        schema_name = session_user.get("schema_name")
+                        if not schema_name:
+                            raise db_backend.TenantWorkspaceError("用户独立工作空间尚未就绪，请联系管理员")
+                        db.set_search_path(schema_name, "public")
+                        if db.current_schema != schema_name:
+                            raise db_backend.TenantWorkspaceError("用户独立工作空间尚未初始化，请联系管理员")
+                        alert_detached_schema = schema_name
+                    if url.path == "/api/v2/alerts/test" and self.command == "POST":
+                        uid_tag = int(session_user["id"]) if session_user is not None else "anon"
+                        alert_bucket = f"alert_test:{self._client_ip()}:{uid_tag}"
+                        alert_test_limiter.check_allowed(alert_bucket, max_attempts=6)
+                        alert_test_limiter.record_failure(alert_bucket)
+                        if str(path) != ":memory:":
+                            run_detached_alert_test = True
+                    if not run_detached_alert_test:
+                        data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user)
+                if run_detached_alert_test:
+                    data = workbench_v2.send_test_alert_detached(
+                        path, body, schema_name=alert_detached_schema
+                    )
                 if url.path == "/api/research/model-bundle":
                     self.reply(200, data, "application/zip", download="guanshi-research-model.zip")
                 elif isinstance(data, bytes):
@@ -1190,7 +1284,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 if not body_consumed:
                     self.close_connection = True
                 self.as_json(409, {"error": str(exc) or "数据状态冲突，请刷新后重试"})
-            except (local_planner.LocalModelError, llm_provider.ProviderError, market_feed.MarketDataError) as exc:
+            except (local_planner.LocalModelError, llm_provider.ProviderError, market_feed.MarketDataError, db_backend.TenantWorkspaceError) as exc:
                 if not body_consumed:
                     self.close_connection = True
                 if isinstance(exc, llm_provider.ProviderError) and session_user is not None and session_user["role"] != "admin":
@@ -1228,23 +1322,47 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                 market_feed.default_feed().warm_background()
 
             def _quant_bg_worker() -> None:
-                # 公开部署启动后预热 7 套策略体检卡缓存；无论是否公开部署，均在交易日 15:10–17:00 自动推进运行中策略舱。
+                # 公开部署启动后预热 7 套策略体检卡缓存；交易日盘中每 3 分钟自动巡检挂单/条件单/OCO 并推送提醒，收盘后自动记录日终净值与推进量化策略舱。
                 if parsed_origin is not None:
                     try:
                         with closing(app.connect(path)) as warm_db:
                             quant_auto._strategy_showcase_metrics(warm_db, feed=market_feed.default_feed())
-                    except (db_backend.OperationalError, market_feed.MarketDataError, ValueError) as exc:
+                    except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError) as exc:
                         log.warning("启动预热量化策略体检缓存失败：%s", exc)
+                last_patrol_m = 0.0
+                last_eod_day = ""
                 last_auto_day = ""
-                while not bg_stop.wait(600.0):
+                last_eod_try_m = -9999.0
+                last_auto_try_m = -9999.0
+                while not bg_stop.wait(60.0):
                     now_cn = app.now()
+                    if now_cn.weekday() >= 5:
+                        continue
                     day_str = now_cn.strftime("%Y-%m-%d")
-                    if now_cn.weekday() < 5 and (now_cn.hour, now_cn.minute) >= (15, 10) and now_cn.hour < 17 and last_auto_day != day_str:
+                    hm = (now_cn.hour, now_cn.minute)
+                    now_m = time.monotonic()
+                    in_session = ((9, 28) <= hm <= (11, 32)) or ((12, 58) <= hm <= (15, 6))
+                    if in_session and (now_m - last_patrol_m) >= 180.0:
+                        try:
+                            workbench_v2.run_scheduled_patrol_all_users(path)
+                            last_patrol_m = now_m
+                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                            log.exception("盘中模拟挂单与条件单巡检异常，将在下个周期重试")
+                    if (15, 5) <= hm < (17, 0) and last_eod_day != day_str and (now_m - last_eod_try_m) >= 600.0:
+                        last_eod_try_m = now_m
+                        try:
+                            p_stats = workbench_v2.run_scheduled_patrol_all_users(path, snapshot_eod=True)
+                            if p_stats["failed"] == 0:
+                                last_eod_day = day_str
+                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                            log.exception("15:05 模拟账户收盘巡检与日终净值固化异常，将在下个周期重试")
+                    if (15, 10) <= hm < (17, 0) and last_auto_day != day_str and (now_m - last_auto_try_m) >= 600.0:
+                        last_auto_try_m = now_m
                         try:
                             stats = quant_auto.run_scheduled_sync_all_users(path)
                             if stats["failed"] == 0:
                                 last_auto_day = day_str
-                        except (db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
                             log.exception("15:10 自动量化模拟盘同步异常，将在下个周期重试")
 
             qt = threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True)
