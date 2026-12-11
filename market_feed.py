@@ -1059,53 +1059,62 @@ def _default_http_get(url: str, timeout: float = 6.5) -> bytes:
     return _HTTP_POOL.get(url, timeout=timeout)
 
 
+_T_0915 = day_time(9, 15)
+_T_0930 = day_time(9, 30)
+_T_0935 = day_time(9, 35)
+_T_1130 = day_time(11, 30)
+_T_1300 = day_time(13, 0)
+_T_1500 = day_time(15, 0)
+
+
 def session_info(clock: datetime | None = None, latest_trade_date: str | None = None) -> dict:
     now_dt = clock.astimezone(SHANGHAI) if clock is not None else datetime.now(SHANGHAI)
     today_str = now_dt.date().isoformat()
+    now_str = f"{today_str} {now_dt.hour:02d}:{now_dt.minute:02d}:{now_dt.second:02d}"
     wd = now_dt.weekday()
     t = now_dt.time()
     if wd >= 5:
         return {
-            "now": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "now": now_str,
             "today": today_str,
             "is_trading_hours": False,
             "state": "weekend",
             "label": "周末休市 · 可随时挂隔日单",
         }
-    if latest_trade_date is not None and latest_trade_date < today_str and t >= day_time(9, 35):
+    if latest_trade_date is not None and latest_trade_date < today_str and t >= _T_0935:
         return {
-            "now": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "now": now_str,
             "today": today_str,
             "is_trading_hours": False,
             "state": "holiday",
             "label": "休市日 · 可随时挂隔日单",
         }
-    if day_time(9, 30) <= t <= day_time(11, 30) or day_time(13, 0) <= t <= day_time(15, 0):
+    if _T_0930 <= t <= _T_1130 or _T_1300 <= t <= _T_1500:
         return {
-            "now": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "now": now_str,
             "today": today_str,
             "is_trading_hours": True,
             "state": "trading",
             "label": "盘中交易中 · 实时撮合",
         }
-    if day_time(9, 15) <= t < day_time(9, 30):
+    if _T_0915 <= t < _T_0930:
         return {
-            "now": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "now": now_str,
             "today": today_str,
             "is_trading_hours": False,
             "state": "pre_open",
             "label": "盘前集合竞价 · 挂单待开盘撮合",
         }
-    if day_time(11, 30) < t < day_time(13, 0):
+    if _T_1130 < t < _T_1300:
         return {
-            "now": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "now": now_str,
             "today": today_str,
             "is_trading_hours": False,
             "state": "lunch",
             "label": "午间休市 · 13:00 恢复撮合",
         }
     return {
-        "now": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "now": now_str,
         "today": today_str,
         "is_trading_hours": False,
         "state": "closed",
@@ -1127,6 +1136,18 @@ def _temperature_summary(up_count: int, down_count: int, avg_idx_pct: float) -> 
     if score >= 26:
         return score, "偏冷谨慎"
     return score, "冰点防御"
+
+
+def _temperature_guidance(score: int) -> tuple[str, int]:
+    if score >= 75:
+        return "赚钱效应高热，主线顺势持仓为主，忌缩量高位盲目接力", 80
+    if score >= 58:
+        return "涨多跌少情绪偏暖，适合围绕领涨主线回踩低吸或放量突破试仓", 70
+    if score >= 42:
+        return "盘面强弱分化，建议去弱留强、严守计划触发价与止损纪律", 50
+    if score >= 26:
+        return "亏钱效应偏重，建议控制仓位多看少动，仅盯核心支撑不追涨", 30
+    return "市场情绪冰点防守期，严控总仓位保护本金，耐心等企稳右侧信号", 15
 
 
 def _fmt_sector(r: dict) -> dict:
@@ -1756,6 +1777,7 @@ class MarketFeed:
             down_count = 5100 - up_count
 
         temp_score, temp_label = _temperature_summary(up_count, down_count, avg_pct)
+        action_hint, pos_cap_pct = _temperature_guidance(temp_score)
         sess = session_info(self._now(), latest_trade_date=trade_date)
         total_breadth = max(up_count + down_count + flat_count, 1)
         return {
@@ -1770,6 +1792,8 @@ class MarketFeed:
                 "total_turnover_yi": round(total_turnover_yi, 1),
                 "temperature": temp_score,
                 "temperature_label": temp_label,
+                "action_hint": action_hint,
+                "suggested_pos_cap_pct": pos_cap_pct,
             },
             "leading_sectors": leading_sectors,
             "lagging_sectors": lagging_sectors,
@@ -1989,6 +2013,22 @@ class MarketFeed:
             return dict(cached)
         return None
 
+    def cached_stock_events(self, code: str, *, require_bonus_only: bool = False) -> dict | None:
+        canon = normalize_symbol(code)
+        if is_etf_code(canon):
+            return empty_stock_events(canon, self._now().date().isoformat(), fetch_status="not_applicable")
+        if not self._enable_datacenter_funda:
+            return empty_stock_events(canon, self._now().date().isoformat(), fetch_status="not_applicable")
+        state, cached = self._funda_cache.inspect(f"events:{canon}")
+        if state in ("fresh", "stale") and isinstance(cached, dict):
+            # 仅分红送转子接口失败时主动淘汰残缺条目以保障除权口径；其余子接口失败保留 20s 短期退避，避免重试风暴。
+            if not cached.get("_bonus_ok", True):
+                self._funda_cache.delete(f"events:{canon}")
+                return None
+            if state == "fresh" and (require_bonus_only or cached.get("_all_ok", True)):
+                return _clone_stock_events(cached)
+        return None
+
     def stock_detail(self, code: str) -> dict:
         """获取单只 A 股实时报价、涨跌停价与核心估值/财务增长指标。"""
         canon = normalize_symbol(code)
@@ -2073,17 +2113,20 @@ class MarketFeed:
         res = self._cache.get_or_load(f"detail:{canon}", _load_and_enrich, fresh_ttl=5.0, stale_ttl=45.0)
         return dict(res)
 
-    def _fetch_raw_kline(self, canon: str, period: str, limit: int, *, is_index: bool = False) -> list[dict]:
+    def _fetch_raw_kline(
+        self, canon: str, period: str, limit: int, *, is_index: bool = False, unadjusted: bool = False
+    ) -> list[dict]:
         klt_map = {"day": "101", "week": "102", "month": "103"}
         if period not in klt_map:
             raise ValueError("K 线周期须为 intraday、day、week 或 month")
-        cache_key = f"kline:{canon}:{period}:{limit}:{int(is_index)}"
+        basis = "index_close" if is_index else "raw" if unadjusted else "qfq"
+        cache_key = f"kline:{canon}:{period}:{limit}:{basis}"
 
         def _load() -> list[dict]:
             bars: list[dict] = []
             try:
                 secid = _to_em_secid(canon, is_index=is_index)
-                fqt = "0" if is_index else "1"
+                fqt = "1" if basis == "qfq" else "0"
                 url = (
                     "https://push2his.eastmoney.com/api/qt/stock/kline/get?"
                     f"secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
@@ -2114,19 +2157,23 @@ class MarketFeed:
                             "pct_change": _num(seg[8]),
                             "change": _num(seg[9]),
                             "turnover_rate": _num(seg[10]),
+                            "price_basis": basis,
+                            "price_source": "eastmoney",
                         }
                     )
             except MarketDataError:
                 qq_sym = _to_qq_symbol(canon)
-                adj = "" if is_index else "qfq"
+                adj = "qfq" if basis == "qfq" else ""
                 d = _dict_node(
                     self._get_qq_ifzq_json(f"appstock/app/fqkline/get?param={qq_sym},{period},,,{limit},{adj}", timeout=6.5),
                     "data",
                 )
                 node = _dict_node(d, qq_sym)
-                rows = _list_node(node, f"qfq{period}")
+                rows = _list_node(node, f"qfq{period}") if adj else []
+                returned_basis = basis
                 if not rows:
                     rows = _list_node(node, period)
+                    returned_basis = "index_close" if is_index else "raw"
                 prev_c: float | None = None
                 for r in rows:
                     if len(r) < 6:
@@ -2151,11 +2198,13 @@ class MarketFeed:
                             "pct_change": round(pct, 2),
                             "change": round(chg, 2),
                             "turnover_rate": None,
+                            "price_basis": returned_basis,
+                            "price_source": "tencent",
                         }
                     )
             if not bars:
                 raise MarketDataError(f"未查到 {canon} 的历史 K 线")
-            if not is_index and period == "day":
+            if not is_index and period == "day" and not unadjusted:
                 rets = _compute_bar_returns(bars)
                 if rets:
                     self._ret_cache.set(f"ret:{canon}", rets, ttl=1800.0, stale_ttl=21600.0)
@@ -2163,6 +2212,10 @@ class MarketFeed:
 
         res = self._cache.get_or_load(cache_key, _load, fresh_ttl=15.0, stale_ttl=120.0)
         return list(res)
+
+    def stock_raw_day_bars(self, code: str, limit: int = 160) -> list[dict]:
+        """历史持仓按当日股数计价，直接读取未复权日线。"""
+        return self._fetch_raw_kline(normalize_symbol(code), "day", limit, unadjusted=True)
 
     def stock_chart(self, code: str, period: str = "day", limit: int = 160) -> dict:
         """获取分时图或前复权日/周/月 K 线（自动附带 MA / MACD / KDJ / RSI / ATR 序列并缓存计算结果）。"""
@@ -2286,6 +2339,16 @@ class MarketFeed:
         detail = self.stock_detail(canon)
         return detail, day_fut.result(), target_fut.result()
 
+    def index_bars(self, code: str, limit: int = 160) -> list[dict]:
+        """获取指定大盘指数（如 sh.000001 / sz.399001 / sz.399006 / sh.000688 / sh.000300）日线序列（带 SWR 缓存）。"""
+        canon = normalize_symbol(code)
+        return self._cache.get_or_load(
+            f"idx_kline:{canon}:{limit}",
+            lambda: self._fetch_raw_kline(canon, "day", limit, is_index=True),
+            fresh_ttl=30.0,
+            stale_ttl=300.0,
+        )
+
     def benchmark_bars(self, limit: int = 160) -> list[dict]:
         """获取沪深 300 指数 (sh.000300) 日线序列作为策略回测与模拟账户净值对比基准。"""
         return self._fetch_raw_kline("sh.000300", "day", limit, is_index=True)
@@ -2333,7 +2396,7 @@ class MarketFeed:
 
         _SWR_EXECUTOR.submit_bg(_task)
 
-    def list_sectors(self) -> list[dict]:
+    def list_sectors(self, limit: int | None = None) -> list[dict]:
         """返回可穿透选股的一级行业板块列表（含板块代码 BKxxxx、涨跌幅与领涨股）。"""
         def _load_sectors() -> list[dict]:
             rows_out: list[dict] = []
@@ -2382,14 +2445,17 @@ class MarketFeed:
             return rows_out
 
         res = self._cache.get_or_load("sectors:list", _load_sectors, fresh_ttl=30.0, stale_ttl=300.0)
-        return [dict(item) for item in res]
+        src = res[:limit] if (limit is not None and limit >= 0) else res
+        return [dict(item) for item in src]
 
     def stock_events(self, code: str) -> dict:
         """读取个股最新公告、分红送转除权、限售解禁与财报预约披露，并生成 K 线事件锚点与风险标签。"""
         canon = normalize_symbol(code)
         today_str = self._now().date().isoformat()
-        if is_etf_code(canon) or not self._enable_datacenter_funda:
-            return empty_stock_events(canon, today_str)
+        if is_etf_code(canon):
+            return empty_stock_events(canon, today_str, fetch_status="not_applicable")
+        if not self._enable_datacenter_funda:
+            return empty_stock_events(canon, today_str, fetch_status="not_applicable")
 
         def _load_events() -> dict:
             today_d = self._now().date()
@@ -2443,11 +2509,13 @@ class MarketFeed:
                 flt = quote(f'(SECUCODE="{secucode}")', safe="()=")
                 url = (
                     "https://datacenter-web.eastmoney.com/api/data/v1/get?"
-                    f"reportName=RPT_SHAREBONUS_DET&filter={flt}&pageSize=6&sortColumns=EX_DIVIDEND_DATE&sortTypes=-1"
+                    f"reportName=RPT_SHAREBONUS_DET&columns=ALL&filter={flt}&pageSize=6&sortColumns=EX_DIVIDEND_DATE&sortTypes=-1"
                 )
                 try:
                     payload = self._get_json(url, timeout=5.0)
                 except MarketDataError:
+                    return [], False
+                if payload.get("success") is False:
                     return [], False
                 rows = _list_node(_dict_node(payload, "result"), "data")
                 actions: list[dict] = []
@@ -2475,6 +2543,8 @@ class MarketFeed:
                     actions.append(
                         {
                             "ex_date": ex_date,
+                            "record_date": _valid_iso_date(r.get("EQUITY_RECORD_DATE")),
+                            "share_listing_date": None,
                             "report_date": rep_date,
                             "bonus_share_per_10": round(float(bonus_10), 6),
                             "cash_div_per_10": round(float(cash_10), 6),
@@ -2558,8 +2628,11 @@ class MarketFeed:
                 unlocks=unlocks,
                 earnings=earnings,
             )
+            all_ok = bool(ann_ok and bonus_ok and unlock_ok and earn_ok)
+            assembled["fetch_status"] = "ok" if all_ok else "partial"
+            assembled["_bonus_ok"] = bonus_ok
             assembled["_unlocks_ok"] = unlock_ok
-            assembled["_all_ok"] = bool(ann_ok and bonus_ok and unlock_ok and earn_ok)
+            assembled["_all_ok"] = all_ok
             return assembled
 
         try:
@@ -2571,7 +2644,7 @@ class MarketFeed:
                 ttl_resolver=lambda ev: (1800.0, 21600.0) if ev.get("_all_ok", True) else (20.0, 45.0),
             )
         except MarketDataError:
-            return empty_stock_events(canon, today_str)
+            return failed_stock_events(canon, today_str)
         return _clone_stock_events(res)
 
     def batch_event_risks(self, codes: list[str]) -> dict[str, list[str]]:
@@ -2943,6 +3016,7 @@ def _clone_stock_events(ev: dict) -> dict:
     return {
         "code": ev.get("code"),
         "updated_date": ev.get("updated_date"),
+        "fetch_status": str(ev.get("fetch_status") or "ok"),
         "announcements": [dict(x) for x in ev.get("announcements", ())],
         "corporate_actions": [dict(x) for x in ev.get("corporate_actions", ())],
         "unlocks": [dict(x) for x in ev.get("unlocks", ())],
@@ -2953,11 +3027,19 @@ def _clone_stock_events(ev: dict) -> dict:
     }
 
 
-def empty_stock_events(code: str, updated_date: str | None = None) -> dict:
+def empty_stock_events(
+    code: str,
+    updated_date: str | None = None,
+    *,
+    fetch_status: str = "ok",
+    fetch_error: str = "",
+) -> dict:
     canon = normalize_symbol(code)
     return {
         "code": canon,
         "updated_date": updated_date,
+        "fetch_status": fetch_status,
+        "fetch_error": str(fetch_error or "")[:240],
         "announcements": [],
         "corporate_actions": [],
         "unlocks": [],
@@ -2966,6 +3048,10 @@ def empty_stock_events(code: str, updated_date: str | None = None) -> dict:
         "risk_flags": [],
         "has_event_risk": False,
     }
+
+
+def failed_stock_events(code: str, updated_date: str | None = None, *, fetch_error: str = "") -> dict:
+    return empty_stock_events(code, updated_date, fetch_status="failed", fetch_error=fetch_error)
 
 
 _ANN_RISK_WORDS = ("减持", "立案", "警示函", "监管函", "行政处罚", "退市", "违规", "冻结", "司法拍卖", "大额预亏", "业绩预亏")

@@ -792,6 +792,42 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
         finally:
             stop()
 
+    def test_workbench_order_lookup_is_limited_to_the_authenticated_schema(self):
+        from test_workbench_v2 import FakeMarketFeed
+        import workbench_v2
+
+        with closing(app.connect(self.dsn)) as db:
+            owner = auth_service.ensure_admin_user(
+                db, email="owner@example.invalid", password="OwnerPassword!123", display_name="管理员",
+            )
+            member = auth_service.register_user(
+                db, email="member@example.invalid", password="MemberPass!123", display_name="成员",
+                invite_code=auth_service.get_auth_settings(db)["invite_code"],
+            )
+            owner_token, _ = auth_service.create_session(db, owner["id"])
+            member_token, _ = auth_service.create_session(db, member["id"])
+
+        feed = FakeMarketFeed(datetime.fromisoformat("2026-12-03T10:10:00+08:00"), "2026-12-03")
+        with closing(app.connect(self.dsn, user_schema=owner["schema_name"])) as db:
+            result = workbench_v2.submit_order(db, {
+                "code": "sh.688256", "side": "buy", "order_type": "limit", "limit_price": 600.0, "quantity": 200,
+            }, feed=feed)
+        order = result["order"]
+        self.assertEqual(order["status"], "filled")
+        port, stop = _start_test_server(self.dsn)
+        try:
+            path = f"/api/v2/orders?order_id={order['id']}"
+            status, _, _, payload = _http(port, "GET", path, headers={"Cookie": f"guanshi_session={owner_token}"})
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["order"], order)
+            status, _, _, payload = _http(port, "GET", path, headers={"Cookie": f"guanshi_session={member_token}"})
+            self.assertEqual(status, 404)
+            self.assertNotIn("order", payload)
+            status, _, _, _ = _http(port, "GET", path)
+            self.assertEqual(status, 401)
+        finally:
+            stop()
+
     def test_migrate_sqlite_to_pg_roundtrip_and_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)

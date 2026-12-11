@@ -7,14 +7,18 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime
+import itertools
 import json
 import math
+from pathlib import Path
+import sqlite3
 import sys
 import threading
 import time
 from zoneinfo import ZoneInfo
 
 import db_backend
+import live_research
 import market_feed
 import workbench_v2
 
@@ -168,8 +172,18 @@ STRATEGY_SPECS: tuple[dict, ...] = (
 )
 STRATEGY_BY_ID = {s["id"]: s for s in STRATEGY_SPECS}
 
+class _PanelFlight:
+    __slots__ = ("event", "value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: object = None
+        self.error: BaseException | None = None
+
+
 _PANEL_LOCK = threading.Lock()
 _PANEL_CACHE: dict[str, tuple[float, object]] = {}
+_PANEL_INFLIGHT: dict[str, _PanelFlight] = {}
 _PANEL_CACHE_MAX = 16
 _SHOWCASE_LOCK = threading.Lock()
 _SHOWCASE_CACHE: dict[str, tuple[float, list[dict]]] = {}
@@ -225,6 +239,7 @@ class _Series:
     _p_vol_cnt: list[int] = field(default_factory=list, init=False, repr=False)
     _p_turn_sum: list[float] = field(default_factory=list, init=False, repr=False)
     _p_turn_cnt: list[int] = field(default_factory=list, init=False, repr=False)
+    _first_univ_t: int = field(default=-1, init=False, repr=False)
 
 
 def _build_series_prefixes(s: _Series) -> None:
@@ -334,11 +349,33 @@ def _build_series_prefixes(s: _Series) -> None:
     s._p_loss_sum = loss_sum
     s._p_tr_sum = tr_sum
     s._p_tr_cnt = tr_cnt
+    first_u = 10**9
+    in_u = s.in_universe
+    for idx_u in range(n):
+        if in_u[idx_u] and ac[idx_u] is not None and isfinite(ac[idx_u]) and ac[idx_u] > 0.0:
+            first_u = idx_u
+            break
+    s._first_univ_t = first_u
     s._p_vol_sum = vol_sum
     s._p_vol_cnt = vol_cnt
     s._p_turn_sum = turn_sum
     s._p_turn_cnt = turn_cnt
     s._p_ready = True
+
+
+def _first_active_univ_index(s: _Series) -> int:
+    if s._first_univ_t >= 0:
+        return s._first_univ_t
+    for idx_u, ok_u in enumerate(s.in_universe):
+        cl_v = s.adj_close[idx_u]
+        if ok_u and cl_v is not None and math.isfinite(cl_v) and cl_v > 0.0:
+            s._first_univ_t = idx_u
+            return idx_u
+    s._first_univ_t = 10**9
+    return s._first_univ_t
+
+
+_PANEL_SEQ_GEN = itertools.count(1)
 
 
 @dataclass(slots=True)
@@ -351,6 +388,10 @@ class _MarketPanel:
     rsrs_mod: list[float | None]
     bench_ma20: list[float | None]
     bench_ma60: list[float | None]
+    universe_mode: str = "live_active_lookback"
+    universe_label: str = "当前活跃股近似回看（含幸存者偏差）"
+    revision: str = ""
+    panel_seq: int = field(default_factory=lambda: next(_PANEL_SEQ_GEN))
 
 
 def invalidate_quant_caches() -> None:
@@ -358,6 +399,8 @@ def invalidate_quant_caches() -> None:
         _PANEL_CACHE.clear()
     with _SHOWCASE_LOCK:
         _SHOWCASE_CACHE.clear()
+    with _BACKTEST_LOCK:
+        _BACKTEST_CACHE.clear()
 
 
 def _now_iso(feed: market_feed.MarketFeed | None = None) -> str:
@@ -691,166 +734,333 @@ def _series_avg_turnover(s: _Series, t: int, window: int = 20) -> float | None:
     return (s._p_turn_sum[r_idx] - s._p_turn_sum[l_idx]) / cnt
 
 
-def _load_research_pg_panel(db) -> _MarketPanel | None:
-    """从 PostgreSQL research.bars 载入全量沪深300历史日线面板并进程内缓存。"""
-    if not db_backend.is_postgres_conn(db):
-        return None
-    cache_key = f"pg_research:{db.dsn}"
-    now_m = time.monotonic()
-    with _PANEL_LOCK:
-        hit = _PANEL_CACHE.get(cache_key)
-        if hit is not None and now_m < hit[0]:
-            return hit[1]
+def _probe_research_store(db) -> tuple[bool, str, str, Path | None] | None:
+    """轻量探测 PostgreSQL 或同目录只读 SQLite 历史研究库是否就绪，并返回 (is_pg, cache_key, revision, sqlite_path)。"""
+    if db_backend.is_postgres_conn(db):
+        tbls = {
+            str(r[0])
+            for r in db.execute(
+                """
+                SELECT table_name FROM information_schema.tables
+                WHERE table_schema = 'research' AND table_name IN ('bars', 'build_state')
+                """
+            ).fetchall()
+        }
+        if "bars" not in tbls:
+            return None
+        rev = ""
+        if "build_state" in tbls:
+            bs = db.execute("SELECT status, revision FROM research.build_state WHERE id = 1").fetchone()
+            if bs is not None:
+                st_val = str(bs[0] or "").strip().lower()
+                if st_val in ("building", "failed"):
+                    return None
+                rev = str(bs[1] or "")
+        if not rev:
+            max_d = db.execute("SELECT COALESCE(MAX(date), '') FROM research.bars").fetchone()
+            rev = str(max_d[0]) if max_d is not None else ""
+        return True, f"pg_research:{db.dsn}:{rev}", rev, None
 
-    exists = db.execute(
-        """
-        SELECT 1 FROM information_schema.tables
-        WHERE table_schema = 'research' AND table_name = 'bars'
-        """
-    ).fetchone()
-    if exists is None:
+    try:
+        r_target = live_research.research_path(db)
+    except (*db_backend.OperationalError, ValueError, TypeError):
         return None
+    if r_target is None:
+        return None
+    r_path = Path(r_target).expanduser()
+    if not r_path.is_file():
+        return None
+    resolved = r_path.resolve()
+    try:
+        stat_st = resolved.stat()
+    except OSError:
+        return None
+    home_gs = (Path.home() / ".guanshi").resolve()
+    is_priv = resolved == home_gs or home_gs in resolved.parents
+    ro_uri = resolved.as_uri() + ("?mode=ro&immutable=1" if (is_priv or not Path(str(resolved) + "-wal").exists()) else "?mode=ro")
+    try:
+        with closing(sqlite3.connect(ro_uri, uri=True, timeout=10)) as rdb:
+            tbls = {str(r[0]) for r in rdb.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "bars" not in tbls:
+                return None
+            rev = ""
+            if "build_state" in tbls:
+                bs = rdb.execute("SELECT status, revision FROM build_state WHERE id = 1").fetchone()
+                if bs is not None:
+                    st_val = str(bs[0] or "").strip().lower()
+                    if st_val in ("building", "failed"):
+                        return None
+                    rev = str(bs[1] or "")
+            if not rev:
+                max_d = rdb.execute("SELECT COALESCE(MAX(date), '') FROM bars").fetchone()
+                rev = str(max_d[0]) if max_d is not None else ""
+    except sqlite3.Error:
+        return None
+    cache_key = f"sqlite_research:{resolved}:{rev}:{stat_st.st_mtime_ns}:{stat_st.st_size}"
+    return False, cache_key, rev, resolved
 
-    date_rows = db.execute("SELECT DISTINCT date FROM research.bars ORDER BY date ASC").fetchall()
-    dates = [str(r[0]) for r in date_rows]
+
+def _stream_research_panel_from_cursor(
+    exec_raw,
+    *,
+    table_prefix: str,
+    has_securities: bool,
+    has_member_tables: bool,
+    data_source: str,
+    revision: str,
+) -> _MarketPanel | None:
+    """以只读元组游标流式构建历史研究面板：零 fetchall 全表驻留、零 ORDER BY 临时排序缓冲。"""
+    date_cur = exec_raw(f"SELECT DISTINCT date FROM {table_prefix}bars ORDER BY date ASC")
+    try:
+        dates = [str(r[0]) for r in date_cur if r[0]]
+    finally:
+        date_cur.close()
     if len(dates) < 60:
         return None
     date_idx = {d: i for i, d in enumerate(dates)}
     n_days = len(dates)
 
-    name_rows = db.execute("SELECT code, name FROM research.securities").fetchall()
-    names = {str(r[0]): str(r[1]) for r in name_rows}
+    names: dict[str, str] = {}
+    if has_securities:
+        sec_cur = exec_raw(f"SELECT code, name FROM {table_prefix}securities")
+        try:
+            for r in sec_cur:
+                if r[0] and r[1]:
+                    names[str(r[0])] = str(r[1])
+        finally:
+            sec_cur.close()
+    if has_member_tables:
+        mem_name_cur = exec_raw(f"SELECT code, MAX(name) FROM {table_prefix}members GROUP BY code")
+        try:
+            for r in mem_name_cur:
+                if r[0] and r[1]:
+                    names.setdefault(str(r[0]), str(r[1]))
+        finally:
+            mem_name_cur.close()
     names.setdefault(BENCHMARK_CODE, "沪深300ETF")
 
-    bar_rows = db.execute(
-        """
-        SELECT code, date, open, high, low, close, previous_close, adjusted_close,
-               volume, turnover, pe_ttm, pb, tradable, is_st
-        FROM research.bars
-        ORDER BY code, date ASC
-        """
-    ).fetchall()
-
-    # 按历史周度沪深300成分股名单构造无幸存者偏差的时点可投集合（若库无 members 表则回退全量）
-    member_tables = {
-        str(r[0])
-        for r in db.execute(
+    has_pit_members = False
+    if has_member_tables:
+        probe_cur = exec_raw(
+            f"""
+            SELECT 1
+            FROM {table_prefix}calendar d
+            JOIN {table_prefix}weeks w ON w.week = d.week
+            JOIN {table_prefix}members m ON m.stamp = w.stamp
+            LIMIT 1
             """
-            SELECT table_name FROM information_schema.tables
-            WHERE table_schema = 'research' AND table_name IN ('calendar', 'weeks', 'members')
-            """
-        ).fetchall()
-    }
-    member_pairs: list[tuple[str, str]] = []
-    if member_tables == {"calendar", "weeks", "members"}:
-        member_pairs = [
-            (str(r[0]), str(r[1]))
-            for r in db.execute(
-                """
-                SELECT d.date, m.code
-                FROM research.calendar d
-                JOIN research.weeks w ON w.week = d.week
-                JOIN research.members m ON m.stamp = w.stamp
-                """
-            ).fetchall()
-        ]
-    has_pit_members = bool(member_pairs)
+        )
+        try:
+            has_pit_members = probe_cur.fetchone() is not None
+        finally:
+            probe_cur.close()
 
     series_map: dict[str, _Series] = {}
-    for r in bar_rows:
-        code = str(r[0])
-        idx = date_idx.get(str(r[1]))
-        if idx is None:
-            continue
-        s = series_map.get(code)
-        if s is None:
-            is_etf = market_feed.is_etf_code(code)
-            s = _Series(
-                code=code,
-                name=names.get(code, code),
-                is_etf=is_etf,
-                open=[None] * n_days,
-                high=[None] * n_days,
-                low=[None] * n_days,
-                close=[None] * n_days,
-                adj_close=[None] * n_days,
-                adj_open=[None] * n_days,
-                adj_high=[None] * n_days,
-                adj_low=[None] * n_days,
-                prev_close=[None] * n_days,
-                volume=[0.0] * n_days,
-                turnover=[None] * n_days,
-                pe=[None] * n_days,
-                pb=[None] * n_days,
-                roe=[None] * n_days,
-                tradable=[False] * n_days,
-                is_st=[False] * n_days,
-                in_universe=[True] * n_days if (is_etf or not has_pit_members) else [False] * n_days,
-            )
-            series_map[code] = s
-        op = float(r[2]) if r[2] is not None else None
-        hi = float(r[3]) if r[3] is not None else None
-        lo = float(r[4]) if r[4] is not None else None
-        cl = float(r[5]) if r[5] is not None else None
-        pc = float(r[6]) if r[6] is not None else None
-        ac = float(r[7]) if r[7] is not None else cl
-        vol = float(r[8]) if r[8] is not None else 0.0
-        turn = float(r[9]) if r[9] is not None else None
-        pe = float(r[10]) if r[10] is not None else None
-        pb = float(r[11]) if r[11] is not None else None
-        trad = bool(int(r[12])) if r[12] is not None else False
-        st = bool(int(r[13])) if r[13] is not None else False
+    bar_cur = exec_raw(
+        f"""
+        SELECT code, date, open, high, low, close, previous_close, adjusted_close,
+               volume, turnover, pe_ttm, pb, tradable, is_st
+        FROM {table_prefix}bars
+        """
+    )
+    try:
+        for r in bar_cur:
+            code = str(r[0])
+            idx = date_idx.get(str(r[1]))
+            if idx is None:
+                continue
+            s = series_map.get(code)
+            if s is None:
+                is_etf = market_feed.is_etf_code(code)
+                s = _Series(
+                    code=code,
+                    name=names.get(code, code),
+                    is_etf=is_etf,
+                    open=[None] * n_days,
+                    high=[None] * n_days,
+                    low=[None] * n_days,
+                    close=[None] * n_days,
+                    adj_close=[None] * n_days,
+                    adj_open=[None] * n_days,
+                    adj_high=[None] * n_days,
+                    adj_low=[None] * n_days,
+                    prev_close=[None] * n_days,
+                    volume=[0.0] * n_days,
+                    turnover=[None] * n_days,
+                    pe=[None] * n_days,
+                    pb=[None] * n_days,
+                    roe=[None] * n_days,
+                    tradable=[False] * n_days,
+                    is_st=[False] * n_days,
+                    in_universe=[True] * n_days if (is_etf or not has_pit_members) else [False] * n_days,
+                )
+                series_map[code] = s
+            op = float(r[2]) if r[2] is not None else None
+            hi = float(r[3]) if r[3] is not None else None
+            lo = float(r[4]) if r[4] is not None else None
+            cl = float(r[5]) if r[5] is not None else None
+            pc = float(r[6]) if r[6] is not None else None
+            ac = float(r[7]) if r[7] is not None else cl
+            vol = float(r[8]) if r[8] is not None else 0.0
+            turn = float(r[9]) if r[9] is not None else None
+            pe = float(r[10]) if r[10] is not None else None
+            pb = float(r[11]) if r[11] is not None else None
+            trad = bool(int(r[12])) if r[12] is not None else False
+            st = bool(int(r[13])) if r[13] is not None else False
 
-        s.open[idx] = op
-        s.high[idx] = hi
-        s.low[idx] = lo
-        s.close[idx] = cl
-        s.prev_close[idx] = pc
-        s.adj_close[idx] = ac
-        if cl is not None and cl > 0.0 and ac is not None and ac > 0.0:
-            ratio = ac / cl
-            s.adj_open[idx] = op * ratio if op is not None else None
-            s.adj_high[idx] = hi * ratio if hi is not None else None
-            s.adj_low[idx] = lo * ratio if lo is not None else None
-        else:
-            s.adj_open[idx] = op
-            s.adj_high[idx] = hi
-            s.adj_low[idx] = lo
-        s.volume[idx] = vol
-        s.turnover[idx] = turn
-        s.pe[idx] = pe
-        s.pb[idx] = pb
-        # 历史库缺失财务季报 ROE 时，利用恒等式 ROE = PB / PE 构造无未来函数的隐含盈利质量代理。
-        if pe is not None and pe > 0.0 and pb is not None and pb > 0.0:
-            s.roe[idx] = (pb / pe) * 100.0
-        s.tradable[idx] = trad
-        s.is_st[idx] = st
+            s.open[idx] = op
+            s.high[idx] = hi
+            s.low[idx] = lo
+            s.close[idx] = cl
+            s.prev_close[idx] = pc
+            s.adj_close[idx] = ac
+            if cl is not None and cl > 0.0 and ac is not None and ac > 0.0:
+                ratio = ac / cl
+                s.adj_open[idx] = op * ratio if op is not None else None
+                s.adj_high[idx] = hi * ratio if hi is not None else None
+                s.adj_low[idx] = lo * ratio if lo is not None else None
+            else:
+                s.adj_open[idx] = op
+                s.adj_high[idx] = hi
+                s.adj_low[idx] = lo
+            s.volume[idx] = vol
+            s.turnover[idx] = turn
+            s.pe[idx] = pe
+            s.pb[idx] = pb
+            if pe is not None and pe > 0.0 and pb is not None and pb > 0.0:
+                s.roe[idx] = (pb / pe) * 100.0
+            s.tradable[idx] = trad
+            s.is_st[idx] = st
+    finally:
+        bar_cur.close()
 
     if has_pit_members:
-        for m_day, m_code in member_pairs:
-            idx = date_idx.get(m_day)
-            s = series_map.get(m_code)
-            if idx is not None and s is not None:
-                s.in_universe[idx] = True
+        mem_cur = exec_raw(
+            f"""
+            SELECT d.date, m.code
+            FROM {table_prefix}calendar d
+            JOIN {table_prefix}weeks w ON w.week = d.week
+            JOIN {table_prefix}members m ON m.stamp = w.stamp
+            """
+        )
+        try:
+            for m_row in mem_cur:
+                idx = date_idx.get(str(m_row[0]))
+                s = series_map.get(str(m_row[1]))
+                if idx is not None and s is not None:
+                    s.in_universe[idx] = True
+        finally:
+            mem_cur.close()
 
     for s_item in series_map.values():
         _build_series_prefixes(s_item)
 
     bench = series_map.get(BENCHMARK_CODE)
     rsrs_mod, ma20, ma60 = _compute_benchmark_regime(bench, n_days)
-    panel = _MarketPanel(
+    u_mode = "pit_weekly" if has_pit_members else "research_static"
+    u_label = "沪深300历史周成分（无前视偏差）" if has_pit_members else "历史研究库静态样本池"
+    return _MarketPanel(
         dates=dates,
         date_idx=date_idx,
         series=series_map,
         bench_code=BENCHMARK_CODE,
-        data_source="research_pg",
+        data_source=data_source,
         rsrs_mod=rsrs_mod,
         bench_ma20=ma20,
         bench_ma60=ma60,
+        universe_mode=u_mode,
+        universe_label=u_label,
+        revision=revision,
     )
+
+
+def _load_research_panel(db) -> _MarketPanel | None:
+    """从 PostgreSQL research.* 或同目录只读 SQLite research.sqlite3 流式载入沪深300历史周成分无前视面板（带 Singleflight 防并发风暴）。"""
+    probed = _probe_research_store(db)
+    if probed is None:
+        return None
+    is_pg, cache_key, rev, sq_path = probed
+
+    now_m = time.monotonic()
+    is_leader = False
     with _PANEL_LOCK:
-        _cache_put(_PANEL_CACHE, cache_key, panel, 900.0, _PANEL_CACHE_MAX)
+        hit = _PANEL_CACHE.get(cache_key)
+        if hit is not None and now_m < hit[0]:
+            return hit[1]  # type: ignore[return-value]
+        flight = _PANEL_INFLIGHT.get(cache_key)
+        if flight is None:
+            flight = _PanelFlight()
+            _PANEL_INFLIGHT[cache_key] = flight
+            is_leader = True
+
+    if not is_leader:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.value  # type: ignore[return-value]
+
+    try:
+        if is_pg:
+            raw_conn = getattr(db, "_conn", None)
+            if raw_conn is not None:
+                def _pg_exec(sql: str):
+                    cur = raw_conn.cursor()
+                    cur.execute(sql)
+                    return cur
+                exec_fn = _pg_exec
+            else:
+                exec_fn = lambda sql: db.execute(sql)
+            meta_tbls = {
+                str(r[0])
+                for r in db.execute(
+                    """
+                    SELECT table_name FROM information_schema.tables
+                    WHERE table_schema = 'research' AND table_name IN ('securities', 'calendar', 'weeks', 'members')
+                    """
+                ).fetchall()
+            }
+            panel = _stream_research_panel_from_cursor(
+                exec_fn,
+                table_prefix="research.",
+                has_securities="securities" in meta_tbls,
+                has_member_tables={"calendar", "weeks", "members"}.issubset(meta_tbls),
+                data_source="research_pg",
+                revision=rev,
+            )
+        else:
+            assert sq_path is not None
+            home_gs = (Path.home() / ".guanshi").resolve()
+            is_priv = sq_path == home_gs or home_gs in sq_path.parents
+            ro_uri = sq_path.as_uri() + ("?mode=ro&immutable=1" if (is_priv or not Path(str(sq_path) + "-wal").exists()) else "?mode=ro")
+            with closing(sqlite3.connect(ro_uri, uri=True, timeout=15)) as rdb:
+                meta_tbls = {str(r[0]) for r in rdb.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                panel = _stream_research_panel_from_cursor(
+                    lambda sql: rdb.execute(sql),
+                    table_prefix="",
+                    has_securities="securities" in meta_tbls,
+                    has_member_tables={"calendar", "weeks", "members"}.issubset(meta_tbls),
+                    data_source="research_sqlite",
+                    revision=rev,
+                )
+    except BaseException as exc:
+        with _PANEL_LOCK:
+            flight.error = exc
+            _PANEL_INFLIGHT.pop(cache_key, None)
+            flight.event.set()
+        raise
+
+    with _PANEL_LOCK:
+        if panel is not None:
+            _cache_put(_PANEL_CACHE, cache_key, panel, 900.0, _PANEL_CACHE_MAX)
+        flight.value = panel
+        _PANEL_INFLIGHT.pop(cache_key, None)
+        flight.event.set()
     return panel
+
+
+def _load_research_pg_panel(db) -> _MarketPanel | None:
+    """兼容旧函数名：统一委托至支持 PostgreSQL 与只读 SQLite 的 _load_research_panel。"""
+    return _load_research_panel(db)
 
 
 def _build_panel_from_charts(
@@ -948,6 +1158,12 @@ def _build_panel_from_charts(
 
     bench = series_map.get(bench_code)
     rsrs_mod, ma20, ma60 = _compute_benchmark_regime(bench, n_days)
+    if data_source == "live_etf":
+        u_mode = "etf_fixed"
+        u_label = "6大跨资产核心ETF固定池"
+    else:
+        u_mode = "live_active_lookback"
+        u_label = "当前活跃股近似回看（含幸存者偏差）"
     return _MarketPanel(
         dates=dates,
         date_idx=date_idx,
@@ -957,6 +1173,8 @@ def _build_panel_from_charts(
         rsrs_mod=rsrs_mod,
         bench_ma20=ma20,
         bench_ma60=ma60,
+        universe_mode=u_mode,
+        universe_label=u_label,
     )
 
 
@@ -1057,9 +1275,9 @@ def _resolve_panel(db, strategy_id: str, pool: str, *, feed: market_feed.MarketF
     if spec["asset_class"] == "etf" or pool == "etf_core":
         return _load_etf_panel(feed)
     if pool == "hs300" and not extra_codes:
-        pg_panel = _load_research_pg_panel(db)
-        if pg_panel is not None:
-            return pg_panel
+        res_panel = _load_research_panel(db)
+        if res_panel is not None:
+            return res_panel
     return _load_live_stock_panel(feed, pool, extra_codes=extra_codes)
 
 
@@ -1508,6 +1726,20 @@ def _downsample_curve(points: list[dict], max_points: int = 240) -> list[dict]:
     return out
 
 
+_BACKTEST_LOCK = threading.Lock()
+_BACKTEST_CACHE: dict[tuple, dict] = {}
+
+
+def _clone_backtest_result(bt: dict) -> dict:
+    return {
+        **bt,
+        "params": dict(bt["params"]),
+        "equity_curve": [dict(x) for x in bt["equity_curve"]],
+        "recent_trades": [dict(x) for x in bt["recent_trades"]],
+        "current_signals": [dict(x) for x in bt["current_signals"]],
+    }
+
+
 def run_portfolio_backtest(
     db,
     strategy_id: str,
@@ -1516,9 +1748,10 @@ def run_portfolio_backtest(
     params: dict | None = None,
     initial_cash: float = 1_000_000.0,
     lookback_days: int | None = None,
+    end_date: str | None = None,
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
-    """运行严格零未来函数（T日收盘信号 -> T+1日开盘撮合）的 A 股组合历史回测。"""
+    """运行严格零未来函数（T日收盘信号 -> T+1日开盘撮合、支持时点截止日 end_date 严格截断）的 A 股组合历史回测。"""
     if strategy_id not in STRATEGY_BY_ID:
         raise ValueError(f"未知的量化策略标识：{strategy_id}")
     spec = STRATEGY_BY_ID[strategy_id]
@@ -1532,16 +1765,42 @@ def run_portfolio_backtest(
     if not (10_000.0 <= init_cash <= 100_000_000.0):
         raise ValueError("回测初始资金须在 1万–1亿元之间")
 
+    clean_end_date: str | None = None
+    if end_date is not None and str(end_date).strip():
+        ed_txt = str(end_date).strip()[:10]
+        try:
+            if len(ed_txt) != 10 or date.fromisoformat(ed_txt).isoformat() != ed_txt:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("回测截止日期格式须为 YYYY-MM-DD") from exc
+        clean_end_date = ed_txt
+
     feed = feed or market_feed.default_feed()
     panel = _resolve_panel(db, strategy_id, eff_pool, feed=feed)
-    n_days = len(panel.dates)
-    warmup = 62 if n_days >= 120 else max(22, n_days // 4)
+    eff_n_days = bisect_right(panel.dates, clean_end_date) if clean_end_date is not None else len(panel.dates)
+    warmup = 62 if eff_n_days >= 120 else max(22, eff_n_days // 4)
     if lookback_days is not None and type(lookback_days) is int and lookback_days >= 40:
-        start_t = max(warmup, n_days - lookback_days)
+        start_t = max(warmup, eff_n_days - lookback_days)
     else:
         start_t = warmup
-    if n_days - start_t < 15:
+    if eff_n_days - start_t < 15:
         raise ValueError("历史交易日不足，无法完成组合回测")
+
+    end_day_key = panel.dates[eff_n_days - 1] if eff_n_days > 0 else ""
+    bt_cache_key = (
+        panel.panel_seq,
+        end_day_key,
+        strategy_id,
+        eff_pool,
+        tuple(sorted(clean_params.items())),
+        init_cash,
+        start_t,
+        eff_n_days,
+    )
+    with _BACKTEST_LOCK:
+        bt_hit = _BACKTEST_CACHE.get(bt_cache_key)
+    if bt_hit is not None:
+        return _clone_backtest_result(bt_hit)
 
     cash = init_cash
     positions: dict[str, dict] = {}
@@ -1561,7 +1820,7 @@ def run_portfolio_backtest(
 
     bench_s = panel.series.get(panel.bench_code)
     bench_base = None
-    for probe_t in range(start_t, n_days):
+    for probe_t in range(start_t, eff_n_days):
         if bench_s is not None and bench_s.adj_close[probe_t] is not None and bench_s.adj_close[probe_t] > 0.0:
             bench_base = float(bench_s.adj_close[probe_t])
             break
@@ -1580,7 +1839,7 @@ def run_portfolio_backtest(
     gross_loss = 0.0
     slip = SLIPPAGE_BPS / 10_000.0
 
-    for t in range(start_t, n_days):
+    for t in range(start_t, eff_n_days):
         day = panel.dates[t]
         signal_day = panel.dates[t - 1] if t > 0 else day
 
@@ -1815,7 +2074,7 @@ def run_portfolio_backtest(
         )
 
         # 末日只计算最新一期信号预览，不再排队 T+1 成交。
-        is_last_day = t == n_days - 1
+        is_last_day = t == eff_n_days - 1
         if is_last_day:
             regime, regime_note, latest_ranked = _score_universe_at(panel, t, strategy_id, clean_params, prev_regime=regime)
             break
@@ -1954,10 +2213,11 @@ def run_portfolio_backtest(
     top_n = int(clean_params["max_positions"])
     latest_picks = latest_ranked[:top_n]
     w_sum = sum(float(it.get("weight_hint", 1.0)) for it in latest_picks) or 1.0
+    last_idx = eff_n_days - 1
     current_signals = []
     for it in latest_picks:
         s = panel.series.get(it["code"])
-        px = float(s.close[-1]) if (s is not None and s.close[-1] is not None) else 0.0
+        px = float(s.close[last_idx]) if (s is not None and 0 <= last_idx < len(s.close) and s.close[last_idx] is not None) else 0.0
         cap_pct = 100.0 if (strategy_id == "etf_rotation" and it["code"] == SAFE_HAVEN_ETF) else float(clean_params["single_cap_pct"])
         target_w = min(cap_pct, (float(it.get("weight_hint", 1.0)) / w_sum) * 100.0)
         current_signals.append(
@@ -1970,13 +2230,27 @@ def run_portfolio_backtest(
             }
         )
 
-    return {
+    is_etf_strat = spec["asset_class"] == "etf" or eff_pool == "etf_core"
+    covered_symbol_count = sum(
+        1
+        for s_obj in panel.series.values()
+        if (s_obj.is_etf if is_etf_strat else not s_obj.is_etf)
+        and _first_active_univ_index(s_obj) < eff_n_days
+    )
+    has_surv_bias = panel.universe_mode == "live_active_lookback"
+
+    bt_result = {
         "strategy_id": strategy_id,
         "strategy_name": spec["name"],
         "pool": eff_pool,
         "pool_label": POOL_LABELS[eff_pool],
         "params": clean_params,
         "data_source": panel.data_source,
+        "universe_mode": panel.universe_mode,
+        "universe_label": panel.universe_label,
+        "has_survivorship_bias": has_surv_bias,
+        "universe_as_of": curve[-1]["date"],
+        "covered_symbol_count": covered_symbol_count,
         "period_start": curve[0]["date"],
         "period_end": curve[-1]["date"],
         "trading_days": trading_days,
@@ -2000,11 +2274,22 @@ def run_portfolio_backtest(
         "recent_trades": list(reversed(trades[-40:])),
         "current_signals": current_signals,
     }
+    with _BACKTEST_LOCK:
+        if len(_BACKTEST_CACHE) >= 128 and bt_cache_key not in _BACKTEST_CACHE:
+            _BACKTEST_CACHE.clear()
+        _BACKTEST_CACHE[bt_cache_key] = _clone_backtest_result(bt_result)
+    return bt_result
 
 
 def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict]:
-    """返回 7 套内置策略的标准历史体检成绩单（30分钟进程内缓存，避免重复回算）。"""
-    scope = f"pg:{db.dsn}" if db_backend.is_postgres_conn(db) else f"mem:{id(feed)}"
+    """返回 7 套内置策略的标准历史体检成绩单（30分钟进程内缓存，自动感知研究库挂载与版本变更）。"""
+    probed = _probe_research_store(db)
+    if probed is not None:
+        scope = f"res:{probed[1]}:{id(feed)}"
+    elif db_backend.is_postgres_conn(db):
+        scope = f"pg_live:{db.dsn}:{id(feed)}"
+    else:
+        scope = f"mem_live:{id(feed)}"
     now_m = time.monotonic()
     with _SHOWCASE_LOCK:
         hit = _SHOWCASE_CACHE.get(scope)
@@ -2032,6 +2317,10 @@ def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict
                     "period_end": bt["period_end"],
                     "trading_days": bt["trading_days"],
                     "data_source": bt["data_source"],
+                    "universe_mode": bt["universe_mode"],
+                    "universe_label": bt["universe_label"],
+                    "has_survivorship_bias": bt["has_survivorship_bias"],
+                    "covered_symbol_count": bt["covered_symbol_count"],
                     "total_return_pct": bt["total_return_pct"],
                     "annual_return_pct": bt["annual_return_pct"],
                     "benchmark_return_pct": bt["benchmark_return_pct"],

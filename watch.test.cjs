@@ -147,3 +147,220 @@ test('live.js 选股排序与委托表单前端校验与后端 A 股手数规则
   assert.equal(validateOrderTicketInput({code:'sh.601398',side:'buy',orderType:'limit',limitPriceRaw:'0',quantityRaw:'100'}).field,'price');
   assert.equal(validateOrderTicketInput({code:'sh.601398',side:'buy',orderType:'market',limitPriceRaw:'',quantityRaw:'100'}).ok,true);
 });
+
+test('live.js 新增弹窗与快捷单满足 HTML5 step 对齐、精算开关不误展筛选面板、全局提醒入口与单一 Escape 监听',()=>{
+  const liveSrc=readFileSync(join(__dirname,'live.js'),'utf8');
+  const htmlSrc=readFileSync(join(__dirname,'live.html'),'utf8');
+
+  // 1. 调仓/改成本输入框 min="0.0001" 对齐 step="0.0001"，允许 2~4 位小数成本价
+  assert.match(liveSrc,/id="adj-pos-cost"[^>]*min="0\.0001"[^>]*step="0\.0001"/);
+
+  // 2. 到价提醒涨跌幅模式 min='0.3'、step='0.1'、max='30'，兼容内置 5.0 / 4.0 / 4.5 预设
+  assert.match(liveSrc,/thEl\.step = isPx \? pStep : '0\.1';/);
+  assert.match(liveSrc,/thEl\.min = isPx \? pStep : '0\.3';/);
+  assert.match(liveSrc,/thEl\.max = isPx \? '1000000' : '30';/);
+  for (const presetVal of [4.0, 4.5, 5.0]) {
+    const steps = (presetVal - 0.3) / 0.1;
+    assert.ok(Math.abs(steps - Math.round(steps)) < 1e-9, `预设 ${presetVal} 应严格对齐 min=0.3 step=0.1`);
+  }
+
+  // 3. 重置账户本金使用 step="1" + Math.round，避免实盘导入后非整千本金触发 stepMismatch
+  assert.match(liveSrc,/name="initial_cash" step="1" min="10000"/);
+
+  // 4. 看盘快捷下单联动止损输入框在卖出或未勾选时禁用，避免隐藏控件阻塞表单提交
+  assert.match(liveSrc,/if \(qoSlPrice\) qoSlPrice\.disabled = qSide !== 'buy' \|\| !\(qoSlChk && qoSlChk\.checked\);/);
+
+  // 5. countActiveScreenerFilters 不计入 enrich_bars，点击顶栏「⚡ 160日K线精算」不会弹开筛选面板
+  const fnStart = liveSrc.indexOf('function countActiveScreenerFilters(f)');
+  const fnEnd = liveSrc.indexOf('\nfunction ', fnStart + 1);
+  const ctx = {};
+  runInNewContext(liveSrc.slice(fnStart, fnEnd) + '\n;this.__fn = countActiveScreenerFilters;', ctx);
+  assert.equal(ctx.__fn({enrich_bars: true}), 0);
+  assert.equal(ctx.__fn({enrich_bars: true, exclude_st: true, min_roe: '12'}), 2);
+
+  // 6. 全局到价提醒入口与 bootstrap price_alerts 留存
+  assert.match(htmlSrc,/id="alerts-center-btn"/);
+  assert.match(htmlSrc,/id="alerts-center-badge"/);
+  assert.match(liveSrc,/price_alerts: Array\.isArray\(boot\.price_alerts\)/);
+  assert.match(liveSrc,/function openGlobalPriceAlertsModal\(\)/);
+
+  // 7. 全局 Escape 监听统一由 initActionModals 单点关闭最顶层弹窗
+  const guideStart = liveSrc.indexOf('function initGuideModal()');
+  const guideEnd = liveSrc.indexOf('\nfunction ', guideStart + 1);
+  assert.equal(liveSrc.slice(guideStart, guideEnd).includes("ev.key === 'Escape'"), false);
+});
+
+test('v2.2 深链保真路由、事件雷达三态分类、买前组合影响预演与手机 390px 首屏优先级',()=>{
+  const liveSrc=readFileSync(join(__dirname,'live.js'),'utf8');
+  const htmlSrc=readFileSync(join(__dirname,'live.html'),'utf8');
+  const cssSrc=readFileSync(join(__dirname,'live.css'),'utf8');
+
+  const start=liveSrc.indexOf('function normalizeCodeClient');
+  const end=liveSrc.indexOf('// 客户端内存 SWR 缓存');
+  assert.ok(start>0&&end>start,'应定位到纯辅助函数定义区');
+  const ctx={URLSearchParams};
+  runInNewContext(
+    liveSrc.slice(start,end)+'\n;this.__api={calcTradeFeeClient,calcOrderImpactPreview,normalizeDeepLinkRoute,classifyEventRadarState};',
+    ctx,
+  );
+  const {calcTradeFeeClient,calcOrderImpactPreview,normalizeDeepLinkRoute,classifyEventRadarState}=ctx.__api;
+
+  // 1. URL 深链解析：支持 ?stock= / ?code= / ?date= / ?horizon= / ?method= 以及 #report / #backtest 内嵌查询串，绝不误回退默认股
+  const r1=normalizeDeepLinkRoute('#report','?date=2024-06-28&stock=sz.002594');
+  assert.equal(r1.route,'watch');
+  assert.equal(r1.rawAnchor,'report');
+  assert.equal(r1.params.get('code'),'sz.002594');
+  assert.equal(r1.requestedDate,'2024-06-28');
+  assert.equal(r1.autoOpenBacktest,false);
+
+  const r2=normalizeDeepLinkRoute('#report?stock=002594&date=2024-06-28&horizon=20&method=momentum','');
+  assert.equal(r2.route,'watch');
+  assert.equal(r2.params.get('code'),'sz.002594');
+  assert.equal(r2.requestedDate,'2024-06-28');
+  assert.equal(r2.requestedHorizon,'20');
+  assert.equal(r2.resolvedMode,'trend');
+  assert.equal(r2.requestedMethod,'momentum');
+
+  const r3=normalizeDeepLinkRoute('#backtest','?stock=688256&horizon=60');
+  assert.equal(r3.route,'watch');
+  assert.equal(r3.params.get('code'),'sh.688256');
+  assert.equal(r3.resolvedMode,'trend');
+  assert.equal(r3.autoOpenBacktest,true);
+
+  // 2. 事件雷达三态分类：查询失败或部分子接口超时必须返回 watch 琥珀提示，绝不能伪装成安全绿灯 bull
+  const evFail=classifyEventRadarState({fetch_status:'failed',fetch_error:'timeout',risk_flags:[],announcements:[]});
+  assert.equal(evFail.tone,'watch');
+  assert.notEqual(evFail.tone,'bull');
+  assert.match(evFail.badgeText,/未查成/);
+
+  const evPartial=classifyEventRadarState({fetch_status:'partial',risk_flags:[],announcements:[]});
+  assert.equal(evPartial.tone,'watch');
+  assert.match(evPartial.badgeText,/部分/);
+
+  const evClean=classifyEventRadarState({fetch_status:'ok',risk_flags:[],announcements:[]});
+  assert.equal(evClean.tone,'bull');
+
+  const evPartialWithRisk=classifyEventRadarState({fetch_status:'partial',risk_flags:['近30日存在大额解禁'],announcements:[]});
+  assert.equal(evPartialWithRisk.tone,'bear');
+
+  // 3. 下单前「如果买这一手」组合影响计算：寒武纪 600 元买 200 股，手续费 31.20，剩余现金 879968.80，占比 12.0%
+  assert.equal(calcTradeFeeClient('sh.688256','buy',120000),31.2);
+  const imp=calcOrderImpactPreview({
+    code:'sh.688256',
+    industry:'半导体',
+    side:'buy',
+    price:600,
+    quantity:200,
+    accountSummary:{available_cash:1000000,total_assets:1000000},
+    positions:[],
+  });
+  assert.equal(imp.affordable,true);
+  assert.equal(imp.estimatedFee,31.2);
+  assert.equal(imp.availableCashAfter,879968.8);
+  assert.equal(imp.stockWeightAfterPct,12.0);
+  assert.equal(imp.industryWeightAfterPct,12.0);
+  assert.equal(imp.warnings.length,0);
+
+  // 单票超 30% 集中度自动给出风险预警
+  const impHeavy=calcOrderImpactPreview({
+    code:'sh.688256',
+    industry:'半导体',
+    side:'buy',
+    price:600,
+    quantity:700,
+    accountSummary:{available_cash:1000000,total_assets:1000000},
+    positions:[],
+  });
+  assert.equal(impHeavy.stockWeightAfterPct,42.0);
+  assert.ok(impHeavy.warnings.some(w=>w.includes('30%')));
+
+  // 4. 单股回测正名为「技术信号回测」、复盘日期缓存键隔离且移动端 390px 首屏优先级组件与样式到位
+  assert.match(htmlSrc,/id="bt-modal-title">技术信号回测</);
+  assert.match(liveSrc,/id="closing-cand-section"/);
+  assert.match(liveSrc,/review-date-picker/);
+  assert.match(liveSrc,/source_snapshot_id/);
+  assert.match(liveSrc,/mobile-market-compact/);
+  assert.match(liveSrc,/mobile-stock-focus-bar/);
+  assert.match(cssSrc,/\.mobile-market-compact/);
+  assert.match(cssSrc,/\.mobile-stock-focus-bar/);
+  assert.match(cssSrc,/#closing-cand-section/);
+});
+
+test('v2.2 复审回归：历史复盘顶部大盘条与手机速览条隔离最新日实时数据，且模拟跟单 snapshot_id 贯穿交易票据/普通单/条件单并在切股时清理',()=>{
+  const liveSrc=readFileSync(join(__dirname,'live.js'),'utf8');
+
+  // 1. 提取 renderMarketStripHtml 及其依赖格式化函数，在隔离 VM 中直接渲染历史缺失概览
+  const fmtStart=liveSrc.indexOf('const HTML_ESCAPE_MAP');
+  const fmtEnd=liveSrc.indexOf('// 客户端内存 SWR 缓存');
+  const numStart=liveSrc.indexOf('function fmtNum(');
+  const numEnd=liveSrc.indexOf('\nfunction ',liveSrc.indexOf('function signClass(')+1);
+  const stripStart=liveSrc.indexOf('function renderMarketStripHtml(overview)');
+  const stripEnd=liveSrc.indexOf('\nfunction cleanupActiveChart()',stripStart);
+  assert.ok(fmtStart>0&&fmtEnd>fmtStart&&numStart>0&&numEnd>numStart&&stripStart>0&&stripEnd>stripStart,'应定位到格式化与顶部大盘条渲染函数');
+  const ctx={};
+  runInNewContext(
+    liveSrc.slice(fmtStart,fmtEnd)+'\n'+liveSrc.slice(numStart,numEnd)+'\n'+liveSrc.slice(stripStart,stripEnd)+'\n;this.__render=renderMarketStripHtml;',
+    ctx,
+  );
+  const histHtml=ctx.__render({
+    is_historical_snapshot:true,
+    trade_date:'2026-12-02',
+    session:{today:'2026-12-02',state:'historical',is_trading_hours:false,label:'历史收盘切片'},
+    indices:[
+      {code:'sh.000001',name:'上证指数',price:3588.12,change:-12.4,pct_change:-0.34,turnover_yi:7600,missing:false},
+      {code:'sz.399001',name:'深证成指',price:null,change:null,pct_change:null,turnover_yi:null,missing:true},
+    ],
+    breadth:{
+      available:false,
+      missing:true,
+      up_count:null,
+      down_count:null,
+      flat_count:null,
+      total_turnover_yi:null,
+      temperature:null,
+      temperature_label:'历史未存档',
+      action_hint:'历史日期（2026-12-02）未存档全市场涨跌家数与情绪温度，已隔离最新日实时数据',
+      suggested_pos_cap_pct:null,
+    },
+    leading_sectors:[],
+    lagging_sectors:[],
+    sectors_available:false,
+    sectors_unavailable_note:'历史日期（2026-12-02）无板块盘中涨跌排行存档',
+  });
+  assert.match(histHtml,/3,588\.12|3588\.12/);
+  assert.match(histHtml,/缺该日行情/);
+  assert.match(histHtml,/历史未存档/);
+  assert.match(histHtml,/两市成交额未存档/);
+  assert.match(histHtml,/无板块盘中涨跌排行存档/);
+  assert.match(histHtml,/2026-12-02 · 历史收盘切片/);
+  assert.equal(histHtml.includes('4567.89'),false);
+  assert.equal(histHtml.includes('板块数据同步中'),false);
+  assert.equal(histHtml.includes('涨 null'),false);
+
+  // 2. 候选跟单 snapshot_id 贯穿交易票据、普通单与条件单，且切换股票代码自动清除旧关联
+  assert.match(liveSrc,/params\.get\('snapshot_id'\)/);
+  assert.match(liveSrc,/id="tt-snap-banner"/);
+  assert.match(liveSrc,/const effSnapId = \(linkedSnapshotId !== null && normalizeCodeClient\(ttCode\.value\) === linkedSnapshotCode\)/);
+  assert.match(liveSrc,/function checkSnapshotLinkCode\(candidateCode\)/);
+});
+
+test('v2.2 复盘成绩单逐笔查账：原生 details 展开账本、两口径分开表述与订单号可定位',()=>{
+  const liveSrc=readFileSync(join(__dirname,'live.js'),'utf8');
+  const cssSrc=readFileSync(join(__dirname,'live.css'),'utf8');
+  // 1. 逐笔账本使用原生 <details>/<summary>，含被剔除样本数、订单号深链及两口径分离对账卡
+  assert.match(liveSrc,/<details class="scorecard-ledger-details"/);
+  assert.match(liveSrc,/#trade\?tab=manual&order_id=/);
+  assert.match(liveSrc,/候选批次归因口径/);
+  assert.match(liveSrc,/账户移动平均成本口径/);
+  assert.match(liveSrc,/t1_redirected_sells/);
+  assert.match(liveSrc,/valuation_missing_count/);
+  assert.match(liveSrc,/signal_excluded_count/);
+  // 2. 交易页支持解析 order_id 并定位高亮订单行
+  assert.match(liveSrc,/params\.get\('order_id'\)/);
+  assert.match(liveSrc,/id="manual-order-row-\$\{o\.id\}"/);
+  assert.match(liveSrc,/order-row-highlight/);
+  // 3. CSS 含桌面与移动端单列响应样式
+  assert.match(cssSrc,/\.scorecard-ledger-details/);
+  assert.match(cssSrc,/\.scorecard-recon-grid/);
+  assert.match(cssSrc,/tr\.order-row-highlight/);
+});

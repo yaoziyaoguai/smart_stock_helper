@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
+import zlib
 import hmac
 import ipaddress
 import json
@@ -375,10 +376,43 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         return workbench_v2.get_account_overview(db, feed=feed)
     if path == "/api/v2/account/import" and method == "POST":
         return workbench_v2.import_broker_positions(db, body, feed=feed)
+    if path == "/api/v2/account/adjust-position" and method == "POST":
+        try:
+            return workbench_v2.adjust_position_manual(db, body, feed=feed)
+        except KeyError as exc:
+            raise app.NotFound(str(exc)) from exc
+    if path == "/api/v2/price-alerts" and method == "GET":
+        return {"items": workbench_v2.list_price_alerts(db, code=query.get("code") or None, feed=feed)}
+    if path == "/api/v2/price-alerts" and method == "POST":
+        return workbench_v2.create_price_alert(db, body, feed=feed)
+    if path == "/api/v2/price-alerts" and method == "DELETE":
+        raw_aid = query.get("id", "")
+        if not raw_aid.isdigit():
+            raise ValueError("请提供有效的提醒编号")
+        aid = int(raw_aid)
+        if aid <= 0 or aid > 2**62:
+            raise ValueError("请提供有效的提醒编号")
+        try:
+            return workbench_v2.delete_price_alert(db, aid, feed=feed)
+        except KeyError as exc:
+            raise app.NotFound(str(exc)) from exc
     if path == "/api/v2/analytics" and method == "GET":
         return workbench_v2.get_trading_analytics(db, feed=feed)
+    if path == "/api/v2/orders" and method == "GET":
+        raw_id = query.get("order_id", "")
+        if len(raw_id) > 19 or not raw_id.isascii() or not raw_id.isdigit():
+            raise ValueError("请提供有效的委托编号")
+        order_id = int(raw_id)
+        if not 0 < order_id < 2**63:
+            raise ValueError("请提供有效的委托编号")
+        order = workbench_v2.get_paper_order(db, order_id, feed=feed)
+        if order is None:
+            raise app.NotFound(f"未找到订单 #{order_id}")
+        return {"order": order}
     if path == "/api/v2/orders" and method == "POST":
         return workbench_v2.submit_order(db, body, feed=feed)
+    if path == "/api/v2/orders/preview" and method == "POST":
+        return workbench_v2.preview_order_impact(db, body, feed=feed)
     if path == "/api/v2/orders/cancel" and method == "POST":
         raw_id = body.get("order_id")
         if type(raw_id) is not int or raw_id <= 0:
@@ -415,7 +449,85 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             db, initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH), feed=feed
         )
     if path == "/api/v2/review" and method == "GET":
-        return workbench_v2.get_daily_review(db, mode=query.get("mode", "swing"), feed=feed)
+        return workbench_v2.get_daily_review(
+            db,
+            mode=query.get("mode", "swing"),
+            date_str=query.get("date") or None,
+            feed=feed,
+        )
+    if path == "/api/v2/candidates/closing" and method == "GET":
+        return workbench_v2.get_closing_candidates_report(
+            db,
+            date_str=query.get("date") or None,
+            mode=query.get("mode", "swing"),
+            code=query.get("code") or query.get("stock") or None,
+            auto_freeze=False,
+            feed=feed,
+        )
+    if path == "/api/v2/candidates/freeze" and method == "POST":
+        raw_top = body.get("top_n", 8)
+        if isinstance(raw_top, bool) or type(raw_top) is not int:
+            raise ValueError("top_n 须为正整数")
+        prov = str(body.get("provenance") or "live_frozen").strip().lower()
+        if prov == "backfill":
+            raw_dates = body.get("snapshot_dates")
+            if isinstance(raw_dates, list):
+                dates_in = [str(x) for x in raw_dates]
+            elif body.get("snapshot_date"):
+                dates_in = [str(body["snapshot_date"])]
+            else:
+                raise ValueError("历史回填请指定 snapshot_date 或 snapshot_dates")
+            bf_res = workbench_v2.backfill_closing_candidates(
+                db,
+                dates_in,
+                mode=str(body.get("mode") or "swing"),
+                pool=str(body.get("pool") or "hs300"),
+                top_n=raw_top,
+                feed=feed,
+            )
+            return bf_res
+        items = workbench_v2.freeze_closing_candidates(
+            db,
+            mode=str(body.get("mode") or "swing"),
+            pool=str(body.get("pool") or "hs300"),
+            top_n=raw_top,
+            snapshot_date=body.get("snapshot_date"),
+            provenance="live_frozen",
+            feed=feed,
+        )
+        return {"ok": True, "provenance": "live_frozen", "items": items}
+    if path == "/api/v2/candidates/backfill" and method == "POST":
+        raw_top = body.get("top_n", 8)
+        if isinstance(raw_top, bool) or type(raw_top) is not int:
+            raise ValueError("top_n 须为正整数")
+        raw_dates = body.get("snapshot_dates")
+        if isinstance(raw_dates, list):
+            dates_in = [str(x) for x in raw_dates]
+        elif body.get("snapshot_date"):
+            dates_in = [str(body["snapshot_date"])]
+        else:
+            raise ValueError("历史回填请指定 snapshot_date 或 snapshot_dates")
+        return workbench_v2.backfill_closing_candidates(
+            db,
+            dates_in,
+            mode=str(body.get("mode") or "swing"),
+            pool=str(body.get("pool") or "hs300"),
+            top_n=raw_top,
+            feed=feed,
+        )
+    if path == "/api/v2/candidates/stance" and method == "POST":
+        try:
+            return workbench_v2.set_candidate_stance(db, body, feed=feed)
+        except KeyError as exc:
+            raise app.NotFound(str(exc)) from exc
+    if path == "/api/v2/candidates/scorecard" and method == "GET":
+        return workbench_v2.get_candidate_maturity_scorecard(
+            db,
+            mode=query.get("mode", "swing"),
+            cutoff_date=query.get("date") or query.get("cutoff_date") or None,
+            benchmark_code=query.get("benchmark") or None,
+            feed=feed,
+        )
     if path == "/api/v2/plans" and method == "POST":
         return workbench_v2.save_trade_plan(db, body, feed=feed)
     if path == "/api/v2/plans" and method == "DELETE":
@@ -450,6 +562,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         raw_lb = body.get("lookback_days")
         if raw_lb is not None and (type(raw_lb) is not int or raw_lb < 40):
             raise ValueError("回测区间 lookback_days 须为不小于 40 的整数")
+        raw_end = body.get("end_date", body.get("as_of"))
         return quant_auto.run_portfolio_backtest(
             db,
             string_field(body, "strategy_id"),
@@ -457,6 +570,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             params=body.get("params"),
             initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH),
             lookback_days=raw_lb,
+            end_date=str(raw_end) if raw_end not in (None, "") else None,
             feed=feed,
         )
     if path == "/api/v2/quant/bots" and method == "GET":
@@ -887,7 +1001,11 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             if len(raw) >= GZIP_MIN_BYTES:
                 hdrs.append(("Vary", "Accept-Encoding"))
                 if _accepts_gzip(self.headers.get("Accept-Encoding")):
-                    raw = gzip.compress(raw, compresslevel=5)
+                    if hasattr(zlib, "ZLIB_RUNTIME_VERSION") and tuple(int(x) for x in os.sys.version_info[:2]) >= (3, 11):
+                        raw = zlib.compress(raw, level=1, wbits=31)
+                    else:
+                        c_obj = zlib.compressobj(1, zlib.DEFLATED, 31)
+                        raw = c_obj.compress(raw) + c_obj.flush()
                     hdrs.append(("Content-Encoding", "gzip"))
             self.reply(
                 status,

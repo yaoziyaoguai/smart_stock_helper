@@ -4,8 +4,10 @@ from __future__ import annotations
 from itertools import repeat
 import math
 import operator
+import threading
 
 MODES = ("swing", "trend")
+RULE_VERSION = "v2.2"
 
 RATING_META = {
     "strong_bull": {"label": "强势看多", "tone": "bull"},
@@ -216,8 +218,22 @@ def _enrich_bars_nonfinite(raw_bars, opens, closes, highs, lows):
     return out
 
 
+_ENRICH_PREFIX_LOCK = threading.Lock()
+_ENRICH_PREFIX_CACHE: dict[tuple, tuple[tuple[tuple, ...], tuple[float, ...]]] = {}
+_ENRICH_PREFIX_MAX = 512
+
+
+def _trim_cache_oldest(cache: dict, target_len: int) -> None:
+    """按插入顺序淘汰最旧条目至 target_len，避免整表 clear() 导致冷启动尖刺。"""
+    excess = len(cache) - target_len
+    if excess <= 0:
+        return
+    for old_k in list(cache.keys())[:excess]:
+        cache.pop(old_k, None)
+
+
 def enrich_bars(raw_bars: list[dict]) -> list[dict]:
-    """在标准日/周/月 K 线序列上计算 MA5/10/20/60、MACD(12,26,9)、KDJ(9,3,3)、RSI(14) 与 ATR(14)。"""
+    """在标准日/周/月 K 线序列上单遍零临时数组计算 MA5/10/20/60、MACD(12,26,9)、KDJ(9,3,3)、RSI(14) 与 ATR(14)，支持盘中 N-1 因果前缀 O(1) 增量计算。"""
     n = len(raw_bars)
     if n == 0:
         return []
@@ -232,42 +248,6 @@ def enrich_bars(raw_bars: list[dict]) -> list[dict]:
         return _enrich_bars_nonfinite(raw_bars, opens, closes, highs, lows)
 
     _round = round
-    _min = min
-    _max = max
-
-    ma5s: list[float | None] = [None] * n
-    ma10s: list[float | None] = [None] * n
-    ma20s: list[float | None] = [None] * n
-    ma60s: list[float | None] = [None] * n
-    difs = [0.0] * n
-    deas = [0.0] * n
-    hists = [0.0] * n
-    ks = [0.0] * n
-    ds = [0.0] * n
-    js = [0.0] * n
-    rsis = [50.0] * n
-    atrs = [0.0] * n
-
-    s5 = 0.0
-    s10 = 0.0
-    s20 = 0.0
-    s60 = 0.0
-
-    c0 = closes[0]
-    ema12 = c0
-    ema26 = c0
-    dea = 0.0
-    k_val = 50.0
-    d_val = 50.0
-    avg_gain = 0.0
-    avg_loss = 0.0
-    atr = highs[0] - lows[0]
-    prev_c = c0
-    low9 = lows[0]
-    low9_idx = 0
-    high9 = highs[0]
-    high9_idx = 0
-
     c_11_13 = 11.0 / 13.0
     c_2_13 = 2.0 / 13.0
     c_25_27 = 25.0 / 27.0
@@ -278,7 +258,175 @@ def enrich_bars(raw_bars: list[dict]) -> list[dict]:
     c_1_3 = 1.0 / 3.0
     c_100_60 = 100.0 / 60.0
 
+    prefix_key: tuple | None = None
+    if n >= 16:
+        prefix_key = tuple(zip(opens[:-1], closes[:-1], highs[:-1], lows[:-1]))
+        with _ENRICH_PREFIX_LOCK:
+            p_hit = _ENRICH_PREFIX_CACHE.get(prefix_key)
+        if p_hit is not None:
+            prefix_inds, st = p_hit
+            (
+                s5_p,
+                s10_p,
+                s20_p,
+                s60_p,
+                ema12_p,
+                ema26_p,
+                dea_p,
+                k_p,
+                d_p,
+                ag_p,
+                al_p,
+                atr_p,
+                prev_c_p,
+            ) = st
+            idx = n - 1
+            o = opens[idx]
+            c = closes[idx]
+            h = highs[idx]
+            l = lows[idx]
+
+            s5 = s5_p + c - closes[idx - 5]
+            s10 = s10_p + c - closes[idx - 10]
+            s20 = (s20_p + c) - closes[idx - 20] if idx >= 20 else (s20_p + c)
+            s60 = (s60_p + c) - closes[idx - 60] if idx >= 60 else (s60_p + c)
+
+            t = s5 * 20.0
+            k = _round(t)
+            m5 = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 4 : idx + 1]) / 5.0, 2)
+            t = s10 * 10.0
+            k = _round(t)
+            m10 = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 9 : idx + 1]) / 10.0, 2)
+            m20 = None
+            m60 = None
+            if idx >= 19:
+                t = s20 * 5.0
+                k = _round(t)
+                m20 = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 19 : idx + 1]) / 20.0, 2)
+                if idx >= 59:
+                    t = s60 * c_100_60
+                    k = _round(t)
+                    m60 = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 59 : idx + 1]) / 60.0, 2)
+
+            ema12 = ema12_p * c_11_13 + c * c_2_13
+            ema26 = ema26_p * c_25_27 + c * c_2_27
+            dif = ema12 - ema26
+            dea = dea_p * c_8_10 + dif * c_2_10
+            hist = (dif - dea) * 2.0
+
+            dlt = c - prev_c_p
+            if dlt >= 0.0:
+                avg_gain = (ag_p * 13.0 + dlt) / 14.0
+                avg_loss = al_p * 13.0 / 14.0
+            else:
+                avg_gain = ag_p * 13.0 / 14.0
+                avg_loss = (al_p * 13.0 - dlt) / 14.0
+            tr = h - l
+            d1 = h - prev_c_p if h >= prev_c_p else prev_c_p - h
+            d2 = l - prev_c_p if l >= prev_c_p else prev_c_p - l
+            if d1 > tr:
+                tr = d1
+            if d2 > tr:
+                tr = d2
+            atr = (atr_p * 13.0 + tr) / 14.0
+            rs = avg_gain / avg_loss if avg_loss > 1e-9 else 99.0
+            rsi_val = 100.0 - (100.0 / (1.0 + rs))
+
+            win_start = idx - 8
+            low9 = min(lows[win_start : idx + 1])
+            high9 = max(highs[win_start : idx + 1])
+            rsv = 50.0 if high9 <= low9 else (c - low9) / (high9 - low9) * 100.0
+            k_val = c_2_3 * k_p + c_1_3 * rsv
+            d_val = c_2_3 * d_p + c_1_3 * k_val
+            j_val = 3.0 * k_val - 2.0 * d_val
+
+            to = o * 100.0; ko = _round(to); ro = o if ko / 100.0 == o else (ko / 100.0 if -0.49999 < to - ko < 0.49999 else _round(o, 2))
+            tc = c * 100.0; kc = _round(tc); rc = c if kc / 100.0 == c else (kc / 100.0 if -0.49999 < tc - kc < 0.49999 else _round(c, 2))
+            th = h * 100.0; kh = _round(th); rh = h if kh / 100.0 == h else (kh / 100.0 if -0.49999 < th - kh < 0.49999 else _round(h, 2))
+            tl = l * 100.0; kl = _round(tl); rl = l if kl / 100.0 == l else (kl / 100.0 if -0.49999 < tl - kl < 0.49999 else _round(l, 2))
+            td = dif * 1000.0; kd_i = _round(td); rdif = kd_i / 1000.0 if -0.49999 < td - kd_i < 0.49999 else _round(dif, 3)
+            tdea = dea * 1000.0; kdea = _round(tdea); rdea = kdea / 1000.0 if -0.49999 < tdea - kdea < 0.49999 else _round(dea, 3)
+            tmh = hist * 1000.0; kmh = _round(tmh); rhist = kmh / 1000.0 if -0.49999 < tmh - kmh < 0.49999 else _round(hist, 3)
+            tkk = k_val * 100.0; kkk = _round(tkk); rkk = kkk / 100.0 if -0.49999 < tkk - kkk < 0.49999 else _round(k_val, 2)
+            tkd = d_val * 100.0; kkd = _round(tkd); rkd = kkd / 100.0 if -0.49999 < tkd - kkd < 0.49999 else _round(d_val, 2)
+            tkj = j_val * 100.0; kkj = _round(tkj); rkj = kkj / 100.0 if -0.49999 < tkj - kkj < 0.49999 else _round(j_val, 2)
+            trsi = rsi_val * 100.0; krsi = _round(trsi); rrsi = krsi / 100.0 if -0.49999 < trsi - krsi < 0.49999 else _round(rsi_val, 2)
+            tatr = atr * 1000.0; katr = _round(tatr); ratr = katr / 1000.0 if -0.49999 < tatr - katr < 0.49999 else _round(atr, 3)
+
+            res_fast = [
+                {
+                    **bar,
+                    "open": pt[0],
+                    "close": pt[1],
+                    "high": pt[2],
+                    "low": pt[3],
+                    "ma5": pt[4],
+                    "ma10": pt[5],
+                    "ma20": pt[6],
+                    "ma60": pt[7],
+                    "macd_dif": pt[8],
+                    "macd_dea": pt[9],
+                    "macd_hist": pt[10],
+                    "kdj_k": pt[11],
+                    "kdj_d": pt[12],
+                    "kdj_j": pt[13],
+                    "rsi14": pt[14],
+                    "atr14": pt[15],
+                }
+                for bar, pt in zip(raw_bars, prefix_inds)
+            ]
+            res_fast.append(
+                {
+                    **raw_bars[idx],
+                    "open": ro,
+                    "close": rc,
+                    "high": rh,
+                    "low": rl,
+                    "ma5": m5,
+                    "ma10": m10,
+                    "ma20": m20,
+                    "ma60": m60,
+                    "macd_dif": rdif,
+                    "macd_dea": rdea,
+                    "macd_hist": rhist,
+                    "kdj_k": rkk,
+                    "kdj_d": rkd,
+                    "kdj_j": rkj,
+                    "rsi14": rrsi,
+                    "atr14": ratr,
+                }
+            )
+            return res_fast
+
+    out: list[dict] = [None] * n  # type: ignore[list-item]
+    ind_only_prefix: list[tuple] | None = [None] * (n - 1) if prefix_key is not None else None  # type: ignore[list-item]
+    saved_state: tuple[float, ...] | None = None
+
+    s5 = 0.0
+    s10 = 0.0
+    s20 = 0.0
+    s60 = 0.0
+
+    c0 = closes[0]
+    ema12 = c0
+    ema26 = c0
+    dif = 0.0
+    dea = 0.0
+    hist = 0.0
+    k_val = 50.0
+    d_val = 50.0
+    avg_gain = 0.0
+    avg_loss = 0.0
+    rsi_val = 50.0
+    atr = highs[0] - lows[0]
+    prev_c = c0
+    low9 = lows[0]
+    low9_idx = 0
+    high9 = highs[0]
+    high9_idx = 0
+
     for idx in range(n):
+        o = opens[idx]
         c = closes[idx]
         h = highs[idx]
         l = lows[idx]
@@ -296,31 +444,33 @@ def enrich_bars(raw_bars: list[dict]) -> list[dict]:
         if idx >= 60:
             s60 -= closes[idx - 60]
 
+        m5 = None
+        m10 = None
+        m20 = None
+        m60 = None
         if idx >= 4:
             t = s5 * 20.0
             k = _round(t)
-            ma5s[idx] = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 4 : idx + 1]) / 5.0, 2)
+            m5 = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 4 : idx + 1]) / 5.0, 2)
             if idx >= 9:
                 t = s10 * 10.0
                 k = _round(t)
-                ma10s[idx] = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 9 : idx + 1]) / 10.0, 2)
+                m10 = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 9 : idx + 1]) / 10.0, 2)
                 if idx >= 19:
                     t = s20 * 5.0
                     k = _round(t)
-                    ma20s[idx] = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 19 : idx + 1]) / 20.0, 2)
+                    m20 = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 19 : idx + 1]) / 20.0, 2)
                     if idx >= 59:
                         t = s60 * c_100_60
                         k = _round(t)
-                        ma60s[idx] = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 59 : idx + 1]) / 60.0, 2)
+                        m60 = k / 100.0 if -0.49999 < t - k < 0.49999 else _round(_sum(closes[idx - 59 : idx + 1]) / 60.0, 2)
 
         if idx > 0:
             ema12 = ema12 * c_11_13 + c * c_2_13
             ema26 = ema26 * c_25_27 + c * c_2_27
             dif = ema12 - ema26
             dea = dea * c_8_10 + dif * c_2_10
-            difs[idx] = dif
-            deas[idx] = dea
-            hists[idx] = (dif - dea) * 2.0
+            hist = (dif - dea) * 2.0
 
             dlt = c - prev_c
             if idx < 14:
@@ -354,74 +504,117 @@ def enrich_bars(raw_bars: list[dict]) -> list[dict]:
                     tr = d2
                 atr = (atr * 13.0 + tr) / 14.0
             rs = avg_gain / avg_loss if avg_loss > 1e-9 else 99.0
-            rsis[idx] = 100.0 - (100.0 / (1.0 + rs))
-        atrs[idx] = atr
+            rsi_val = 100.0 - (100.0 / (1.0 + rs))
 
         win_start = idx - 8
         if l <= low9:
             low9 = l
             low9_idx = idx
         elif low9_idx < win_start:
-            w_l = lows[win_start : idx + 1]
-            low9 = _min(w_l)
-            low9_idx = win_start + w_l.index(low9)
+            best_l = lows[win_start]
+            best_li = win_start
+            for j in range(win_start + 1, idx + 1):
+                lj = lows[j]
+                if lj < best_l:
+                    best_l = lj
+                    best_li = j
+            low9 = best_l
+            low9_idx = best_li
 
         if h >= high9:
             high9 = h
             high9_idx = idx
         elif high9_idx < win_start:
-            w_h = highs[win_start : idx + 1]
-            high9 = _max(w_h)
-            high9_idx = win_start + w_h.index(high9)
+            best_h = highs[win_start]
+            best_hi = win_start
+            for j in range(win_start + 1, idx + 1):
+                hj = highs[j]
+                if hj > best_h:
+                    best_h = hj
+                    best_hi = j
+            high9 = best_h
+            high9_idx = best_hi
 
         rsv = 50.0 if high9 <= low9 else (c - low9) / (high9 - low9) * 100.0
         k_val = c_2_3 * k_val + c_1_3 * rsv
         d_val = c_2_3 * d_val + c_1_3 * k_val
-        ks[idx] = k_val
-        ds[idx] = d_val
-        js[idx] = 3.0 * k_val - 2.0 * d_val
+        j_val = 3.0 * k_val - 2.0 * d_val
         prev_c = c
 
-    return [
-        {
-            **bar,
-            "open": o,
-            "close": c,
-            "high": h,
-            "low": l,
+        to = o * 100.0; ko = _round(to); ro = o if ko / 100.0 == o else (ko / 100.0 if -0.49999 < to - ko < 0.49999 else _round(o, 2))
+        tc = c * 100.0; kc = _round(tc); rc = c if kc / 100.0 == c else (kc / 100.0 if -0.49999 < tc - kc < 0.49999 else _round(c, 2))
+        th = h * 100.0; kh = _round(th); rh = h if kh / 100.0 == h else (kh / 100.0 if -0.49999 < th - kh < 0.49999 else _round(h, 2))
+        tl = l * 100.0; kl = _round(tl); rl = l if kl / 100.0 == l else (kl / 100.0 if -0.49999 < tl - kl < 0.49999 else _round(l, 2))
+        td = dif * 1000.0; kd_i = _round(td); rdif = kd_i / 1000.0 if -0.49999 < td - kd_i < 0.49999 else _round(dif, 3)
+        tdea = dea * 1000.0; kdea = _round(tdea); rdea = kdea / 1000.0 if -0.49999 < tdea - kdea < 0.49999 else _round(dea, 3)
+        tmh = hist * 1000.0; kmh = _round(tmh); rhist = kmh / 1000.0 if -0.49999 < tmh - kmh < 0.49999 else _round(hist, 3)
+        tkk = k_val * 100.0; kkk = _round(tkk); rkk = kkk / 100.0 if -0.49999 < tkk - kkk < 0.49999 else _round(k_val, 2)
+        tkd = d_val * 100.0; kkd = _round(tkd); rkd = kkd / 100.0 if -0.49999 < tkd - kkd < 0.49999 else _round(d_val, 2)
+        tkj = j_val * 100.0; kkj = _round(tkj); rkj = kkj / 100.0 if -0.49999 < tkj - kkj < 0.49999 else _round(j_val, 2)
+        trsi = rsi_val * 100.0; krsi = _round(trsi); rrsi = krsi / 100.0 if -0.49999 < trsi - krsi < 0.49999 else _round(rsi_val, 2)
+        tatr = atr * 1000.0; katr = _round(tatr); ratr = katr / 1000.0 if -0.49999 < tatr - katr < 0.49999 else _round(atr, 3)
+
+        out[idx] = {
+            **raw_bars[idx],
+            "open": ro,
+            "close": rc,
+            "high": rh,
+            "low": rl,
             "ma5": m5,
             "ma10": m10,
             "ma20": m20,
             "ma60": m60,
-            "macd_dif": md,
-            "macd_dea": mdea,
-            "macd_hist": mh,
-            "kdj_k": kk,
-            "kdj_d": kd,
-            "kdj_j": kj,
-            "rsi14": rsi,
-            "atr14": a,
+            "macd_dif": rdif,
+            "macd_dea": rdea,
+            "macd_hist": rhist,
+            "kdj_k": rkk,
+            "kdj_d": rkd,
+            "kdj_j": rkj,
+            "rsi14": rrsi,
+            "atr14": ratr,
         }
-        for bar, o, c, h, l, m5, m10, m20, m60, md, mdea, mh, kk, kd, kj, rsi, a in zip(
-            raw_bars,
-            _prep_2dp(opens),
-            _prep_2dp(closes),
-            _prep_2dp(highs),
-            _prep_2dp(lows),
-            ma5s,
-            ma10s,
-            ma20s,
-            ma60s,
-            _round_vec(difs, 1000.0, 3),
-            _round_vec(deas, 1000.0, 3),
-            _round_vec(hists, 1000.0, 3),
-            _round_vec(ks, 100.0, 2),
-            _round_vec(ds, 100.0, 2),
-            _round_vec(js, 100.0, 2),
-            _round_vec(rsis, 100.0, 2),
-            _round_vec(atrs, 1000.0, 3),
-        )
-    ]
+        if ind_only_prefix is not None and idx < n - 1:
+            ind_only_prefix[idx] = (
+                ro,
+                rc,
+                rh,
+                rl,
+                m5,
+                m10,
+                m20,
+                m60,
+                rdif,
+                rdea,
+                rhist,
+                rkk,
+                rkd,
+                rkj,
+                rrsi,
+                ratr,
+            )
+            if idx == n - 2:
+                saved_state = (
+                    s5,
+                    s10,
+                    s20,
+                    s60,
+                    ema12,
+                    ema26,
+                    dea,
+                    k_val,
+                    d_val,
+                    avg_gain,
+                    avg_loss,
+                    atr,
+                    prev_c,
+                )
+
+    if prefix_key is not None and ind_only_prefix is not None and saved_state is not None:
+        with _ENRICH_PREFIX_LOCK:
+            if len(_ENRICH_PREFIX_CACHE) >= _ENRICH_PREFIX_MAX and prefix_key not in _ENRICH_PREFIX_CACHE:
+                _trim_cache_oldest(_ENRICH_PREFIX_CACHE, (_ENRICH_PREFIX_MAX * 3) // 4)
+            _ENRICH_PREFIX_CACHE[prefix_key] = (tuple(ind_only_prefix), saved_state)
+    return out
 
 
 def compute_price_levels(bars: list[dict], current_price: float, mode: str = "swing") -> dict:
@@ -647,23 +840,105 @@ def _classify_rating(total: int, trend: int, is_st: bool, tradable: bool) -> str
     return "avoid"
 
 
+_BAR_SCORE_LOCK = threading.Lock()
+_BAR_SCORE_CACHE: dict[tuple, dict] = {}
+_BAR_SCORE_CACHE_MAX = 4096
+
+_POOL_SCORE_LOCK = threading.Lock()
+# 按 (mode, code) 槽位原地覆写：(input_sig, cloned_result)，消除全市场跳价导致的缓存膨胀与整表清空抖动
+_POOL_SCORE_CACHE: dict[tuple[str, str], tuple[tuple, dict]] = {}
+_POOL_SCORE_CACHE_MAX = 16384
+
+
+def _clone_bar_score(s: dict) -> dict:
+    return {
+        **s,
+        "dimensions": dict(s["dimensions"]),
+        "levels": dict(s["levels"]),
+        "highlights": list(s["highlights"]),
+        "risks": list(s["risks"]),
+    }
+
+
+def _clone_pool_score(s: dict) -> dict:
+    return {
+        **s,
+        "dimensions": dict(s["dimensions"]),
+        "levels": dict(s["levels"]),
+    }
+
+
 def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "swing") -> dict:
-    """基于完整复权 K 线指标与实时财务盘口数据，计算 0-100 四维评分、分级结论与关键点位。"""
+    """基于完整复权 K 线指标与实时财务盘口数据，计算 0-100 四维评分、分级结论与关键点位（全输入指纹纯函数记忆化加速）。"""
     if mode not in MODES:
         raise ValueError("评分周期须为 swing 或 trend")
-    is_st = bool(detail["is_st"])
-    tradable = bool(detail["tradable"])
-    price_raw = detail["price"]
-    price = float(price_raw) if price_raw is not None else (float(enriched_bars[-1]["close"]) if enriched_bars else 0.0)
-
-    bulls: list[str] = []
-    risks: list[str] = []
-
     if not enriched_bars:
         return score_pool_item(detail, mode=mode)
 
+    n_bars = len(enriched_bars)
     last = enriched_bars[-1]
-    prev = enriched_bars[-2] if len(enriched_bars) >= 2 else last
+    prev = enriched_bars[-2] if n_bars >= 2 else last
+    b6 = enriched_bars[-6] if n_bars >= 6 else None
+    b21 = enriched_bars[-21] if n_bars >= 21 else None
+    is_st = bool(detail["is_st"])
+    tradable = bool(detail["tradable"])
+    price_raw = detail["price"]
+
+    hl_win = enriched_bars[-60:] if n_bars > 60 else enriched_bars
+    cache_key = (
+        mode,
+        is_st,
+        tradable,
+        price_raw,
+        detail.get("volume_ratio"),
+        detail.get("trade_date"),
+        detail.get("pct_change"),
+        detail.get("turnover_rate"),
+        detail.get("roe"),
+        detail.get("pe_dynamic"),
+        detail.get("pb"),
+        detail.get("revenue_yoy"),
+        detail.get("net_profit_yoy"),
+        detail.get("total_mv_yi"),
+        n_bars,
+        last.get("date"),
+        last.get("close"),
+        last.get("high"),
+        last.get("low"),
+        last.get("volume"),
+        last.get("pct_change"),
+        last.get("ma5"),
+        last.get("ma10"),
+        last.get("ma20"),
+        last.get("ma60"),
+        last.get("macd_dif"),
+        last.get("macd_dea"),
+        last.get("macd_hist"),
+        last.get("rsi14"),
+        last.get("kdj_k"),
+        last.get("kdj_d"),
+        last.get("atr14"),
+        prev.get("macd_dif"),
+        prev.get("macd_dea"),
+        prev.get("macd_hist"),
+        b6.get("ma20") if b6 is not None else None,
+        b6.get("close") if b6 is not None else None,
+        b21.get("close") if b21 is not None else None,
+        tuple(b.get("volume") for b in enriched_bars[-6:-1]),
+        tuple((b["high"], b["low"]) for b in hl_win),
+    )
+    try:
+        with _BAR_SCORE_LOCK:
+            hit = _BAR_SCORE_CACHE.get(cache_key)
+        if hit is not None:
+            return _clone_bar_score(hit)
+        cacheable_key = True
+    except TypeError:
+        cacheable_key = False
+
+    price = float(price_raw) if price_raw is not None else float(last["close"])
+    bulls: list[str] = []
+    risks: list[str] = []
     ma5 = last["ma5"]
     ma10 = last["ma10"]
     ma20 = last["ma20"]
@@ -834,7 +1109,7 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
     else:
         verdict = f"{mode_label}综合评分 {total_score} 分（{meta['label']}）：均线或量价结构偏弱，右侧企稳信号出现前建议观望回避。"
 
-    return {
+    res_dict = {
         "mode": mode,
         "mode_label": mode_label,
         "total_score": total_score,
@@ -854,12 +1129,42 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
         "risks": risks[:3],
         "verdict": verdict,
     }
+    if cacheable_key:
+        cloned_bar = _clone_bar_score(res_dict)
+        with _BAR_SCORE_LOCK:
+            if len(_BAR_SCORE_CACHE) >= _BAR_SCORE_CACHE_MAX and cache_key not in _BAR_SCORE_CACHE:
+                _trim_cache_oldest(_BAR_SCORE_CACHE, (_BAR_SCORE_CACHE_MAX * 3) // 4)
+            _BAR_SCORE_CACHE[cache_key] = cloned_bar
+    return res_dict
 
 
-def score_pool_item(item: dict, mode: str = "swing") -> dict:
-    """对股票池截面行情与财务快照进行毫秒级四维量化打分，用于全池筛选排名。"""
-    if mode not in MODES:
-        raise ValueError("评分周期须为 swing 或 trend")
+def _pool_item_slot_and_sig(item: dict, mode: str) -> tuple[tuple[str, str], tuple]:
+    ig = item.get
+    slot = (mode, str(item["code"]))
+    sig = (
+        item["name"],
+        ig("industry"),
+        bool(ig("is_st", False)),
+        bool(ig("tradable", True)),
+        ig("price"),
+        ig("pct_change"),
+        ig("chg_5d"),
+        ig("chg_60d"),
+        ig("volume_ratio"),
+        ig("turnover_rate"),
+        ig("high"),
+        ig("low"),
+        ig("pe_dynamic"),
+        ig("pb"),
+        ig("roe"),
+        ig("revenue_yoy"),
+        ig("net_profit_yoy"),
+        ig("total_mv_yi"),
+    )
+    return slot, sig
+
+
+def _score_pool_item_uncached(item: dict, mode: str) -> dict:
     _round = round
     isfinite = math.isfinite
     item_get = item.get
@@ -988,13 +1293,14 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
         resistance = _round(min(price + 3.6 * est_atr, price * 1.38), 2)
 
     if chg5 is not None and chg5 >= 3.0 and vr >= 1.15:
-        bulls.insert(0, f"近5日累涨 {chg5:+.2f}% 且量比 {vr:.2f}，波段资金活跃")
+        highlight = f"近5日累涨 {chg5:+.2f}% 且量比 {vr:.2f}，波段资金活跃"
     elif chg60 is not None and chg60 >= 8.0:
-        bulls.insert(0, f"近60日涨幅 {chg60:+.2f}%，中期上升趋势明确")
-    if not bulls:
-        bulls.append(f"当日涨跌 {pct:+.2f}%，换手率 {tr:.2f}%")
-    if not risks:
-        risks.append(f"跌破 {stop_loss:.2f} 元需防范波段走弱")
+        highlight = f"近60日涨幅 {chg60:+.2f}%，中期上升趋势明确"
+    elif bulls:
+        highlight = bulls[0]
+    else:
+        highlight = f"当日涨跌 {pct:+.2f}%，换手率 {tr:.2f}%"
+    risk_txt = risks[0] if risks else f"跌破 {stop_loss:.2f} 元需防范波段走弱"
 
     risk_amt = max(price - stop_loss, max(price * 0.01, 0.01))
     levels = {
@@ -1032,13 +1338,89 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
             "fundamental": fundamental_score,
         },
         "levels": levels,
-        "highlight": bulls[0],
-        "risk": risks[0],
+        "highlight": highlight,
+        "risk": risk_txt,
     }
 
 
+def score_pool_item(item: dict, mode: str = "swing") -> dict:
+    """对股票池截面行情与财务快照进行毫秒级四维量化打分，用于全池筛选排名。"""
+    if mode not in MODES:
+        raise ValueError("评分周期须为 swing 或 trend")
+    try:
+        slot, sig = _pool_item_slot_and_sig(item, mode)
+    except (TypeError, KeyError):
+        return _score_pool_item_uncached(item, mode)
+    with _POOL_SCORE_LOCK:
+        entry = _POOL_SCORE_CACHE.get(slot)
+    if entry is not None and entry[0] == sig:
+        return _clone_pool_score(entry[1])
+    res = _score_pool_item_uncached(item, mode)
+    cloned = _clone_pool_score(res)
+    with _POOL_SCORE_LOCK:
+        if len(_POOL_SCORE_CACHE) >= _POOL_SCORE_CACHE_MAX and slot not in _POOL_SCORE_CACHE:
+            _trim_cache_oldest(_POOL_SCORE_CACHE, (_POOL_SCORE_CACHE_MAX * 3) // 4)
+        _POOL_SCORE_CACHE[slot] = (sig, cloned)
+    return res
+
+
+def score_pool_batch(items: list[dict], mode: str = "swing") -> list[dict]:
+    """批量对全市场 5000+ 股票快照计算四维评分：按 (mode, code) 槽位原地覆写，未变动个股 O(1) 命中且锁外完成拷贝。"""
+    if mode not in MODES:
+        raise ValueError("评分周期须为 swing 或 trend")
+    n = len(items)
+    if n == 0:
+        return []
+    out: list[dict] = [None] * n  # type: ignore[list-item]
+    prepared: list[tuple[int, tuple[str, str], tuple, dict]] = []
+    uncacheable: list[tuple[int, dict]] = []
+    for idx, it in enumerate(items):
+        try:
+            slot, sig = _pool_item_slot_and_sig(it, mode)
+            prepared.append((idx, slot, sig, it))
+        except (TypeError, KeyError):
+            uncacheable.append((idx, it))
+
+    hits: list[tuple[int, dict]] = []
+    misses: list[tuple[int, tuple[str, str], tuple, dict]] = []
+    if prepared:
+        with _POOL_SCORE_LOCK:
+            cache_get = _POOL_SCORE_CACHE.get
+            for idx, slot, sig, it in prepared:
+                entry = cache_get(slot)
+                if entry is not None and entry[0] == sig:
+                    hits.append((idx, entry[1]))
+                else:
+                    misses.append((idx, slot, sig, it))
+
+    for idx, hit_res in hits:
+        out[idx] = _clone_pool_score(hit_res)
+
+    for idx, it in uncacheable:
+        out[idx] = _score_pool_item_uncached(it, mode)
+
+    if misses:
+        computed: list[tuple[tuple[str, str], tuple, dict]] = []
+        for idx, slot, sig, it in misses:
+            res = _score_pool_item_uncached(it, mode)
+            out[idx] = res
+            computed.append((slot, sig, _clone_pool_score(res)))
+        with _POOL_SCORE_LOCK:
+            for slot, sig, cloned in computed:
+                _POOL_SCORE_CACHE[slot] = (sig, cloned)
+            if len(_POOL_SCORE_CACHE) > _POOL_SCORE_CACHE_MAX:
+                _trim_cache_oldest(_POOL_SCORE_CACHE, (_POOL_SCORE_CACHE_MAX * 3) // 4)
+    return out
+
+
+TECHNICAL_BACKTEST_SCOPE_NOTE = (
+    "本回测仅检验历史复权量价技术信号（MA/MACD/RSI/ATR 进出场），不含历史时点财报基本面回放；"
+    "中线趋势综合评分含 35% 当期基本面权重，请结合收盘候选到期成绩单对照判断。"
+)
+
+
 def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] | None = None, mode: str = "swing") -> dict:
-    """在个股历史复权 K 线上回测四维多头信号（扣双边万8税费），并对照同期沪深300基准表现。"""
+    """在个股历史复权 K 线上回测纯量价技术信号（扣双边万8税费），并对照同期沪深300基准表现。"""
     hold_days = 7 if mode == "swing" else 20
     stop_mult = 1.45 if mode == "swing" else 2.30
     fee_roundtrip = 0.0008
@@ -1047,7 +1429,10 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
         return {
             "ready": False,
             "mode": mode,
-            "message": "历史 K 线不足 35 根，暂不生成策略回测统计",
+            "backtest_kind": "technical_signal",
+            "backtest_label": "技术信号回测",
+            "scope_note": TECHNICAL_BACKTEST_SCOPE_NOTE,
+            "message": "历史 K 线不足 35 根，暂不生成技术信号回测统计",
             "trades": [],
             "curve": [],
         }
@@ -1179,6 +1564,9 @@ def backtest_stock_signal(enriched_bars: list[dict], benchmark_bars: list[dict] 
     return {
         "ready": True,
         "mode": mode,
+        "backtest_kind": "technical_signal",
+        "backtest_label": "技术信号回测",
+        "scope_note": TECHNICAL_BACKTEST_SCOPE_NOTE,
         "period_start": first_date,
         "period_end": enriched_bars[-1]["date"],
         "trade_count": len(trades),

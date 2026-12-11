@@ -562,7 +562,10 @@ class TestParallelBootstrapAndWorkbenchWaterfalls(unittest.TestCase):
                     db, "GET", "/api/v2/bootstrap", {"mode": "swing"}, {}, feed=slow_feed
                 )
                 self.assertNotIn("stock", boot_legacy)
-                self.assertEqual(set(boot_legacy.keys()), {"overview", "watchlist", "account", "llm"})
+                self.assertEqual(
+                    set(boot_legacy.keys()),
+                    {"overview", "watchlist", "account", "price_alerts", "llm"},
+                )
 
 
 if __name__ == "__main__":

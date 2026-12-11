@@ -57,14 +57,22 @@ PERSONAL_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("ledger_events", ("id", "action_id", "lot_id", "code", "ex_date", "pay_date", "old_quantity", "added_shares", "gross_dividend_cents", "tax_cents", "cash_settled", "created_at"), "id"),
     ("manual_lot_breaks", ("lot_id", "break_date", "resolved_action_id"), "lot_id, break_date"),
     ("dividend_settlements", ("action_id", "code", "ex_date", "pay_date", "gross_dividend_cents", "tax_cents", "settled_gross_cents", "deducted_tax_cents", "cash_settled", "updated_at"), "action_id"),
-    # Workbench 2.0 个人模拟账户、自选、计划、AI 缓存与自动量化策略舱表（按外键顺序）。
-    ("v2_account", ("id", "initial_cash", "cash", "seeded_watchlist", "created_at", "updated_at"), "id"),
+    # Workbench 2.0/2.2 个人模拟账户、自选、计划、条件单、候选快照及自动量化策略舱表（按外键顺序）。
+    ("v2_account", ("id", "initial_cash", "cash", "seeded_watchlist", "created_at", "updated_at", "fill_sequence"), "id"),
     ("v2_watchlist", ("code", "name", "note", "added_price", "added_at", "sort_order"), "code"),
-    ("v2_positions", ("code", "name", "quantity", "locked_today_qty", "locked_date", "avg_cost", "updated_at"), "code"),
-    ("v2_orders", ("id", "code", "name", "side", "order_type", "limit_price", "quantity", "frozen_cash", "status", "filled_price", "filled_amount", "fee", "realized_pnl", "submitted_at", "submitted_trade_date", "settled_at", "note"), "id"),
+    ("v2_positions", ("code", "name", "quantity", "locked_today_qty", "locked_date", "corp_baseline_date", "avg_cost", "cost_basis_cents", "last_price", "last_price_date", "updated_at"), "code"),
+    ("v2_position_events", ("account_sequence", "code", "name", "operation", "trade_date", "occurred_at", "quantity_before", "quantity_after", "sellable_before", "sellable_after", "cost_before_cents", "cost_after_cents", "cost_source", "before_basis_date", "cash_delta_cents", "capital_delta_cents", "cash_after_cents", "capital_after_cents"), "account_sequence, code"),
+    ("v2_orders", ("id", "code", "name", "side", "order_type", "limit_price", "quantity", "frozen_cash", "status", "filled_price", "filled_amount", "fee", "realized_pnl", "submitted_at", "submitted_trade_date", "filled_trade_date", "filled_at", "fill_sequence", "corp_basis_date", "before_basis_date", "source_snapshot_id", "settled_at", "note"), "id"),
     ("v2_equity_curve", ("day", "total_assets", "cash", "market_value", "nav", "benchmark_close", "benchmark_nav", "updated_at"), "day"),
-    ("v2_trade_plans", ("id", "plan_date", "target_date", "code", "name", "direction", "trigger_price", "stop_price", "quantity", "rationale", "linked_order_id", "outcome_status", "outcome_note", "created_at"), "id"),
+    ("v2_trade_plans", ("id", "plan_date", "target_date", "price_basis_date", "source_snapshot_id", "code", "name", "direction", "trigger_price", "stop_price", "quantity", "rationale", "linked_order_id", "outcome_status", "outcome_note", "created_at"), "id"),
     ("v2_ai_cache", ("cache_key", "trade_date", "model", "source", "content", "created_at"), "cache_key"),
+    ("v2_conditional_orders", ("id", "code", "name", "side", "cond_type", "oco_group_id", "parent_order_id", "source_snapshot_id", "trigger_price", "trail_pct", "extreme_price", "last_ratchet_date", "attached_stop_price", "order_price_mode", "quantity", "linked_plan_id", "triggered_order_id", "status", "expire_date", "note", "trigger_note", "created_at", "updated_at"), "id"),
+    ("v2_corp_actions_applied", ("scope_key", "code", "name", "ex_date", "bonus_per_10", "cash_per_10", "pre_qty", "post_qty", "cash_credited", "plan_text", "applied_at", "record_date", "pay_date", "entitled_qty", "cash_confirmation_source", "cash_confirmed_at", "cash_posted_at", "cash_fill_sequence", "cash_cost_reduction_cents", "share_listing_date", "share_record_date", "bonus_entitled_qty", "bonus_status", "bonus_posted_at"), "scope_key, code, ex_date"),
+    ("v2_alert_settings", ("id", "enabled", "channel_type", "webhook_url", "secret_token", "notify_order_fill", "notify_cond_trigger", "notify_stop_warning", "notify_quant_rebalance", "updated_at"), "id"),
+    ("v2_alert_logs", ("id", "dedup_key", "category", "title", "body", "status", "error_msg", "created_at"), "id"),
+    ("v2_price_alerts", ("id", "code", "name", "rule_type", "threshold", "corp_adjusted_date", "note", "status", "triggered_value", "triggered_at", "created_at", "updated_at"), "id"),
+    ("v2_candidate_snapshots", ("id", "snapshot_date", "code", "name", "industry", "pool", "mode", "rule_version", "rank_num", "total_score", "dimensions_json", "rating", "rating_label", "signal_close", "pct_change", "entry_low", "entry_high", "stop_loss_price", "resistance_price", "min_lot", "min_lot_cost", "reference_budget", "affordable_flag", "entry_reason", "invalidation_rule", "risk_flags_json", "provenance", "stance", "stance_note", "created_at", "updated_at"), "id"),
+    ("v2_candidate_runs", ("snapshot_date", "mode", "pool", "provenance", "status", "item_count", "universe_source", "coverage_note", "error_message", "recorded_at", "updated_at"), "snapshot_date, mode"),
     ("v2_quant_bots", ("id", "name", "strategy_id", "status", "pool", "initial_cash", "cash", "params_json", "started_date", "last_run_date", "last_rebalance_date", "last_synced_at", "regime_state", "regime_note", "realized_pnl", "peak_equity", "max_drawdown_pct", "total_trades", "win_trades", "closed_trades", "created_at"), "id"),
     ("v2_quant_positions", ("bot_id", "code", "name", "quantity", "avg_cost", "opened_date", "last_buy_date", "highest_price", "stop_price", "entry_reason"), "bot_id, code"),
     ("v2_quant_orders", ("id", "bot_id", "trade_date", "signal_date", "code", "name", "side", "quantity", "exec_price", "amount", "fee", "status", "realized_pnl", "reason", "created_at"), "id"),
@@ -85,11 +93,16 @@ RESEARCH_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("revision_notes", ("id", "detected_at", "date", "code", "kind", "old_value", "new_value", "source"), "id"),
 )
 
-UPSERT_SEED_TABLES = frozenset({"auto_ledgers", "manual_account", "v2_account", "strategy_settings", "runtime_state", "build_state", "extension", "quality"})
+UPSERT_SEED_TABLES = frozenset({"auto_ledgers", "manual_account", "v2_account", "v2_alert_settings", "strategy_settings", "runtime_state", "build_state", "extension", "quality"})
+
+V2_ACCOUNT_TABLES = (
+    "v2_account", "v2_positions", "v2_position_events", "v2_orders", "v2_equity_curve",
+    "v2_corp_actions_applied", "v2_trade_plans", "v2_conditional_orders",
+)
 
 SERIAL_TABLES: dict[str, tuple[str, ...]] = {
     "public": ("attempts", "holdouts", "pool_archives", "auto_periods", "auto_lots", "auto_orders", "auto_records"),
-    "personal": ("decision_notes", "manual_lots", "manual_orders", "corporate_actions", "ledger_events", "v2_orders", "v2_trade_plans", "v2_quant_bots", "v2_quant_orders"),
+    "personal": ("decision_notes", "manual_lots", "manual_orders", "corporate_actions", "ledger_events", "v2_orders", "v2_trade_plans", "v2_conditional_orders", "v2_alert_logs", "v2_price_alerts", "v2_candidate_snapshots", "v2_quant_bots", "v2_quant_orders"),
     "research": ("revision_notes",),
 }
 
@@ -113,7 +126,11 @@ def _copy_table(
 ) -> int:
     if not _sqlite_has_table(src, table):
         return 0
-    col_sql = ", ".join(_quote_col(c) for c in columns)
+    src_cols = {str(r[1]) for r in src.execute(f"PRAGMA table_info({table})").fetchall()}
+    eff_cols = tuple(c for c in columns if c in src_cols)
+    if not eff_cols:
+        return 0
+    col_sql = ", ".join(_quote_col(c) for c in eff_cols)
     rows = [tuple(r) for r in src.execute(f"SELECT {col_sql} FROM {table}")]
     if not rows:
         return 0
@@ -123,12 +140,12 @@ def _copy_table(
         if existing > 0:
             return len(rows)
 
-    placeholders = ", ".join("?" for _ in columns)
+    placeholders = ", ".join("?" for _ in eff_cols)
     if conflict_cols is None:
         sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders})"
     elif table in UPSERT_SEED_TABLES:
         pk_set = {c.strip() for c in conflict_cols.split(",")}
-        updates = ", ".join(f"{_quote_col(c)} = excluded.{_quote_col(c)}" for c in columns if c not in pk_set)
+        updates = ", ".join(f"{_quote_col(c)} = excluded.{_quote_col(c)}" for c in eff_cols if c not in pk_set)
         sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders}) ON CONFLICT({conflict_cols}) DO UPDATE SET {updates}"
     else:
         sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders}) ON CONFLICT({conflict_cols}) DO NOTHING"
@@ -228,14 +245,36 @@ def migrate(
                     for seq_table in SERIAL_TABLES["public"]:
                         _reset_sequence(pg, "public", seq_table)
 
+                    preserved_tables: tuple[str, ...] = ()
+                    if _sqlite_has_table(src, "v2_account") and src.execute("SELECT 1 FROM v2_account WHERE id = 1").fetchone():
+                        # 首次迁入和撮合使用同一账户边界，连尚未初始化的账户也要串行。
+                        pg.execute(f"LOCK TABLE {target_schema}.v2_account IN EXCLUSIVE MODE")
+                        existing = pg.execute(f"""
+                            SELECT 1 FROM {target_schema}.v2_account
+                            WHERE id = 1 AND (
+                                created_at <> updated_at OR cash <> initial_cash OR fill_sequence <> 0
+                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_orders)
+                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_positions)
+                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_position_events)
+                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_corp_actions_applied WHERE scope_key = 'manual')
+                            )
+                        """).fetchone()
+                        # 现金、库存、成交与入账记录来自同一份快照，整组保留已使用的目标账本。
+                        if existing is not None:
+                            preserved_tables = V2_ACCOUNT_TABLES
+                            report["v2_account_ledger"] = "target_preserved"
+
                     for table, cols, conflict in PERSONAL_TABLES:
-                        count = _copy_table(src, pg, schema=target_schema, table=table, columns=cols, conflict_cols=conflict)
+                        count = 0
+                        if table not in preserved_tables:
+                            count = _copy_table(src, pg, schema=target_schema, table=table, columns=cols, conflict_cols=conflict)
                         pg_count = int(pg.execute(f"SELECT COUNT(*) FROM {target_schema}.{table}").fetchone()[0])
                         if pg_count < count:
                             raise RuntimeError(f"表 {target_schema}.{table} 迁移行数不足：{pg_count} < {count}")
                         report["personal"][table] = pg_count
                     for seq_table in SERIAL_TABLES["personal"]:
-                        _reset_sequence(pg, target_schema, seq_table)
+                        if seq_table not in preserved_tables:
+                            _reset_sequence(pg, target_schema, seq_table)
 
         if llm_config is not None and llm_config.is_file():
             active_id, providers = llm_provider._load_raw_store(llm_config)

@@ -492,6 +492,167 @@ class QuantAutoTests(unittest.TestCase):
         self.assertEqual(bg_stats["failed"], 0)
         self.assertGreaterEqual(bg_stats["synced"], 1)
 
+    def test_sqlite_research_pit_weekly_universe_end_date_invariance_and_singleflight(self):
+        """Top 1 P0-C: SQLite 研究库只读打通历史周成分股 in_universe[t]、end_date 追加新日线零漂移与并发单飞加载。"""
+        from concurrent.futures import ThreadPoolExecutor
+        import sqlite3
+        import research_history
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            app_db_path = td_path / "app.sqlite3"
+            res_db_path = td_path / "research.sqlite3"
+
+            days_80 = _weekdays("2026-06-01", 80)
+            base_days = days_80[:79]
+            extra_day = days_80[79]
+
+            # 构建隔离的本地 SQLite 研究库（79 个交易日，sz.300750 在前 65 天大涨但直到第 66 天所在周才纳入历史周成分股）
+            with sqlite3.connect(res_db_path) as rdb:
+                research_history._setup(rdb)
+                rdb.execute("INSERT INTO span(start, end, warmup_start) VALUES (?, ?, ?)", (base_days[0], base_days[-1], base_days[0]))
+                rdb.execute(
+                    "INSERT INTO build_state(id, pid, status, error, revision) VALUES (1, 0, 'ready', '', 'rev_base_79')"
+                )
+                week_Map: dict[str, list[str]] = {}
+                prev_d = None
+                for d_str in base_days:
+                    iso_y, iso_w, _ = date.fromisoformat(d_str).isocalendar()
+                    wk = f"{iso_y}-W{iso_w:02d}"
+                    week_Map.setdefault(wk, []).append(d_str)
+                    rdb.execute("INSERT INTO calendar(date, previous, week) VALUES (?, ?, ?)", (d_str, prev_d, wk))
+                    prev_d = d_str
+
+                wk_keys = list(week_Map.keys())
+                late_entry_week_idx = max(1, len(wk_keys) - 2)
+                for idx_w, wk in enumerate(wk_keys):
+                    anchor = week_Map[wk][0]
+                    stamp = f"stamp_{wk}"
+                    rdb.execute("INSERT INTO weeks(week, anchor, stamp) VALUES (?, ?, ?)", (wk, anchor, stamp))
+                    base_members = [
+                        ("sh.600036", "招商银行"),
+                        ("sh.600900", "长江电力"),
+                        ("sh.600519", "贵州茅台"),
+                    ]
+                    if idx_w >= late_entry_week_idx:
+                        base_members.append(("sz.300750", "宁德时代"))
+                    for c_sym, c_name in base_members:
+                        rdb.execute("INSERT INTO members(stamp, code, name) VALUES (?, ?, ?)", (stamp, c_sym, c_name))
+
+                # 写入基准 sh.510300 与 4 只股票日线（sz.300750 全程单边暴涨，验证未入池周绝不被偷买）
+                bench_bars = _synth_bars(base_days, start_price=3.8, drift=0.0008, amp=0.004, phase=0.1)
+                for b in bench_bars:
+                    rdb.execute(
+                        research_history.INSERT_BAR,
+                        (b["date"], "sh.510300", b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["amount"], b["volume"], 1.2, 12.0, 1.4, 1, 0),
+                    )
+                sym_cfgs = [
+                    ("sh.600036", "招商银行", 35.0, 0.0018, 0.006, 0.2, 6.5, 0.9),
+                    ("sh.600900", "长江电力", 26.0, 0.0014, 0.005, 0.8, 16.0, 2.5),
+                    ("sh.600519", "贵州茅台", 1450.0, 0.0016, 0.007, 1.4, 21.0, 7.0),
+                    ("sz.300750", "宁德时代", 150.0, 0.0120, 0.003, 0.0, 18.0, 3.8),
+                ]
+                for c_sym, c_name, sp, dr, am, ph, pe_v, pb_v in sym_cfgs:
+                    rdb.execute("INSERT INTO symbols(code, done) VALUES (?, 1)", (c_sym,))
+                    rdb.execute(
+                        "INSERT INTO securities(code, name, ipo_date, out_date, security_type, status) VALUES (?, ?, '2018-01-01', '', '1', '1')",
+                        (c_sym, c_name),
+                    )
+                    s_bars = _synth_bars(base_days, start_price=sp, drift=dr, amp=am, phase=ph)
+                    for b in s_bars:
+                        rdb.execute(
+                            research_history.INSERT_BAR,
+                            (b["date"], c_sym, b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["amount"], b["volume"], 2.2, pe_v, pb_v, 1, 0),
+                        )
+                rdb.commit()
+
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_db_path) as app_db:
+                workbench_v2.ensure_v2_schema(app_db)
+
+                # 1) 并发冷启动单飞验证：4 线程同时触发 SQLite 研究库面板加载零报错且结果一致
+                def _cold_worker() -> dict:
+                    with guanshi.connect(app_db_path) as worker_db:
+                        return quant_auto.run_portfolio_backtest(
+                            worker_db,
+                            "steady_momentum",
+                            pool="hs300",
+                            end_date=base_days[60],
+                            initial_cash=300_000.0,
+                            feed=self.feed,
+                        )
+
+                with ThreadPoolExecutor(max_workers=4) as pool_exec:
+                    futs = [pool_exec.submit(_cold_worker) for _ in range(4)]
+                    results_60 = [f.result() for f in futs]
+
+                bt_early = results_60[0]
+                for other_bt in results_60[1:]:
+                    self.assertEqual(bt_early["equity_curve"], other_bt["equity_curve"])
+                self.assertEqual(bt_early["data_source"], "research_sqlite")
+                self.assertEqual(bt_early["universe_mode"], "pit_weekly")
+                self.assertFalse(bt_early["has_survivorship_bias"])
+                # 在第 60 个交易日（早于 sz.300750 纳入历史周成分股的周次），即使 sz.300750 涨幅最大也绝不能被买入
+                early_traded_codes = {t["code"] for t in bt_early["recent_trades"]}
+                self.assertNotIn("sz.300750", early_traded_codes)
+
+                # 2) 记录截至 cutoff_day = base_days[-2] 的完整回测基准快照
+                cutoff_day = base_days[-2]
+                bt_before_append = quant_auto.run_portfolio_backtest(
+                    app_db,
+                    "steady_momentum",
+                    pool="hs300",
+                    end_date=cutoff_day,
+                    initial_cash=300_000.0,
+                    feed=self.feed,
+                )
+                self.assertGreater(bt_before_append["trade_count"], 0)
+
+            # 3) 向研究库追加新交易日 extra_day（带极端波动与新 revision），再次回测 end_date=cutoff_day 必须逐笔 100% 恒等
+            with sqlite3.connect(res_db_path) as rdb:
+                iso_y, iso_w, _ = date.fromisoformat(extra_day).isocalendar()
+                wk_ex = f"{iso_y}-W{iso_w:02d}"
+                stamp_ex = f"stamp_{wk_ex}"
+                rdb.execute("UPDATE span SET end = ?", (extra_day,))
+                rdb.execute("UPDATE build_state SET revision = 'rev_appended_80' WHERE id = 1")
+                rdb.execute("INSERT OR REPLACE INTO calendar(date, previous, week) VALUES (?, ?, ?)", (extra_day, base_days[-1], wk_ex))
+                rdb.execute("INSERT OR IGNORE INTO weeks(week, anchor, stamp) VALUES (?, ?, ?)", (wk_ex, extra_day, stamp_ex))
+                for c_sym, c_name in [("sh.600036", "招商银行"), ("sh.600900", "长江电力"), ("sh.600519", "贵州茅台"), ("sz.300750", "宁德时代")]:
+                    rdb.execute("INSERT OR IGNORE INTO members(stamp, code, name) VALUES (?, ?, ?)", (stamp_ex, c_sym, c_name))
+                    rdb.execute(
+                        research_history.INSERT_BAR,
+                        (extra_day, c_sym, 999.0, 1080.0, 880.0, 950.0, 500.0, 950.0, 1.0, 9e8, 5e5, 8.5, 45.0, 9.0, 1, 0),
+                    )
+                rdb.execute(
+                    research_history.INSERT_BAR,
+                    (extra_day, "sh.510300", 4.5, 4.7, 4.3, 4.6, 4.1, 4.6, 1.0, 9e8, 5e5, 2.0, 13.0, 1.5, 1, 0),
+                )
+                rdb.commit()
+
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_db_path) as app_db:
+                bt_after_append = live_http.dispatch(
+                    app_db,
+                    "POST",
+                    "/api/v2/quant/backtest",
+                    {},
+                    {"strategy_id": "steady_momentum", "pool": "hs300", "initial_cash": 300_000.0, "end_date": cutoff_day},
+                    feed=self.feed,
+                )
+                self.assertEqual(bt_before_append["period_start"], bt_after_append["period_start"])
+                self.assertEqual(bt_before_append["period_end"], bt_after_append["period_end"])
+                self.assertEqual(bt_before_append["recent_trades"], bt_after_append["recent_trades"])
+                self.assertEqual(bt_before_append["equity_curve"], bt_after_append["equity_curve"])
+                self.assertEqual(bt_before_append["total_return_pct"], bt_after_append["total_return_pct"])
+                self.assertEqual(bt_before_append["sharpe_ratio"], bt_after_append["sharpe_ratio"])
+                self.assertEqual(bt_before_append["max_drawdown_pct"], bt_after_append["max_drawdown_pct"])
+
+            # 4) 实时活跃池回看必须诚实标注 live_active_lookback 与幸存者偏差提示
+            bt_live_fallback = quant_auto.run_portfolio_backtest(
+                self.db, "steady_momentum", pool="hs300", initial_cash=300_000.0, feed=self.feed
+            )
+            self.assertEqual(bt_live_fallback["universe_mode"], "live_active_lookback")
+            self.assertTrue(bt_live_fallback["has_survivorship_bias"])
 
 
 if __name__ == "__main__":

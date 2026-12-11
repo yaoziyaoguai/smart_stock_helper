@@ -20,9 +20,12 @@
       const [rawName, hashQuery] = rawHash.split('?');
       const params = new URLSearchParams(location.search);
       if (hashQuery) new URLSearchParams(hashQuery).forEach((v, k) => params.set(k, v));
+      if (!params.get('code') && params.get('stock')) params.set('code', params.get('stock'));
+      const hParam = (params.get('mode') || params.get('horizon') || '').trim().toLowerCase();
+      const bootMode = (hParam === 'trend' || hParam === '20' || hParam === '60' || hParam === '120') ? 'trend' : 'swing';
       const alias = rawName === 'models' ? 'settings'
         : rawName === 'account' ? 'trade'
-        : rawName === 'report' ? 'watch'
+        : (rawName === 'report' || rawName === 'backtest') ? 'watch'
         : rawName;
       const route = (alias === 'screener' || alias === 'review' || alias === 'trade' || alias === 'settings') ? alias : 'watch';
       // 提前并发预热会话与首屏接口；空分支仅抑制 defer 加载前的未捕获告警，原 Promise 异常仍由 live.js await 处理
@@ -32,17 +35,19 @@
       let dataUrl = null;
       if (route === 'watch') {
         const q = new URLSearchParams({
-          mode: 'swing',
+          mode: bootMode,
           include_stock: '1',
           period: 'day',
           code: params.get('code') || 'sh.688256',
         });
         dataUrl = '/api/v2/bootstrap?' + q;
       } else if (route === 'screener') {
-        const scQ = new URLSearchParams({pool: params.get('pool') || 'hs300', mode: 'swing', rating: 'all'});
+        const scQ = new URLSearchParams({pool: params.get('pool') || 'hs300', mode: bootMode, rating: 'all'});
         dataUrl = '/api/v2/screener?' + scQ;
       } else if (route === 'review') {
-        dataUrl = '/api/v2/review?mode=swing';
+        const revQ = new URLSearchParams({mode: bootMode});
+        if (params.get('date')) revQ.set('date', params.get('date'));
+        dataUrl = '/api/v2/review?' + revQ;
       }
       const dataReq = dataUrl ? fetch(dataUrl, {cache: 'no-store'}) : null;
       if (dataReq) dataReq.catch(noop);
@@ -86,6 +91,10 @@
           <button type="button" data-mode="swing" class="active" title="5–10日均线与量价突破">短线波段</button>
           <button type="button" data-mode="trend" title="20–60日业绩估值与中期趋势">中线趋势</button>
         </div>
+
+        <button type="button" class="v2-icon-btn alert-center-btn" id="alerts-center-btn" aria-label="全部到价提醒" title="全部盯盘到价提醒">
+          <span aria-hidden="true">🔔</span><span id="alerts-center-badge" class="alert-center-badge" hidden></span>
+        </button>
 
         <button type="button" class="v2-icon-btn" id="guide-toggle" aria-label="新手引导与使用说明" title="新手引导与口径说明">?</button>
 
@@ -144,12 +153,16 @@
             <dd>右上角一键切换，分别按 5–10 日量价动量与 20–60 日业绩趋势加权，并同步调整支撑、压力与止损带宽。</dd>
           </div>
           <div>
-            <dt>全池初筛分 vs 个股全维分</dt>
-            <dd>选股雷达对 300–500 只股按盘口与财报快速初筛；点进「看盘」或「每日复盘」后会结合 160 日复权均线、MACD、KDJ、RSI 重算完整评分。</dd>
+            <dt>全池初筛分 vs 160日K线精算分</dt>
+            <dd>选股榜默认标「初筛」（按实时盘口与财报极速扫描全池），点击顶栏「⚡ 160日K线精算」或点进看盘页后，会结合 160 日复权均线、MACD、KDJ、RSI 升级为「K线精算」完整分。</dd>
           </div>
           <div>
-            <dt>7×24 模拟盘、智能条件单 / OCO 与实盘导入</dt>
-            <dd>支持限价/市价预埋、破位止损、移动跟踪止盈、双边 OCO 保护单及除权除息自动校准；也可在「模拟交易」一键导入券商实盘持仓 CSV 做组合相关性诊断。</dd>
+            <dt>免持仓到价提醒 vs 智能条件单 / OCO vs 实盘对账</dt>
+            <dd>看盘页「🔔 到价提醒」无需持有模拟仓位即可盯盘推送；交易页「双边自动止盈止损 (OCO)」在模拟盘自动执行止盈止损且一端成交另一端自动撤单；导入实盘持仓后也可点击持仓行「调仓/改成本」随时同步最新实盘仓位。</dd>
+          </div>
+          <div>
+            <dt>单股「技术信号回测」 vs 复盘「收盘候选到期成绩单」</dt>
+            <dd>看盘页「技术信号回测」仅回放该股近 160 日复权量价指标（MA/MACD/RSI/ATR），不含历史时点财报；复盘页「收盘候选记录 + 5日/20日到期成绩单」则冻结每日真实入选依据，并将选股信号收益与你的模拟执行及税费损耗分开归因。</dd>
           </div>
         </dl>
       </div>
@@ -165,7 +178,7 @@
     <div class="v2-modal wide">
       <div class="v2-modal-head">
         <div class="bt-modal-head-left">
-          <h2 id="bt-modal-title">历史信号回测</h2>
+          <h2 id="bt-modal-title">技术信号回测</h2>
           <div class="seg-group" id="bt-mode-switch" role="group" aria-label="回测策略周期">
             <button type="button" data-bt-mode="swing">短线波段</button>
             <button type="button" data-bt-mode="trend">中线趋势</button>
@@ -214,6 +227,36 @@
         <button type="button" class="v2-icon-btn" id="import-pos-close" aria-label="关闭持仓导入弹窗">✕</button>
       </div>
       <div id="import-pos-body"></div>
+    </div>
+  </div>
+
+  <div id="price-alert-modal" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="price-alert-title" hidden>
+    <div class="v2-modal compact">
+      <div class="v2-modal-head">
+        <h2 id="price-alert-title">盯盘到价与涨跌提醒</h2>
+        <button type="button" class="v2-icon-btn" id="price-alert-close" aria-label="关闭到价提醒弹窗">✕</button>
+      </div>
+      <div id="price-alert-body"></div>
+    </div>
+  </div>
+
+  <div id="adjust-pos-modal" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="adjust-pos-title" hidden>
+    <div class="v2-modal compact">
+      <div class="v2-modal-head">
+        <h2 id="adjust-pos-title">实盘对账 · 手工调仓与改成本</h2>
+        <button type="button" class="v2-icon-btn" id="adjust-pos-close" aria-label="关闭手工调仓弹窗">✕</button>
+      </div>
+      <div id="adjust-pos-body"></div>
+    </div>
+  </div>
+
+  <div id="pk-modal" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pk-modal-title" hidden>
+    <div class="v2-modal wide">
+      <div class="v2-modal-head">
+        <h2 id="pk-modal-title">多股横向并排 PK 对比</h2>
+        <button type="button" class="v2-icon-btn" id="pk-modal-close" aria-label="关闭多股对比弹窗">✕</button>
+      </div>
+      <div id="pk-modal-body"></div>
     </div>
   </div>
 

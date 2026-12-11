@@ -706,6 +706,28 @@ def transaction(db):
         yield
 
 
+@contextmanager
+def read_snapshot(db):
+    """在无写锁前提下提供跨多条 SELECT 的一致性读快照（SQLite 用 DEFERRED，PostgreSQL 用 REPEATABLE READ READ ONLY）。"""
+    if is_postgres_conn(db):
+        if db._tx_depth > 0 or db._manual_begin:
+            yield
+            return
+        with db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            yield
+        return
+    if db.in_transaction:
+        yield
+        return
+    db.execute("BEGIN DEFERRED")
+    try:
+        yield
+    finally:
+        if db.in_transaction:
+            db.rollback()
+
+
 def has_table(db, name: str, *, current_schema_only: bool = False) -> bool:
     if is_postgres_conn(db):
         if current_schema_only:
