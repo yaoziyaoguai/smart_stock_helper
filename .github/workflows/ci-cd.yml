@@ -88,7 +88,7 @@ jobs:
             -e GUANSHI_PUBLIC_ORIGIN="https://stock.wangjinkun333.me" \
             "guanshi:release-$GITHUB_SHA" \
             serve --host 0.0.0.0 --port 8765 --no-schedule
-          docker exec guanshi-ci-smoke python - <<'PY'
+          docker exec -i guanshi-ci-smoke python - <<'PY'
           import json, time, urllib.error, urllib.request
 
           for _ in range(25):
