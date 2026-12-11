@@ -364,3 +364,50 @@ test('v2.2 复盘成绩单逐笔查账：原生 details 展开账本、两口径
   assert.match(cssSrc,/\.scorecard-recon-grid/);
   assert.match(cssSrc,/tr\.order-row-highlight/);
 });
+
+function simulationView() {
+  const src = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const section = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
+  const scope = {};
+  runInNewContext([
+    section('const HTML_ESCAPE_MAP', 'function renderRichText'),
+    section('function normalizeCodeClient', 'function sortScreenerRows'),
+    section('function fmtNum', 'function showToast'),
+    section('function fmtExcess', '/* ==================== 页面 1'),
+    section('function tradeDisclosure', 'function openQuantBotModal'),
+  ].join('\n'), scope);
+  return scope;
+}
+
+test('模拟收益只连接有净值的连续日期，缺失与真实零收益分别显示', () => {
+  const {renderAccountCurve} = simulationView();
+  const points = [0, null, 1.25].map((bench, i) => ({
+    date: '2026-12-0' + (i + 2), return_pct: 0, benchmark_return_pct: bench,
+  }));
+  const html = renderAccountCurve(points, 'return_pct', '手动账户');
+  assert.match(html, /沪深300指数（000300） \+1\.25%/);
+  assert.match(html, /手动账户 0\.00%/);
+  assert.match(html, /stroke-dasharray="5 3" d="M[^"]+ M[^"]+"/);
+  const gap = renderAccountCurve(points.slice(0, 2), 'return_pct', '手动账户');
+  assert.match(gap, /基准缺失/);
+  assert.doesNotMatch(gap, /NaN|undefined|Infinity/);
+  assert.match(renderAccountCurve(points.slice(0, 1), 'return_pct', '手动账户'), /仅有一天净值/);
+});
+
+test('自动成交卡片沿用原单，ETF 三位价、零盈亏和顺延单不混淆', () => {
+  const {renderBotOrder} = simulationView();
+  const sale = {
+    id: 8, trade_date: '2026-12-04', signal_date: '2026-12-03', code: 'sh.510300',
+    name: '沪深300ETF', side: 'sell', side_label: '卖出', quantity: 200, exec_price: 4.123,
+    amount: 824.60, fee: 5, realized_pnl: 0, status: 'filled', status_label: '已成交', reason: '<预设>',
+  };
+  const filled = renderBotOrder(sale);
+  assert.match(filled, /4\.123<\/td>/);
+  assert.match(filled, /5\.00元/);
+  assert.match(filled, /已实现盈亏">0\.00<\/td>/);
+  assert.match(filled, /aria-controls="auto-fill-8"/);
+  assert.match(filled, /&lt;预设&gt;/);
+  const skipped = renderBotOrder({...sale, status: 'skipped', status_label: '已顺延', realized_pnl: null});
+  assert.match(skipped, /已顺延/);
+  assert.doesNotMatch(skipped, /4\.123|5\.00元|成交额/);
+});

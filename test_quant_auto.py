@@ -212,6 +212,9 @@ class QuantFakeFeed(market_feed.MarketFeed):
     def batch_quotes(self, codes: list[str]) -> dict[str, dict]:
         return {c: dict(self.quotes[c]) for c in codes if c in self.quotes}
 
+    def market_overview(self):
+        return {"trade_date": self.trade_date, "session": market_feed.session_info(self.now_dt)}
+
     def stock_detail(self, code: str) -> dict:
         canon = market_feed.normalize_symbol(code)
         if canon not in self.quotes:
@@ -243,6 +246,111 @@ class QuantAutoTests(unittest.TestCase):
         self.db.close()
         self.tmp.cleanup()
         quant_auto.invalidate_quant_caches()
+
+    def test_paper_index_same_window_and_unchanged_ledger(self):
+        first, start, end = self.feed.days[-3:]
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation"}, feed=self.feed)
+        with guanshi.transaction(self.db):
+            self.db.execute("DELETE FROM v2_equity_curve")
+            for day, nav in ((first, 1.0), (start, 0.8), (end, 1.0)):
+                self.db.execute(
+                    "INSERT INTO v2_equity_curve VALUES(?, ?, ?, 0, ?, 4000, 1.09, ?)",
+                    (day, nav * 1_000_000, nav * 1_000_000, nav, day),
+                )
+            self.db.execute("UPDATE v2_quant_bots SET started_date = ?", (start,))
+            self.db.execute("UPDATE v2_quant_nav SET benchmark_return_pct = 9.99")
+            self.db.execute(
+                "INSERT INTO v2_quant_nav(bot_id, day, equity, cash, market_value, return_pct, "
+                "benchmark_close, benchmark_return_pct, position_count, regime_note) "
+                "VALUES(?, ?, 999700, 19900, 979800, -0.03, 4, 0, 2, '')",
+                (bot["id"], start),
+            )
+        def ledger():
+            return [list(map(tuple, self.db.execute(f"SELECT * FROM {table} ORDER BY 1, 2")))
+                    for table in ("v2_quant_nav", "v2_quant_orders", "v2_quant_positions", "v2_quant_bots")]
+
+        before = ledger()
+        self.feed.benchmark_bars = lambda limit: [
+            {"date": first, "close": 4000}, {"date": start, "close": 4200},
+            {"date": end, "close": 4158}, {"date": "2099-01-01", "close": 9999},
+        ]
+        result = quant_auto.get_quant_overview(self.db, feed=self.feed)
+        detail = quant_auto.get_bot_detail(self.db, bot["id"], feed=self.feed)
+        arena = result["arena"]
+        leader = next(r for r in arena["leaderboard"] if r["kind"] == "bot")
+        manual = next(r for r in arena["leaderboard"] if r["kind"] == "manual")
+        series = {s["key"]: s["values"] for s in arena["series"]}
+        self.assertEqual(arena["dates"], [start, end])
+        self.assertEqual(series["benchmark"], [0, -1])
+        self.assertEqual(leader["benchmark_return_pct"], -1)
+        self.assertEqual(detail["benchmark_return_pct"], -1)
+        self.assertEqual(detail["nav_curve"], result["bots"][0]["nav_curve"])
+        self.assertEqual(series[leader["key"]][0], 0)
+        self.assertEqual(detail["nav_curve"][0]["return_pct"], -0.03)
+        expected = round((detail["nav_curve"][-1]["equity"] / 999700 - 1) * 100, 2)
+        self.assertEqual(leader["period_return_pct"], expected)
+        self.assertEqual(leader["excess_return_pct"], round(expected + 1, 2))
+        self.assertEqual(manual["period_return_pct"], 25)
+        self.assertEqual(manual["excess_return_pct"], 26)
+        self.assertEqual(series["manual"], [0, 25])
+        account = live_http.dispatch(self.db, "GET", "/api/v2/account", {}, {}, feed=self.feed)
+        self.assertEqual([p["benchmark_return_pct"] for p in account["equity_curve"]], [0, 5, 3.95])
+        self.assertEqual(before, ledger())
+
+    def test_arena_uses_common_closes_even_for_a_paused_bot(self):
+        first, start, end, latest = self.feed.days[-4:]
+        older, newer = [quant_auto.create_bot(self.db, {"strategy_id": s}, feed=self.feed)
+                        for s in ("etf_rotation", "low_vol_value")]
+        with guanshi.transaction(self.db):
+            self.db.execute("DELETE FROM v2_quant_nav")
+            self.db.execute("DELETE FROM v2_equity_curve")
+            self.db.execute("UPDATE v2_quant_bots SET status='paused', started_date=? WHERE id=?", (start, newer["id"]))
+            self.db.execute("UPDATE v2_quant_bots SET started_date=? WHERE id=?", (first, older["id"]))
+            for day in (first, start, end, latest):
+                self.db.execute("INSERT INTO v2_equity_curve VALUES(?,1000000,1000000,0,1,4000,1,?)", (day, day))
+                for bot in (older, newer):
+                    if bot is newer and day in (first, latest):
+                        continue
+                    self.db.execute(
+                        "INSERT INTO v2_quant_nav(bot_id,day,equity,cash,market_value,return_pct) VALUES(?,?,999900,0,999900,-0.01)",
+                        (bot["id"], day),
+                    )
+        self.feed.benchmark_bars = lambda limit: [{"date": d, "close": 4000} for d in self.feed.days]
+        arena = quant_auto.get_quant_overview(self.db, feed=self.feed)["arena"]
+        self.assertEqual(arena["dates"], [start, end])
+        self.assertEqual([r["period_return_pct"] for r in arena["leaderboard"]], [0, 0, 0])
+        self.assertTrue(all(s["values"] == [0, 0] for s in arena["series"]))
+        with guanshi.transaction(self.db):
+            self.db.execute("DELETE FROM v2_quant_nav WHERE day=?", (start,))
+        single = quant_auto.get_quant_overview(self.db, feed=self.feed)["arena"]
+        self.assertEqual(single["dates"], [end])
+        self.assertTrue(all(r["period_return_pct"] is None for r in single["leaderboard"]))
+
+    def test_index_keeps_latest_day_after_120_points_and_does_not_fill_holes(self):
+        days = self.feed.days[-125:]
+        workbench_v2.ensure_v2_schema(self.db, feed=self.feed)
+        with guanshi.transaction(self.db):
+            self.db.executemany(
+                "INSERT INTO v2_equity_curve VALUES(?, 1000000, 1000000, 0, 1, 4000, 1, ?)",
+                [(day, day) for day in days],
+            )
+        self.feed.benchmark_bars = lambda limit: [
+            {"date": days[0], "close": 4000}, {"date": days[-2], "close": 0},
+            {"date": days[-1], "close": 4100},
+        ]
+        curve = quant_auto.get_manual_performance(self.db, feed=self.feed)["equity_curve"]
+        self.assertEqual([p["date"] for p in curve], days)
+        self.assertEqual([p["benchmark_return_pct"] for p in curve], [0] + [None] * 123 + [2.5])
+
+    def test_missing_index_quotes_are_gaps_not_flat_performance(self):
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation"}, feed=self.feed)
+        self.feed.benchmark_bars = lambda limit: [{"date": self.feed.days[-2], "close": 4000}]
+        result = quant_auto.get_quant_overview(self.db, feed=self.feed)
+        self.assertIsNone(result["bots"][0]["benchmark_return_pct"])
+        self.assertIsNone(result["bots"][0]["excess_return_pct"])
+        self.assertIsNone(result["arena"]["series"][-1]["values"][-1])
+        self.assertEqual(bot["equity"], result["bots"][0]["equity"])
+        self.assertTrue(all(row["excess_return_pct"] is None for row in result["arena"]["leaderboard"]))
 
     def test_etf_symbol_normalization_and_zero_stamp_tax(self):
         self.assertEqual(market_feed.normalize_symbol("510300"), "sh.510300")

@@ -7,12 +7,14 @@ import sqlite3
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import guanshi
 import live_http
 import llm_provider
 import market_feed
+import quant_auto
 import quant_v2
 import workbench_v2
 
@@ -4224,6 +4226,45 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
             )
             return int(cur.lastrowid)
 
+    def test_candidate_stance_is_independent_of_orders_and_replacement(self):
+        code = "sh.688256"
+        for stance, note, price, filled in (
+            ("watch", "等待确认", 590, False),
+            ("unmarked", "", 600, True),
+            ("simulate", "主动回看", 600, True),
+        ):
+            feed = FakeMarketFeed(datetime(2026, 12, 3, 10, 10, tzinfo=SHANGHAI), "2026-12-03")
+            self._sc_set_quote(feed, feed.now_dt, 600)
+            with self.subTest(stance=stance), tempfile.TemporaryDirectory() as td, guanshi.connect(Path(td) / "ledger.sqlite3") as db:
+                workbench_v2.ensure_v2_schema(db, feed=feed)
+                sid = self._sc_insert_snap(db, "2026-12-02", 600)
+                live_http.dispatch(db, "POST", "/api/v2/candidates/stance", {}, {
+                    "mode": "swing", "snapshot_date": "2026-12-02", "code": code, "stance": stance, "stance_note": note,
+                }, feed=feed)
+
+                def check_snapshot(followed):
+                    row = db.execute("SELECT stance, stance_note FROM v2_candidate_snapshots WHERE id=?", (sid,)).fetchone()
+                    self.assertEqual(tuple(row), (stance, note))
+                    split = live_http.dispatch(db, "GET", "/api/v2/candidates/scorecard", {"mode": "swing"}, {}, feed=feed)["execution_split"]
+                    self.assertEqual([s["snapshot_id"] for s in split["samples"]], [sid] if followed else [])
+
+                order = live_http.dispatch(db, "POST", "/api/v2/orders", {}, {
+                    "code": code, "side": "buy", "quantity": 200, "order_type": "limit",
+                    "limit_price": price, "source_snapshot_id": sid,
+                }, feed=feed)["order"]
+                self.assertEqual(order["status"], "filled" if filled else "pending")
+                check_snapshot(filled)
+                live_http.dispatch(db, "POST", "/api/v2/account/import", {}, {
+                    "mode": "replace", "raw_text": "证券代码,证券名称,股票余额,参考成本价\n688256,寒武纪,200,600", "cash": 880000,
+                }, feed=feed)
+                check_snapshot(False)
+                if note:
+                    params = {"mode": "swing", "snapshot_date": "2026-12-02", "code": code, "stance": "skip"}
+                    updated = workbench_v2.set_candidate_stance(db, params, feed=feed)["item"]
+                    self.assertEqual(updated["stance_note"], note)
+                    cleared = workbench_v2.set_candidate_stance(db, {**params, "stance_note": ""}, feed=feed)["item"]
+                    self.assertEqual(cleared["stance_note"], "")
+
     def test_late_bonus_preserves_original_sell_and_restates_followed_lot(self):
         code = "sh.688256"
         feed = FakeMarketFeed(datetime(2026, 12, 3, 10, 10, tzinfo=SHANGHAI), "2026-12-03")
@@ -4254,6 +4295,12 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 for day, price in (("2026-12-02", 600), ("2026-12-03", 600), ("2026-12-04", 305), ("2026-12-08", 310))
             ]
             self._sc_set_bars(feed, bars)
+            action = feed.events_by_code[code]["corporate_actions"][0]
+            listing = action.pop("share_listing_date")
+            pending = workbench_v2.get_account_overview(db, feed=feed)["corporate_actions"][0]
+            self.assertEqual((pending["bonus_status"], pending["bonus_entitled_qty"]), ("pending_confirmation", 200))
+            self.assertIsNone(db.execute("SELECT quantity FROM v2_positions WHERE code=?", (code,)).fetchone())
+            action["share_listing_date"] = listing
             # 重读账户会重查已知权益，同一笔送转和分红只能入账一次。
             for _ in range(2):
                 live_http.dispatch(db, "GET", "/api/v2/account", {}, {}, feed=feed)
@@ -4278,6 +4325,7 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                         "code": code, "side": side, "quantity": 200, "order_type": "limit", "limit_price": price,
                     }, feed=feed)["order"]
                     self.assertEqual(order["status"], "filled")
+                    live_http.dispatch(db, "GET", "/api/v2/account", {}, {}, feed=feed)
                 self._sc_set_quote(feed, datetime(2026, 12, 4, 16, tzinfo=SHANGHAI), sale)
                 feed.quotes[imported] = dict(feed.quotes[code], code=imported, name="招商银行", price=35, open=35, high=36, low=34, prev_close=35)
                 self._sc_set_bars(feed, [dict(date="2026-12-04", open=35, high=36, low=34, close=35, volume=10000)], imported)
@@ -4289,6 +4337,62 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 balance = split["account_reconciliation"]["balance"]
                 self.assertEqual((balance["cash_yuan"], balance["market_value_yuan"]), (500000, 35000))
                 self.assertEqual((balance["capital_yuan"], balance["total_net_pnl_yuan"], account["total_pnl"]), (capital, earned, earned))
+                curve = quant_auto.get_manual_performance(db, feed=feed)["equity_curve"]
+                self.assertEqual([p["account_return_pct"] for p in curve[-2:]], [round(earned / 10000, 2)] * 2)
+                with patch.object(quant_auto, "_strategy_showcase_metrics", return_value=[]):
+                    def drawdown():
+                        arena = quant_auto.get_quant_overview(db, feed=feed)["arena"]
+                        return arena["leaderboard"][0]["max_drawdown_pct"]
+
+                    self.assertEqual(drawdown(), max(0, round(-earned / 10000, 2)))
+                    # 下一交易日市值实际减少 3500 元，回撤应以转出后的 535000 元计算。
+                    feed.advance_clock(datetime(2026, 12, 7, 16, tzinfo=SHANGHAI), "2026-12-07")
+                    feed.quotes[imported]["price"] = 31.5
+                    prior_level = 1 + min(earned, 0) / 1000000
+                    self.assertEqual(drawdown(), round((1 - prior_level * 531500 / 535000) * 100, 2))
+
+    def test_first_day_funding_in_same_second_does_not_create_a_gain(self):
+        feed = FakeMarketFeed(datetime(2026, 12, 4, 16, tzinfo=SHANGHAI), "2026-12-04")
+        for read_first in (True, False):
+            with self.subTest(read_first=read_first), tempfile.TemporaryDirectory() as td, guanshi.connect(Path(td) / "ledger.sqlite3") as db:
+                if read_first:
+                    workbench_v2.get_account_overview(db, feed=feed)
+                for qty in (200, 400):
+                    res = workbench_v2.adjust_position_manual(db, {
+                        "code": "sh.688256", "quantity": qty, "avg_cost": 600,
+                    }, feed=feed)["account"]
+                    self.assertEqual(res["summary"]["total_pnl"], 0)
+                    self.assertEqual(res["equity_curve"][-1]["account_return_pct"], 0)
+
+    def test_weekend_withdrawal_cannot_overwrite_friday_or_capitalize_profit(self):
+        code = "sh.688256"
+        feed = FakeMarketFeed(datetime(2026, 12, 2, 10, 10, tzinfo=SHANGHAI), "2026-12-02")
+        with tempfile.TemporaryDirectory() as td, guanshi.connect(Path(td) / "ledger.sqlite3") as db:
+            for day, side, price in ((2, "buy", 500), (3, "sell", 620)):
+                self._sc_set_quote(feed, datetime(2026, 12, day, 10, 10, tzinfo=SHANGHAI), price)
+                workbench_v2.submit_order(db, {
+                    "code": code, "side": side, "quantity": 200, "order_type": "limit", "limit_price": price,
+                }, feed=feed)
+            self._sc_set_quote(feed, datetime(2026, 12, 4, 16, tzinfo=SHANGHAI), 500)
+            friday = workbench_v2.get_account_overview(db, feed=feed)["equity_curve"]
+            friday_row = tuple(db.execute("SELECT * FROM v2_equity_curve WHERE day='2026-12-04'").fetchone())
+            feed.advance_clock(datetime(2026, 12, 5, 10, tzinfo=SHANGHAI), "2026-12-04")
+            merged = workbench_v2.import_broker_positions(db, {
+                "mode": "merge", "raw_text": "证券代码,股票余额,参考成本价\n688256,2000,500", "cash": 23879.76,
+            }, feed=feed)["account"]
+            self.assertEqual(merged["summary"]["total_pnl"], 23879.76)
+            self.assertEqual(merged["equity_curve"], friday)
+            self.assertEqual(tuple(db.execute("SELECT * FROM v2_equity_curve WHERE day='2026-12-04'").fetchone()), friday_row)
+
+            def ledger():
+                return [list(map(tuple, db.execute(f"SELECT * FROM {table} ORDER BY 1, 2"))) for table in (
+                    "v2_account", "v2_positions", "v2_orders", "v2_conditional_orders", "v2_position_events", "v2_equity_curve",
+                )]
+
+            before = ledger()
+            with self.assertRaisesRegex(ValueError, "本金"):
+                workbench_v2.adjust_position_manual(db, {"code": code, "quantity": 0}, feed=feed)
+            self.assertEqual(ledger(), before)
 
     def test_v22_scorecard_case1_point_in_time_historical_valuation(self):
         """用例 1: 历史估值 point-in-time，后续 12/04 高价加仓不得污染 12/03 历史成绩单。"""

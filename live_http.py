@@ -373,7 +373,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             feed=feed,
         )
     if path == "/api/v2/account" and method == "GET":
-        return workbench_v2.get_account_overview(db, feed=feed)
+        return quant_auto.get_manual_performance(db, feed=feed)
     if path == "/api/v2/account/import" and method == "POST":
         return workbench_v2.import_broker_positions(db, body, feed=feed)
     if path == "/api/v2/account/adjust-position" and method == "POST":

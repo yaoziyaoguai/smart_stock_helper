@@ -691,7 +691,8 @@ function storeBootstrapPayload(boot, requestedCode, period, mode, ts = Date.now(
   cachedBootstrap = bootCore;
   syncGlobalPriceAlertsBadge(bootCore.price_alerts);
   writeCache(bootCacheKey(mode), bootCore, ts);
-  writeCache('account', boot.account, ts);
+  // 看盘摘要保留原始归档，交易页从 /account 读取按指数日线对齐的曲线。
+  swrCache.delete('account');
   if (boot.stock) {
     const canonCode = boot.stock.detail.code;
     writeCache(stockCacheKey(canonCode, period, mode), boot.stock, ts);
@@ -3152,20 +3153,27 @@ function renderDualCurveSvg(points, stratKey, benchKey, stratLabel, benchLabel) 
   `;
 }
 
+function fmtExcess(value) {
+  return value === null ? '—' : `${value > 0 ? '+' : ''}${fmtNum(value)}`;
+}
+
+function renderAccountCurve(points, returnKey, label) {
+  return renderMultiCurveSvg(points.map(p => p.date), [
+    {label, color: 'var(--brand-c)', values: points.map(p => p[returnKey])},
+    {label: '沪深300指数（000300）', color: '#b7791f', dashed: true, values: points.map(p => p.benchmark_return_pct)},
+  ]);
+}
+
 function renderMultiCurveSvg(dates, seriesList) {
-  const nDates = dates ? dates.length : 0;
-  const nSeries = seriesList ? seriesList.length : 0;
-  if (nDates < 2 || !nSeries) {
-    return '<div style="padding:26px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">启动自动策略舱并经过 2 个以上交易日后，这里将实时绘制「手动账户 vs 自动量化策略 vs 沪深300」多线收益对比图</div>';
-  }
+  const nDates = dates.length;
+  const nSeries = seriesList.length;
+  if (!nDates) return '<p class="ledger-note">还没有可比的净值记录</p>';
   const W = 680, H = 200, padX = 48, padY = 18;
   let minV = 0;
   let maxV = 0.5;
-  for (let sIdx = 0; sIdx < nSeries; sIdx++) {
-    const vals = Array.isArray(seriesList[sIdx].values) ? seriesList[sIdx].values : [];
-    const m = Math.min(vals.length, nDates);
-    for (let i = 0; i < m; i++) {
-      const v = Number(vals[i] || 0);
+  for (const series of seriesList) {
+    for (const v of series.values) {
+      if (v === null) continue;
       if (v < minV) minV = v;
       if (v > maxV) maxV = v;
     }
@@ -3173,7 +3181,7 @@ function renderMultiCurveSvg(dates, seriesList) {
   const span = Math.max(0.5, maxV - minV);
   minV -= span * 0.14;
   maxV += span * 0.14;
-  const xStep = (W - padX - 20) / (nDates - 1);
+  const xStep = (W - padX - 20) / Math.max(1, nDates - 1);
   const plotH = H - padY - 26;
   const yBottom = padY + plotH;
   const yScale = plotH / (maxV - minV);
@@ -3190,19 +3198,24 @@ function renderMultiCurveSvg(dates, seriesList) {
   const legendArr = new Array(nSeries);
   for (let sIdx = 0; sIdx < nSeries; sIdx++) {
     const s = seriesList[sIdx];
-    const vals = Array.isArray(s.values) ? s.values : [];
-    const m = Math.min(vals.length, nDates);
-    const ptArr = new Array(m);
-    for (let i = 0; i < m; i++) {
-      const v = Number(vals[i] || 0);
-      ptArr[i] = `${xCoords[i]},${(yBottom - (v - minV) * yScale).toFixed(1)}`;
-    }
     const dash = s.dashed ? ' stroke-dasharray="5 3"' : '';
     const w = s.dashed ? '1.8' : '2.3';
     const safeColor = escapeHtml(s.color);
-    linesArr[sIdx] = `<polyline fill="none" stroke="${safeColor}" stroke-width="${w}"${dash} points="${ptArr.join(' ')}"/>`;
-    const lastV = m > 0 ? Number(vals[m - 1] || 0) : 0;
-    legendArr[sIdx] = `<span class="q-legend-item" style="color:${safeColor}">● ${escapeHtml(s.label)} ${fmtPct(lastV)}</span>`;
+    const path = [], dots = [];
+    for (let i = 0; i < nDates; i++) {
+      const v = s.values[i];
+      if (v === null) continue;
+      const x = xCoords[i], y = (yBottom - (v - minV) * yScale).toFixed(1);
+      const start = i === 0 || s.values[i - 1] === null;
+      path.push(`${start ? 'M' : 'L'}${x},${y}`);
+      if (nDates <= 24 || start || i === nDates - 1 || s.values[i + 1] === null) {
+        dots.push(`<circle cx="${x}" cy="${y}" r="3" fill="${safeColor}"/>`);
+      }
+    }
+    linesArr[sIdx] = `<path fill="none" stroke="${safeColor}" stroke-width="${w}"${dash} d="${path.join(' ')}"/>${dots.join('')}`;
+    const lastV = s.values[nDates - 1];
+    const value = lastV === null ? (s.dashed ? '基准缺失' : '净值缺失') : fmtPct(lastV);
+    legendArr[sIdx] = `<span class="q-legend-item" style="color:${safeColor}">● ${escapeHtml(s.label)} ${value}</span>`;
   }
 
   return `
@@ -3210,7 +3223,7 @@ function renderMultiCurveSvg(dates, seriesList) {
       <span>${escapeHtml(dates[0])} 至 ${escapeHtml(dates[nDates - 1])}</span>
     </div>
     <div class="q-legend-row">${legendArr.join('')}</div>
-    <div class="nav-svg-wrap">
+    ${nDates === 1 ? '<p class="ledger-note">仅有一天净值，积累两个交易日后绘制曲线</p>' : `<div class="nav-svg-wrap">
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
         <line x1="${padX}" y1="${midY}" x2="${W - 20}" y2="${midY}" stroke="var(--border)" stroke-dasharray="2 3"/>
         <line x1="${padX}" y1="${zeroY}" x2="${W - 20}" y2="${zeroY}" stroke="var(--border-strong)" stroke-dasharray="4 3"/>
@@ -3219,7 +3232,7 @@ function renderMultiCurveSvg(dates, seriesList) {
         <text x="${padX - 6}" y="${H - 22}" text-anchor="end" fill="var(--text-sub)" font-size="10">${minV.toFixed(1)}%</text>
         ${linesArr.join('')}
       </svg>
-    </div>
+    </div>`}
   `;
 }
 
@@ -5006,6 +5019,7 @@ function mountReviewDom(screen, seq, rev, params) {
   const cc = rev.closing_candidates || {items: [], newly_entered: [], dropped_out: [], exact_date_found: false};
   const sc = rev.maturity_scorecard || {total_snapshots: 0, cutoff_date: rev.trade_date, horizons: [], execution_split: {followed_count: 0, verdict: '', samples: []}};
   const ccItems = Array.isArray(cc.items) ? cc.items : [];
+  const filledCandidates = new Set(sc.execution_split.samples.map(sample => sample.snapshot_id));
   const ccNew = Array.isArray(cc.newly_entered) ? cc.newly_entered : [];
   const ccDrop = Array.isArray(cc.dropped_out) ? cc.dropped_out : [];
   const hasExactCand = Boolean(cc.exact_date_found && ccItems.length > 0);
@@ -5036,6 +5050,7 @@ function mountReviewDom(screen, seq, rev, params) {
         <td>
           <a href="#watch?code=${encodeURIComponent(it.code)}&date=${encodeURIComponent(it.snapshot_date)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(it.name)}</a>
           <div style="font-size:11px;color:var(--text-sub)">${escapeHtml(it.code)} · <span class="pill ${provCls}">${escapeHtml(it.provenance_label)}</span></div>
+          ${filledCandidates.has(it.id) ? '<span class="board-tag">跟单已成交</span>' : ''}
         </td>
         <td>
           <span class="pill ${escapeHtml(it.rating_tone)}">${fmtNum(it.total_score, 1)}分 · ${escapeHtml(it.rating_label)}</span>
@@ -6039,7 +6054,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
         <div class="q-kpi-6" style="margin-bottom:12px">
           <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(bt.total_return_pct)}">${fmtPct(bt.total_return_pct)}</strong></div>
           <div class="q-kpi-cell"><span>年化收益</span><strong class="${signClass(bt.annual_return_pct)}">${fmtPct(bt.annual_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>跑赢沪深300</span><strong class="${signClass(bt.excess_return_pct)}">${fmtPct(bt.excess_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>较 510300 ETF 超额</span><strong class="${signClass(bt.excess_return_pct)}">${fmtPct(bt.excess_return_pct)}</strong></div>
           <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(bt.max_drawdown_pct)}%</strong></div>
           <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(bt.sharpe_ratio, 2)}</strong></div>
           <div class="q-kpi-cell"><span>胜率 / 笔数</span><strong>${fmtNum(bt.win_rate_pct, 1)}% · ${bt.trade_count}笔</strong></div>
@@ -6052,7 +6067,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
         <div class="q-regime-note" style="margin-bottom:10px">
           回测区间：<b>${escapeHtml(bt.period_start)} 至 ${escapeHtml(bt.period_end)}</b>（${bt.trading_days} 个交易日 · 标的池 ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}%） · 当前状态：${escapeHtml(bt.regime_note)}
         </div>
-        ${renderDualCurveSvg(bt.equity_curve, 'strategy_return_pct', 'benchmark_return_pct', bt.strategy_name, '沪深300基准')}
+        ${renderDualCurveSvg(bt.equity_curve, 'strategy_return_pct', 'benchmark_return_pct', bt.strategy_name, '沪深300ETF（510300）')}
         <div class="bt-section-h">最新一期量化目标信号（可一键抄单至手动模拟账户）</div>
         <div class="v2-table-wrap">
           <table class="v2-table">
@@ -6137,6 +6152,34 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
   runBt();
 }
 
+function tradeDisclosure(id, title, content) {
+  return `<button type="button" class="trade-disclosure" aria-expanded="false" aria-controls="${escapeHtml(id)}">${title}</button>
+    <div id="${escapeHtml(id)}" class="trade-explanation">${content}</div>`;
+}
+
+function bindTradeDisclosures(root) {
+  for (const button of root.querySelectorAll('.trade-disclosure')) {
+    button.onclick = () => button.setAttribute('aria-expanded', button.getAttribute('aria-expanded') === 'false');
+  }
+}
+
+function renderBotOrder(o) {
+  const filled = o.status === 'filled';
+  const detail = `<div class="trade-facts">#${o.id} · 信号日 ${escapeHtml(o.signal_date)}${filled ? ' · 成交额 ' + fmtMoney(o.amount) : ''}</div>${escapeHtml(o.reason)}`;
+  return `
+    <tr data-bot-order-id="${o.id}">
+      <td class="trade-date">${escapeHtml(o.trade_date)}</td>
+      <td class="trade-symbol"><b>${escapeHtml(o.name)}</b> <small class="flat">${escapeHtml(o.code)}</small></td>
+      <td class="trade-side"><span class="pill ${o.side === 'buy' ? 'bull' : 'bear'}">${escapeHtml(o.side_label)}</span></td>
+      <td class="trade-qty" data-label="${filled ? '成交股数' : '计划股数'}">${o.quantity}</td>
+      <td class="trade-price" data-label="成交价">${filled ? fmtNum(o.exec_price, priceDigitsForCode(o.code)) : '—'}</td>
+      <td class="trade-fee" data-label="税费">${filled ? fmtNum(o.fee) + '元' : '—'}</td>
+      <td class="trade-status"><span class="pill ${filled ? 'bull' : 'watch'}">${escapeHtml(o.status_label)}</span></td>
+      <td class="trade-pnl ${signClass(o.realized_pnl)}" data-label="已实现盈亏">${o.realized_pnl === null ? '—' : (o.realized_pnl > 0 ? '+' : '') + fmtNum(o.realized_pnl)}</td>
+      <td class="trade-extra">${tradeDisclosure('auto-fill-' + o.id, '调仓理由与原单', detail)}</td>
+    </tr>`;
+}
+
 function openQuantBotModal(bot, onChanged) {
   const modal = byId('quant-bot-modal');
   const titleEl = byId('quant-bot-title');
@@ -6147,52 +6190,41 @@ function openQuantBotModal(bot, onChanged) {
   const posRows = (bot.positions || []).map(p => `
     <tr>
       <td><a href="#watch?code=${encodeURIComponent(p.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(p.name)}</a> <small class="flat">${escapeHtml(p.code)}</small></td>
-      <td>${p.quantity}</td>
-      <td>${fmtNum(p.avg_cost, p.code.startsWith('sh.51') || p.code.startsWith('sz.15') ? 3 : 2)} / <b>${fmtNum(p.price, p.code.startsWith('sh.51') || p.code.startsWith('sz.15') ? 3 : 2)}</b></td>
-      <td class="${signClass(p.pnl)}"><b>${p.pnl > 0 ? '+' : ''}${fmtNum(p.pnl)}</b> (${fmtPct(p.pnl_pct)})</td>
-      <td>${fmtNum(p.weight_pct, 1)}%</td>
-      <td class="down">${p.stop_price ? fmtNum(p.stop_price, p.code.startsWith('sh.51') || p.code.startsWith('sz.15') ? 3 : 2) : '—'}</td>
-      <td style="font-size:11.5px;color:var(--text-sub);max-width:210px">${escapeHtml(p.entry_reason)}</td>
+      <td data-label="持仓股数">${p.quantity}</td>
+      <td data-label="成本 / 现价">${fmtNum(p.avg_cost, priceDigitsForCode(p.code))} / <b>${fmtNum(p.price, priceDigitsForCode(p.code))}</b></td>
+      <td class="${signClass(p.pnl)}" data-label="浮动盈亏"><b>${p.pnl > 0 ? '+' : ''}${fmtNum(p.pnl)}</b> (${fmtPct(p.pnl_pct)})</td>
+      <td data-label="仓位">${fmtNum(p.weight_pct, 1)}%</td>
+      <td class="down" data-label="止损参考">${p.stop_price === null ? '—' : fmtNum(p.stop_price, priceDigitsForCode(p.code))}</td>
+      <td class="trade-extra">${tradeDisclosure('position-' + p.code, '建仓理由', escapeHtml(p.entry_reason))}</td>
       <td><button type="button" class="v2-btn sm" data-bot-copy="${escapeHtml(p.code)}" data-bot-w="${p.weight_pct}">抄单</button></td>
     </tr>
   `).join('');
 
-  const ordRows = (bot.orders || []).map(o => `
-    <tr>
-      <td>${escapeHtml(o.trade_date)}</td>
-      <td><b>${escapeHtml(o.name)}</b> <small class="flat">${escapeHtml(o.code)}</small></td>
-      <td><span class="pill ${o.side === 'buy' ? 'bull' : 'bear'}">${escapeHtml(o.side_label)}</span></td>
-      <td>${o.quantity}</td>
-      <td>${fmtNum(o.exec_price, o.code.startsWith('sh.51') || o.code.startsWith('sz.15') ? 3 : 2)}</td>
-      <td>${fmtNum(o.fee)}元</td>
-      <td><span class="pill ${o.status === 'filled' ? 'bull' : 'watch'}">${escapeHtml(o.status_label)}</span></td>
-      <td class="${o.realized_pnl !== null ? signClass(o.realized_pnl) : ''}">${o.realized_pnl !== null ? (o.realized_pnl > 0 ? '+' : '') + fmtNum(o.realized_pnl) : '—'}</td>
-      <td style="font-size:11.5px;color:var(--text-sub)">${escapeHtml(o.reason)}</td>
-    </tr>
-  `).join('');
+  const ordRows = bot.orders.map(renderBotOrder).join('');
 
   bodyEl.innerHTML = `
     <div class="q-kpi-4" style="margin-bottom:10px">
       <div class="q-kpi-cell"><span>策略总资产</span><strong>${fmtMoney(bot.equity)}</strong></div>
-      <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(bot.total_return_pct)}">${fmtPct(bot.total_return_pct)}</strong></div>
+      <div class="q-kpi-cell"><span>最新估值收益</span><strong class="${signClass(bot.total_return_pct)}">${fmtPct(bot.total_return_pct)}</strong></div>
       <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(bot.max_drawdown_pct)}%</strong></div>
       <div class="q-kpi-cell"><span>仓位 / 持仓</span><strong>${fmtNum(bot.position_ratio_pct, 1)}% · ${bot.position_count}只</strong></div>
     </div>
     <div class="q-regime-note" style="margin-bottom:10px">
       策略：<b>${escapeHtml(bot.strategy_name)}</b> · 启动日 ${escapeHtml(bot.started_date)} · 最近同步 ${escapeHtml(bot.last_synced_at)} · 当前状态：${escapeHtml(bot.regime_note)}
     </div>
-    ${renderDualCurveSvg(bot.nav_curve, 'return_pct', 'benchmark_return_pct', bot.name, '沪深300基准')}
+    <div class="bt-section-h">启动以来的净值 · 同期超额 <span class="${signClass(bot.excess_return_pct)}">${bot.excess_return_pct === null ? '—' : fmtExcess(bot.excess_return_pct) + ' 个百分点'}</span></div>
+    ${renderAccountCurve(bot.nav_curve, 'return_pct', bot.name)}
     <div class="bt-section-h">当前自动持仓（${bot.position_count} 只，可用现金 ${fmtMoney(bot.cash)}）</div>
     <div class="v2-table-wrap">
-      <table class="v2-table">
+      <table class="v2-table trade-cards bot-positions">
         <thead><tr><th>标的</th><th>股数</th><th>成本 / 现价</th><th>浮盈</th><th>权重</th><th>止损参考</th><th>建仓理由</th><th>跟单</th></tr></thead>
         <tbody>${posRows || '<tr><td colspan="8" style="text-align:center;color:var(--text-sub);padding:16px">当前空仓避险或等待满足条件的信号触发</td></tr>'}</tbody>
       </table>
     </div>
     <div class="bt-section-h">自动调仓执行日志（共 ${bot.total_trades} 笔成交）</div>
     <div class="v2-table-wrap">
-      <table class="v2-table">
-        <thead><tr><th>交易日</th><th>标的</th><th>方向</th><th>股数</th><th>成交价</th><th>税费</th><th>状态</th><th>盈亏</th><th>调仓理由</th></tr></thead>
+      <table class="v2-table trade-cards bot-fills">
+        <thead><tr><th>交易日</th><th>标的</th><th>方向</th><th>股数</th><th>成交价</th><th>税费</th><th>状态</th><th>已实现盈亏</th><th>调仓理由</th></tr></thead>
         <tbody>${ordRows || '<tr><td colspan="9" style="text-align:center;color:var(--text-sub);padding:16px">暂无执行记录</td></tr>'}</tbody>
       </table>
     </div>
@@ -6205,6 +6237,7 @@ function openQuantBotModal(bot, onChanged) {
     </div>
   `;
 
+  bindTradeDisclosures(bodyEl);
   openModalEl(modal, byId('quant-bot-close'));
   let botManualDirty = false;
   modalCloseHooks.set(modal, () => {
@@ -6277,7 +6310,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   const activeCount = bots.filter(b => b.status === 'active').length;
   cachedActiveBotCount = activeCount;
   const strategies = quantData.strategies || [];
-  const arena = quantData.arena || {leaderboard: [], dates: [], series: []};
+  const arena = quantData.arena;
 
   // 弹窗保持开启时就地刷新底层策略舱与竞技榜，避免调用 renderRoute() 误关闭当前详情弹窗。
   const refreshQuantInPlace = () => {
@@ -6292,16 +6325,16 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
 
   const leaderRows = arena.leaderboard.map((row, idx) => `
     <tr>
-      <td><b>#${idx + 1}</b></td>
+      <td><b>${row.period_return_pct === null ? '—' : '#' + (idx + 1)}</b></td>
       <td>
         <b>${escapeHtml(row.name)}</b>
         ${row.kind === 'manual' ? '<span class="board-tag" style="margin-left:4px">手操</span>' : `<span class="board-tag" style="margin-left:4px">${escapeHtml(row.category)}</span>`}
       </td>
-      <td>${fmtMoney(row.equity)}</td>
-      <td class="${signClass(row.total_return_pct)}"><b>${fmtPct(row.total_return_pct)}</b></td>
-      <td class="${signClass(row.excess_return_pct)}">${fmtPct(row.excess_return_pct)}</td>
-      <td class="down">-${fmtNum(row.max_drawdown_pct)}%</td>
-      <td>${fmtNum(row.position_ratio_pct, 1)}% (${row.position_count}只)</td>
+      <td data-label="最新总资产">${fmtMoney(row.equity)}</td>
+      <td class="${signClass(row.period_return_pct)}" data-label="区间收益"><b>${fmtPct(row.period_return_pct)}</b></td>
+      <td class="${signClass(row.excess_return_pct)}" data-label="超额（百分点）">${fmtExcess(row.excess_return_pct)}</td>
+      <td class="down" data-label="历史最大回撤">-${fmtNum(row.max_drawdown_pct)}%</td>
+      <td data-label="仓位">${fmtNum(row.position_ratio_pct, 1)}% (${row.position_count}只)</td>
     </tr>
   `).join('');
 
@@ -6318,7 +6351,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         </div>
         <div class="q-kpi-4">
           <div class="q-kpi-cell"><span>策略总资产</span><strong>${fmtMoney(b.equity)}</strong></div>
-          <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(b.total_return_pct)}">${fmtPct(b.total_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>最新估值收益</span><strong class="${signClass(b.total_return_pct)}">${fmtPct(b.total_return_pct)}</strong></div>
           <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(b.max_drawdown_pct)}%</strong></div>
           <div class="q-kpi-cell"><span>持仓 / 仓位</span><strong>${b.position_count}只 · ${fmtNum(b.position_ratio_pct, 0)}%</strong></div>
         </div>
@@ -6354,7 +6387,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
         <div class="q-kpi-4">
           <div class="q-kpi-cell"><span>历史年化</span><strong class="${signClass(m.annual_return_pct)}">${fmtPct(m.annual_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>跑赢沪深300</span><strong class="${signClass(m.excess_return_pct)}">${fmtPct(m.excess_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>较 510300 ETF 超额</span><strong class="${signClass(m.excess_return_pct)}">${fmtPct(m.excess_return_pct)}</strong></div>
           <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(m.max_drawdown_pct)}%</strong></div>
           <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(m.sharpe_ratio, 2)}</strong></div>
         </div>
@@ -6388,10 +6421,11 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           ${renderMultiCurveSvg(arena.dates, arena.series)}
         </div>
         <div class="v2-card side-card">
-          <h2><span>实盘模拟竞技榜</span><span class="board-tag">含真实佣金与印花税</span></h2>
+          <h2><span>模拟账户区间排名</span>${arena.dates.length ? `<span class="board-tag">${escapeHtml(arena.dates[0])} 至 ${escapeHtml(arena.dates.at(-1))}</span>` : ''}</h2>
+          <p class="ledger-note">${arena.dates.length < 2 ? '至少需要两个共同净值日才能排名。' : '按共同首日净值起算。启动当天的建仓费计入账户累计收益。'}</p>
           <div class="v2-table-wrap">
-            <table class="v2-table">
-              <thead><tr><th>排名</th><th>账户 / 策略</th><th>总资产</th><th>累计收益</th><th>超额</th><th>最大回撤</th><th>仓位</th></tr></thead>
+            <table class="v2-table trade-cards trade-ranking">
+              <thead><tr><th>排名</th><th>账户 / 策略</th><th>最新总资产</th><th>区间收益</th><th>超额<br>（百分点）</th><th>历史最大回撤</th><th>仓位</th></tr></thead>
               <tbody>${leaderRows}</tbody>
             </table>
           </div>
@@ -7033,19 +7067,23 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
     const isFocusRow = o.id === focusOrderId;
     const decimals = priceDigitsForCode(o.code);
     const fillDate = o.fill_time_precision === 'second' ? o.filled_at_local : o.filled_trade_date;
+    const source = o.source_snapshot_id === null ? '' : `原始标注：候选 #${o.source_snapshot_id} · `;
+    const reserved = o.frozen_cash > 0 ? ` · 冻结 ${fmtMoney(o.frozen_cash)}` : '';
+    const detail = `<div class="trade-mobile">${source}委托 #${o.id}${reserved}</div>${escapeHtml(o.note)}`;
     return `
       <tr id="manual-order-row-${o.id}" data-order-id="${o.id}"${isFocusRow ? ' class="order-row-highlight" tabindex="-1"' : ''}>
-        <td>#${o.id}${o === archivedOrder ? '<div class="ledger-sub">历史委托</div>' : ''}</td>
-        <td><b>${escapeHtml(o.name)}</b> <small class="flat">${escapeHtml(o.code)}</small></td>
-        <td><span class="pill ${o.side === 'buy' ? 'bull' : 'bear'}">${escapeHtml(o.side_label)} · ${escapeHtml(o.order_type_label)}</span></td>
-        <td>${o.quantity} 股</td>
-        <td>${o.limit_price ? fmtNum(o.limit_price, decimals) : '市价'} / <b>${o.filled_price ? fmtNum(o.filled_price, decimals) : '—'}</b>${o.filled_amount !== null ? `<div class="ledger-sub">成交额 ¥${fmtNum(o.filled_amount, 2)}</div>` : ''}</td>
-        <td>${o.fee !== null ? fmtNum(o.fee, 2) + '元' : '—'}</td>
-        <td><span class="pill ${stTone}">${escapeHtml(o.status_label)}</span>${o.realized_pnl !== null ? `<div class="ledger-sub">已实现 ¥${fmtNum(o.realized_pnl, 2)}</div>` : ''}</td>
-        <td style="font-size:12px;color:var(--text-sub)">${escapeHtml(o.note)}</td>
-        <td style="font-size:11.5px;color:var(--text-sub)">${escapeHtml(o.submitted_at)}${fillDate ? `<div>成交 ${escapeHtml(fillDate)}</div>` : ''}${o.fill_time_precision === 'date' && o.settled_at ? `<div>处理 ${escapeHtml(o.settled_at)}</div>` : ''}</td>
-        <td>
+        <td class="trade-id">#${o.id}${o === archivedOrder ? '<div class="ledger-sub">历史委托</div>' : ''}</td>
+        <td class="trade-symbol"><b>${escapeHtml(o.name)}</b> <small class="flat">${escapeHtml(o.code)}</small></td>
+        <td class="trade-side"><span class="pill ${o.side === 'buy' ? 'bull' : 'bear'}">${escapeHtml(o.side_label)} · ${escapeHtml(o.order_type_label)}</span></td>
+        <td class="trade-qty" data-label="委托数量">${o.quantity} 股</td>
+        <td class="trade-price" data-label="委托价 / 成交价">${o.limit_price === null ? '市价' : fmtNum(o.limit_price, decimals)} / <b>${fmtNum(o.filled_price, decimals)}</b>${o.filled_amount !== null ? `<div class="ledger-sub">成交额 ¥${fmtNum(o.filled_amount, 2)}</div>` : ''}</td>
+        <td class="trade-fee" data-label="税费">${o.fee !== null ? fmtNum(o.fee, 2) + '元' : '—'}</td>
+        <td class="trade-status"><span class="pill ${stTone}">${escapeHtml(o.status_label)}</span>${o.realized_pnl !== null ? `<strong class="trade-realized ${signClass(o.realized_pnl)}">已实现 ¥${fmtNum(o.realized_pnl, 2)}</strong>` : ''}</td>
+        <td class="trade-extra">${tradeDisclosure('manual-fill-' + o.id, '原始委托与说明', detail)}</td>
+        <td class="trade-date"><span class="trade-mobile">提交 </span>${escapeHtml(o.submitted_at)}${fillDate ? `<div>成交 ${escapeHtml(fillDate)}</div>` : ''}${o.fill_time_precision === 'date' && o.settled_at ? `<div>处理 ${escapeHtml(o.settled_at)}</div>` : ''}</td>
+        <td class="trade-action">
           ${o.status === 'pending' ? `<button type="button" class="v2-btn sm" data-cancel-order="${o.id}">撤单</button>` : ''}
+          ${isFocusRow && returnLink && o.status !== 'pending' ? `<a class="trade-mobile trade-back" href="#review?date=${reviewDate}">返回复盘</a>` : ''}
         </td>
       </tr>
     `;
@@ -7099,7 +7137,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
       <div class="v2-card metric-tile">
         <span>累计总盈亏</span>
         <strong class="${signClass(s.total_pnl)}">${s.total_pnl > 0 ? '+' : ''}${fmtMoney(s.total_pnl)}</strong>
-        <small class="${signClass(s.total_return_pct)}">总收益率 ${fmtPct(s.total_return_pct)}</small>
+        <small class="${signClass(s.total_return_pct)}">盈亏占当前本金 ${fmtPct(s.total_return_pct)}</small>
       </div>
       <div class="v2-card metric-tile">
         <span>当日浮动盈亏</span>
@@ -7240,8 +7278,8 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
 
       <div class="stage-stack">
         <section class="v2-card side-card">
-          <h2><span>账户累计收益率 vs 沪深300基准</span></h2>
-          ${renderDualCurveSvg(acc.equity_curve, 'account_return_pct', 'benchmark_return_pct', '我的模拟账户', '沪深300基准')}
+          <h2><span>手动账户 · 累计收益</span><span class="board-tag">已扣除外部资金变动</span></h2>
+          ${renderAccountCurve(acc.equity_curve, 'account_return_pct', '我的模拟账户')}
         </section>
 
         <section class="v2-card side-card">
@@ -7306,7 +7344,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
       </h2>
       ${orderFocus?.error ? `<p class="ledger-note" role="status">${escapeHtml(orderFocus.error)}</p>` : ''}
       <div class="v2-table-wrap">
-        <table class="v2-table">
+        <table class="v2-table trade-cards manual-fills">
           <thead>
             <tr>
               <th>单号</th>
@@ -7330,6 +7368,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
   `;
 
   bindTradeModeBar(screen);
+  bindTradeDisclosures(screen);
   const openImpBtn = byId('open-import-pos-btn');
   if (openImpBtn) openImpBtn.onclick = () => openImportPositionsModal(() => renderRoute(true));
   const emptyImpBtn = byId('empty-import-pos-btn');

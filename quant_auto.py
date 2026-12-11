@@ -24,6 +24,7 @@ import workbench_v2
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 BENCHMARK_CODE = "sh.510300"
+SIMULATION_INDEX = "sh.000300"
 SAFE_HAVEN_ETF = "sh.511010"
 MAX_BOTS_PER_USER = 12
 SLIPPAGE_BPS = 5.0  # 回测单边滑点 0.05%（万5），避免理想成交价虚高
@@ -3089,11 +3090,41 @@ def delete_bot(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -
     return {"ok": True, "deleted_id": int(bot_id)}
 
 
+def _index_closes(feed: market_feed.MarketFeed) -> dict[str, float]:
+    """模拟收益只用指数日线。策略信号和历史净值表内的 ETF 报价仍按原口径保存。"""
+    try:
+        bars = feed.benchmark_bars(limit=1000)
+    except market_feed.MarketDataError:
+        return {}
+    return {
+        bar["date"]: bar["close"] for bar in bars
+        if bar["close"] is not None and math.isfinite(bar["close"]) and bar["close"] > 0
+    }
+
+
+def _index_returns(days: list[str], closes: dict[str, float]) -> list[float | None]:
+    if not days or days[0] not in closes:
+        return [None] * len(days)
+    base = closes[days[0]]
+    return [round((closes[d] / base - 1) * 100, 2) if d in closes else None for d in days]
+
+
+def get_manual_performance(db, *, feed: market_feed.MarketFeed) -> dict:
+    account = workbench_v2.get_account_overview(db, feed=feed)
+    curve = account["equity_curve"]
+    returns = _index_returns([p["date"] for p in curve], _index_closes(feed))
+    for p, value in zip(curve, returns, strict=True):
+        p["benchmark_return_pct"] = value
+    account["benchmark_code"] = SIMULATION_INDEX
+    return account
+
+
 def _format_bot_row(
     db,
     row,
     quotes: dict[str, dict],
     *,
+    index_closes: dict[str, float],
     include_orders: bool = False,
     pos_rows: list | None = None,
     nav_rows: list | None = None,
@@ -3147,21 +3178,22 @@ def _format_bot_row(
 
     if nav_rows is None:
         nav_rows = db.execute(
-            "SELECT day, equity, return_pct, benchmark_return_pct, position_count, regime_note FROM v2_quant_nav WHERE bot_id = ? ORDER BY day ASC",
+            "SELECT day, equity, return_pct FROM v2_quant_nav WHERE bot_id = ? ORDER BY day ASC",
             (bot_id,),
         ).fetchall()
+    index_returns = _index_returns([str(nr["day"]) for nr in nav_rows], index_closes)
     nav_curve = [
         {
             "date": str(nr["day"]),
             "equity": round(float(nr["equity"]), 2),
             "return_pct": round(float(nr["return_pct"]), 2),
-            "benchmark_return_pct": round(float(nr["benchmark_return_pct"] or 0.0), 2),
+            "benchmark_return_pct": idx_return,
         }
-        for nr in nav_rows
+        for nr, idx_return in zip(nav_rows, index_returns, strict=True)
     ]
 
     total_ret = (equity / initial_cash - 1.0) * 100.0 if initial_cash > 0.0 else 0.0
-    bench_ret = nav_curve[-1]["benchmark_return_pct"] if nav_curve else 0.0
+    bench_ret = index_returns[-1] if index_returns else None
     closed = int(row["closed_trades"])
     wins = int(row["win_trades"])
 
@@ -3182,8 +3214,9 @@ def _format_bot_row(
         "equity": equity,
         "total_pnl": round(equity - initial_cash, 2),
         "total_return_pct": round(total_ret, 2),
+        "benchmark_code": SIMULATION_INDEX,
         "benchmark_return_pct": bench_ret,
-        "excess_return_pct": round(total_ret - bench_ret, 2),
+        "excess_return_pct": round(nav_curve[-1]["return_pct"] - bench_ret, 2) if bench_ret is not None else None,
         "position_ratio_pct": round(mv_r / equity * 100.0, 1) if equity > 0.0 else 0.0,
         "position_count": len(positions),
         "max_drawdown_pct": round(float(row["max_drawdown_pct"]), 2),
@@ -3240,7 +3273,7 @@ def get_bot_detail(db, bot_id: int, *, feed: market_feed.MarketFeed | None = Non
     ).fetchall()
     pos_codes = [str(r["code"]) for r in pos_rows]
     quotes = feed.batch_quotes(pos_codes) if pos_codes else {}
-    return _format_bot_row(db, row, quotes, include_orders=True, pos_rows=pos_rows)
+    return _format_bot_row(db, row, quotes, index_closes=_index_closes(feed), include_orders=True, pos_rows=pos_rows)
 
 
 def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dict:
@@ -3252,6 +3285,7 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
     workbench_v2.ensure_v2_schema(db, feed=feed)
 
     strategies = _strategy_showcase_metrics(db, feed=feed)
+    index_closes = _index_closes(feed)
     bot_rows = db.execute("SELECT * FROM v2_quant_bots ORDER BY id DESC").fetchall()
     if bot_rows:
         all_pos_rows = db.execute(
@@ -3264,7 +3298,7 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
             seen_codes[str(pr["code"])] = None
 
         all_nav_rows = db.execute(
-            "SELECT bot_id, day, equity, return_pct, benchmark_return_pct, position_count, regime_note FROM v2_quant_nav ORDER BY bot_id ASC, day ASC"
+            "SELECT bot_id, day, equity, return_pct FROM v2_quant_nav ORDER BY bot_id ASC, day ASC"
         ).fetchall()
         nav_by_bot: dict[int, list] = {}
         for nr in all_nav_rows:
@@ -3294,6 +3328,7 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
                 db,
                 r,
                 quotes,
+                index_closes=index_closes,
                 include_orders=True,
                 pos_rows=pos_by_bot.get(int(r["id"]), []),
                 nav_rows=nav_by_bot.get(int(r["id"]), []),
@@ -3307,19 +3342,14 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
     manual = workbench_v2.get_account_overview(db, feed=feed)
     ms = manual["summary"]
     manual_curve = manual["equity_curve"]
-    manual_bench = float(manual_curve[-1]["benchmark_return_pct"]) if manual_curve else 0.0
 
-    # 按手动模拟账户真实净值曲线计算峰谷最大回撤（替代占位 0.0%）
-    m_peak = float(ms.get("initial_cash") or 0.0)
+    # 与收益曲线共用扣除外部资金变动的净值，避免把转出当作投资损失。
+    m_peak = 1.0
     manual_max_dd = 0.0
     for pt in manual_curve:
-        eq_val = float(pt.get("total_assets") or 0.0)
-        if eq_val > m_peak:
-            m_peak = eq_val
-        elif m_peak > 0.0:
-            dd_pct = (m_peak - eq_val) / m_peak * 100.0
-            if dd_pct > manual_max_dd:
-                manual_max_dd = dd_pct
+        level = pt["performance_nav"]
+        m_peak = max(m_peak, level)
+        manual_max_dd = max(manual_max_dd, (1 - level / m_peak) * 100)
 
     # 统一竞技榜（手动账户 + 全部自动策略舱 + 沪深300基准）
     arena_rows = [
@@ -3331,7 +3361,6 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
             "status": "active",
             "equity": ms["total_assets"],
             "total_return_pct": ms["total_return_pct"],
-            "excess_return_pct": round(ms["total_return_pct"] - manual_bench, 2),
             "max_drawdown_pct": round(manual_max_dd, 2),
             "position_ratio_pct": ms["position_ratio_pct"],
             "position_count": ms["position_count"],
@@ -3348,74 +3377,41 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
                 "status": b["status"],
                 "equity": b["equity"],
                 "total_return_pct": b["total_return_pct"],
-                "excess_return_pct": b["excess_return_pct"],
                 "max_drawdown_pct": b["max_drawdown_pct"],
                 "position_ratio_pct": b["position_ratio_pct"],
                 "position_count": b["position_count"],
             }
         )
-    arena_rows.sort(key=lambda r: r["total_return_pct"], reverse=True)
-
-    # 组装多曲线同图对比数据（统一日期轴，基准线直接从沪深300基准价重基至 all_days[0]）
-    all_days = sorted(
-        set(
-            [str(p["date"]) for p in manual_curve]
-            + [str(p["date"]) for b in bots for p in b["nav_curve"]]
-        )
-    )
+    # 只在共同有净值的首尾日期之间比较。中间保留断点，首日建仓费仍体现在账户累计收益中。
+    curves = [{p["date"]: p["performance_nav"] for p in manual_curve}]
+    curves.extend({p["date"]: p["equity"] for p in bot["nav_curve"]} for bot in bots)
+    dated = [set(levels) for levels in curves if levels]
+    common = set.intersection(*dated) if dated else set()
+    all_days = []
+    if common:
+        start, end = min(common), max(common)
+        all_days = sorted(day for day in set.union(*dated) if start <= day <= end)
+    index_returns = _index_returns(all_days, index_closes)
+    benchmark = index_returns[-1] if index_returns else None
     series_list = []
-    if all_days:
-        m_map = {str(p["date"]): float(p["account_return_pct"]) for p in manual_curve}
-        b_map: dict[str, float] = {}
-        try:
-            bench_bars = feed.benchmark_bars(limit=max(160, len(all_days) + 30))
-        except market_feed.MarketDataError:
-            bench_bars = []
-        bench_px = {str(bar["date"]): float(bar["close"]) for bar in bench_bars if bar.get("date") and bar.get("close")}
-        first_day = all_days[0]
-        base_bench: float | None = bench_px.get(first_day)
-        if base_bench is None:
-            prior_dates = [d for d in sorted(bench_px) if d <= first_day]
-            if prior_dates:
-                base_bench = bench_px[prior_dates[-1]]
-            else:
-                for d in all_days:
-                    if d in bench_px and bench_px[d] > 0.0:
-                        base_bench = bench_px[d]
-                        break
-        if base_bench is not None and base_bench > 0.0:
-            for d in all_days:
-                px_b = bench_px.get(d)
-                if px_b is not None and px_b > 0.0:
-                    b_map[d] = (px_b / base_bench - 1.0) * 100.0
-        if not b_map:
-            b_map = {str(p["date"]): float(p["benchmark_return_pct"]) for p in manual_curve}
-            for b in bots:
-                for pt in b["nav_curve"]:
-                    b_map.setdefault(str(pt["date"]), float(pt["benchmark_return_pct"]))
-
-        def _ffill(mapping: dict[str, float]) -> list[float]:
-            out: list[float] = []
-            last = 0.0
-            for d in all_days:
-                if d in mapping:
-                    last = mapping[d]
-                out.append(round(last, 2))
-            return out
-
-        series_list.append({"key": "manual", "label": "我的手动账户", "color": "#3b82f6", "values": _ffill(m_map)})
-        palette = ("#ef4444", "#10b981", "#f59e0b", "#8b5cf6", "#06b6d4", "#ec4899")
-        for idx, b in enumerate(bots[:6]):
-            bm = {str(pt["date"]): float(pt["return_pct"]) for pt in b["nav_curve"]}
-            series_list.append(
-                {
-                    "key": f"bot:{b['id']}",
-                    "label": b["name"],
-                    "color": palette[idx % len(palette)],
-                    "values": _ffill(bm),
-                }
-            )
-        series_list.append({"key": "benchmark", "label": "沪深300基准", "color": "#8b98b0", "dashed": True, "values": _ffill(b_map)})
+    palette = ("#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6", "#06b6d4", "#ec4899")
+    for i, (row, levels) in enumerate(zip(arena_rows, curves, strict=True)):
+        if all_days and levels and levels[all_days[0]] > 0:
+            base = levels[all_days[0]]
+            values = [round((levels[d] / base - 1) * 100, 2) if d in levels else None for d in all_days]
+        else:
+            values = [None] * len(all_days)
+        period_ret = values[-1] if len(values) >= 2 else None
+        row["period_return_pct"] = period_ret
+        row["benchmark_return_pct"] = benchmark
+        row["excess_return_pct"] = (
+            round(period_ret - benchmark, 2) if period_ret is not None and benchmark is not None else None
+        )
+        if i < len(palette):
+            series_list.append({"key": row["key"], "label": row["name"], "color": palette[i], "values": values})
+    arena_rows.sort(key=lambda row: (row["period_return_pct"] is not None, row["period_return_pct"]), reverse=True)
+    series_list.append({"key": "benchmark", "label": "沪深300指数（000300）", "color": "#8b98b0",
+                        "dashed": True, "values": index_returns})
 
     return {
         "session": manual["session"],
@@ -3423,6 +3419,7 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
         "strategies": strategies,
         "bots": bots,
         "arena": {
+            "benchmark_code": SIMULATION_INDEX,
             "leaderboard": arena_rows,
             "dates": all_days,
             "series": series_list,

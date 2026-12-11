@@ -4669,6 +4669,45 @@ def get_paper_order(db, order_id: int, *, feed: market_feed.MarketFeed | None = 
     return _fmt_paper_order(row) if row is not None else None
 
 
+def _manual_equity_curve(rows, funding, trade_date: str) -> list[dict]:
+    """按已归档资产串联收益。日内净转入按期初、净转出按期末处理，不重写账本。"""
+    curve = []
+    if not rows:
+        return curve
+    first = rows[0]
+    # 首次估值可能补一条上个交易日的现金起点。按本金余额抵扣已含的建档资金，
+    # 不依赖秒级时间戳判断同一秒里先建档还是先转入。
+    seeded = first["updated_at"][:10] > first["day"] and first["market_value"] == 0 and first["nav"] == 1
+    flows = iter(event for event in funding if event["operation"] != "replace"
+                 and event["trade_date"] > first["day"])
+    event = next(flows, None)
+    previous = None
+    level = float(first["nav"])
+    for row in rows:
+        day = row["day"]
+        if day > trade_date:
+            break
+        assets = round(row["total_assets"] * 100)
+        flow = 0
+        while event is not None and event["trade_date"] <= day:
+            if seeded and len(curve) == 1:
+                flow = event["capital_after_cents"] - previous
+            else:
+                flow += event["capital_delta_cents"]
+            event = next(flows, None)
+        if previous is not None and level > 0:
+            level *= (assets - min(flow, 0)) / (previous + max(flow, 0))
+        previous = assets
+        curve.append({
+            "date": day,
+            "total_assets": assets / 100,
+            "performance_nav": level,
+            "account_return_pct": round((level - 1) * 100, 2),
+            "benchmark_return_pct": round((float(row["benchmark_nav"]) - 1) * 100, 2) if row["benchmark_nav"] is not None else None,
+        })
+    return curve
+
+
 def get_account_overview(
     db,
     *,
@@ -4690,9 +4729,22 @@ def get_account_overview(
         "SELECT * FROM v2_conditional_orders WHERE status IN ('active', 'waiting_parent') ORDER BY id ASC"
     ).fetchall()
     pos_rows = db.execute("SELECT * FROM v2_positions ORDER BY updated_at DESC").fetchall()
-    eq_rows = db.execute(
-        "SELECT day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav FROM v2_equity_curve ORDER BY day ASC LIMIT 120"
+    funding = db.execute(
+        "SELECT trade_date, operation, capital_delta_cents, capital_after_cents "
+        "FROM v2_position_events WHERE code = '' ORDER BY trade_date, account_sequence"
     ).fetchall()
+    # 本金和资产一起归零后，保留旧归档，下一次注资重新起算。
+    last_zero = next((i for i in reversed(range(len(funding))) if funding[i]["capital_after_cents"] == 0), None)
+    since = ""
+    if last_zero is not None:
+        funding = funding[last_zero + 1:]
+        if funding:
+            since = funding[0]["trade_date"]
+    equity_sql = (
+        "SELECT day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at "
+        "FROM v2_equity_curve WHERE day >= ? ORDER BY day"
+    )
+    eq_rows = db.execute(equity_sql, (since,)).fetchall()
     known_bench_days = {str(r["day"]) for r in eq_rows if r["benchmark_close"] is not None}
 
     pos_codes_list = [str(r["code"]) for r in pos_rows]
@@ -5012,15 +5064,11 @@ def get_account_overview(
         nav = round(total_assets / initial_cash, 4) if initial_cash > 0 else 1.0
 
     today_eq = next((r for r in eq_rows if str(r["day"]) == trade_date), None)
-    if today_eq is None and len(eq_rows) == 120:
-        today_eq = db.execute(
-            "SELECT day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav FROM v2_equity_curve WHERE day = ?",
-            (trade_date,),
-        ).fetchone()
-
     has_today_bench = today_eq is not None and today_eq["benchmark_close"] is not None
     bench_close: float | None = None
-    can_commit_equity = bool(persist_equity and not valuation_degraded and not is_zero_principal_empty)
+    # 周末调整使用实际操作日。资产摘要可更新，但不能拿调整后的余额覆盖周五收盘。
+    has_later_funding = bool(funding and funding[-1]["trade_date"] > trade_date)
+    can_commit_equity = persist_equity and not valuation_degraded and not is_zero_principal_empty and not has_later_funding
     if can_commit_equity and not has_today_bench:
         if b_bars is None:
             try:
@@ -5046,11 +5094,7 @@ def get_account_overview(
     if not eq_unchanged:
         stamp = _now_iso(feed)
         with db_backend.transaction(db):
-            first_eq = (
-                eq_rows[0]
-                if eq_rows
-                else db.execute("SELECT benchmark_close FROM v2_equity_curve ORDER BY day ASC LIMIT 1").fetchone()
-            )
+            first_eq = eq_rows[0] if eq_rows else None
             if first_eq is not None and first_eq["benchmark_close"] is not None:
                 base_bench = float(first_eq["benchmark_close"])
             elif b_bars and len(b_bars) >= 2 and float(b_bars[-2]["close"] or 0.0) > 0.0:
@@ -5088,20 +5132,9 @@ def get_account_overview(
                 """,
                 (trade_date, total_assets, total_cash, market_value, nav, bench_close, bench_nav, stamp),
             )
-        eq_rows = db.execute(
-            "SELECT day, total_assets, nav, benchmark_nav FROM v2_equity_curve ORDER BY day ASC LIMIT 120"
-        ).fetchall()
+        eq_rows = db.execute(equity_sql, (since,)).fetchall()
 
-    equity_curve = [
-        {
-            "date": str(r["day"]),
-            "total_assets": round(float(r["total_assets"]), 2),
-            "account_return_pct": round((float(r["nav"]) - 1.0) * 100.0, 2),
-            "benchmark_return_pct": round(((float(r["benchmark_nav"]) if r["benchmark_nav"] is not None else 1.0) - 1.0) * 100.0, 2),
-        }
-        for r in eq_rows
-        if str(r["day"]) <= trade_date
-    ]
+    equity_curve = [] if is_zero_principal_empty else _manual_equity_curve(eq_rows, funding, trade_date)
     if len(equity_curve) == 1:
         only_day = equity_curve[0]["date"]
         if b_bars and len(b_bars) >= 2:
@@ -5116,6 +5149,7 @@ def get_account_overview(
                 {
                     "date": prev_day,
                     "total_assets": initial_cash,
+                    "performance_nav": 1.0,
                     "account_return_pct": 0.0,
                     "benchmark_return_pct": 0.0,
                 },
@@ -5536,12 +5570,6 @@ def submit_order(db, payload: dict, *, feed: market_feed.MarketFeed | None = Non
                 (canon, detail["name"], side, order_type, limit_price, quantity, frozen_need, stamp, trade_date, source_snapshot_id, note_text),
             )
             order_id = int(cur.lastrowid)
-        if side == "buy" and source_snapshot_id is not None:
-            db.execute(
-                "UPDATE v2_candidate_snapshots SET stance = 'simulate', updated_at = ? WHERE id = ? AND stance IN ('unmarked', 'watch')",
-                (stamp, source_snapshot_id),
-            )
-
         if immediate_fill_price is not None:
             inserted = db.execute("SELECT * FROM v2_orders WHERE id = ?", (order_id,)).fetchone()
             fill_note = "盘中即时撮合成交" + (f" · {user_note}" if user_note else "")
@@ -8347,14 +8375,16 @@ def set_candidate_stance(db, payload: dict, *, feed: market_feed.MarketFeed | No
     stance = str(payload.get("stance", "unmarked")).strip().lower()
     if stance not in CANDIDATE_STANCE_LABELS:
         raise ValueError("态度标记仅支持 unmarked / watch / skip / simulate")
-    stance_note = str(payload.get("stance_note") or "").strip()[:160]
+    # 复盘按钮只切换态度。省略备注时保留原文，显式传空串才清除。
+    note = payload.get("stance_note")
+    stance_note = None if note is None else str(note).strip()[:160]
     stamp = _now_iso(feed)
 
     with db_backend.transaction(db):
         cur = db.execute(
             """
             UPDATE v2_candidate_snapshots
-            SET stance = ?, stance_note = ?, updated_at = ?
+            SET stance = ?, stance_note = COALESCE(?, stance_note), updated_at = ?
             WHERE snapshot_date = ? AND mode = ? AND code = ?
             """,
             (stance, stance_note, stamp, snap_date, mode, canon),
@@ -12298,13 +12328,10 @@ def adjust_position_manual(db, payload: dict, *, feed: market_feed.MarketFeed | 
         delta_cost = post_cost - pre_cost
         raw_new_init = round(cur_init + delta_cost, 2)
         remaining_capital = round(cur_cash + frozen_buy + post_cost, 2)
-        if raw_new_init > 0.0:
-            new_init = raw_new_init
-        elif remaining_capital > 0.0:
-            new_init = remaining_capital
-        else:
-            new_init = 1e-4
-            db.execute("DELETE FROM v2_equity_curve")
+        if raw_new_init < 0 or (raw_new_init == 0 and remaining_capital > 0):
+            raise ValueError("调仓后账户本金不足，请核对持仓成本及现金，或使用合并导入同步资金")
+        # 仅完全空户沿用数据库正本金约束下的零值标记，不能把已实现利润转为本金。
+        new_init = 1e-4 if raw_new_init == 0 else raw_new_init
         if new_init > MAX_INITIAL_CASH:
             raise ValueError(f"调仓后账户总本金（{new_init:,.2f} 元）超出上限 {MAX_INITIAL_CASH:,.0f} 元")
         sequence = int(acc["fill_sequence"]) + 1

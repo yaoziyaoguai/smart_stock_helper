@@ -2898,6 +2898,156 @@ tr.order-row-highlight {
   outline-offset: -2px;
 }
 
+.trade-disclosure, .trade-mobile { display: none; }
+.trade-cards .trade-extra, .trade-cards .trade-date {
+  color: var(--text-sub);
+  font-size: 12px;
+}
+.bot-positions .trade-extra { max-width: 210px; }
+.trade-facts { color: var(--text); font-weight: 600; }
+.trade-realized { display: block; font-size: 12px; }
+.trade-ranking th, .trade-ranking td { padding-inline: 7px; }
+.trade-ranking th:nth-child(6) { white-space: normal; }
+.trade-ranking .board-tag { margin-top: 3px; }
+
+/* 复盘深链仍聚焦原始表格行，窄屏只重排同一份单据。 */
+@media (max-width: 768px) {
+  .trade-cards, .trade-cards tbody { display: block; }
+  .trade-cards thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .trade-cards tbody tr:not(:has([colspan])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr);
+    gap: 7px 8px;
+    padding: 12px 12px 5px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    scroll-margin-block: 80px;
+  }
+  .trade-cards tbody tr + tr { margin-top: 10px; }
+  .trade-cards td {
+    min-width: 0;
+    max-width: none;
+    padding: 0;
+    border: 0;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .trade-cards td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-sub);
+    font-size: 11px;
+    font-weight: 500;
+    margin-bottom: 2px;
+  }
+  .trade-mobile { display: revert; }
+  .trade-cards .trade-symbol { grid-area: symbol; font-size: 15px; }
+  .trade-cards .trade-symbol small { font-size: 11px; }
+  .trade-cards .trade-id { grid-area: id; text-align: right; color: var(--text-sub); }
+  .trade-side { grid-area: side; }
+  .trade-cards .trade-status { grid-area: status; text-align: right; }
+  .trade-date { grid-area: date; }
+  .trade-qty { grid-area: qty; }
+  .trade-price { grid-area: price; }
+  .trade-cards .trade-fee { grid-area: fee; text-align: right; }
+  .trade-cards .trade-pnl { grid-area: pnl; font-weight: 700; }
+  .trade-extra { grid-area: extra; }
+  .trade-action { grid-area: action; justify-self: end; align-self: start; }
+  .trade-cards .trade-action:not(:has(button, a)) { display: none; }
+  .trade-cards .trade-back {
+    display: flex;
+    min-height: 40px;
+    align-items: center;
+    font-size: 12px;
+    font-weight: 650;
+    text-decoration: none;
+  }
+  .trade-cards .trade-extra { border-top: 1px solid var(--border); }
+  .trade-disclosure {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 40px;
+    padding: 0;
+    color: var(--brand-c);
+    background: none;
+    border: 0;
+    border-radius: 5px;
+    font: inherit;
+    font-weight: 650;
+    cursor: pointer;
+  }
+  .trade-disclosure::after { content: '⌄'; font-size: 15px; }
+  .trade-disclosure[aria-expanded="true"]::after { transform: rotate(180deg); }
+  .trade-disclosure[aria-expanded="false"] + .trade-explanation { display: none; }
+  .trade-disclosure:focus-visible { outline: 2px solid var(--brand-c); outline-offset: -2px; }
+  .trade-explanation { line-height: 1.65; padding-bottom: 8px; }
+  .trade-explanation .trade-mobile { color: var(--text); font-weight: 600; }
+  .trade-cards .v2-btn.sm { min-height: 38px; min-width: 58px; }
+  .manual-fills tbody tr {
+    grid-template-areas:
+      "symbol symbol id"
+      "side status status"
+      "price qty fee"
+      "date date date"
+      "extra extra action";
+  }
+  .manual-fills tr:not(:has(.trade-action button, .trade-action a)) .trade-extra { grid-column: 1 / -1; }
+  .manual-fills tr.order-row-highlight { outline-offset: -3px; }
+  .manual-fills .trade-status {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 4px 8px;
+  }
+  .manual-fills .trade-date { font-size: 11.5px; }
+  .manual-fills .trade-price .ledger-sub { font-size: 11px; }
+  .bot-fills tbody tr {
+    grid-template-areas:
+      "symbol symbol status"
+      "date side side"
+      "price qty fee"
+      "pnl pnl pnl"
+      "extra extra extra";
+  }
+  .bot-fills .trade-side { text-align: right; }
+  .bot-fills .trade-pnl[data-label]::before { display: inline; margin-right: 8px; }
+  .trade-cards.bot-positions tbody tr, .trade-cards.trade-ranking tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas: none;
+  }
+  .bot-positions td:first-child, .trade-ranking td:nth-child(2) { grid-column: 1 / -1; font-size: 14px; }
+  .bot-positions .trade-extra { grid-area: auto; grid-column: 1 / -1; max-width: none; }
+  .bot-positions td:last-child { grid-column: 2; grid-row: 4; justify-self: end; }
+  .trade-cards.trade-ranking tbody tr { padding-bottom: 12px; }
+  .trade-ranking td:first-child { grid-row: 1; grid-column: 2; text-align: right; }
+  .trade-ranking td:nth-child(2) { grid-row: 1; padding-right: 32px; }
+  .trade-ranking td:nth-child(3) { grid-column: 1 / -1; }
+}
+
+@media (max-width: 360px) {
+  .trade-cards.manual-fills tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas:
+      "symbol id"
+      "side status"
+      "price price"
+      "qty fee"
+      "date date"
+      "extra action";
+  }
+  .manual-fills .trade-price .ledger-sub { display: inline-block; margin-left: 6px; }
+}
+
 .mobile-market-compact,
 .mobile-stock-focus-bar,
 .onboard-mobile-toggle {
