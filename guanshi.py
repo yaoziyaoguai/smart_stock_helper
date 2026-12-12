@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 import db_backend
 import live_quant
+import scheduler_health
 from live_universe import load_members
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -215,6 +216,13 @@ def initialize(path):
             CREATE TABLE IF NOT EXISTS runtime_state(
                 id INTEGER PRIMARY KEY CHECK (id = 1), stage TEXT, day TEXT,
                 status TEXT, message TEXT, next_retry_at TEXT, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS selection_observations(
+                day TEXT NOT NULL, version TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                revision TEXT NOT NULL, ranking TEXT NOT NULL, PRIMARY KEY(day, version));
+            CREATE TRIGGER IF NOT EXISTS selection_immutable_update BEFORE UPDATE ON selection_observations
+                BEGIN SELECT RAISE(ABORT,'前瞻排名已封存'); END;
+            CREATE TRIGGER IF NOT EXISTS selection_immutable_delete BEFORE DELETE ON selection_observations
+                BEGIN SELECT RAISE(ABORT,'前瞻排名已封存'); END;
             CREATE TABLE IF NOT EXISTS industry_classifications(
                 code TEXT NOT NULL, standard TEXT NOT NULL, industry TEXT NOT NULL,
                 effective_date TEXT NOT NULL, observed_at TEXT NOT NULL, source TEXT NOT NULL,
@@ -717,7 +725,7 @@ def validate_snapshot(snapshot, day):
 
 
 def collect(path, day, members_file=None, import_file=None):
-    from provider_baostock import collect_day, trading_days, NotTradingDay, DataUnavailable
+    from provider_baostock import collect_day, trading_days, NotTradingDay, DataUnavailable, TRACKING_ETF
     from urllib.error import URLError
     import xlrd
     iso_day(day)
@@ -743,6 +751,7 @@ def collect(path, day, members_file=None, import_file=None):
                 previous = db.execute("SELECT snapshot FROM archives WHERE day<? ORDER BY day DESC LIMIT 1", (day,)).fetchone()
                 import live_ledger
                 tracked = set(live_ledger.tracked_codes(db))
+                tracked.add(TRACKING_ETF)
                 for schema_name in _user_schemas(db):
                     s = db_backend.validate_schema_name(schema_name, user_only=True)
                     rows = db.execute(
@@ -2606,6 +2615,20 @@ def _record_runtime(path, *, stage, day, state, message, next_retry_at=None):
         set_runtime_state(db, stage=stage, day=day, state=state, message=message, next_retry_at=next_retry_at)
 
 
+def _record_daily(path, requested, valid, reason=''):
+    # 日报是共享任务；只分发统计结果，不向个人空间传播上游异常内容。
+    checked_at = now().strftime('%Y-%m-%d %H:%M:%S')
+    with closing(connect(path)) as db:
+        if not db_backend.is_postgres_conn(db) and not _has_table(db, 'v2_job_health'):
+            import workbench_v2
+            workbench_v2.ensure_v2_schema(db)
+        with transaction(db):
+            scheduler_health.record(db, 'daily', checked_at, requested, valid, reason)
+            for schema in _user_schemas(db):
+                db.set_search_path(schema, local=True)
+                scheduler_health.record(db, 'daily', checked_at, requested, valid, reason)
+
+
 def _scheduled_tick(path, after, state):
     import live_research
     log = logging.getLogger("guanshi")
@@ -2638,6 +2661,8 @@ def _scheduled_tick(path, after, state):
             retry_at = (now() + timedelta(seconds=1800)).isoformat(timespec="seconds")
             _record_runtime(path, stage="calendar", day=day, state="failed",
                             message=f"交易日历同步失败：{exc}", next_retry_at=retry_at)
+            if not done and not closed:
+                _record_daily(path, 1, 0, '交易日历未核实，日报待重试')
             log.error("交易日历同步失败 %s", exc)
             return 1800
     elif last_day is not None and not next_known and time.monotonic() >= state["calendar_retry_at"]:
@@ -2707,9 +2732,11 @@ def _scheduled_tick(path, after, state):
             else:
                 _record_runtime(path, stage="collect_today", day=day, state="failed",
                                 message=str(exc), next_retry_at=retry_at)
+            _record_daily(path, 1, 0, '当日归档失败，稍后重试')
             log.error("盘后采集失败 %s", exc)
             return 1800
         if latest_for_day(path, day):
+            _record_daily(path, 1, 1, '当日已归档，历史漏跑待补' if missed_error is not None else '')
             if missed_error is not None:
                 retry_at = (now() + timedelta(seconds=1800)).isoformat(timespec="seconds")
                 _record_runtime(
@@ -2723,6 +2750,7 @@ def _scheduled_tick(path, after, state):
         with closing(connect(path)) as db:
             is_closed = db.execute("SELECT 1 FROM attempts WHERE day=? AND status='closed' LIMIT 1", (day,)).fetchone() is not None
         if is_closed:
+            _record_daily(path, 0, 0, '当日休市')
             if missed_error is not None:
                 retry_at = (now() + timedelta(seconds=1800)).isoformat(timespec="seconds")
                 _record_runtime(
@@ -2734,6 +2762,7 @@ def _scheduled_tick(path, after, state):
             _record_runtime(path, stage="idle", day=day, state="ok", message=f"{day} 休市")
             return 30
         retry_at = (now() + timedelta(seconds=1800)).isoformat(timespec="seconds")
+        _record_daily(path, 1, 0, '当日归档未完成，稍后重试')
         _record_runtime(path, stage="collect_today", day=day, state="failed",
                         message=f"{day} 盘后采集未完成，稍后自动重试", next_retry_at=retry_at)
         return 1800
@@ -2813,7 +2842,7 @@ def cli():
     server.add_argument("--port", type=int, default=8765)
     server.add_argument("--public-origin", default=os.environ.get("GUANSHI_PUBLIC_ORIGIN"), help="反向代理公开来源，如 https://stock.wangjinkun333.me")
     server.add_argument("--after", default="20:30", help="开始尝试采集的上海时间")
-    server.add_argument("--no-schedule", action="store_true", help="仅查看归档")
+    server.add_argument("--no-schedule", action="store_true", help="关闭后台归档、行情预热、提醒巡检、收盘冻结与策略同步；手动请求仍可联网和写入")
     server.add_argument("--local-model", metavar="MODEL", help="用本机已安装且支持工具调用的 Ollama 模型查研究证据")
     for name in ("run", "_collect"):
         run = commands.add_parser(name)
@@ -2876,15 +2905,26 @@ def cli():
         return
     initialize(path)
     if args.command == "serve":
-        from live_http import serve
+        from live_http import serve, parse_public_origin
         from local_planner import configure_model
         after = day_time.fromisoformat(args.after)
         if after < day_time(15):
             parser.error("自动采集时间应在 15:00 收盘以后")
-        model = configure_model(args.local_model) if args.local_model is not None else None
-        if not args.no_schedule:
-            threading.Thread(target=scheduled, args=(path, after), daemon=True).start()
-        serve(path, args.port, model=model, host=args.host, public_origin=args.public_origin)
+        # 调度线程和请求处理共用经校验的服务来源。退出后还原调用方的部署模式。
+        previous = os.environ.get("GUANSHI_PUBLIC_ORIGIN")
+        if parse_public_origin(args.public_origin) is not None:
+            os.environ["GUANSHI_PUBLIC_ORIGIN"] = args.public_origin
+        try:
+            model = configure_model(args.local_model) if args.local_model is not None else None
+            if not args.no_schedule:
+                threading.Thread(target=scheduled, args=(path, after), daemon=True).start()
+            serve(path, args.port, model=model, host=args.host, public_origin=args.public_origin,
+                  schedule_enabled=not args.no_schedule)
+        finally:
+            if previous is None:
+                os.environ.pop("GUANSHI_PUBLIC_ORIGIN", None)
+            else:
+                os.environ["GUANSHI_PUBLIC_ORIGIN"] = previous
     elif args.command == "_collect":
         with collection_lock(path):
             print(json.dumps(collect(path, args.date, args.members, args.import_snapshot), ensure_ascii=False))

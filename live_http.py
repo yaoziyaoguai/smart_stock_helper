@@ -21,6 +21,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
 import auth_service
+import action_center
+import plan_reminders
+import personal_records
 import db_backend
 import guanshi as app
 import live_ledger
@@ -31,6 +34,7 @@ import llm_provider
 import local_planner
 import market_feed
 import quant_auto
+import scheduler_health
 import workbench_v2
 
 SYMBOL = re.compile(r"(?:sh|sz)\.[0-9]{6}")
@@ -38,7 +42,7 @@ _RE_LLM_PROVIDER_DEL = re.compile(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]
 _RE_DECISION_ACK = re.compile(r"/api/decisions/[0-9]+/ack")
 _RE_WATCHLIST_DEL = re.compile(r"/api/watchlist/(?:sh|sz)\.[0-9]{6}")
 _RE_ORDER_CANCEL = re.compile(r"/api/orders/[0-9]+/cancel")
-ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js auth.html auth.css auth.js""".split())
+ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js onboarding.js actions.js personal.js periodic.js selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 GZIP_MIN_BYTES = 512
 
@@ -289,8 +293,35 @@ def _is_trusted_proxy_peer(peer: str, *, allow_private_bridge: bool) -> bool:
     return ip_obj.is_loopback or ip_obj.is_private
 
 
-def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=None):
+def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=None, external=False):
+    if path == "/api/v2/patrol/health" and method == "GET":
+        return scheduler_health.read(db)
     feed = market_feed.default_feed() if feed is None else feed
+    if path == '/api/v2/personal/review' and method == 'GET':
+        import periodic_review
+        return periodic_review.report(db, query, workbench_v2._now_iso(feed), user, feed)
+    if path == '/api/v2/personal/review/ask' and method == 'POST':
+        import periodic_review
+        return periodic_review.answer(db, body, workbench_v2._now_iso(feed), user, feed)
+    if path == '/api/v2/experiments/workday' and method == 'GET':
+        import periodic_review
+        import workday_experiment
+        now = workbench_v2._now_iso(feed)
+        day, horizon, mode = periodic_review.parameters(query, now)
+        return workday_experiment.report(db, as_of=min(day + ' 23:59:59', now), mode=mode, horizon=horizon)
+    if path.startswith('/api/v2/personal/'):
+        return personal_records.dispatch(db, method, path.removeprefix('/api/v2/personal/'),
+                                         query if method == 'GET' else body, workbench_v2._now_iso(feed), user)
+    if path == '/api/v2/actions' and method == 'GET':
+        return action_center.read(db, query, workbench_v2._now_iso(feed), action_center.workspace(db, user))
+    if path in ('/api/v2/actions/decision', '/api/v2/actions/settings', '/api/v2/plans/rule') and method == 'POST':
+        workbench_v2.ensure_v2_schema(db, feed=feed)
+        owner = action_center.workspace(db, user)
+        if path == '/api/v2/plans/rule':
+            return plan_reminders.change(db, body, feed=feed, owner=owner)
+        if path == '/api/v2/actions/settings':
+            return action_center.configure(db, body, workbench_v2._now_iso(feed), owner)
+        return action_center.decide(db, body, workbench_v2._now_iso(feed), owner)
     if path == "/api/v2/bootstrap" and method == "GET":
         mode = query.get("mode", "swing")
         include_stock = query.get("include_stock") == "1"
@@ -301,6 +332,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             code=query.get("code"),
             period=query.get("period", "day"),
             include_backtest=query.get("backtest") == "1",
+            user=user,
             feed=feed,
         )
         active_mode, active_id = _fast_llm_active_summary(db, cli_model=model)
@@ -325,7 +357,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         mode = query.get("mode", "swing")
         inc_bt = query.get("backtest") == "1"
         return workbench_v2.inspect_stock_workspace(
-            db, code, period=period, mode=mode, include_backtest=inc_bt, feed=feed
+            db, code, period=period, mode=mode, include_backtest=inc_bt, user=user, feed=feed
         )
     if path == "/api/v2/stock/events" and method == "GET":
         code = market_feed.normalize_symbol(string_field(query, "code"))
@@ -373,9 +405,11 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             feed=feed,
         )
     if path == "/api/v2/account" and method == "GET":
-        return quant_auto.get_manual_performance(db, feed=feed)
+        return quant_auto.get_manual_performance(db, feed=feed, maintain=query.get("view") != "history")
     if path == "/api/v2/account/import" and method == "POST":
-        return workbench_v2.import_broker_positions(db, body, feed=feed)
+        return workbench_v2.import_broker_positions(
+            db, body, feed=feed, actor=(user["id"] if user is not None else "local") if external else None,
+        )
     if path == "/api/v2/account/adjust-position" and method == "POST":
         try:
             return workbench_v2.adjust_position_manual(db, body, feed=feed)
@@ -384,7 +418,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
     if path == "/api/v2/price-alerts" and method == "GET":
         return {"items": workbench_v2.list_price_alerts(db, code=query.get("code") or None, feed=feed)}
     if path == "/api/v2/price-alerts" and method == "POST":
-        return workbench_v2.create_price_alert(db, body, feed=feed)
+        return workbench_v2.create_price_alert(db, body, feed=feed, owner=action_center.workspace(db,user))
     if path == "/api/v2/price-alerts" and method == "DELETE":
         raw_aid = query.get("id", "")
         if not raw_aid.isdigit():
@@ -442,17 +476,21 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         return workbench_v2.get_alert_settings(db, feed=feed)
     if path == "/api/v2/alerts/settings" and method == "POST":
         return workbench_v2.save_alert_settings(db, body, feed=feed)
+    if path == "/api/v2/alerts/ack" and method == "POST":
+        return workbench_v2.acknowledge_alert(db, body, feed=feed)
     if path == "/api/v2/alerts/test" and method == "POST":
         return workbench_v2.send_test_alert(db, body, feed=feed)
     if path == "/api/v2/account/reset" and method == "POST":
         return workbench_v2.reset_account(
-            db, initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH), feed=feed
+            db, initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH), feed=feed,
+            actor=(user["id"] if user is not None else "local") if external else None, confirmation=body,
         )
     if path == "/api/v2/review" and method == "GET":
         return workbench_v2.get_daily_review(
             db,
             mode=query.get("mode", "swing"),
             date_str=query.get("date") or None,
+            user=user,
             feed=feed,
         )
     if path == "/api/v2/candidates/closing" and method == "GET":
@@ -529,12 +567,12 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             feed=feed,
         )
     if path == "/api/v2/plans" and method == "POST":
-        return workbench_v2.save_trade_plan(db, body, feed=feed)
+        return workbench_v2.save_trade_plan(db, body, feed=feed, owner=action_center.workspace(db,user))
     if path == "/api/v2/plans" and method == "DELETE":
         raw_id = query.get("id", "")
         if not raw_id.isdigit():
             raise ValueError("请提供有效的计划编号")
-        return workbench_v2.delete_trade_plan(db, int(raw_id), feed=feed)
+        return workbench_v2.delete_trade_plan(db, int(raw_id), feed=feed, owner=action_center.workspace(db,user))
     if path == "/api/v2/plans/order" and method == "POST":
         raw_id = body.get("plan_id")
         if type(raw_id) is not int or raw_id <= 0:
@@ -553,9 +591,13 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             feed=feed,
         )
     if path == "/api/v2/ai/review" and method == "POST":
-        return workbench_v2.generate_review_ai(db, force=bool(body.get("force")), user=user, feed=feed)
+        return workbench_v2.generate_review_ai(db, mode=body.get("mode", "swing"),
+                                              force=bool(body.get("force")), user=user, feed=feed)
     if path == "/api/v2/ai/chat" and method == "POST":
         return workbench_v2.chat_stock_ai(db, body, user=user, feed=feed)
+    if path == "/api/v2/quant/selection" and method == "POST":
+        import selection_lab
+        return selection_lab.compare(db, body, feed)
     if path == "/api/v2/quant/overview" and method == "GET":
         return quant_auto.get_quant_overview(db, feed=feed)
     if path == "/api/v2/quant/backtest" and method == "POST":
@@ -592,6 +634,10 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         if type(raw_id) is not int or raw_id <= 0:
             raise ValueError("请提供有效的策略舱编号")
         try:
+            if action == 'restart':
+                return quant_auto.restart_bot(db, raw_id, feed=feed)
+            if action == 'cancel_signals':
+                return quant_auto.update_bot_status(db, raw_id, action, feed=feed)
             if action == "sync":
                 return quant_auto.sync_bot(db, raw_id, force_rebalance=False, feed=feed)
             if action == "rebalance":
@@ -604,15 +650,15 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
                 return quant_auto.delete_bot(db, raw_id, feed=feed)
         except KeyError as exc:
             raise app.NotFound(str(exc)) from exc
-        raise ValueError("action 仅支持 sync / rebalance / pause / resume / delete / sync_all")
+        raise ValueError("action 仅支持 sync / rebalance / pause / resume / delete / restart / cancel_signals / sync_all")
     if path == "/api/v2/quant/copy-order" and method == "POST":
         return quant_auto.copy_signal_to_manual(db, body, feed=feed)
     raise app.NotFound("没有这个 v2 接口")
 
 
-def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None):
+def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None, external=False):
     if path.startswith("/api/v2/"):
-        return _dispatch_v2(db, method, path, query, body, model=model, user=user, feed=feed)
+        return _dispatch_v2(db, method, path, query, body, model=model, user=user, feed=feed, external=external)
     if path == "/api/status" and method == "GET":
         cfg_info = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
         return dict(app.status(db), assistant_mode=cfg_info["active_mode"], active_provider_id=cfg_info["active_id"])
@@ -900,7 +946,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._executor.shutdown(wait=False, cancel_futures=False)
 
 
-def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
+def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, schedule_enabled=True):
     parsed_origin = parse_public_origin(public_origin)
     rate_limiter = auth_service.RateLimiter(max_attempts=10, window_seconds=300)
     alert_test_limiter = auth_service.RateLimiter(max_attempts=6, window_seconds=60)
@@ -1030,6 +1076,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                             "authenticated": True,
                             "auth_required": active,
                             "registration_open": settings["registration_open"],
+                            "onboarding": auth_service.onboarding_progress(db, session_user["id"]),
                             "user": {
                                 "id": session_user["id"],
                                 "email": session_user["email"],
@@ -1124,6 +1171,14 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                     },
                     extra_headers=[("Set-Cookie", cookie_val)],
                 )
+                return
+
+            if url_path == "/api/auth/onboarding" and self.command == "POST":
+                session_user = auth_service.authenticate_cookie(db, cookie)
+                if session_user is None:
+                    raise auth_service.AuthenticationError("请先登录观市账户")
+                self._verify_csrf(session_user)
+                self.as_json(200, auth_service.update_onboarding(db, session_user["id"], body))
                 return
 
             if url_path == "/api/auth/logout" and self.command == "POST":
@@ -1312,6 +1367,8 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                             "/api/research/model": 4_000_000,
                             "/api/v2/ai/chat": 32_768,
                             "/api/v2/account/import": 655_360,
+                            "/api/v2/personal/preview": 655_360,
+                            "/api/v2/personal/confirm": 655_360,
                         }.get(url.path, 8192)
                         if not 0 < size <= max_bytes:
                             raise ValueError("提交内容长度无效")
@@ -1357,7 +1414,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                         if str(path) != ":memory:":
                             run_detached_alert_test = True
                     if not run_detached_alert_test:
-                        data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user)
+                        data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user, external=True)
                 if run_detached_alert_test:
                     data = workbench_v2.send_test_alert_detached(
                         path, body, schema_name=alert_detached_schema
@@ -1430,16 +1487,19 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
         server.block_on_close = False
         bg_stop = threading.Event()
         bg_threads: list[threading.Thread] = []
-        if threading.current_thread() is threading.main_thread():
+        main_thread = threading.current_thread() is threading.main_thread()
+        if main_thread:
             def _graceful_stop(_signum, _frame):
                 bg_stop.set()
                 threading.Thread(target=server.shutdown, daemon=True).start()
             signal.signal(signal.SIGTERM, _graceful_stop)
             signal.signal(signal.SIGINT, _graceful_stop)
+        if main_thread and schedule_enabled:
             if parsed_origin is not None:
                 market_feed.default_feed().warm_background()
 
             def _quant_bg_worker() -> None:
+                import briefings
                 # 公开部署启动后预热 7 套策略体检卡缓存；交易日盘中每 3 分钟自动巡检挂单/条件单/OCO 并推送提醒，收盘后自动记录日终净值与推进量化策略舱。
                 if parsed_origin is not None:
                     try:
@@ -1449,7 +1509,8 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                         log.warning("启动预热量化策略体检缓存失败：%s", exc)
                 last_patrol_m = 0.0
                 last_eod_day = ""
-                last_auto_day = ""
+                last_auto_day = last_selection_day = ""
+                last_selection_try = -9999.0
                 last_eod_try_m = -9999.0
                 last_auto_try_m = -9999.0
                 while not bg_stop.wait(60.0):
@@ -1482,6 +1543,19 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
                                 last_auto_day = day_str
                         except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
                             log.exception("15:10 自动量化模拟盘同步异常，将在下个周期重试")
+                    if hm >= (20, 30) and last_selection_day != day_str and now_m - last_selection_try >= 600:
+                        last_selection_try = now_m
+                        try:
+                            import selection_lab
+                            with closing(app.connect(path)) as study_db:
+                                if selection_lab.freeze(study_db, app.now):
+                                    last_selection_day = day_str
+                        except (*db_backend.OperationalError, ValueError, RuntimeError):
+                            log.exception("当晚选股观察未保存，将在当天重试")
+                    try:
+                        briefings.run_scheduled(path)
+                    except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                        log.warning('行动摘要调度不可用，下轮按窗口恢复')
 
             qt = threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True)
             qt.start()
@@ -1494,5 +1568,5 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None):
             bg_stop.set()
             for t in bg_threads:
                 t.join(timeout=3.0)
-            if threading.current_thread() is threading.main_thread():
+            if main_thread:
                 db_backend.clear_pg_pool()

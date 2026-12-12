@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from uuid import uuid4
 from urllib.parse import quote
 
 import auth_service
@@ -83,6 +84,21 @@ def _http(port, method, path, *, body=None, headers=None):
 def _cookie_pair(set_cookies):
     assert set_cookies, "未返回 Set-Cookie"
     return set_cookies[0].split(";", 1)[0]
+
+
+def temporary_workspace(test, dsn):
+    """只清理由本次测试独占创建的 schema，同一专用测试库重跑不共享旧记录。"""
+    schema = f"user_{uuid4().int}"
+
+    def cleanup():
+        with closing(app.connect(dsn)) as conn:
+            conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+    with closing(app.connect(dsn)) as conn:
+        conn.execute(f'CREATE SCHEMA "{schema}"')
+        test.addCleanup(cleanup)
+        db_backend.init_pg_user_schema(conn, schema)
+    return schema
 
 
 class TestDbBackendHelpers(unittest.TestCase):
@@ -972,6 +988,9 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                     qfeed = QuantFakeFeed()
                     quant_auto.invalidate_quant_caches()
                     u1_bot = quant_auto.create_bot(u1, {"strategy_id": "etf_rotation", "initial_cash": 1_000_000.0}, feed=qfeed)
+                    self.assertEqual(u1_bot["position_count"], 0)
+                    self.assertTrue(u1_bot['pending_signals'])
+                    u1_bot = quant_auto.sync_bot(u1, u1_bot['id'], feed=QuantFakeFeed(extra_day=True))
                     self.assertGreater(u1_bot["position_count"], 0)
                     u1_bots = u1.execute("SELECT COUNT(*) FROM v2_quant_bots").fetchone()[0]
                     um_bots = um.execute("SELECT COUNT(*) FROM v2_quant_bots").fetchone()[0]

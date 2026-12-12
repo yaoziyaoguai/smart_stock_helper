@@ -209,8 +209,15 @@ class QuantFakeFeed(market_feed.MarketFeed):
                 "trade_date": self.trade_date,
             }
 
+        for quote in self.quotes.values():
+            quote.update(quote_at=self.trade_date + ' 09:30:00', source='fixture')
+
+    def stock_events(self, code):
+        return market_feed.empty_stock_events(code, self.trade_date)
+
     def batch_quotes(self, codes: list[str]) -> dict[str, dict]:
-        return {c: dict(self.quotes[c]) for c in codes if c in self.quotes}
+        return {c: dict(self.quotes[c], fetched_at=self.now_dt.strftime('%Y-%m-%d %H:%M:%S'))
+                for c in codes if c in self.quotes}
 
     def market_overview(self):
         return {"trade_date": self.trade_date, "session": market_feed.session_info(self.now_dt)}
@@ -363,6 +370,41 @@ class QuantAutoTests(unittest.TestCase):
         self.assertEqual(workbench_v2.calc_trade_fee("sh.510300", "sell", 100_000.0), 25.0)
         self.assertEqual(workbench_v2.calc_trade_fee("sh.600519", "sell", 100_000.0), 76.0)
 
+    def test_original_fees_survive_replay_and_new_schedule_includes_shenzhen(self):
+        fee = workbench_v2.ledger_fee
+        for day, small, tie in [('2026-12-11', 5, 20.14), ('2026-12-14', 5.08, 20.15)]:
+            self.assertEqual(fee("sz.000333", "buy", 8395, day), small)
+            self.assertEqual(fee("sh.600036", "sell", 26500, day), tie)
+
+    def test_close_lot_boundary_in_decimal_units(self):
+        self.assertEqual(quant_auto._round_buy_qty("sz.000001", 999, 9.99), 100)
+        self.assertEqual(quant_auto._round_buy_qty("sz.000001", 998.99, 9.99), 0)
+        self.assertEqual(quant_auto._round_buy_qty("sh.688999", 11340, 56.7), 200)
+
+    def test_transfer_fee_both_markets_and_component_rounding(self):
+        for code in ("sz.000001", "sh.600036", "bj.920001"):
+            self.assertEqual(workbench_v2.calc_trade_fee(code, "buy", 10000), 5.10)
+            self.assertEqual(workbench_v2.calc_trade_fee(code, "sell", 10000), 10.10)
+            self.assertEqual(workbench_v2.calc_trade_fee(code, "sell", 10500), 10.36)
+            self.assertEqual(workbench_v2.calc_trade_fee(code, "sell", 2), 2)
+        self.assertEqual(workbench_v2.calc_trade_fee("sz.159915", "sell", 10000), 5)
+
+    def test_membership_from_future_week_is_rejected(self):
+        import research_history
+        import sqlite3
+        days = _weekdays("2026-06-01", 65)
+        with sqlite3.connect(":memory:") as db:
+            research_history._setup(db)
+            db.execute("INSERT INTO weeks VALUES(?,?,?)", (days[0], days[0], days[1]))
+            db.execute("INSERT INTO members VALUES(?,?,?)", (days[1], "sz.000001", "样本"))
+            db.execute("INSERT INTO calendar VALUES(?,?,?)", (days[0], None, days[0]))
+            for d in days:
+                db.execute(research_history.INSERT_BAR, (d, "sz.000001", 10,11,9,10,10,10,1,100,1000,1,10,2,1,0))
+            with self.assertRaisesRegex(ValueError, "周名单"):
+                quant_auto._stream_research_panel_from_cursor(
+                    db.execute, table_prefix="", has_securities=False, has_member_tables=True,
+                    data_source="research_sqlite", revision="bad-week")
+
     def test_all_seven_strategies_backtest_and_zero_lookahead_invariance(self):
         for spec in quant_auto.STRATEGY_SPECS:
             with self.subTest(strategy=spec["id"]):
@@ -437,8 +479,9 @@ class QuantAutoTests(unittest.TestCase):
             feed=self.feed,
         )
         self.assertEqual(bot_etf["status"], "active")
-        self.assertGreater(bot_etf["position_count"], 0)
-        self.assertLess(bot_etf["cash"], 1_000_000.0)
+        self.assertEqual(bot_etf['position_count'], 0)
+        self.assertEqual(bot_etf['cash'], 1_000_000.0)
+        self.assertTrue(bot_etf['pending_signals'])
 
         bot_val = live_http.dispatch(
             self.db,
@@ -448,7 +491,8 @@ class QuantAutoTests(unittest.TestCase):
             {"strategy_id": "low_vol_value", "pool": "hs300", "initial_cash": 500_000.0, "params": {"max_positions": 4}},
             feed=self.feed,
         )
-        self.assertGreater(bot_val["position_count"], 0)
+        self.assertEqual(bot_val['position_count'], 0)
+        self.assertTrue(bot_val['pending_signals'])
 
         # 手动账户必须保持完全隔离（100 万现金、0 持仓）。
         manual_acc = workbench_v2.get_account_overview(self.db, feed=self.feed)
@@ -471,6 +515,12 @@ class QuantAutoTests(unittest.TestCase):
         )
         self.assertEqual(synced["synced_count"], 2)
         self.assertEqual(len(synced["bots"]), 2)
+        # 开盘后才可核对持仓、现金和抄单，原断言继续覆盖实际成交。
+        by_id = {bot['id']: bot for bot in synced['bots']}
+        bot_etf, bot_val = by_id[bot_etf['id']], by_id[bot_val['id']]
+        self.assertGreater(bot_etf["position_count"], 0)
+        self.assertLess(bot_etf["cash"], 1_000_000.0)
+        self.assertGreater(bot_val["position_count"], 0)
         # 竞技榜包含 1 个手动账户 + 2 个策略舱。
         self.assertEqual(len(synced["arena"]["leaderboard"]), 3)
 
@@ -575,11 +625,14 @@ class QuantAutoTests(unittest.TestCase):
 
         # 3. sync_bot 同交易日重复同步严格幂等（不生成重复成交或重复 skipped 记录），且建仓均价包含买入手续费。
         bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation", "initial_cash": 1_000_000.0}, feed=self.feed)
-        first_pos = bot["positions"][0]
+        self.assertFalse(bot["orders"])
+        next_feed = QuantFakeFeed(extra_day=True)
+        bot = quant_auto.sync_bot(self.db, bot['id'], feed=next_feed)
         first_ord = bot["orders"][0]
+        first_pos = next(pos for pos in bot["positions"] if pos["code"] == first_ord["code"])
         self.assertGreaterEqual(first_pos["avg_cost"], first_ord["exec_price"])
         orders_before = len(bot["orders"])
-        again = quant_auto.sync_bot(self.db, bot["id"], force_rebalance=False, feed=self.feed)
+        again = quant_auto.sync_bot(self.db, bot["id"], force_rebalance=False, feed=next_feed)
         self.assertEqual(len(again["orders"]), orders_before)
 
         # 4. 竞技榜计算手动模拟账户真实最大回撤（不再硬编码 0.0%），且后台调度返回结构化统计字典。
@@ -635,7 +688,7 @@ class QuantAutoTests(unittest.TestCase):
                 late_entry_week_idx = max(1, len(wk_keys) - 2)
                 for idx_w, wk in enumerate(wk_keys):
                     anchor = week_Map[wk][0]
-                    stamp = f"stamp_{wk}"
+                    stamp = anchor
                     rdb.execute("INSERT INTO weeks(week, anchor, stamp) VALUES (?, ?, ?)", (wk, anchor, stamp))
                     base_members = [
                         ("sh.600036", "招商银行"),
@@ -720,7 +773,7 @@ class QuantAutoTests(unittest.TestCase):
             with sqlite3.connect(res_db_path) as rdb:
                 iso_y, iso_w, _ = date.fromisoformat(extra_day).isocalendar()
                 wk_ex = f"{iso_y}-W{iso_w:02d}"
-                stamp_ex = f"stamp_{wk_ex}"
+                stamp_ex = week_Map.get(wk_ex, [extra_day])[0]
                 rdb.execute("UPDATE span SET end = ?", (extra_day,))
                 rdb.execute("UPDATE build_state SET revision = 'rev_appended_80' WHERE id = 1")
                 rdb.execute("INSERT OR REPLACE INTO calendar(date, previous, week) VALUES (?, ?, ?)", (extra_day, base_days[-1], wk_ex))

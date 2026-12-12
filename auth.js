@@ -182,12 +182,18 @@ byId('register-form').onsubmit = async event => {
   btn.disabled = true;
   btn.textContent = '正在创建个人空间…';
   try {
-    await postJson('/api/auth/register', {
+    const registered = await postJson('/api/auth/register', {
       display_name: displayName,
       email,
       password,
       invite_code: inviteCode,
     });
+    try {
+      sessionStorage.setItem('guanshi_welcome', String(registered.user.id));
+    } catch (error) {
+      // 浏览器禁用本地存储时仍可从看盘页选择目标。
+      console.warn('无法记录首次访问', error);
+    }
     location.replace(safeNextUrl());
   } catch (err) {
     showError(err instanceof TypeError ? '连接失败，请检查网络后重试。' : err.message);

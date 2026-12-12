@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from http.cookies import CookieError, SimpleCookie
+import json
 import math
 import os
 import re
@@ -219,10 +220,14 @@ def ensure_auth_schema(db) -> None:
             for r in db.execute(
                 """
                 SELECT table_name FROM information_schema.tables
-                WHERE table_schema = 'public' AND table_name IN ('auth_ai_usage', 'auth_invite_codes')
+                WHERE table_schema = 'public' AND table_name IN ('auth_ai_usage', 'auth_invite_codes', 'auth_onboarding')
                 """
             ).fetchall()
         }
+        if "auth_onboarding" not in tables:
+            db.execute("""CREATE TABLE IF NOT EXISTS public.auth_onboarding(
+                user_id BIGINT PRIMARY KEY REFERENCES public.auth_users(id) ON DELETE CASCADE,
+                progress TEXT NOT NULL)""")
         if "auth_ai_usage" not in tables:
             db.execute(
                 """
@@ -277,6 +282,10 @@ def ensure_auth_schema(db) -> None:
                 ai_enabled INTEGER NOT NULL DEFAULT 1 CHECK (ai_enabled IN (0, 1)),
                 ai_quota_usd REAL NOT NULL DEFAULT 20.0 CHECK (ai_quota_usd >= 0.0),
                 ai_spent_usd REAL NOT NULL DEFAULT 0.0 CHECK (ai_spent_usd >= 0.0)
+            );
+            CREATE TABLE IF NOT EXISTS auth_onboarding(
+                user_id INTEGER PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE,
+                progress TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS auth_sessions(
                 token_hash TEXT PRIMARY KEY,
@@ -512,6 +521,8 @@ def register_user(db, *, email: str, display_name: str, password: str, invite_co
         except db_backend.IntegrityError as exc:
             raise ValueError("该邮箱已注册，请直接登录") from exc
 
+        # 旧账户没有这行记录，升级时不自动打开首次引导。
+        db.execute(f"INSERT INTO {prefix}auth_onboarding(user_id, progress) VALUES (?, ?)", (uid, "{}"))
         if matched_invite_id is not None:
             # 原子扣减可用次数，避免并发注册抢占同一个单次邀请码。
             consumed = db.execute(
@@ -678,6 +689,42 @@ def authenticate_cookie(
     user = _public_user(row)
     user["csrf_token"] = str(row["csrf_token"])
     return user
+
+
+def onboarding_progress(db, user_id: int) -> dict | None:
+    row = db.execute(f"SELECT progress FROM {_table_prefix(db)}auth_onboarding WHERE user_id=?",
+                     (user_id,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def update_onboarding(db, user_id: int, change: dict) -> dict:
+    options = {
+        "goal": ("discover", "risk", "plan", "simulate"),
+        "done": ("pick", "analysis", "alert", "plan", "fees", "opening", "records"),
+        "mute": ("screener", "review", "trade", "quant", "personal", "periodic", "actions"),
+        "hide": ("yes",),
+    }
+    if len(change) != 1:
+        raise ValueError("每次只能更新一项引导进度")
+    key, value = next(iter(change.items()))
+    if not isinstance(value, str) or value not in options.get(key, ()):
+        raise ValueError("不支持的引导操作")
+    table = _table_prefix(db) + "auth_onboarding"
+    lock = " FOR UPDATE" if db_backend.is_postgres_conn(db) else ""
+    with db_backend.transaction(db):
+        # 多设备只合并这次完成的动作。延迟到达的进度不能重开已关闭的引导。
+        db.execute(f"INSERT INTO {table}(user_id,progress) VALUES(?,?) ON CONFLICT(user_id) DO NOTHING",
+                   (user_id, '{"hidden":true}'))
+        row = db.execute(f"SELECT progress FROM {table} WHERE user_id=?{lock}", (user_id,)).fetchone()
+        state = json.loads(row[0])
+        if key == "goal":
+            state.update(goal=value, hidden=False)
+        elif key == "hide":
+            state["hidden"] = True
+        else:
+            state[key] = sorted(set(state.get(key, [])) | {value})
+        db.execute(f"UPDATE {table} SET progress=? WHERE user_id=?", (json.dumps(state), user_id))
+        return state
 
 
 def revoke_session(db, cookie_header: str | None) -> None:

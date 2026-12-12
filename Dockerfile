@@ -35,8 +35,23 @@ COPY --chown=guanshi:guanshi \
     local_planner.py \
     market_feed.py \
     quant_v2.py \
+    selection_lab.py \
     quant_auto.py \
     workbench_v2.py \
+    action_center.py \
+    ai_facts.py \
+    alert_channels.py \
+    alert_delivery.py \
+    quant_open.py \
+    scheduler_health.py \
+    plan_reminders.py \
+    personal_statements.py \
+    personal_records.py \
+    personal_checks.py \
+    personal_book.py \
+    periodic_review.py \
+    workday_experiment.py \
+    briefings.py \
     provider_baostock.py \
     research_history.py \
     research_model.py \
@@ -49,6 +64,13 @@ COPY --chown=guanshi:guanshi \
     live.html \
     live.css \
     live.js \
+    actions.js \
+    personal.js \
+    onboarding.js \
+    navigation.js \
+    workspace.css \
+    selection.js \
+    periodic.js \
     index.html \
     app.css \
     app.js \

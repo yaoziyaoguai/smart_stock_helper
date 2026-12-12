@@ -1,0 +1,194 @@
+"""真实费率由交割单给出，解析器只核对单据，不访问任何账户。"""
+
+import json
+import unittest
+
+import personal_statements as statements
+
+
+HEADER = "日期,时间,方向,市场,证券代码,委托编号,成交编号,股数,成交价,成交额,佣金,过户费,印花税,其他费用,费用合计,净发生额"
+BUYS = [
+    "2026-12-09,10:01:00,买入,深A,000001,A01,F01,100,10.00,1000.00,,,,,,",
+    "2026-12-09,10:01:02,买入,深A,000001,A01,F02,200,10.10,2020.00,,,,,,",
+    "2026-12-09,,合计,深A,000001,A01,,300,,3020.00,5.00,0.01,0,0,5.01,-3025.01",
+]
+SALE = "2026-12-10,10:03:01,卖出,深A,000001,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,0,6.60,3143.40"
+
+
+SAMPLE = "\n".join([HEADER, *BUYS, SALE, ""])
+ERROR_SAMPLE = (
+    "日期\t时间\t方向\t市场\t证券代码\t委托编号\t成交编号\t股数\t成交价\t成交额\t费用合计\t净发生额\n"
+    "2026-12-09\t10:01:00\t买入\t深A\t000001\tA01\tF01\t100\t10.00\t1000.00\t1.67\t-1001.67\n"
+    "2026-12-09\t10:01:00\t买入\t深A\t000001\tA01\tF01\t100\t10.00\t1000.00\t1.67\t-1001.67\n"
+    "2026-12-10\t09:45:00\t卖出\t深A\t000001\tA02\tF04\t100\t10.50\t1050.00\t5.02\t-1044.98\n"
+    "2026-12-10\t10:00:00\t买入\t沪A\t600036\tA03\tF05\t100\t\t3000.00\t5.00\t-3005.00\n"
+    "2026-12-10\t10:01:00\t未知方向\t沪A\t600036\tA04\tF06\t100\t30.00\t3000.00\t5.00\t-3005.00\n"
+)
+
+
+class StatementParsing(unittest.TestCase):
+    def test_binary_formats_mapped_fields_and_invalid_records_never_expose_identity(self):
+        sample = SAMPLE
+        valid = statements.parse(sample)
+        self.assertEqual(valid["errors"], [])
+        for content in [
+            sample.encode("utf-8-sig"),
+            sample.encode("gb18030"),
+            sample.replace(",", "\t"),
+            "﻿" + sample.replace("\n", "\r\n"),
+        ]:
+            self.assertEqual(statements.parse(content), valid)
+        bad = statements.parse(ERROR_SAMPLE.encode("utf-8"))
+        self.assertEqual([e["line"] for e in bad["errors"]], [4, 5, 6])
+        a, b = bad["rows"]
+        self.assertEqual(a["identity"], valid["rows"][0]["identity"])
+        self.assertNotEqual(a["fingerprint"], valid["rows"][0]["fingerprint"])
+        self.assertEqual(a["fingerprint"], b["fingerprint"])
+        raw = (
+            "客户姓名,成交日期,成交时间,证券代码,方向,成交数量,成交价格,成交金额,委托号,成交号,总费用,账号\n"
+            "私人,20261210,100301,000001,卖出,300,10.50,3150.00,A02,F03,6.60,private-token-99\n"
+            "私人,20261310,100301,=secret-bad,买入,100,10.50,1050,A01,wrong-ref,5,private-token-99"
+        )
+        result = statements.parse(raw)
+        self.assertEqual(result["rows"][0]["identity"], valid["rows"][-1]["identity"])
+        self.assertEqual(result["rows"][0]["business_at"], "2026-12-10 10:03:01")
+        for private in ("客户姓名", "私人", "private-token-99", "secret-bad", "wrong-ref", "A02", "F03"):
+            self.assertNotIn(private, json.dumps(result, ensure_ascii=False))
+
+    def test_unidentified_same_second_trades_keep_multiplicity_and_unknown_fees(self):
+        header = "日期,时间,证券代码,方向,股数,成交价,成交额,佣金"
+        entry = "2026-12-09,10:01:02,510300,买入,100,4.7460,474.60,0"
+        result = statements.parse("\n".join([header, entry, entry]))
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["rows"]), 2)
+        self.assertEqual(result["rows"][0]["price"], "4.7460")
+        self.assertNotEqual(result["digest"], statements.parse(header + "\n" + entry)["digest"])
+        for row in result["rows"]:
+            for key in ("trade_ref", "identity", "fee_fen", "net_cash_fen"):
+                self.assertIsNone(row[key])
+            self.assertEqual(row["fees"], dict(commission=0, transfer=None, stamp=None, other=None))
+
+    def test_invalid_or_ambiguous_inputs_block_confirmation(self):
+        invalid = [
+            "",
+            b"\xff",
+            HEADER,
+            "金额,秘密\n1,2",
+            "方向,日期,股数,成交数量\n买入,2026-12-09,100,200",
+            HEADER + '\n"未闭合',
+            HEADER + "\n" + SALE + ",extra",
+            HEADER + "\n" + SALE.replace("3150.00", "3150.001"),
+            HEADER + "\n" + SALE.replace("10.50", "10.51"),
+            HEADER + "\n" + SALE.replace("000001", "=000001"),
+            HEADER + "\n" + SALE.replace("300,10.50", "300.1,10.50"),
+            HEADER + "\n" + SALE.replace("深A", "沪A"),
+            HEADER + "\n" + SALE.replace("1.58", "1.59"),
+            HEADER + "\n" + SALE.replace("6.60", "-6.60"),
+            HEADER + "\n" + BUYS[-1],
+            "\n".join([HEADER, *BUYS, BUYS[-1]]),
+        ]
+        for n, text in enumerate(invalid):
+            with self.subTest(case=n):
+                parsed = statements.parse(text)
+                self.assertTrue(parsed["errors"])
+                self.assertTrue(all(e["line"] >= 1 and e["reason"] for e in parsed["errors"]))
+
+    def test_equity_and_external_flows_preserve_dates_and_signs(self):
+        raw = (
+            "日期,方向,证券代码,股数,成交额,净发生额,成交编号\n"
+            "2026-12-10,送转,000001,200,,,B1\n"
+            "2026-12-10,分红,000001,,200.00,,D1\n"
+            "2026-12-11,补税,000001,,20.00,-20.00,T1\n"
+            "2026-12-11,入金,,,10000.00,,C1\n"
+            "2026-12-11,出金,,,,-500.00,C2"
+        )
+        report = statements.parse(raw)
+        self.assertEqual(report["errors"], [])
+        bonus, dividend, tax, deposit, withdrawal = report["rows"]
+        self.assertEqual((bonus["business_at"], bonus["quantity"]), ("2026-12-10", 200))
+        self.assertEqual([r["kind"] for r in report["rows"]], ["bonus", "dividend", "tax", "deposit", "withdrawal"])
+        self.assertEqual(dividend["net_cash_fen"] + tax["net_cash_fen"], 18000)
+        self.assertEqual((deposit["net_cash_fen"], withdrawal["net_cash_fen"]), (1000000, -50000))
+        self.assertIsNone(deposit["code"])
+        self.assertTrue(all(row["side"] is None for row in report["rows"]))
+        for wrong in (",出金,,,,1000.00,C2", ",入金,,,,0,C1", ",分红,000001,,,,D1", ",送转,000001,,200,,B1"):
+            self.assertTrue(
+                statements.parse("日期,方向,证券代码,股数,成交额,净发生额,成交编号\n2026-12-11" + wrong)["errors"]
+            )
+
+    def test_amount_conflicts_and_duplicate_detail_totals(self):
+        first = BUYS[0].replace("深A", "深市").replace("1000.00,,,,,,", "1000.00,,,,,1.66,-1001.66")
+        second = BUYS[1].replace("2020.00,,,,,,", "2020.00,,,,,3.35,-2023.35")
+        both = statements.parse("\n".join([HEADER, first, second, BUYS[-1]]))
+        self.assertEqual(both["errors"], [])
+        self.assertEqual([r["fee_fen"] for r in both["rows"]], [166, 335])
+        self.assertEqual(both["digest"], statements.parse("\n".join([HEADER, *BUYS]))["digest"])
+        fixed = statements.parse("\n".join([HEADER, first.replace("1.66", "1.67"), second, SALE]))
+        self.assertEqual(fixed["errors"], [])
+        self.assertEqual(sum(r["net_cash_fen"] for r in fixed["rows"]), 11838)
+        self.assertEqual(fixed["rows"][0]["identity"], both["rows"][0]["identity"])
+        self.assertNotEqual(fixed["rows"][0]["fingerprint"], both["rows"][0]["fingerprint"])
+        self.assertTrue(
+            statements.parse("\n".join([HEADER, first.replace("1.66", "1.67"), second, BUYS[-1]]))["errors"]
+        )
+
+    def test_market_date_order_and_fill_identify_a_receipt_not_price(self):
+        for market, code, expected in [
+            ("沪市", "600519", "sh.600519"),
+            ("沪A", "600519", "sh.600519"),
+            ("深市", "000001", "sz.000001"),
+            ("深A", "000001", "sz.000001"),
+            ("北市", "832000", "bj.832000"),
+        ]:
+            result = statements.parse(HEADER + "\n" + SALE.replace("深A,000001", market + "," + code))
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(result["rows"][0]["code"], expected)
+        variants = [
+            SALE,
+            SALE.replace("深A,000001", "沪市,600519"),
+            SALE.replace("12-10", "12-11"),
+            SALE.replace("A02", "A03"),
+            SALE.replace("F03", "F04"),
+        ]
+        ids = [r["identity"] for r in statements.parse("\n".join([HEADER, *variants]))["rows"]]
+        self.assertEqual(len(set(ids)), 5)
+
+    def test_fee_cent_remainder_does_not_depend_on_line_order(self):
+        header = "日期,时间,方向,市场,证券代码,委托编号,股数,成交价,成交额,费用合计"
+        a = "2026-12-09,09:35:00,买入,沪市,600036,A,100,20.00,2000,"
+        b = "2026-12-09,09:35:00,买入,沪市,600036,A,200,10.00,2000,"
+        total = "2026-12-09,,合计,沪市,600036,A,300,,4000,5.01"
+        first = statements.parse("\n".join([header, a, b, total]))
+        swapped = statements.parse("\n".join([header, total, b, a]))
+        self.assertEqual(first["errors"], [])
+        self.assertEqual(sum(r["fee_fen"] for r in first["rows"]), 501)
+        self.assertEqual(first["digest"], swapped["digest"])
+
+    def test_duplicate_trade_ref_does_not_absorb_another_fee_share(self):
+        result = statements.parse("\n".join([HEADER, BUYS[0], *BUYS]))
+        self.assertEqual(result["errors"], [])
+        first, repeated, second = result["rows"]
+        self.assertEqual(first["fingerprint"], repeated["fingerprint"])
+        self.assertEqual((first["fee_fen"], repeated["fee_fen"], second["fee_fen"]), (166, 166, 335))
+        missing = statements.parse("\n".join([HEADER, BUYS[0], BUYS[1], BUYS[-1].replace("3020.00", "3019.99")]))
+        self.assertTrue(missing["errors"])
+
+    def test_order_totals_are_not_fills_and_only_count_once(self):
+        raw = "\n".join([HEADER, *BUYS, SALE])
+        result = statements.parse(raw)
+        self.assertEqual(result["errors"], [])
+        first, second, sale = result["rows"]
+        self.assertEqual(result["mapping"]["证券代码"], "code")
+        self.assertEqual((first["code"], first["price"], second["price"]), ("sz.000001", "10.00", "10.10"))
+        self.assertEqual([r["fee_fen"] for r in result["rows"]], [166, 335, 660])
+        self.assertEqual([r["net_cash_fen"] for r in result["rows"]], [-100166, -202335, 314340])
+        self.assertEqual(sum(r["net_cash_fen"] for r in result["rows"]), 11839)
+        self.assertEqual(sale["fees"], dict(commission=500, transfer=2, stamp=158, other=0))
+        self.assertNotEqual(first["identity"], second["identity"])
+        self.assertEqual(first["order_ref"], second["order_ref"])
+        self.assertNotIn("F01", json.dumps(first))
+        replay = statements.parse("\n".join([HEADER, SALE, *reversed(BUYS)]))
+        self.assertEqual(replay["digest"], result["digest"])
+        self.assertEqual(
+            [r["fingerprint"] for r in replay["rows"]], [r["fingerprint"] for r in reversed(result["rows"])]
+        )

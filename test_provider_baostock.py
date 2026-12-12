@@ -140,6 +140,24 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(previous["stocks"][0]["history"], [prev])
         bs.query_history_k_data_plus.assert_not_called()
 
+    def test_etf_uses_own_raw_quote_and_missing_does_not_block_stock_report(self):
+        prev = data._bar(raw(DAYS[1]), 2)
+        previous = dict(date=DAYS[1], source="BaoStock", universe="沪深300", stocks=[dict(code=CODE, history=[prev])])
+        for present in (True, False):
+            bs = Mock()
+            bs.query_daily_history_k_AStock.return_value = Result([raw(DAYS[-1])])
+            bs.query_daily_adjust_factor.return_value = Result([])
+            bs.query_adjust_factor.return_value = Result([])
+            quote = dict(raw(DAYS[-1], "4.017"), code=data.TRACKING_ETF)
+            bs.query_history_k_data_plus.return_value = Result([quote] if present else [])
+            with patch.object(data, "_session", return_value=nullcontext(bs)), \
+                 patch.object(data, "_calendar", return_value=DAYS), \
+                 patch.object(data, "_members", return_value=({CODE: "浦发银行"}, DAYS[-1])):
+                result = data.collect_day(DAYS[-1], previous=previous, track_codes=[data.TRACKING_ETF])
+            self.assertEqual([v["code"] for v in result["stocks"]], [CODE])
+            self.assertEqual(result["tracking_missing"], [] if present else [data.TRACKING_ETF])
+            self.assertEqual([v["open"] for v in result["tracking_quotes"]], [4.017] if present else [])
+
     def test_removed_constituent_is_priced_separately_and_missing_quotes_remain_missing(self):
         bs = Mock()
         prev_bar = data._bar(raw(DAYS[1]), 2)

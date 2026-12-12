@@ -179,25 +179,33 @@ class FakeMarketFeed(market_feed.MarketFeed):
                     limit_down=173.6,
                 )
 
+        self.advance_clock(now_dt, trade_date)
+
     def advance_clock(self, new_dt: datetime, new_trade_date: str) -> None:
         self.now_dt = new_dt
         self.trade_date = new_trade_date
+        # 行情桩与交易所时钟分开：午休和收盘后返回上一时段最后一笔，而非请求时刻。
+        hms = new_dt.strftime('%H:%M:%S')
+        if '11:30:00' < hms < '13:00:00':
+            hms = '11:30:00'
+        elif hms > '15:00:00' or new_trade_date < new_dt.date().isoformat():
+            hms = '15:00:00'
         for q in self.quotes.values():
-            q["trade_date"] = new_trade_date
+            q.update(trade_date=new_trade_date, quote_at=f'{new_trade_date} {hms}', source='fixture')
 
     def batch_quotes(self, codes: list[str]) -> dict[str, dict]:
         out = {}
         for raw in codes:
             c = market_feed.normalize_symbol(raw)
             if c in self.quotes:
-                out[c] = dict(self.quotes[c])
+                out[c] = dict(self.quotes[c], fetched_at=self.now_dt.strftime('%Y-%m-%d %H:%M:%S'))
         return out
 
     def stock_detail(self, code: str) -> dict:
         c = market_feed.normalize_symbol(code)
         if c not in self.quotes:
             raise market_feed.MarketDataError(f"未找到 {c}")
-        return dict(self.quotes[c])
+        return dict(self.quotes[c], fetched_at=self.now_dt.strftime('%Y-%m-%d %H:%M:%S'))
 
     def stock_chart(self, code: str, period: str = "day", limit: int = 160) -> dict:
         c = market_feed.normalize_symbol(code)
@@ -285,14 +293,17 @@ class FakeMarketFeed(market_feed.MarketFeed):
         base["has_event_risk"] = bool(flags)
         return base
 
-    def batch_event_risks(self, codes: list[str]) -> dict[str, list[str]]:
+    def batch_event_risks(self, codes: list[str]) -> dict:
         out: dict[str, list[str]] = {}
         for raw in codes:
             c = market_feed.normalize_symbol(raw)
             flags = self.stock_events(c).get("risk_flags") or []
             if flags:
                 out[c] = list(flags)
-        return out
+        return dict(status='verified', flags=out, checked=[c for c in codes if not market_feed.is_etf_code(c)],
+                    excluded=[c for c in codes if market_feed.is_etf_code(c)], unknown={}, sources={},
+                    cached_announcements=[], rule='45 日内大额解禁，比例 ≥3% 或市值 ≥8 亿元',
+                    version='fixture-1', fetched_at=self._now().isoformat())
 
     def pool_snapshot(self, pool: str = "hs300", *, watch_codes: list[str] | None = None) -> list[dict]:
         norm_pool, bcode = market_feed.normalize_pool_key(pool)
@@ -3239,12 +3250,15 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
 
                     recorded_sqls.clear()
                     feed_ex.quotes["sh.600519"].update({"price": 1550.0, "trade_date": "2026-03-19"})
-                    workbench_v2.evaluate_price_alerts(
-                        pg_proxy,
-                        {"sh.600519": feed_ex.quotes["sh.600519"]},
-                        feed=feed_ex,
-                        corp_reconciled=True,
-                    )
+                    # 加锁记录器仅翻译写 SQL，日历按其实际 SQLite 库查询，避免误查 pg_tables。
+                    calendar = workbench_v2._load_db_calendar_state(raw_conn, feed_ex.trade_date)
+                    with patch.object(workbench_v2, '_load_db_calendar_state', return_value=calendar):
+                        workbench_v2.evaluate_price_alerts(
+                            pg_proxy,
+                            {"sh.600519": feed_ex.quotes["sh.600519"]},
+                            feed=feed_ex,
+                            corp_reconciled=True,
+                        )
                     begin_idx = recorded_sqls.index("BEGIN")
                     self.assertEqual(
                         recorded_sqls[begin_idx + 1],

@@ -1087,6 +1087,17 @@ def init_pg_core(db: PgConnection) -> None:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS public.selection_observations(
+                day TEXT NOT NULL, version TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                revision TEXT NOT NULL, ranking TEXT NOT NULL, PRIMARY KEY(day, version)
+            )
+            """,
+            """
+            CREATE OR REPLACE TRIGGER selection_immutable
+            BEFORE UPDATE OR DELETE ON public.selection_observations
+            FOR EACH ROW EXECUTE FUNCTION public.guanshi_abort_immutable('前瞻排名已封存')
+            """,
+            """
             CREATE TABLE IF NOT EXISTS public.industry_classifications(
                 code TEXT NOT NULL,
                 standard TEXT NOT NULL,

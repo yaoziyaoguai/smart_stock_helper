@@ -245,6 +245,10 @@ test('v2.2 深链保真路由、事件雷达三态分类、买前组合影响预
 
   // 3. 下单前「如果买这一手」组合影响计算：寒武纪 600 元买 200 股，手续费 31.20，剩余现金 879968.80，占比 12.0%
   assert.equal(calcTradeFeeClient('sh.688256','buy',120000),31.2);
+  assert.equal(calcTradeFeeClient('sz.000001','buy',10000),5.10);
+  assert.equal(calcTradeFeeClient('sz.000001','sell',10500),10.36);
+  assert.equal(calcTradeFeeClient('sz.159915','sell',10500),5);
+  assert.equal(calcTradeFeeClient('sz.000001','sell',2),2);
   const imp=calcOrderImpactPreview({
     code:'sh.688256',
     industry:'半导体',
@@ -363,6 +367,42 @@ test('v2.2 复盘成绩单逐笔查账：原生 details 展开账本、两口径
   assert.match(cssSrc,/\.scorecard-ledger-details/);
   assert.match(cssSrc,/\.scorecard-recon-grid/);
   assert.match(cssSrc,/tr\.order-row-highlight/);
+});
+
+test('复盘从同一卖单返回原批次并恢复焦点，不串日期或策略周期', () => {
+  const src = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const scope = {currentMode: 'swing'};
+  runInNewContext(src.slice(src.indexOf('function fetchReviewData('), src.indexOf('function mountReviewDom(')), scope);
+  function review(day = '2026-12-04') {
+    const batches = ['4', '9', 'independent'].map(id => {
+      const link = {
+        hash: `#trade?tab=manual&order_id=3&review_date=${day}`,
+        focus() { this.focused = true; },
+        scrollIntoView() { this.scrolled = true; },
+      };
+      return {
+        dataset: id === 'independent' ? {ledgerIndependent: '1'} : {ledgerSnapshotId: id},
+        open: false, link, querySelectorAll: () => [link],
+      };
+    });
+    scope.bindReviewOrderLinks({querySelectorAll: () => batches}, day);
+    return batches;
+  }
+  let ledgers = review();
+  for (const origin of [1, 0, 2]) {
+    ledgers[origin].link.onclick({});
+    ledgers = review();
+    assert.deepEqual(ledgers.map(b => b.open), ledgers.map((_, i) => i === origin));
+    assert.ok(ledgers[origin].link.focused && ledgers[origin].link.scrolled);
+  }
+  ledgers[1].link.onclick({});
+  assert.ok(review('2026-12-03').every(b => !b.open));
+  assert.ok(review().every(b => !b.open));
+  review()[0].link.onclick({});
+  scope.currentMode = 'trend';
+  assert.ok(review().every(b => !b.open));
+  review()[1].link.onclick({metaKey: true});
+  assert.ok(review().every(b => !b.open));
 });
 
 function simulationView() {

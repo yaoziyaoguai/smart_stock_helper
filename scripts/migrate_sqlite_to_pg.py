@@ -17,6 +17,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import auth_service
+import action_center
+import briefings
+import plan_reminders
+import personal_records
 import db_backend
 import llm_provider
 import research_history
@@ -32,6 +36,7 @@ PUBLIC_SHARED_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("list_versions", ("name", "starts", "members"), "name, starts"),
     ("trading_calendar", ("day", "is_open", "source", "updated_at"), "day"),
     ("runtime_state", ("id", "stage", "day", "status", "message", "next_retry_at", "updated_at"), "id"),
+    ("selection_observations", ("day", "version", "recorded_at", "revision", "ranking"), "day, version"),
     ("industry_classifications", ("code", "standard", "industry", "effective_date", "observed_at", "source"), "code, standard, effective_date"),
     ("pending_backfill_days", ("day", "discovered_at", "last_error", "updated_at"), "day"),
     ("challengers", ("through", "dataset_sha256", "artifact"), "through"),
@@ -64,19 +69,23 @@ PERSONAL_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("v2_position_events", ("account_sequence", "code", "name", "operation", "trade_date", "occurred_at", "quantity_before", "quantity_after", "sellable_before", "sellable_after", "cost_before_cents", "cost_after_cents", "cost_source", "before_basis_date", "cash_delta_cents", "capital_delta_cents", "cash_after_cents", "capital_after_cents"), "account_sequence, code"),
     ("v2_orders", ("id", "code", "name", "side", "order_type", "limit_price", "quantity", "frozen_cash", "status", "filled_price", "filled_amount", "fee", "realized_pnl", "submitted_at", "submitted_trade_date", "filled_trade_date", "filled_at", "fill_sequence", "corp_basis_date", "before_basis_date", "source_snapshot_id", "settled_at", "note"), "id"),
     ("v2_equity_curve", ("day", "total_assets", "cash", "market_value", "nav", "benchmark_close", "benchmark_nav", "updated_at"), "day"),
-    ("v2_trade_plans", ("id", "plan_date", "target_date", "price_basis_date", "source_snapshot_id", "code", "name", "direction", "trigger_price", "stop_price", "quantity", "rationale", "linked_order_id", "outcome_status", "outcome_note", "created_at"), "id"),
+    ("v2_trade_plans", ("id", "plan_date", "target_date", "price_basis_date", "source_snapshot_id", "code", "name", "direction", "trigger_price", "stop_price", "quantity", "rationale", "linked_order_id", "outcome_status", "outcome_note", "verification_json", "created_at"), "id"),
     ("v2_ai_cache", ("cache_key", "trade_date", "model", "source", "content", "created_at"), "cache_key"),
     ("v2_conditional_orders", ("id", "code", "name", "side", "cond_type", "oco_group_id", "parent_order_id", "source_snapshot_id", "trigger_price", "trail_pct", "extreme_price", "last_ratchet_date", "attached_stop_price", "order_price_mode", "quantity", "linked_plan_id", "triggered_order_id", "status", "expire_date", "note", "trigger_note", "created_at", "updated_at"), "id"),
     ("v2_corp_actions_applied", ("scope_key", "code", "name", "ex_date", "bonus_per_10", "cash_per_10", "pre_qty", "post_qty", "cash_credited", "plan_text", "applied_at", "record_date", "pay_date", "entitled_qty", "cash_confirmation_source", "cash_confirmed_at", "cash_posted_at", "cash_fill_sequence", "cash_cost_reduction_cents", "share_listing_date", "share_record_date", "bonus_entitled_qty", "bonus_status", "bonus_posted_at"), "scope_key, code, ex_date"),
-    ("v2_alert_settings", ("id", "enabled", "channel_type", "webhook_url", "secret_token", "notify_order_fill", "notify_cond_trigger", "notify_stop_warning", "notify_quant_rebalance", "updated_at"), "id"),
-    ("v2_alert_logs", ("id", "dedup_key", "category", "title", "body", "status", "error_msg", "created_at"), "id"),
-    ("v2_price_alerts", ("id", "code", "name", "rule_type", "threshold", "corp_adjusted_date", "note", "status", "triggered_value", "triggered_at", "created_at", "updated_at"), "id"),
+    ("v2_alert_settings", ("id", "enabled", "channel_type", "webhook_url", "secret_token", "notify_order_fill", "notify_cond_trigger", "notify_price_alert", "notify_stop_warning", "notify_quant_rebalance", "updated_at"), "id"),
+    ("v2_alert_logs", ("id", "dedup_key", "category", "title", "body", "status", "error_msg", "created_at", "target_hash", "event_key", "attempts", "attempted_at", "lease_until", "next_attempt_at", "expires_at", "attempt_history", "read_at", "handled_at"), "id"),
+    ("v2_job_health", ("job", "checked_at", "status", "requested", "valid", "missing", "consecutive_misses", "last_success_at", "reason"), "job"),
+    ("v2_price_alerts", ("id", "code", "name", "rule_type", "threshold", "corp_adjusted_date", "note", "status", "triggered_value", "evidence_json", "triggered_at", "created_at", "updated_at"), "id"),
     ("v2_candidate_snapshots", ("id", "snapshot_date", "code", "name", "industry", "pool", "mode", "rule_version", "rank_num", "total_score", "dimensions_json", "rating", "rating_label", "signal_close", "pct_change", "entry_low", "entry_high", "stop_loss_price", "resistance_price", "min_lot", "min_lot_cost", "reference_budget", "affordable_flag", "entry_reason", "invalidation_rule", "risk_flags_json", "provenance", "stance", "stance_note", "created_at", "updated_at"), "id"),
-    ("v2_candidate_runs", ("snapshot_date", "mode", "pool", "provenance", "status", "item_count", "universe_source", "coverage_note", "error_message", "recorded_at", "updated_at"), "snapshot_date, mode"),
-    ("v2_quant_bots", ("id", "name", "strategy_id", "status", "pool", "initial_cash", "cash", "params_json", "started_date", "last_run_date", "last_rebalance_date", "last_synced_at", "regime_state", "regime_note", "realized_pnl", "peak_equity", "max_drawdown_pct", "total_trades", "win_trades", "closed_trades", "created_at"), "id"),
+    ("v2_candidate_runs", ("snapshot_date", "mode", "pool", "provenance", "status", "item_count", "universe_source", "coverage_note", "error_message", "recorded_at", "updated_at", "risk_history_json"), "snapshot_date, mode"),
+    ("v2_quant_bots", ("id", "name", "strategy_id", "status", "pool", "initial_cash", "cash", "params_json", "started_date", "last_run_date", "last_rebalance_date", "last_synced_at", "regime_state", "regime_note", "realized_pnl", "peak_equity", "max_drawdown_pct", "total_trades", "win_trades", "closed_trades", "created_at", "execution_version", "predecessor_id", "archived_at", "force_rebalance_date"), "id"),
     ("v2_quant_positions", ("bot_id", "code", "name", "quantity", "avg_cost", "opened_date", "last_buy_date", "highest_price", "stop_price", "entry_reason"), "bot_id, code"),
     ("v2_quant_orders", ("id", "bot_id", "trade_date", "signal_date", "code", "name", "side", "quantity", "exec_price", "amount", "fee", "status", "realized_pnl", "reason", "created_at"), "id"),
+    ("v2_quant_signals", ("id", "bot_id", "version", "signal_date", "available_at", "target_date", "code", "name", "side", "seq", "rank_num", "weight", "params_json", "reason", "status", "decision", "order_id", "budget_fen", "evidence_json", "processed_at"), "id"),
     ("v2_quant_nav", ("bot_id", "day", "equity", "cash", "market_value", "return_pct", "benchmark_close", "benchmark_return_pct", "position_count", "regime_note"), "bot_id, day"),
+    *((table, columns, module.KEYS[table]) for module in (action_center, plan_reminders, briefings, personal_records)
+      for table, columns in module.TABLES.items()),
 )
 
 RESEARCH_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
@@ -102,7 +111,7 @@ V2_ACCOUNT_TABLES = (
 
 SERIAL_TABLES: dict[str, tuple[str, ...]] = {
     "public": ("attempts", "holdouts", "pool_archives", "auto_periods", "auto_lots", "auto_orders", "auto_records"),
-    "personal": ("decision_notes", "manual_lots", "manual_orders", "corporate_actions", "ledger_events", "v2_orders", "v2_trade_plans", "v2_conditional_orders", "v2_alert_logs", "v2_price_alerts", "v2_candidate_snapshots", "v2_quant_bots", "v2_quant_orders"),
+    "personal": ("decision_notes", "manual_lots", "manual_orders", "corporate_actions", "ledger_events", "v2_orders", "v2_trade_plans", "v2_conditional_orders", "v2_alert_logs", "v2_price_alerts", "v2_candidate_snapshots", "v2_quant_bots", "v2_quant_orders", "v2_quant_signals"),
     "research": ("revision_notes",),
 }
 

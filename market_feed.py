@@ -1067,6 +1067,48 @@ _T_1300 = day_time(13, 0)
 _T_1500 = day_time(15, 0)
 
 
+def _shanghai_stamp(moment: datetime) -> str:
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(SHANGHAI)
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _em_quote_stamp(value) -> str | None:
+    seconds = _num(value)
+    if seconds is None or not 1_000_000_000 <= seconds < 10_000_000_000 or not seconds.is_integer():
+        return None
+    return _shanghai_stamp(datetime.fromtimestamp(seconds, SHANGHAI))
+
+
+def _open_tradable(raw_open: float | None, quote_at: str) -> bool | None:
+    # 双源均直接提供未复权今开；有开盘记录才可核算。缺值不证明停牌，日累计量也不证明开盘可交易。
+    if quote_at[11:] >= '09:30:00' and raw_open is not None and raw_open > 0:
+        return True
+    return None
+
+
+def quote_is_fresh(q: dict, now: datetime, *, max_age_seconds: int = 180) -> bool:
+    """检验行情自身的交易时段和时序；当前能否盘中触发由调用方另判。"""
+    price = _num(q.get("price"))
+    if q.get("tradable") is not True or price is None or price <= 0 or isinstance(q["price"], bool):
+        return False
+    if now.tzinfo is not None:
+        now = now.astimezone(SHANGHAI).replace(tzinfo=None)
+    if q.get("trade_date") != now.date().isoformat() or now.weekday() >= 5:
+        return False
+    try:
+        quoted = datetime.strptime(q.get("quote_at"), "%Y-%m-%d %H:%M:%S")
+        if "fetched_at" in q:
+            fetched = datetime.strptime(q["fetched_at"], "%Y-%m-%d %H:%M:%S")
+            if not quoted <= fetched <= now:
+                return False
+    except (TypeError, ValueError):
+        return False
+    t = quoted.time()
+    return (quoted.date() == now.date() and (_T_0930 <= t <= _T_1130 or _T_1300 <= t <= _T_1500)
+            and 0 <= (now - quoted).total_seconds() <= max_age_seconds)
+
+
 def session_info(clock: datetime | None = None, latest_trade_date: str | None = None) -> dict:
     now_dt = clock.astimezone(SHANGHAI) if clock is not None else datetime.now(SHANGHAI)
     today_str = now_dt.date().isoformat()
@@ -1307,6 +1349,8 @@ class MarketFeed:
         self._ifzq_cooldown_seconds: float = 300.0
         self._ifzq_cooldown_until: float = 0.0
         self._cache = _TTLCache(time_fn=time_fn)
+        self._quote_times: dict[str, str] = {}
+        self._quote_lock = threading.Lock()
         self._enable_datacenter_funda = self._uses_default_http if enable_datacenter_funda is None else bool(enable_datacenter_funda)
         self._funda_cache = _SHARED_FUNDA_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
         self._ret_cache = _SHARED_RET_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
@@ -1417,8 +1461,15 @@ class MarketFeed:
             wan = _num(parts[37])
             if wan is not None:
                 amount_yuan = wan * 10_000.0
-        stamp = parts[30].strip() if len(parts) > 30 else ""
-        trade_date = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}" if len(stamp) >= 8 and stamp[:8].isdigit() else self._now().date().isoformat()
+        stamp = parts[30].strip()
+        if len(stamp) != 14 or not stamp.isascii() or not stamp.isdigit():
+            return None
+        try:
+            quoted = datetime.strptime(stamp, "%Y%m%d%H%M%S")
+        except ValueError:
+            return None
+        quote_at = _shanghai_stamp(quoted)
+        trade_date = quote_at[:10]
         if is_index:
             return {
                 "code": code,
@@ -1442,7 +1493,7 @@ class MarketFeed:
         limit_down = _num(parts[48]) if len(parts) > 48 else None
         vol_ratio = _num(parts[49]) if len(parts) > 49 else None
         is_st = "ST" in name.upper() or "退" in name
-        tradable = price is not None and price > 0 and ((vol_raw is not None and vol_raw > 0) or (open_p is not None and open_p > 0))
+        tradable = price is not None and price > 0 and vol_raw is not None and vol_raw > 0
         if limit_up is None or limit_down is None:
             calc_dn, calc_up = calc_price_limits(code, prev_close, is_st=is_st, day=trade_date)
             limit_down = limit_down if limit_down is not None else calc_dn
@@ -1476,12 +1527,33 @@ class MarketFeed:
             "float_mv_yi": float_mv_yi,
             "is_st": is_st,
             "tradable": tradable,
+            "open_tradable": _open_tradable(open_p, quote_at),
             "trade_date": trade_date,
+            "quote_at": quote_at,
+            "fetched_at": _shanghai_stamp(self._now()),
+            "source": "tencent",
         }
+
+    def _quote_view(self, quote: dict, *, stale: bool = False) -> dict:
+        # 返回副本而非改写缓存：历史价仍可查看，逆序或过期报价不能用于触发。
+        view = dict(quote)
+        code = quote["code"]
+        stamp = quote.get("quote_at")
+        if stale or stamp is None or ("fetched_at" in quote and stamp > quote["fetched_at"]):
+            view["tradable"] = False
+            view["open_tradable"] = None
+            return view
+        with self._quote_lock:
+            if code in self._quote_times and stamp < self._quote_times[code]:
+                view["tradable"] = False
+                view["open_tradable"] = None
+                view["out_of_order"] = True
+            else:
+                self._quote_times[code] = stamp
+        return view
 
     def _fetch_quote_chunk(self, chunk: list[str]) -> dict[str, dict]:
         chunk_out: dict[str, dict] = {}
-        fetched_chunk = False
         try:
             secids = ",".join(_to_em_secid(c) for c in chunk)
             em_url = (
@@ -1510,12 +1582,10 @@ class MarketFeed:
                 float_mv = _num(r.get("f21"))
                 pe_ttm = _num(r.get("f115"))
                 pe_dyn = _num(r.get("f9"))
-                ts = _num(r.get("f124"))
-                t_date = (
-                    datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
-                    if ts is not None and ts > 1_000_000_000
-                    else self._now().date().isoformat()
-                )
+                quote_at = _em_quote_stamp(r.get("f124"))
+                if quote_at is None:
+                    continue
+                t_date = quote_at[:10]
                 is_st = "ST" in name.upper() or "退" in name
                 lim_dn, lim_up = calc_price_limits(canon, prev_c, is_st=is_st, day=t_date)
                 ind_raw = r.get("f100")
@@ -1550,17 +1620,29 @@ class MarketFeed:
                     "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
                     "float_mv_yi": round(float_mv / 1e8, 2) if float_mv is not None else None,
                     "is_st": is_st,
-                    "tradable": price is not None and price > 0 and (vol_lots > 0 or (open_p is not None and open_p > 0)),
+                    "tradable": price is not None and price > 0 and vol_lots > 0,
+                    "open_tradable": _open_tradable(open_p, quote_at),
                     "trade_date": t_date,
+                    "quote_at": quote_at,
+                    "fetched_at": _shanghai_stamp(self._now()),
+                    "source": "eastmoney",
                 }
                 self._cache.set(f"q:{canon}", parsed, ttl=4.0, stale_ttl=30.0)
                 chunk_out[canon] = parsed
-            fetched_chunk = bool(diff)
         except MarketDataError:
-            fetched_chunk = False
-        if fetched_chunk:
-            return chunk_out
+            return self._fetch_tencent_chunk(chunk)
+        missing = [c for c in chunk if c not in chunk_out]
+        if missing:
+            try:
+                chunk_out.update(self._fetch_tencent_chunk(missing))
+            except MarketDataError:
+                if not chunk_out:
+                    raise
+                # 一个分支失败只标记它缺报的代码，其他代码仍有可用的主源证据。
+        return chunk_out
 
+    def _fetch_tencent_chunk(self, chunk: list[str]) -> dict[str, dict]:
+        chunk_out: dict[str, dict] = {}
         q_str = ",".join(_to_qq_symbol(c) for c in chunk)
         raw = self._http_get(f"https://qt.gtimg.cn/q={q_str}", timeout=6.0)
         text = raw.decode("gbk", errors="replace")
@@ -1584,6 +1666,15 @@ class MarketFeed:
                 self._cache.set(f"q:{canon}", parsed, ttl=4.0, stale_ttl=30.0)
         return chunk_out
 
+    def cached_quotes(self, codes):
+        # 未授权查询的个人标的不得触发后台刷新。
+        result = {}
+        for code in codes:
+            state, row = self._cache.inspect(f"q:{code}")
+            if state=="fresh":
+                result[code]=self._quote_view(row)
+        return result
+
     def batch_quotes(self, codes: list[str]) -> dict[str, dict]:
         """批量查询多只 A 股实时盘口（支持 SWR 零阻塞返回与分批 Singleflight 合并）。"""
         normalized: list[str] = []
@@ -1601,11 +1692,9 @@ class MarketFeed:
         for sym in normalized:
             state, cached = self._cache.inspect(f"q:{sym}")
             if state == "fresh":
-                assert isinstance(cached, dict)
-                results[sym] = dict(cached)
+                results[sym] = self._quote_view(cached)
             elif state == "stale":
-                assert isinstance(cached, dict)
-                results[sym] = dict(cached)
+                results[sym] = self._quote_view(cached, stale=True)
                 stale_syms.append(sym)
             else:
                 missing.append(sym)
@@ -1618,23 +1707,21 @@ class MarketFeed:
             return results
 
         chunks = [missing[i : i + 55] for i in range(0, len(missing), 55)]
-        if len(chunks) == 1:
-            c0 = chunks[0]
-            fetched = self._cache.singleflight(f"bq:{','.join(c0)}", lambda: self._fetch_quote_chunk(c0))
-            for canon, parsed in fetched.items():
-                results[canon] = dict(parsed)
-            return results
+        def fetch(chunk):
+            return self._cache.singleflight(f"bq:{','.join(chunk)}", lambda: self._fetch_quote_chunk(chunk))
 
-        tail_futs = [
-            _IO_EXECUTOR.submit(self._cache.singleflight, f"bq:{','.join(ch)}", lambda c=ch: self._fetch_quote_chunk(c))
-            for ch in chunks[1:]
-        ]
-        first_res = self._cache.singleflight(f"bq:{','.join(chunks[0])}", lambda: self._fetch_quote_chunk(chunks[0]))
-        for canon, parsed in first_res.items():
-            results[canon] = dict(parsed)
-        for fut in tail_futs:
-            for canon, parsed in fut.result().items():
-                results[canon] = dict(parsed)
+        tail_futs = [_IO_EXECUTOR.submit(fetch, ch) for ch in chunks[1:]]
+        failure = None
+        for future in [None, *tail_futs]:
+            try:
+                fetched = fetch(chunks[0]) if future is None else future.result()
+            except MarketDataError as exc:
+                failure = exc
+                continue
+            for canon, parsed in fetched.items():
+                results[canon] = self._quote_view(parsed)
+        if failure is not None and not results:
+            raise failure
         return results
 
     def _parse_qq_raw_map(self, raw: bytes) -> dict[str, str]:
@@ -2013,20 +2100,32 @@ class MarketFeed:
             return dict(cached)
         return None
 
+    def _current_events(self, canon: str, day: str) -> dict | None:
+        key = f"events:{canon}"
+        state, cached = self._funda_cache.inspect(key)
+        if state == "miss":
+            return None
+        # 事件会参与止损判断，过期、跨日、旧版缺少子源证据都必须同步重查。
+        if (state != "fresh" or cached.get("updated_date") != day or "_all_ok" not in cached
+                or "sources" not in cached or any(f"_{k}_ok" not in cached or k not in cached["sources"]
+                                                  for k in _EVENT_SOURCES)):
+            self._funda_cache.delete(key)
+            return None
+        return cached
+
     def cached_stock_events(self, code: str, *, require_bonus_only: bool = False) -> dict | None:
         canon = normalize_symbol(code)
-        if is_etf_code(canon):
-            return empty_stock_events(canon, self._now().date().isoformat(), fetch_status="not_applicable")
-        if not self._enable_datacenter_funda:
-            return empty_stock_events(canon, self._now().date().isoformat(), fetch_status="not_applicable")
-        state, cached = self._funda_cache.inspect(f"events:{canon}")
-        if state in ("fresh", "stale") and isinstance(cached, dict):
-            # 仅分红送转子接口失败时主动淘汰残缺条目以保障除权口径；其余子接口失败保留 20s 短期退避，避免重试风暴。
-            if not cached.get("_bonus_ok", True):
-                self._funda_cache.delete(f"events:{canon}")
-                return None
-            if state == "fresh" and (require_bonus_only or cached.get("_all_ok", True)):
-                return _clone_stock_events(cached)
+        day = self._now().date().isoformat()
+        if is_etf_code(canon) or not self._enable_datacenter_funda:
+            return empty_stock_events(canon, day, fetch_status="not_applicable")
+        cached = self._current_events(canon, day)
+        if cached is None:
+            return None
+        if not cached["_bonus_ok"]:
+            self._funda_cache.delete(f"events:{canon}")
+            return None
+        if require_bonus_only or cached["_all_ok"]:
+            return _clone_stock_events(cached)
         return None
 
     def stock_detail(self, code: str) -> dict:
@@ -2048,30 +2147,29 @@ class MarketFeed:
                 name = str(d["f58"]).strip()
                 price = _num(d.get("f43"))
                 prev_close = _num(d.get("f60"))
-                if price is None and prev_close is not None:
-                    price = prev_close
                 vol_lots_raw = _num(d.get("f47"))
                 vol_lots = round(vol_lots_raw) if vol_lots_raw is not None else 0
                 amt = _num(d.get("f48"))
                 total_mv = _num(d.get("f116"))
                 float_mv = _num(d.get("f117"))
                 rev = _num(d.get("f183"))
-                ts = _num(d.get("f86"))
-                trade_date = (
-                    datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
-                    if ts is not None and ts > 1_000_000_000
-                    else self._now().date().isoformat()
-                )
+                quote_at = _em_quote_stamp(d.get("f86"))
+                if quote_at is None:
+                    raise MarketDataError("东财详情缺少行情时点")
+                trade_date = quote_at[:10]
                 is_st = "ST" in name.upper() or "退" in name
                 open_p = _num(d.get("f46"))
-                tradable = price is not None and price > 0 and (vol_lots > 0 or (open_p is not None and open_p > 0))
+                tradable = price is not None and price > 0 and vol_lots > 0
                 raw_ind = d.get("f127")
                 return {
                     "code": canon,
                     "name": name,
                     "board": board_name(canon),
                     "industry": str(raw_ind).strip() if raw_ind not in (None, "", "-") else "—",
-                    "price": price,
+                    "quote_at": quote_at,
+                    "fetched_at": _shanghai_stamp(self._now()),
+                    "source": "eastmoney",
+                    "price": price if price is not None else prev_close,
                     "open": open_p,
                     "high": _num(d.get("f44")),
                     "low": _num(d.get("f45")),
@@ -2095,6 +2193,7 @@ class MarketFeed:
                     "float_mv_yi": round(float_mv / 1e8, 2) if float_mv is not None else None,
                     "is_st": is_st,
                     "tradable": tradable,
+                    "open_tradable": _open_tradable(open_p, quote_at),
                     "trade_date": trade_date,
                 }
             except MarketDataError:
@@ -2110,8 +2209,10 @@ class MarketFeed:
             self._enrich_items_meta([detail], fetch_funda=self._enable_datacenter_funda)
             return detail
 
-        res = self._cache.get_or_load(f"detail:{canon}", _load_and_enrich, fresh_ttl=5.0, stale_ttl=45.0)
-        return dict(res)
+        key = f"detail:{canon}"
+        state, _ = self._cache.inspect(key)
+        res = self._cache.get_or_load(key, _load_and_enrich, fresh_ttl=5.0, stale_ttl=45.0)
+        return self._quote_view(res, stale=state == "stale")
 
     def _fetch_raw_kline(
         self, canon: str, period: str, limit: int, *, is_index: bool = False, unadjusted: bool = False
@@ -2452,36 +2553,48 @@ class MarketFeed:
         """读取个股最新公告、分红送转除权、限售解禁与财报预约披露，并生成 K 线事件锚点与风险标签。"""
         canon = normalize_symbol(code)
         today_str = self._now().date().isoformat()
-        if is_etf_code(canon):
+        if is_etf_code(canon) or not self._enable_datacenter_funda:
             return empty_stock_events(canon, today_str, fetch_status="not_applicable")
-        if not self._enable_datacenter_funda:
-            return empty_stock_events(canon, today_str, fetch_status="not_applicable")
+        cached = self._current_events(canon, today_str)
+        if cached is not None:
+            return _clone_stock_events(cached)
 
         def _load_events() -> dict:
-            today_d = self._now().date()
+            today_d = date.fromisoformat(today_str)
             digits = canon.split(".")[1]
             secucode = _to_em_secucode(canon)
             lift_start = (today_d - timedelta(days=60)).isoformat()
             lift_end = (today_d + timedelta(days=180)).isoformat()
 
-            def _fetch_ann() -> tuple[list[dict], bool]:
+            def _rows(url: str, *, announcements: bool = False, timeout: float = 5.0) -> list[dict]:
+                try:
+                    payload = self._get_json(url, timeout=timeout)
+                except MarketDataError as exc:
+                    # 底层异常可包含连接参数，不将原文写入对外证据。
+                    raise MarketDataError("请求或解码失败") from exc
+                if payload.get("success") is False:
+                    raise MarketDataError("上游拒绝请求")
+                node, field = ("data", "list") if announcements else ("result", "data")
+                container = payload.get(node)
+                if not isinstance(container, dict) or not isinstance(container.get(field), list):
+                    raise MarketDataError("缺少结果列表")
+                rows = container[field]
+                if any(not isinstance(row, dict) for row in rows):
+                    raise MarketDataError("记录格式错误")
+                return rows
+
+            def _fetch_ann() -> list[dict]:
                 url = (
                     "https://np-anotice-stock.eastmoney.com/api/security/ann?"
                     f"sr=-1&page_size=10&page_index=1&ann_type=A&client_source=web&stock_list={digits}"
                 )
-                try:
-                    payload = self._get_json(url, timeout=5.0)
-                except MarketDataError:
-                    return [], False
-                raw_list = _list_node(_dict_node(payload, "data"), "list")
                 anns: list[dict] = []
-                for item in raw_list:
-                    if not isinstance(item, dict):
-                        continue
-                    title = str(item.get("title") or item.get("title_ch") or "").strip()
-                    if not title:
-                        continue
-                    ndate = _valid_iso_date(item.get("notice_date") or item.get("display_time")) or ""
+                for item in _rows(url, announcements=True):
+                    title = item.get("title") or item.get("title_ch")
+                    ndate = _valid_iso_date(item.get("notice_date") or item.get("display_time"))
+                    if not isinstance(title, str) or not title.strip() or ndate is None:
+                        raise MarketDataError("公告缺少标题或日期")
+                    title = title.strip()
                     art_code = str(item.get("art_code") or "").strip()
                     safe_url = (
                         f"https://data.eastmoney.com/notices/detail/{digits}/{art_code}.html"
@@ -2493,9 +2606,18 @@ class MarketFeed:
                         str(c.get("column_name", "")) for c in cols if isinstance(c, dict)
                     ) if isinstance(cols, list) else ""
                     cat, tone, m_kind = _classify_announcement(title, col_txt)
+                    published_at = None
+                    for key in ('display_time', 'notice_date'):
+                        value = item.get(key)
+                        if isinstance(value, str) and re.fullmatch(r'\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d', value):
+                            try:
+                                published_at = datetime.fromisoformat(value).isoformat(sep=' ')
+                            except ValueError as exc:
+                                raise MarketDataError('公告发布时间无效') from exc
+                            break
                     anns.append(
                         {
-                            "date": ndate,
+                            "date": ndate, "published_at": published_at,
                             "title": title,
                             "category": cat,
                             "tone": tone,
@@ -2503,35 +2625,31 @@ class MarketFeed:
                             "url": safe_url,
                         }
                     )
-                return anns, True
+                return anns
 
-            def _fetch_bonus() -> tuple[list[dict], bool]:
+            def _fetch_bonus() -> list[dict]:
                 flt = quote(f'(SECUCODE="{secucode}")', safe="()=")
                 url = (
                     "https://datacenter-web.eastmoney.com/api/data/v1/get?"
                     f"reportName=RPT_SHAREBONUS_DET&columns=ALL&filter={flt}&pageSize=6&sortColumns=EX_DIVIDEND_DATE&sortTypes=-1"
                 )
-                try:
-                    payload = self._get_json(url, timeout=5.0)
-                except MarketDataError:
-                    return [], False
-                if payload.get("success") is False:
-                    return [], False
-                rows = _list_node(_dict_node(payload, "result"), "data")
                 actions: list[dict] = []
-                for r in rows:
-                    if not isinstance(r, dict):
-                        continue
+                for r in _rows(url):
                     ex_date = _valid_iso_date(r.get("EX_DIVIDEND_DATE"))
                     rep_date = _valid_iso_date(r.get("REPORT_DATE"))
                     bonus_10 = _num(r.get("BONUS_IT_RATIO"))
-                    if bonus_10 is None:
-                        b_part = _num_or(r.get("BONUS_RATIO"), 0.0)
-                        it_part = _num_or(r.get("IT_RATIO"), 0.0)
-                        bonus_10 = round(b_part + it_part, 6)
-                    cash_10 = _num_or(r.get("PRETAX_BONUS_RMB"), 0.0)
-                    if bonus_10 <= 0.0 and cash_10 <= 0.0:
+                    if r.get("BONUS_IT_RATIO") is None:
+                        b_part = _num(r.get("BONUS_RATIO"))
+                        it_part = _num(r.get("IT_RATIO"))
+                        if b_part is not None and it_part is not None and min(b_part, it_part) >= 0:
+                            bonus_10 = round(b_part + it_part, 6)
+                    cash_10 = _num(r.get("PRETAX_BONUS_RMB"))
+                    if bonus_10 is None or cash_10 is None or min(bonus_10, cash_10) < 0:
+                        raise MarketDataError("送转比例或派息金额不完整")
+                    if bonus_10 == cash_10 == 0:
                         continue
+                    if ex_date is None:
+                        raise MarketDataError("除权生效日期未核实")
                     plan_txt = str(r.get("IMPL_PLAN_PROFILE") or "").strip()
                     if not plan_txt:
                         bits = ["10"]
@@ -2552,9 +2670,9 @@ class MarketFeed:
                             "progress": str(r.get("ASSIGN_PROGRESS") or "").strip(),
                         }
                     )
-                return actions, True
+                return actions
 
-            def _fetch_unlocks() -> tuple[list[dict], bool]:
+            def _fetch_unlocks() -> list[dict]:
                 flt = quote(
                     f'(SECUCODE="{secucode}")(FREE_DATE>=\'{lift_start}\')(FREE_DATE<=\'{lift_end}\')',
                     safe="()='><",
@@ -2563,44 +2681,32 @@ class MarketFeed:
                     "https://datacenter-web.eastmoney.com/api/data/v1/get?"
                     f"reportName=RPT_LIFT_STAGE&filter={flt}&pageSize=20&sortColumns=FREE_DATE&sortTypes=1"
                 )
-                try:
-                    payload = self._get_json(url, timeout=5.0)
-                except MarketDataError:
-                    return [], False
-                rows = _list_node(_dict_node(payload, "result"), "data")
                 unlocks: list[dict] = []
-                for r in rows:
+                for r in _rows(url):
                     parsed_u = _parse_em_lift_row(r, today_d=today_d)
-                    if parsed_u is None:
-                        continue
+                    if parsed_u is None or parsed_u["code"] not in (None, canon):
+                        raise MarketDataError("解禁日期或证券代码错误")
                     days_to = int(parsed_u["days_until"])
                     if days_to < -60 or days_to > 180:
                         continue
                     unlocks.append(parsed_u)
                 unlocks.sort(key=lambda u: u["free_date"])
-                return unlocks, True
+                return unlocks
 
-            def _fetch_earnings() -> tuple[list[dict], bool]:
+            def _fetch_earnings() -> list[dict]:
                 flt = quote(f'(SECUCODE="{secucode}")', safe="()=")
                 url = (
                     "https://datacenter-web.eastmoney.com/api/data/v1/get?"
                     f"reportName=RPT_PUBLIC_OP_NEWPREDICT&filter={flt}&pageSize=4&sortColumns=APPOINT_PUBLISH_DATE&sortTypes=-1"
                 )
-                try:
-                    payload = self._get_json(url, timeout=4.5)
-                except MarketDataError:
-                    return [], False
-                rows = _list_node(_dict_node(payload, "result"), "data")
                 earnings: list[dict] = []
-                for r in rows:
-                    if not isinstance(r, dict):
-                        continue
+                for r in _rows(url, timeout=4.5):
                     ap_d = _valid_iso_date(r.get("APPOINT_PUBLISH_DATE"))
                     ac_d = _valid_iso_date(r.get("ACTUAL_PUBLISH_DATE"))
                     rname = str(r.get("REPORT_TYPE_NAME") or r.get("REPORT_DATE") or "定期报告").strip()[:20]
                     pub_d = ac_d if ac_d is not None else ap_d
                     if not pub_d:
-                        continue
+                        raise MarketDataError("缺少财报披露日期")
                     earnings.append(
                         {
                             "report_name": rname,
@@ -2608,145 +2714,192 @@ class MarketFeed:
                             "is_actual": ac_d is not None,
                         }
                     )
-                return earnings, True
+                return earnings
 
-            f_bonus = _IO_EXECUTOR.submit(_fetch_bonus)
-            f_unlock = _IO_EXECUTOR.submit(_fetch_unlocks)
-            f_earn = _IO_EXECUTOR.submit(_fetch_earnings)
-            anns, ann_ok = _fetch_ann()
-            actions, bonus_ok = f_bonus.result()
-            unlocks, unlock_ok = f_unlock.result()
-            earnings, earn_ok = f_earn.result()
-            if not (ann_ok or bonus_ok or unlock_ok or earn_ok):
-                raise MarketDataError(f"暂时无法获取 {canon} 的公司事件数据")
+            def _observe(load) -> tuple[list[dict], dict]:
+                try:
+                    rows = load()
+                except MarketDataError as exc:
+                    rows, error = [], str(exc)
+                else:
+                    error = None
+                return rows, dict(ok=error is None, as_of=today_str, error=error,
+                                  fetched_at=self._now().isoformat(timespec="seconds"),
+                                  from_date=None, through_date=today_str if error is None else None)
 
-            assembled = _assemble_stock_events(
-                canon,
-                today_d=today_d,
-                announcements=anns,
-                corporate_actions=actions,
-                unlocks=unlocks,
-                earnings=earnings,
-            )
-            all_ok = bool(ann_ok and bonus_ok and unlock_ok and earn_ok)
-            assembled["fetch_status"] = "ok" if all_ok else "partial"
-            assembled["_bonus_ok"] = bonus_ok
-            assembled["_unlocks_ok"] = unlock_ok
-            assembled["_all_ok"] = all_ok
+            f_bonus = _IO_EXECUTOR.submit(_observe, _fetch_bonus)
+            f_unlock = _IO_EXECUTOR.submit(_observe, _fetch_unlocks)
+            f_earn = _IO_EXECUTOR.submit(_observe, _fetch_earnings)
+            sources = {}
+            anns, sources["announcements"] = _observe(_fetch_ann)
+            actions, sources["bonus"] = f_bonus.result()
+            unlocks, sources["unlocks"] = f_unlock.result()
+            earnings, sources["earnings"] = f_earn.result()
+            # 有限页只证明实际覆盖区间，不能把更早的公司行动当作已排除。
+            if len(actions) == 6:
+                sources["bonus"]["from_date"] = min(a["ex_date"] for a in actions)
+            if len(anns) == 10:
+                sources["announcements"]["from_date"] = min(a["date"] for a in anns)
+            if len(earnings) == 4:
+                sources["earnings"]["from_date"] = min(e["publish_date"] for e in earnings)
+            if sources["unlocks"]["ok"]:
+                sources["unlocks"].update(from_date=lift_start, through_date=unlocks[-1]["free_date"] if len(unlocks) == 20 else lift_end)
+            assembled = _assemble_stock_events(canon, today_d=today_d, announcements=anns,
+                                               corporate_actions=actions, unlocks=unlocks, earnings=earnings)
+            sources["unlocks"]["flags"] = assembled.pop("unlock_flags")
+            sources["announcements"]["flags"] = assembled.pop("announcement_flags")
+            assembled.update(_event_status(sources))
+            # 单独留存完整快照，不能用它覆盖当前失败状态或冒充新取得的记录。
+            verified_key = f"events:complete:{canon}"
+            if assembled["_all_ok"]:
+                self._funda_cache.set(verified_key, assembled, ttl=21600.0)
+            else:
+                previous = self._funda_cache.get(verified_key)
+                if previous is not None:
+                    assembled["last_complete"] = previous
             return assembled
 
-        try:
-            res = self._funda_cache.get_or_load(
-                f"events:{canon}",
-                _load_events,
-                fresh_ttl=1800.0,
-                stale_ttl=21600.0,
-                ttl_resolver=lambda ev: (1800.0, 21600.0) if ev.get("_all_ok", True) else (20.0, 45.0),
-            )
-        except MarketDataError:
-            return failed_stock_events(canon, today_str)
+        res = self._funda_cache.get_or_load(
+            f"events:{canon}", _load_events, fresh_ttl=1800.0,
+            ttl_resolver=lambda ev: (1800.0, 1800.0) if ev["_all_ok"] else (20.0, 20.0),
+        )
         return _clone_stock_events(res)
 
-    def batch_event_risks(self, codes: list[str]) -> dict[str, list[str]]:
-        """批量检测未来 45 日大额限售解禁与已缓存减持/立案风险标签，供选股雷达一键排雷。"""
-        if not codes:
-            return {}
-        normalized: list[str] = []
-        seen: set[str] = set()
-        for raw in codes:
-            sym = normalize_symbol(raw)
-            if not is_etf_code(sym) and sym not in seen:
-                seen.add(sym)
-                normalized.append(sym)
-        if not normalized:
-            return {}
-
-        out: dict[str, list[str]] = {}
-        missing_lift: list[str] = []
-        for sym in normalized:
-            state, ev_cached = self._funda_cache.inspect(f"events:{sym}")
-            if state in ("fresh", "stale") and isinstance(ev_cached, dict):
-                flags = ev_cached.get("risk_flags")
-                if isinstance(flags, list) and flags:
-                    out[sym] = [str(x) for x in flags]
-                if ev_cached.get("_unlocks_ok", True):
+    def _lift_pages(self, codes: list[str], start: str, end: str) -> list[dict]:
+        in_list = ",".join(f'"{_to_em_secucode(c)}"' for c in codes)
+        flt = quote(f"(SECUCODE in ({in_list}))(FREE_DATE>='{start}')(FREE_DATE<='{end}')", safe="()='><")
+        rows = []
+        pages = count = None
+        for page in range(1, 6):
+            url = (
+                "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+                f"reportName=RPT_LIFT_STAGE&filter={flt}&pageSize=200&pageNumber={page}&sortColumns=FREE_DATE&sortTypes=1"
+            )
+            try:
+                payload = self._get_json(url, timeout=5.5)
+            except MarketDataError as exc:
+                raise MarketDataError(f"解禁查询第 {page} 页请求失败") from exc
+            if payload.get("success") is not True:
+                raise MarketDataError(f"解禁查询第 {page} 页业务未成功")
+            result = payload.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+                raise MarketDataError(f"解禁查询第 {page} 页缺少结果列表")
+            batch = result["data"]
+            if len(batch) > 200 or result.get("pageNumber", page) != page:
+                raise MarketDataError("解禁查询页码或页长错误")
+            for key, previous in (("pages", pages), ("count", count)):
+                if key not in result:
                     continue
-            l_state, l_cached = self._funda_cache.inspect(f"lift45:{sym}")
-            if l_state in ("fresh", "stale") and isinstance(l_cached, (list, tuple)):
-                if l_cached:
-                    bucket = out.setdefault(sym, [])
-                    for item in l_cached:
-                        s_item = str(item)
-                        if s_item not in bucket:
-                            bucket.append(s_item)
-            elif self._enable_datacenter_funda:
-                missing_lift.append(sym)
+                value = result[key]
+                if type(value) is not int or value < 0 or (previous is not None and value != previous):
+                    raise MarketDataError("解禁查询分页信息错误")
+            pages = result.get("pages", pages)
+            count = result.get("count", count)
+            if pages is not None and (pages > 5 or (pages == 0 and batch)):
+                raise MarketDataError("解禁查询页数越界")
+            rows.extend(batch)
+            last = page >= pages if pages is not None else len(batch) < 200
+            if last:
+                if count is not None and len(rows) != count:
+                    raise MarketDataError("解禁查询返回数量与总数不符")
+                return rows
+            if not batch:
+                raise MarketDataError("解禁查询中途缺页")
+        raise MarketDataError("解禁查询超过五页，覆盖不完整")
 
-        if not missing_lift:
-            return out
-
-        today_d = self._now().date()
-        start_s = today_d.isoformat()
-        end_s = (today_d + timedelta(days=45)).isoformat()
-        page_size = 200
-        for i in range(0, len(missing_lift), 75):
-            chunk = missing_lift[i : i + 75]
-            in_list = ",".join(f'"{_to_em_secucode(c)}"' for c in chunk)
-            flt = quote(f"(SECUCODE in ({in_list}))(FREE_DATE>='{start_s}')(FREE_DATE<='{end_s}')", safe="()='><")
-            rows: list[dict] = []
-            chunk_ok = True
-            page_num = 1
-            while True:
-                url = (
-                    "https://datacenter-web.eastmoney.com/api/data/v1/get?"
-                    f"reportName=RPT_LIFT_STAGE&filter={flt}&pageSize={page_size}&pageNumber={page_num}&sortColumns=FREE_DATE&sortTypes=1"
-                )
-                try:
-                    payload = self._get_json(url, timeout=5.5)
-                except MarketDataError:
-                    chunk_ok = False
-                    break
-                page_rows = _list_node(_dict_node(payload, "result"), "data")
-                rows.extend(page_rows)
-                if len(page_rows) < page_size or page_num >= 5:
-                    break
-                page_num += 1
-            if not chunk_ok:
+    def batch_event_risks(self, codes: list[str]) -> dict:
+        """解禁覆盖决定可核验名单，公告仅补充当前有证据的风险。"""
+        today = self._now().date()
+        start, end = today.isoformat(), (today + timedelta(days=45)).isoformat()
+        unique = dict.fromkeys(normalize_symbol(raw) for raw in codes)
+        excluded = [s for s in unique if is_etf_code(s)]
+        stocks = [s for s in unique if not is_etf_code(s)]
+        pending = []
+        unknown = {}
+        unlocks = {}
+        acquired = {}
+        cached = []
+        ann_times, ann_flags, ann_unknown = {}, {}, {}
+        for sym in stocks:
+            if not self._enable_datacenter_funda:
+                unknown[sym] = "解禁来源未启用"
+                ann_unknown[sym] = "公告来源未启用"
                 continue
-            chunk_hits: dict[str, list[str]] = {}
-            for r in rows:
-                parsed_u = _parse_em_lift_row(r, today_d=today_d)
-                if parsed_u is None:
+            event = self._current_events(sym, start)
+            if event is None:
+                ann_unknown[sym] = "无有效的当日公告缓存"
+            else:
+                ann = event["sources"]["announcements"]
+                if event["_announcements_ok"] and ann["fetched_at"] is not None:
+                    ann_times[sym] = ann["fetched_at"]
+                    if ann["flags"]:
+                        ann_flags[sym] = list(ann["flags"])
+                else:
+                    ann_unknown[sym] = ann["error"] if ann["error"] is not None else "公告缓存缺少取得时间"
+                lift = event["sources"]["unlocks"]
+                if (event["_unlocks_ok"] and lift["fetched_at"] is not None and lift["from_date"] <= start
+                        and lift["through_date"] >= end):
+                    cached.append(sym)
+                    acquired[sym] = lift["fetched_at"]
+                    if lift["flags"]:
+                        unlocks[sym] = list(lift["flags"])
                     continue
-                canon_hit = parsed_u["code"]
-                if canon_hit is None:
+            entry = self._funda_cache.get(f"lift45:{sym}")
+            if (isinstance(entry, dict) and entry.get("from_date") == start and entry.get("through_date") == end
+                    and entry.get("fetched_at") is not None and "flags" in entry):
+                cached.append(sym)
+                acquired[sym] = entry["fetched_at"]
+                if entry["flags"]:
+                    unlocks[sym] = list(entry["flags"])
+            else:
+                pending.append(sym)
+
+        for offset in range(0, len(pending), 75):
+            chunk = pending[offset:offset + 75]
+            try:
+                rows = self._lift_pages(chunk, start, end)
+            except MarketDataError as exc:
+                unknown.update(dict.fromkeys(chunk, str(exc)))
+                continue
+            hits = {sym: [] for sym in chunk}
+            for row in rows:
+                sym = _from_em_secucode(row.get("SECUCODE")) if isinstance(row, dict) else None
+                if sym is None:
+                    unknown.update(dict.fromkeys(chunk, "解禁记录缺少有效证券代码"))
+                    break
+                if sym not in hits:
                     continue
-                fdate = parsed_u["free_date"]
-                days_to = int(parsed_u["days_until"])
-                if days_to < 0 or days_to > 45:
+                parsed = _parse_em_lift_row(row, today_d=today)
+                if parsed is None:
+                    unknown[sym] = "解禁日期、比例或市值无效"
                     continue
-                ratio_pct = parsed_u["ratio_pct"]
-                cap_yi = parsed_u["market_cap_yi"]
-                has_big_ratio = ratio_pct is not None and ratio_pct >= 3.0
-                has_big_cap = cap_yi is not None and cap_yi >= 8.0
-                if has_big_ratio or has_big_cap:
-                    tag = (
-                        f"{fdate} 限售解禁({ratio_pct:.1f}%)"
-                        if (ratio_pct is not None and ratio_pct > 0.0)
-                        else f"{fdate} 解禁约{(cap_yi or 0.0):.1f}亿"
-                    )
-                    bucket = chunk_hits.setdefault(canon_hit, [])
-                    if tag not in bucket:
-                        bucket.append(tag)
-            for sym in chunk:
-                tags = chunk_hits.get(sym, [])
-                self._funda_cache.set(f"lift45:{sym}", tuple(tags), ttl=21600.0, stale_ttl=86400.0)
+                tag = parsed["risk_tag"]
+                if tag is not None and tag not in hits[sym]:
+                    hits[sym].append(tag)
+            stamp = self._now().isoformat(timespec="seconds")
+            for sym, tags in hits.items():
+                if sym in unknown:
+                    continue
+                acquired[sym] = stamp
+                self._funda_cache.set(f"lift45:{sym}", dict(from_date=start, through_date=end,
+                                      fetched_at=stamp, flags=tuple(tags)), ttl=21600.0)
                 if tags:
-                    bucket = out.setdefault(sym, [])
-                    for t_item in tags:
-                        if t_item not in bucket:
-                            bucket.append(t_item)
-        return out
+                    unlocks[sym] = tags
+
+        checked = [s for s in stocks if s in acquired]
+        status = "verified" if not unknown else "partial" if checked else "unavailable"
+        sources = {
+            "unlocks": dict(from_date=start, through_date=end, checked=checked,
+                            unknown=unknown, cached=cached, flags=unlocks, fetched_at=acquired),
+            "announcements": dict(as_of=start, checked=list(ann_times), unknown=ann_unknown,
+                                  flags=ann_flags, fetched_at=ann_times),
+        }
+        flags = {sym: list(tags) for sym, tags in unlocks.items()}
+        for sym, tags in ann_flags.items():
+            flags.setdefault(sym, []).extend(tags)
+        return dict(status=status, checked=checked, unknown=unknown, excluded=excluded, flags=flags,
+                    cached_announcements=list(ann_times), rule="45 日内大额解禁，比例 ≥3% 或市值 ≥8 亿元",
+                    version="lift45-v1", fetched_at=self._now().isoformat(timespec="seconds"), sources=sources)
 
     def _load_pool_tencent(self, pool: str) -> list[dict]:
         """东财不可达时，通过中证官方成份股名单 + 腾讯 55 股并发分片批量盘口完成选股池容灾。"""
@@ -2985,25 +3138,35 @@ def _parse_em_lift_row(r: object, *, today_d: date) -> dict | None:
     if fdate is None:
         return None
     days_to = (date.fromisoformat(fdate) - today_d).days
-    raw_ratio = _num(r.get("TOTAL_RATIO"))
-    if raw_ratio is None:
-        raw_ratio = _num(r.get("TOTALSHARES_RATIO"))
-    if raw_ratio is None:
-        raw_ratio = _num(r.get("FREE_SHARES_RATIO"))
-    ratio_pct = round(raw_ratio * 100.0, 2) if (raw_ratio is not None and raw_ratio >= 0.0) else None
-
+    raw_ratio = next((r[key] for key in ("TOTAL_RATIO", "TOTALSHARES_RATIO", "FREE_SHARES_RATIO")
+                      if r.get(key) is not None), None)
+    ratio = _num(raw_ratio)
+    if raw_ratio is not None and (isinstance(raw_ratio, bool) or ratio is None or not 0 <= ratio <= 1):
+        return None
+    # 阈值按原始单位比较，不能先把 2.9999% 或 7.9999 亿四舍五入为命中。
+    ratio_pct = ratio * 100 if ratio is not None else None
     shares_wan = _num(r.get("CURRENT_FREE_SHARES"))
     px_new = _num(r.get("NEW"))
-    if shares_wan is not None and shares_wan >= 0.0 and px_new is not None and px_new > 0.0:
-        cap_yi: float | None = round((shares_wan * px_new) / 1e4, 2)
+    if shares_wan is not None and shares_wan >= 0 and px_new is not None and px_new > 0:
+        cap_yi = (shares_wan * px_new) / 1e4
     else:
         raw_cap = _num(r.get("LIFT_MARKET_CAP"))
         if raw_cap is None:
             raw_cap = _num(r.get("FREE_MARKET_CAP"))
-        cap_yi = round(raw_cap / 1e8, 2) if (raw_cap is not None and raw_cap >= 0.0) else None
+        cap_yi = raw_cap / 1e8 if raw_cap is not None and raw_cap >= 0 else None
 
+    tag = None
+    if 0 <= days_to <= 45:
+        if ratio_pct is not None and ratio_pct >= 3:
+            tag = f"{fdate} 限售解禁({ratio_pct:.2f}%)"
+        elif cap_yi is not None and cap_yi >= 8:
+            tag = f"{fdate} 解禁约{cap_yi:.2f}亿"
+        elif ratio_pct is None or cap_yi is None:
+            # 任一维度足以确认命中；要证明未达门槛则必须同时具备两项。
+            return None
     return {
         "code": _from_em_secucode(r.get("SECUCODE", "")),
+        "risk_tag": tag,
         "free_date": fdate,
         "days_until": days_to,
         "ratio_pct": ratio_pct,
@@ -3012,19 +3175,26 @@ def _parse_em_lift_row(r: object, *, today_d: date) -> dict | None:
     }
 
 
+_EVENT_SOURCES = ("announcements", "bonus", "unlocks", "earnings")
+
+
+def _event_status(sources: dict) -> dict:
+    flags = {f"_{name}_ok": sources[name]["ok"] for name in _EVENT_SOURCES}
+    complete = all(flags.values())
+    status = "ok" if complete else "partial" if any(flags.values()) else "failed"
+    return {**flags, "_all_ok": complete, "sources": sources, "fetch_status": status,
+            "fetch_error": "；".join(f"{k}: {v['error']}" for k, v in sources.items() if not v['ok'])}
+
+
 def _clone_stock_events(ev: dict) -> dict:
-    return {
-        "code": ev.get("code"),
-        "updated_date": ev.get("updated_date"),
-        "fetch_status": str(ev.get("fetch_status") or "ok"),
-        "announcements": [dict(x) for x in ev.get("announcements", ())],
-        "corporate_actions": [dict(x) for x in ev.get("corporate_actions", ())],
-        "unlocks": [dict(x) for x in ev.get("unlocks", ())],
-        "earnings": [dict(x) for x in ev.get("earnings", ())],
-        "chart_markers": [dict(x) for x in ev.get("chart_markers", ())],
-        "risk_flags": [str(x) for x in ev.get("risk_flags", ())],
-        "has_event_risk": bool(ev.get("has_event_risk")),
-    }
+    result = dict(ev)
+    for key in ("announcements", "corporate_actions", "unlocks", "earnings", "chart_markers"):
+        result[key] = [dict(x) for x in ev[key]]
+    result["risk_flags"] = list(ev["risk_flags"])
+    result["sources"] = {name: dict(source) for name, source in ev["sources"].items()}
+    if "last_complete" in ev:
+        result["last_complete"] = _clone_stock_events(ev["last_complete"])
+    return result
 
 
 def empty_stock_events(
@@ -3035,11 +3205,17 @@ def empty_stock_events(
     fetch_error: str = "",
 ) -> dict:
     canon = normalize_symbol(code)
+    ok = fetch_status == "ok"
+    error = None if ok else fetch_error[:240] if fetch_error else "来源未启用或未核实"
+    sources = {name: dict(ok=ok, as_of=updated_date, fetched_at=None, error=error,
+                          from_date=None, through_date=updated_date if ok else None)
+               for name in _EVENT_SOURCES}
     return {
+        **_event_status(sources),
         "code": canon,
         "updated_date": updated_date,
         "fetch_status": fetch_status,
-        "fetch_error": str(fetch_error or "")[:240],
+        "fetch_error": fetch_error[:240],
         "announcements": [],
         "corporate_actions": [],
         "unlocks": [],
@@ -3113,7 +3289,7 @@ def _assemble_stock_events(
         u_clean = {k: v for k, v in u.items() if k != "code"}
         clean_unlocks.append(u_clean)
         fd = u_clean.get("free_date")
-        days_to = int(u_clean.get("days_until", 999))
+        tag = u_clean.pop("risk_tag")
         ratio = u_clean.get("ratio_pct")
         cap_yi = u_clean.get("market_cap_yi")
         desc = f"{fd} {u_clean.get('share_type', '限售解禁')}"
@@ -3122,15 +3298,10 @@ def _assemble_stock_events(
         elif cap_yi is not None:
             desc += f"（约 {cap_yi:.2f} 亿元）"
         _put_marker(fd, "U", "限售解禁", "bear", desc, 5)
-        if 0 <= days_to <= 45 and ((ratio is not None and ratio >= 3.0) or (cap_yi is not None and cap_yi >= 8.0)):
-            tag = (
-                f"{days_to}日后解禁({ratio:.1f}%)"
-                if (ratio is not None and ratio > 0.0)
-                else f"{days_to}日后解禁({(cap_yi or 0.0):.1f}亿)"
-            )
-            if tag not in risk_flags:
-                risk_flags.append(tag)
+        if tag is not None and tag not in risk_flags:
+            risk_flags.append(tag)
 
+    unlock_count = len(risk_flags)
     for e in earnings:
         pd = e.get("publish_date")
         tag_lbl = "财报披露" if e.get("is_actual") else "预约财报"
@@ -3161,6 +3332,8 @@ def _assemble_stock_events(
         "unlocks": clean_unlocks[:6],
         "earnings": earnings[:4],
         "chart_markers": chart_markers,
+        "unlock_flags": tuple(risk_flags[:unlock_count]),
+        "announcement_flags": tuple(risk_flags[unlock_count:]),
         "risk_flags": risk_flags,
         "has_event_risk": bool(risk_flags),
     }

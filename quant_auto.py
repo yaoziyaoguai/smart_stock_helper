@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal, ROUND_HALF_UP
 import itertools
 import json
 import math
@@ -69,12 +70,12 @@ STRATEGY_SPECS: tuple[dict, ...] = (
     },
     {
         "id": "low_vol_value",
-        "name": "红利低波 · 价值质量",
+        "name": "低波价值 · 估值与波动",
         "category": "防御稳健",
         "category_tone": "neutral",
         "asset_class": "stock",
         "default_pool": "hs300",
-        "tagline": "A 股实证常青树：低波动 + 低估值 + 高盈利质量，熊市回撤显著低于大盘。",
+        "tagline": "比较低波动和低估值，历史盈利能力用 PB/PE 近似，未使用派息数据。",
         "rules_summary": "剔除ST与亏损股，截面标准化合成 40% 低60日波动 + 30% 低PE + 20% 低PB + 10% 高ROE（历史库用 PB/PE 隐含ROE），月度低换手调仓并带排名缓冲带。",
         "default_params": {
             "max_positions": 6,
@@ -92,7 +93,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "顺势吃主升浪：以区间涨幅扣除最大回撤打分，自动剔除暴涨暴跌题材股。",
-        "rules_summary": "筛选站上20日均线标的，以 20日/60日复合收益减去最大回撤与高波惩罚排序；可选叠加沪深300大盘均线/RSRS风控过滤。",
+        "rules_summary": "筛选站上20日均线标的，以 选定周期收益减去最大回撤与高波惩罚排序；可选叠加沪深300大盘均线/RSRS风控过滤。",
         "default_params": {
             "max_positions": 5,
             "rebalance_days": 10,
@@ -225,6 +226,9 @@ class _Series:
     tradable: list[bool]
     is_st: list[bool]
     in_universe: list[bool]
+    # 研究库有未复权 OHLC 和交易状态；普通图表不一定有同等级证据。
+    open_evidence: list[str] | None = None
+    open_tradable: list[bool] | None = None
     # 1-indexed O(1) 前缀和缓存数组：彻底消除多策略组合回测中的 O(W) 列表推导与重复浮点除法
     _p_ready: bool = field(default=False, init=False, repr=False)
     _p_ac_sum: list[float] = field(default_factory=list, init=False, repr=False)
@@ -392,6 +396,7 @@ class _MarketPanel:
     universe_mode: str = "live_active_lookback"
     universe_label: str = "当前活跃股近似回看（含幸存者偏差）"
     revision: str = ""
+    member_counts: list[int] | None = None
     panel_seq: int = field(default_factory=lambda: next(_PANEL_SEQ_GEN))
 
 
@@ -416,12 +421,45 @@ def _price_limit_pct(code: str, is_st: bool, day: str) -> float:
 def _round_buy_qty(code: str, budget_yuan: float, price: float) -> int:
     if budget_yuan <= 0.0 or price <= 0.0:
         return 0
-    raw = int(budget_yuan // price)
+    # 999 // 9.99 在二进制浮点中会得到 99，不能少算一手。
+    raw = int(Decimal(str(budget_yuan)) // Decimal(str(price)))
     if code.startswith(("sh.688", "sh.689")):
         return raw if raw >= 200 else 0
     if code.startswith("bj."):
         return raw if raw >= 100 else 0
     return (raw // 100) * 100
+
+
+def _funded_buy(code, price_mills, cap_fen, cash_fen, day, *, restated=False):
+    """在毛额上限与实付现金内取最大合法数量，金额、费用均返回整数分。"""
+    upper = _round_buy_qty(code, min(cap_fen, cash_fen) * 10, price_mills)
+    if not upper:
+        return 0, 0, 0
+    price = Decimal(str(price_mills))
+
+    def cost(quantity):
+        gross = int((price * quantity / 10).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        fee = (workbench_v2.calc_trade_fee(code, "buy", gross / 100) if restated else
+               workbench_v2.ledger_fee(code, "buy", gross / 100, day))
+        return gross, round(fee * 100)
+
+    gross, fee = cost(upper)
+    if gross + fee <= cash_fen:
+        return upper, gross, fee
+    # 佣金含最低收费，不能按百分比猜测。科创板和北交所起购后可逐股调整。
+    minimum = 200 if code.startswith(("sh.688", "sh.689")) else 100
+    step = 1 if minimum == 200 or code.startswith("bj.") else 100
+    low, high = minimum // step, upper // step - 1
+    best = (0, 0, 0)
+    while low <= high:
+        mid = (low + high) // 2
+        gross, fee = cost(mid * step)
+        if gross + fee <= cash_fen:
+            best = mid * step, gross, fee
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
 
 
 def _ols_slope_r2(xs: list[float], ys: list[float]) -> tuple[float, float] | None:
@@ -801,6 +839,13 @@ def _probe_research_store(db) -> tuple[bool, str, str, Path | None] | None:
     return False, cache_key, rev, resolved
 
 
+def _valid_stamp(value: str) -> bool:
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
 def _stream_research_panel_from_cursor(
     exec_raw,
     *,
@@ -860,7 +905,7 @@ def _stream_research_panel_from_cursor(
     bar_cur = exec_raw(
         f"""
         SELECT code, date, open, high, low, close, previous_close, adjusted_close,
-               volume, turnover, pe_ttm, pb, tradable, is_st
+               volume, turnover, pe_ttm, pb, tradable, is_st, back_adjust_factor
         FROM {table_prefix}bars
         """
     )
@@ -894,6 +939,7 @@ def _stream_research_panel_from_cursor(
                     tradable=[False] * n_days,
                     is_st=[False] * n_days,
                     in_universe=[True] * n_days if (is_etf or not has_pit_members) else [False] * n_days,
+                    open_evidence=["raw"] * n_days,
                 )
                 series_map[code] = s
             op = float(r[2]) if r[2] is not None else None
@@ -901,13 +947,13 @@ def _stream_research_panel_from_cursor(
             lo = float(r[4]) if r[4] is not None else None
             cl = float(r[5]) if r[5] is not None else None
             pc = float(r[6]) if r[6] is not None else None
-            ac = float(r[7]) if r[7] is not None else cl
+            ac = float(r[7]) if r[7] is not None else None
             vol = float(r[8]) if r[8] is not None else 0.0
             turn = float(r[9]) if r[9] is not None else None
             pe = float(r[10]) if r[10] is not None else None
             pb = float(r[11]) if r[11] is not None else None
-            trad = bool(int(r[12])) if r[12] is not None else False
-            st = bool(int(r[13])) if r[13] is not None else False
+            trad = r[12] == 1 and r[13] in (0, 1)
+            st = r[13] == 1
 
             s.open[idx] = op
             s.high[idx] = hi
@@ -915,15 +961,12 @@ def _stream_research_panel_from_cursor(
             s.close[idx] = cl
             s.prev_close[idx] = pc
             s.adj_close[idx] = ac
-            if cl is not None and cl > 0.0 and ac is not None and ac > 0.0:
-                ratio = ac / cl
+            # 用生效日因子换算持仓份额，禁止用当日收盘反推开盘时的复权因子。
+            if r[14] is not None and r[14] > 0:
+                ratio = float(r[14])
                 s.adj_open[idx] = op * ratio if op is not None else None
                 s.adj_high[idx] = hi * ratio if hi is not None else None
                 s.adj_low[idx] = lo * ratio if lo is not None else None
-            else:
-                s.adj_open[idx] = op
-                s.adj_high[idx] = hi
-                s.adj_low[idx] = lo
             s.volume[idx] = vol
             s.turnover[idx] = turn
             s.pe[idx] = pe
@@ -935,10 +978,11 @@ def _stream_research_panel_from_cursor(
     finally:
         bar_cur.close()
 
+    member_counts = [0] * n_days if has_pit_members else None
     if has_pit_members:
         mem_cur = exec_raw(
             f"""
-            SELECT d.date, m.code
+            SELECT d.date, m.code, w.stamp, w.anchor
             FROM {table_prefix}calendar d
             JOIN {table_prefix}weeks w ON w.week = d.week
             JOIN {table_prefix}members m ON m.stamp = w.stamp
@@ -946,9 +990,19 @@ def _stream_research_panel_from_cursor(
         )
         try:
             for m_row in mem_cur:
-                idx = date_idx.get(str(m_row[0]))
+                day, stamp, anchor = str(m_row[0]), str(m_row[2]), str(m_row[3])
+                if not _valid_stamp(anchor) or not _valid_stamp(day):
+                    raise ValueError("历史周名单锚点或日期无效")
+                if day < anchor:
+                    continue  # 首周早于研究起点的预热数据只用于指标。
+                idx = date_idx.get(day)
+                if idx is None:
+                    continue
+                if member_counts[idx] == 0 and (stamp > anchor or not _valid_stamp(stamp)):
+                    raise ValueError(f"{day} 周名单日期无效或晚于信号日")
+                member_counts[idx] += 1
                 s = series_map.get(str(m_row[1]))
-                if idx is not None and s is not None:
+                if s is not None:
                     s.in_universe[idx] = True
         finally:
             mem_cur.close()
@@ -959,7 +1013,7 @@ def _stream_research_panel_from_cursor(
     bench = series_map.get(BENCHMARK_CODE)
     rsrs_mod, ma20, ma60 = _compute_benchmark_regime(bench, n_days)
     u_mode = "pit_weekly" if has_pit_members else "research_static"
-    u_label = "沪深300历史周成分（无前视偏差）" if has_pit_members else "历史研究库静态样本池"
+    u_label = "沪深300历史周名单" if has_pit_members else "历史研究库静态样本池"
     return _MarketPanel(
         dates=dates,
         date_idx=date_idx,
@@ -972,6 +1026,7 @@ def _stream_research_panel_from_cursor(
         universe_mode=u_mode,
         universe_label=u_label,
         revision=revision,
+        member_counts=member_counts,
     )
 
 
@@ -1102,6 +1157,8 @@ def _build_panel_from_charts(
             tradable=[False] * n_days,
             is_st=[False] * n_days,
             in_universe=[True] * n_days,
+            open_evidence=["unknown"] * n_days,
+            open_tradable=[False] * n_days,
         )
         # 静态快照估值/ST 仅对最新交易日有效，严禁向历史日期回填造成未来基本面泄露。
         snap_pe = float(meta["pe_dynamic"]) if meta.get("pe_dynamic") is not None else None
@@ -1144,14 +1201,24 @@ def _build_panel_from_charts(
             s.adj_open[idx] = op
             s.adj_high[idx] = hi
             s.adj_low[idx] = lo
-            s.prev_close[idx] = prev_c if prev_c is not None else op
+            s.prev_close[idx] = float(b["previous_close"]) if b.get("previous_close") is not None else prev_c
             s.volume[idx] = vol
             s.turnover[idx] = turn
             s.pe[idx] = pe_v
             s.pb[idx] = pb_v
             s.roe[idx] = roe_v
             s.is_st[idx] = bool(b["is_st"]) if "is_st" in b else (snap_st if is_latest else False)
-            s.tradable[idx] = cl is not None and cl > 0.0 and vol > 0.0
+            # 收盘筛选仍要求有成交量；开盘只读独立状态和开盘印记。普通日线仅能作图表回测。
+            s.tradable[idx] = cl is not None and cl > 0 and vol > 0 and ("tradable" not in b or b["tradable"] in (True, 1))
+            if "open_tradable" in b or "tradable" in b:
+                state = b["open_tradable"] if "open_tradable" in b else b["tradable"]
+                s.open_tradable[idx] = state in (True, 1)
+                if b.get("price_basis") == "raw":
+                    s.open_evidence[idx] = "raw"
+            else:
+                s.open_tradable[idx] = op is not None and op > 0 and not b.get("suspended", False)
+            if b.get("price_basis") == "qfq":
+                s.open_evidence[idx] = "adjusted_chart"
             if cl is not None and cl > 0.0:
                 prev_c = cl
         _build_series_prefixes(s)
@@ -1699,22 +1766,26 @@ def _score_universe_at(
                 "reason": reason,
             }
         )
-    scored.sort(key=lambda x: x["score"], reverse=True)
+    # 数据库无序扫描和追加日线都不能改变同分时的席位。
+    scored.sort(key=lambda x: (-x["score"], x["code"]))
     return regime, regime_note, scored
 
 
 def _can_fill_at_open(s: _Series, t: int, day: str, side: str) -> tuple[bool, str]:
-    """核验 T+1 开盘是否满足 A 股可成交约束（非停牌、有量、未封一字涨跌停）。"""
-    if not s.tradable[t] or s.volume[t] <= 0.0 or s.open[t] is None or s.adj_open[t] is None:
-        return False, "停牌或无成交量顺延"
-    raw_open = float(s.open[t])
-    pc = s.prev_close[t]
-    if pc is not None and pc > 0.0:
-        limit_down, limit_up = market_feed.calc_price_limits(s.code, pc, is_st=s.is_st[t], day=day)
-        if side == "buy" and limit_up is not None and raw_open >= limit_up - 1e-4:
-            return False, "开盘触及涨停无法买入"
-        if side == "sell" and limit_down is not None and raw_open <= limit_down + 1e-4:
-            return False, "开盘触及跌停无法卖出"
+    """只使用开盘时有效的交易状态、当日开盘价及涨跌停依据。"""
+    status = s.tradable if s.open_tradable is None else s.open_tradable
+    if not status[t]:
+        return False, "停牌或不可交易"
+    raw_open = s.open[t]
+    if any(v is None or not math.isfinite(v) or v <= 0 for v in (raw_open, s.adj_open[t])):
+        return False, "缺少开盘或份额换算依据"
+    limit_down, limit_up = market_feed.calc_price_limits(s.code, s.prev_close[t], is_st=s.is_st[t], day=day)
+    if limit_up is None or limit_down is None:
+        return False, "缺少涨跌停价依据"
+    if side == "buy" and raw_open >= limit_up:
+        return False, "开盘触及涨停无法买入"
+    if side == "sell" and raw_open <= limit_down:
+        return False, "开盘触及跌停无法卖出"
     return True, ""
 
 
@@ -1750,9 +1821,14 @@ def run_portfolio_backtest(
     initial_cash: float = 1_000_000.0,
     lookback_days: int | None = None,
     end_date: str | None = None,
+    slippage_bps: float = SLIPPAGE_BPS,
     feed: market_feed.MarketFeed | None = None,
+    restated_fees: bool = False,
+    _study=None,
 ) -> dict:
-    """运行严格零未来函数（T日收盘信号 -> T+1日开盘撮合、支持时点截止日 end_date 严格截断）的 A 股组合历史回测。"""
+    """T 日收盘冻结权重、次日开盘撮合。保留默认万五滑点，零滑点用于与自动模拟同口径核对。"""
+    if type(slippage_bps) not in (float, int) or not 0 <= slippage_bps < 10_000:
+        raise ValueError("回测滑点须为 0 至不足 10000 基点的数值")
     if strategy_id not in STRATEGY_BY_ID:
         raise ValueError(f"未知的量化策略标识：{strategy_id}")
     spec = STRATEGY_BY_ID[strategy_id]
@@ -1777,7 +1853,8 @@ def run_portfolio_backtest(
         clean_end_date = ed_txt
 
     feed = feed or market_feed.default_feed()
-    panel = _resolve_panel(db, strategy_id, eff_pool, feed=feed)
+    panel = _study.panel if _study else _resolve_panel(db, strategy_id, eff_pool, feed=feed)
+    rank = _study.rank if _study else _score_universe_at
     eff_n_days = bisect_right(panel.dates, clean_end_date) if clean_end_date is not None else len(panel.dates)
     warmup = 62 if eff_n_days >= 120 else max(22, eff_n_days // 4)
     if lookback_days is not None and type(lookback_days) is int and lookback_days >= 40:
@@ -1795,17 +1872,19 @@ def run_portfolio_backtest(
         eff_pool,
         tuple(sorted(clean_params.items())),
         init_cash,
+        slippage_bps,
+        restated_fees,
         start_t,
         eff_n_days,
     )
     with _BACKTEST_LOCK:
-        bt_hit = _BACKTEST_CACHE.get(bt_cache_key)
+        bt_hit = None if _study else _BACKTEST_CACHE.get(bt_cache_key)
     if bt_hit is not None:
         return _clone_backtest_result(bt_hit)
 
     cash = init_cash
     positions: dict[str, dict] = {}
-    # pending_sells: code -> reason; pending_trims: code -> (target_keep_val, reason); pending_buys: list[(code, target_val, reason, atr_opt)]
+    # 收盘只留权重，目标金额必须按次日开盘组合权益重算。
     pending_sells: dict[str, str] = {}
     pending_trims: dict[str, tuple[float, str]] = {}
     pending_buys: list[tuple[str, float, str, float | None]] = []
@@ -1838,7 +1917,33 @@ def run_portfolio_backtest(
     total_closed = 0
     gross_profit = 0.0
     gross_loss = 0.0
-    slip = SLIPPAGE_BPS / 10_000.0
+    slip = slippage_bps / 10_000.0
+
+    def simulation_fee(code, side, amount, day):
+        if restated_fees:
+            return workbench_v2.calc_trade_fee(code, side, amount)
+        return workbench_v2.ledger_fee(code, side, amount, day)
+
+    def opening_equity_fen(t: int) -> int | None:
+        # 缺少任一持仓的开盘依据，不得借用当日收盘、前一日市值或申报成本。
+        equity_fen = round(cash * 100)
+        for code, pos in positions.items():
+            mark = panel.series[code].adj_open[t]
+            if mark is None or not math.isfinite(mark) or mark <= 0:
+                return None
+            equity_fen += round(pos["adj_units"] * mark * 100)
+        return equity_fen
+
+    def opening_evidence(s: _Series, t: int) -> str:
+        return "unknown" if s.open_evidence is None else s.open_evidence[t]
+
+    def queue_buy(code, weight, reason, atr):
+        if code != SAFE_HAVEN_ETF:
+            weight = min(weight, single_cap)
+        close = panel.series[code].close[t]
+        # 冻结时若连一手都不够，不到次晨用降价后的名额递补。
+        if close is not None and _round_buy_qty(code, equity * weight, close):
+            pending_buys.append((code, weight, reason, atr))
 
     for t in range(start_t, eff_n_days):
         day = panel.dates[t]
@@ -1846,28 +1951,18 @@ def run_portfolio_backtest(
 
         # Step 1：第 t 日开盘按真实规则撮合 T-1 日排队委托（先卖后买）
         if pending_sells:
-            still_sells: dict[str, str] = {}
-            for code, reason in list(pending_sells.items()):
-                pos = positions.get(code)
-                if pos is None:
+            for code, reason in pending_sells.items():
+                pos = positions[code]
+                if pos["acquired_t"] >= t or opening_equity_fen(t) is None:
                     continue
-                if pos["acquired_t"] >= t:
-                    still_sells[code] = reason
-                    continue
-                s = panel.series.get(code)
-                if s is None:
-                    continue
+                s = panel.series[code]
                 ok, _ = _can_fill_at_open(s, t, day, "sell")
                 if not ok:
-                    still_sells[code] = reason
                     continue
                 adj_sell_p = float(s.adj_open[t]) * (1.0 - slip)
                 raw_sell_p = float(s.open[t]) * (1.0 - slip)
-                if adj_sell_p <= 0.0 or raw_sell_p <= 0.0:
-                    still_sells[code] = reason
-                    continue
                 amount = round(pos["adj_units"] * adj_sell_p, 2)
-                fee = workbench_v2.calc_trade_fee(code, "sell", amount)
+                fee = simulation_fee(code, "sell", amount, day)
                 cash += amount - fee
                 pnl = amount - fee - pos["cost_basis"]
                 display_qty = max(1, int(round(amount / raw_sell_p)))
@@ -1887,16 +1982,22 @@ def run_portfolio_backtest(
                         "side": "sell",
                         "quantity": display_qty,
                         "price": round(raw_sell_p, 3 if s.is_etf else 2),
+                        "amount": amount,
+                        "open_price": s.open[t],
+                        "open_evidence": opening_evidence(s, t),
+                        "budget_fen": round(pos["adj_units"] * s.adj_open[t] * 100),
+                        "cash_after_fen": round(cash * 100),
                         "fee": fee,
                         "pnl": round(pnl, 2),
                         "reason": reason,
                     }
                 )
                 del positions[code]
-            pending_sells = still_sells
+            # 开盘未成交不追单；如收盘后仍需卖出，按当日可见输入重新产生信号。
+            pending_sells = {}
 
         if pending_trims:
-            for code, (keep_val, reason) in list(pending_trims.items()):
+            for code, (weight, reason) in pending_trims.items():
                 pos = positions.get(code)
                 if pos is None or pos["acquired_t"] >= t:
                     continue
@@ -1908,21 +2009,21 @@ def run_portfolio_backtest(
                     continue
                 adj_sell_p = float(s.adj_open[t]) * (1.0 - slip)
                 raw_sell_p = float(s.open[t]) * (1.0 - slip)
-                if adj_sell_p <= 0.0 or raw_sell_p <= 0.0:
+                eq_fen = opening_equity_fen(t)
+                if eq_fen is None:
                     continue
-                cur_val = pos["adj_units"] * adj_sell_p
-                excess_val = cur_val - keep_val
-                if excess_val <= raw_sell_p * 100.0:
+                value_fen = round(pos["adj_units"] * s.adj_open[t] * 100)
+                trim_fen = value_fen - int(eq_fen * Decimal(str(weight)))
+                if trim_fen * 100 <= eq_fen * 8:
                     continue
-                sell_qty = _round_buy_qty(code, excess_val, raw_sell_p)
-                if sell_qty <= 0:
+                sell_qty = _round_buy_qty(code, trim_fen * 10, round(s.open[t] * 1000))
+                available = round(pos["adj_units"] * adj_sell_p / raw_sell_p)
+                if not 0 < sell_qty < available:
                     continue
-                sell_amount = round(min(cur_val, sell_qty * raw_sell_p), 2)
-                frac = min(1.0, sell_amount / cur_val) if cur_val > 0.0 else 0.0
-                if frac <= 0.0 or frac >= 0.999:
-                    continue
-                fee = workbench_v2.calc_trade_fee(code, "sell", sell_amount)
-                cost_part = pos["cost_basis"] * frac
+                sell_amount = round(sell_qty * raw_sell_p, 2)
+                frac = sell_qty / available
+                fee = simulation_fee(code, "sell", sell_amount, day)
+                cost_part = workbench_v2._prorate_cents(round(pos["cost_basis"] * 100), sell_qty, available) / 100
                 pnl = sell_amount - fee - cost_part
                 cash += sell_amount - fee
                 pos["adj_units"] *= 1.0 - frac
@@ -1944,6 +2045,11 @@ def run_portfolio_backtest(
                         "side": "sell",
                         "quantity": sell_qty,
                         "price": round(raw_sell_p, 3 if s.is_etf else 2),
+                        "amount": sell_amount,
+                        "open_price": s.open[t],
+                        "open_evidence": opening_evidence(s, t),
+                        "budget_fen": trim_fen,
+                        "cash_after_fen": round(cash * 100),
                         "fee": fee,
                         "pnl": round(pnl, 2),
                         "reason": reason,
@@ -1952,7 +2058,7 @@ def run_portfolio_backtest(
             pending_trims = {}
 
         if pending_buys:
-            for code, target_val, reason, atr_opt in pending_buys:
+            for code, weight, reason, atr_opt in pending_buys:
                 if code not in positions and len(positions) >= max_pos:
                     continue
                 if code in positions and strategy_id != "etf_rotation":
@@ -1963,36 +2069,44 @@ def run_portfolio_backtest(
                 ok, _ = _can_fill_at_open(s, t, day, "buy")
                 if not ok:
                     continue
-                # 用当日真实未复权开盘价做 A 股整手定仓（防止高复权因子老牌蓝筹被误判买不起 1 手），
-                # 再换算为后复权份额 adj_units 连续盯市与结算，兼顾真实可买性与除权分红总收益。
-                raw_exec_p = float(s.open[t]) * (1.0 + slip)
-                adj_exec_p = float(s.adj_open[t]) * (1.0 + slip)
-                if raw_exec_p <= 0.0 or adj_exec_p <= 0.0:
+                eq_fen = opening_equity_fen(t)
+                if eq_fen is None:
                     continue
-                cur_eq_est = cash + sum(
-                    p["adj_units"] * float(panel.series[c].adj_open[t] or panel.series[c].adj_close[t] or p["last_mark"])
-                    for c, p in positions.items()
-                    if c in panel.series
-                )
-                existing_val = positions[code]["adj_units"] * adj_exec_p if code in positions else 0.0
-                cap_ratio = 1.0 if (strategy_id == "etf_rotation" and code == SAFE_HAVEN_ETF) else single_cap
-                cap_budget = max(0.0, cur_eq_est * cap_ratio - existing_val)
-                budget = min(target_val, cap_budget, cash * 0.996)
-                qty = _round_buy_qty(code, budget, raw_exec_p)
-                if qty <= 0:
+                # 实际仓位按开盘计，手续费逐单扣除后再算下一个目标的可用预算。
+                raw_exec_p = s.open[t] * (1.0 + slip)
+                adj_exec_p = s.adj_open[t] * (1.0 + slip)
+                existing = round(positions[code]["adj_units"] * s.adj_open[t] * 100) if code in positions else 0
+                gap = int(eq_fen * Decimal(str(weight))) - existing
+                if code in positions and gap * 100 <= eq_fen * 8:
                     continue
-                amount = raw_exec_p * qty
-                fee = workbench_v2.calc_trade_fee(code, "buy", amount)
-                if amount + fee > cash:
-                    qty = _round_buy_qty(code, max(0.0, cash - fee - 10.0), raw_exec_p)
+                cash_fen = round(cash * 100)
+                price_mills = round(s.open[t] * 1000) * (1 + slip)
+                if restated_fees or day >= workbench_v2.FEE_V2_START:
+                    budget_fen = min(gap, cash_fen)
+                    qty, gross_fen, fee_fen = _funded_buy(code, price_mills, gap, cash_fen, day,
+                                                          restated=restated_fees)
+                    if not qty:
+                        continue
+                    amount, fee = gross_fen / 100, fee_fen / 100
+                else:
+                    # 旧版按原预留算法重放，不改变已归档的数量及现金。
+                    budget_fen = min(gap, cash_fen * 996 // 1000)
+                    qty = _round_buy_qty(code, budget_fen * 10, price_mills)
                     if qty <= 0:
                         continue
-                    amount = raw_exec_p * qty
-                    fee = workbench_v2.calc_trade_fee(code, "buy", amount)
-                if amount + fee > cash:
-                    continue
-                cash -= amount + fee
-                adj_units = amount / adj_exec_p
+                    amount = round(raw_exec_p * qty, 2)
+                    fee = simulation_fee(code, "buy", amount, day)
+                    if round((amount + fee) * 100) > cash_fen:
+                        budget_fen = max(0, cash_fen - round(fee * 100) - 1000)
+                        qty = _round_buy_qty(code, budget_fen * 10, price_mills)
+                        if qty <= 0:
+                            continue
+                        amount = round(raw_exec_p * qty, 2)
+                        fee = simulation_fee(code, "buy", amount, day)
+                    if round((amount + fee) * 100) > cash_fen:
+                        continue
+                cash = round(cash - amount - fee, 2)
+                adj_units = raw_exec_p * qty / adj_exec_p
                 total_traded_notional += amount
                 if code in positions:
                     old = positions[code]
@@ -2028,6 +2142,11 @@ def run_portfolio_backtest(
                         "side": "buy",
                         "quantity": qty,
                         "price": round(raw_exec_p, 3 if s.is_etf else 2),
+                        "amount": amount,
+                        "open_price": s.open[t],
+                        "open_evidence": opening_evidence(s, t),
+                        "budget_fen": budget_fen,
+                        "cash_after_fen": round(cash * 100),
                         "fee": fee,
                         "pnl": None,
                         "reason": reason,
@@ -2074,10 +2193,13 @@ def run_portfolio_backtest(
             }
         )
 
+        if _study:
+            curve[-1]["equity_fen"] = round(equity * 100)
+
         # 末日只计算最新一期信号预览，不再排队 T+1 成交。
         is_last_day = t == eff_n_days - 1
         if is_last_day:
-            regime, regime_note, latest_ranked = _score_universe_at(panel, t, strategy_id, clean_params, prev_regime=regime)
+            regime, regime_note, latest_ranked = rank(panel, t, strategy_id, clean_params, prev_regime=regime)
             break
 
         # Step 3a：O(1) 评估大盘择时状态（非调仓日避免重复扫描全市场 381 只股票）
@@ -2136,7 +2258,7 @@ def run_portfolio_backtest(
         if regime_reentry or (t - last_rebal_t) >= rebal_days:
             last_rebal_t = t
 
-        regime, regime_note, ranked = _score_universe_at(panel, t, strategy_id, clean_params, prev_regime=regime)
+        regime, regime_note, ranked = rank(panel, t, strategy_id, clean_params, prev_regime=regime)
         rank_pos = {item["code"]: idx + 1 for idx, item in enumerate(ranked)}
         if strategy_id == "etf_rotation":
             target_codes = {item["code"] for item in ranked}
@@ -2146,28 +2268,25 @@ def run_portfolio_backtest(
             total_w = sum(float(it.get("weight_hint", 1.0)) for it in ranked) or 1.0
             for item in ranked:
                 code = item["code"]
-                target_val = equity * (float(item.get("weight_hint", 1.0)) / total_w)
+                weight = item["weight_hint"] / total_w
                 if code in positions:
                     if code == SAFE_HAVEN_ETF and code not in pending_sells:
-                        s_cur = panel.series[code]
-                        cur_mark = float(s_cur.adj_close[t] or positions[code]["last_mark"])
-                        cur_val = positions[code]["adj_units"] * cur_mark
-                        if target_val - cur_val > equity * 0.08:
-                            pending_buys.append((code, target_val - cur_val, item["reason"], None))
-                        elif cur_val - target_val > equity * 0.08:
-                            pending_trims[code] = (target_val, "国债ETF避险减仓释放风险仓位")
+                        current = positions[code]["adj_units"] * positions[code]["last_mark"]
+                        if equity * weight - current > equity * 0.08:
+                            queue_buy(code, weight, item["reason"], None)
+                        elif current - equity * weight > equity * 0.08:
+                            pending_trims[code] = (weight, "国债ETF避险减仓释放风险仓位")
                     continue
-                pending_buys.append((code, target_val, item["reason"], None))
+                queue_buy(code, weight, item["reason"], None)
         elif strategy_id in ("turtle_breakout", "short_reversal"):
             active_count = len([c for c in positions if c not in pending_sells])
             open_slots = max(0, max_pos - active_count)
             if open_slots > 0:
                 picks = [it for it in ranked if it["code"] not in positions][:open_slots]
                 w_sum = sum(float(it.get("weight_hint", 1.0)) for it in picks) or 1.0
-                avail_for_slots = equity * (open_slots / max_pos)
                 for item in picks:
-                    target_val = avail_for_slots * (float(item.get("weight_hint", 1.0)) / w_sum)
-                    pending_buys.append((item["code"], target_val, item["reason"], item.get("atr")))
+                    weight = item["weight_hint"] / w_sum * (open_slots / max_pos)
+                    queue_buy(item["code"], weight, item["reason"], item.get("atr"))
         else:
             # 截面排名轮动 + 持仓缓冲带（降低无谓换手）
             for code in list(positions.keys()):
@@ -2179,10 +2298,15 @@ def run_portfolio_backtest(
             kept_codes = [c for c in positions if c not in pending_sells]
             open_slots = max(0, max_pos - len(kept_codes))
             if open_slots > 0:
-                picks = [it for it in ranked if it["code"] not in positions][:open_slots]
-                slot_val = equity / max_pos
-                for idx, item in enumerate(picks, start=1):
-                    pending_buys.append((item["code"], slot_val, f"排名第 {rank_pos[item['code']]} · {item['reason']}", None))
+                # 先按原名次处理续持和退出，递补只允许影响收盘后的新仓队列。
+                available = [it for it in ranked if it["code"] not in positions]
+                if _study:
+                    available = _study.entries(available, t, equity, max_pos, single_cap)
+                picks = available[:open_slots]
+                weight_sum = sum(it["weight_hint"] for it in picks)
+                for item in picks:
+                    weight = item["weight_hint"] / weight_sum * (open_slots / max_pos)
+                    queue_buy(item["code"], weight, f"排名第 {rank_pos[item['code']]} · {item['reason']}", None)
 
     # 计算综合绩效指标
     trading_days = len(curve)
@@ -2238,7 +2362,7 @@ def run_portfolio_backtest(
         if (s_obj.is_etf if is_etf_strat else not s_obj.is_etf)
         and _first_active_univ_index(s_obj) < eff_n_days
     )
-    has_surv_bias = panel.universe_mode == "live_active_lookback"
+    has_surv_bias = panel.universe_mode in ("live_active_lookback", "research_static")
 
     bt_result = {
         "strategy_id": strategy_id,
@@ -2247,6 +2371,9 @@ def run_portfolio_backtest(
         "pool_label": POOL_LABELS[eff_pool],
         "params": clean_params,
         "data_source": panel.data_source,
+        "benchmark_code": panel.bench_code,
+        "slippage_bps": slippage_bps,
+        "fee_version": workbench_v2.FEE_VERSION if restated_fees else "ledger-by-trade-date",
         "universe_mode": panel.universe_mode,
         "universe_label": panel.universe_label,
         "has_survivorship_bias": has_surv_bias,
@@ -2271,10 +2398,13 @@ def run_portfolio_backtest(
         "annual_turnover_pct": round(annual_turnover, 1),
         "regime": regime,
         "regime_note": regime_note,
-        "equity_curve": _downsample_curve(curve),
+        "equity_curve": curve if _study else _downsample_curve(curve),
         "recent_trades": list(reversed(trades[-40:])),
         "current_signals": current_signals,
     }
+    if _study:
+        bt_result["diagnostics"] = _study.diagnostics(trades, positions, curve, init_cash, equity)
+        return bt_result  # 研究窗口单独汇总，不能挤占已有的普通回测缓存。
     with _BACKTEST_LOCK:
         if len(_BACKTEST_CACHE) >= 128 and bt_cache_key not in _BACKTEST_CACHE:
             _BACKTEST_CACHE.clear()
@@ -2398,66 +2528,27 @@ def _bot_quote_price(code: str, quotes: dict[str, dict], fallback: float) -> tup
     return fallback, False, CORE_ETF_NAMES.get(code, code), False
 
 
-def _record_bot_order(
-    db,
-    bot_id: int,
-    *,
-    trade_date: str,
-    signal_date: str,
-    code: str,
-    name: str,
-    side: str,
-    quantity: int,
-    exec_price: float,
-    amount: float,
-    fee: float,
-    status: str,
-    realized_pnl: float | None,
-    reason: str,
-    stamp: str,
-) -> None:
-    db.execute(
-        """
-        INSERT INTO v2_quant_orders(
-            bot_id, trade_date, signal_date, code, name, side, quantity,
-            exec_price, amount, fee, status, realized_pnl, reason, created_at
-        )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            bot_id,
-            trade_date,
-            signal_date,
-            code,
-            name,
-            side,
-            quantity,
-            round(exec_price, 3 if market_feed.is_etf_code(code) else 2),
-            round(amount, 2),
-            round(fee, 2),
-            status,
-            round(realized_pnl, 2) if realized_pnl is not None else None,
-            reason[:180],
-            stamp,
-        ),
-    )
-
-
-def _upsert_bot_nav(
-    db,
-    bot_id: int,
-    *,
-    day: str,
-    equity: float,
-    cash: float,
-    market_value: float,
-    initial_cash: float,
-    bench_close: float | None,
-    pos_count: int,
-    regime_note: str,
-) -> None:
-    cash_r = round(cash, 2)
-    mv_r = round(market_value, 2)
+def _record_close(db, bot, positions, cycle, stamp: str) -> float:
+    """只用同日收盘证据计算净值和回撤。开盘成交与预算均不写入曲线。"""
+    day, _, regime_note, _, quotes, bench_close, panel = cycle
+    for code in positions:
+        q = quotes.get(code, {})
+        price = q.get('price')
+        if (q.get('trade_date') != day or q.get('out_of_order') or type(price) not in (int, float)
+                or not math.isfinite(price) or price <= 0):
+            raise market_feed.MarketDataError(f'{code} 缺少同日收盘估值，暂不结算')
+        # 部分源只标出开盘时点，此时必须有当日日线收盘价交叉核实。
+        quoted = q.get('quote_at')
+        fetched = q.get('fetched_at', stamp)
+        if (not isinstance(quoted, str) or not isinstance(fetched, str)
+                or not day + ' 09:30:00' <= quoted <= fetched <= stamp
+                or (quoted < day + ' 15:00:00'
+                    and (code not in panel.series or panel.series[code].close[-1] != price))):
+            raise market_feed.MarketDataError(f'{code} 收盘时点待核实，暂不结算')
+    bot_id = bot['id']
+    initial_cash = bot['initial_cash']
+    cash_r = round(bot['cash'], 2)
+    mv_r = round(sum(p['quantity'] * quotes[c]['price'] for c, p in positions.items()), 2)
     eq_r = round(cash_r + mv_r, 2)
     first_nav = db.execute(
         "SELECT benchmark_close FROM v2_quant_nav WHERE bot_id = ? AND benchmark_close IS NOT NULL ORDER BY day ASC LIMIT 1",
@@ -2466,7 +2557,17 @@ def _upsert_bot_nav(
     bench_base = float(first_nav["benchmark_close"]) if first_nav is not None else bench_close
     bench_ret = ((bench_close / bench_base - 1.0) * 100.0) if (bench_close and bench_base and bench_base > 0.0) else 0.0
     ret_pct = (eq_r / initial_cash - 1.0) * 100.0 if initial_cash > 0.0 else 0.0
-    db.execute(
+    # 升级当天若有旧开盘临时点，峰值和回撤也曾受它影响，只按此前正式收盘重新起算。
+    peak, drawdown = bot['peak_equity'], bot['max_drawdown_pct']
+    provisional = db.execute("""SELECT 1 FROM v2_quant_nav WHERE bot_id=? AND day=?
+                                AND regime_note='目标日开盘模拟'""", (bot_id, day)).fetchone()
+    if provisional:
+        peak, drawdown = initial_cash, 0
+        for prior in db.execute("""SELECT equity FROM v2_quant_nav WHERE bot_id=? AND day<?
+                                   AND regime_note<>'目标日开盘模拟' ORDER BY day""", (bot_id, day)):
+            peak = max(peak, prior['equity'])
+            drawdown = max(drawdown, round((peak - prior['equity']) / peak * 100, 2))
+    inserted = db.execute(
         """
         INSERT INTO v2_quant_nav(
             bot_id, day, equity, cash, market_value, return_pct,
@@ -2482,6 +2583,7 @@ def _upsert_bot_nav(
             benchmark_return_pct = excluded.benchmark_return_pct,
             position_count = excluded.position_count,
             regime_note = excluded.regime_note
+        WHERE v2_quant_nav.regime_note = '目标日开盘模拟'
         """,
         (
             bot_id,
@@ -2492,14 +2594,21 @@ def _upsert_bot_nav(
             round(ret_pct, 2),
             round(bench_close, 4) if bench_close is not None else None,
             round(bench_ret, 2),
-            pos_count,
+            len(positions),
             regime_note[:160],
         ),
     )
+    if inserted.rowcount != 1:
+        raise RuntimeError('已有收盘净值，拒绝覆盖策略历史')
+    peak = max(peak, eq_r)
+    drawdown = max(drawdown, round((peak - eq_r) / peak * 100, 2))
+    db.execute('UPDATE v2_quant_bots SET peak_equity=?, max_drawdown_pct=? WHERE id=?',
+               (peak, drawdown, bot_id))
+    return eq_r
 
 
-def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None) -> dict:
-    """创建一个独立账本的自动量化模拟策略舱，并按当日真实行情完成初始建仓与建档。"""
+def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None, predecessor_id: int | None = None) -> dict:
+    """创建独立策略舱，收盘信号不产生当日成交。"""
     feed = feed or market_feed.default_feed()
     workbench_v2.ensure_v2_schema(db, feed=feed)
     if not isinstance(payload, dict):
@@ -2509,7 +2618,7 @@ def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None)
         raise ValueError(f"未知的量化策略：{strategy_id}")
     spec = STRATEGY_BY_ID[strategy_id]
 
-    existing_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots").fetchone()[0])
+    existing_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
     if existing_cnt >= MAX_BOTS_PER_USER:
         raise ValueError(f"每个账户最多同时维护 {MAX_BOTS_PER_USER} 个自动策略舱，请先删除不需要的策略")
 
@@ -2528,566 +2637,291 @@ def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None)
     raw_name = str(payload.get("name") or "").strip()
     bot_name = raw_name[:32] if raw_name else f"{spec['name']} · #{existing_cnt + 1}"
 
-    latest_date, regime, regime_note, ranked, quotes, bench_close, _panel = _live_signals_for_bot(
-        db, strategy_id, eff_pool, clean_params, [], prev_regime="risk_on", feed=feed
-    )
+    signal_input = _live_signals_for_bot(db, strategy_id, eff_pool, clean_params, [], prev_regime='risk_on', feed=feed)
     stamp = _now_iso(feed)
-    is_pg = db_backend.is_postgres_conn(db)
-
-    cash = initial_cash
-    max_pos = int(clean_params["max_positions"])
-    single_cap = float(clean_params["single_cap_pct"]) / 100.0
-    stop_ratio = float(clean_params["stop_loss_pct"]) / 100.0
-
+    latest_date = signal_input[0]
+    if latest_date > stamp[:10]:
+        raise ValueError('策略数据日期晚于当前日期')
+    params_json = json.dumps(clean_params, ensure_ascii=False)
     with db_backend.transaction(db):
-        if is_pg:
-            bot_id = int(
-                db.execute(
-                    """
-                    INSERT INTO v2_quant_bots(
-                        name, strategy_id, status, pool, initial_cash, cash, params_json,
-                        started_date, last_run_date, last_rebalance_date, last_synced_at,
-                        regime_state, regime_note, realized_pnl, peak_equity, max_drawdown_pct,
-                        total_trades, win_trades, closed_trades, created_at
-                    )
-                    VALUES(?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0.0, 0, 0, 0, ?)
-                    RETURNING id
-                    """,
-                    (
-                        bot_name, strategy_id, eff_pool, initial_cash, cash,
-                        json.dumps(clean_params, ensure_ascii=False),
-                        latest_date, latest_date, latest_date, stamp,
-                        regime, regime_note, initial_cash, stamp,
-                    ),
-                ).fetchone()[0]
-            )
-        else:
-            cur = db.execute(
-                """
-                INSERT INTO v2_quant_bots(
-                    name, strategy_id, status, pool, initial_cash, cash, params_json,
-                    started_date, last_run_date, last_rebalance_date, last_synced_at,
-                    regime_state, regime_note, realized_pnl, peak_equity, max_drawdown_pct,
-                    total_trades, win_trades, closed_trades, created_at
-                )
-                VALUES(?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0.0, 0, 0, 0, ?)
-                """,
-                (
-                    bot_name, strategy_id, eff_pool, initial_cash, cash,
-                    json.dumps(clean_params, ensure_ascii=False),
-                    latest_date, latest_date, latest_date, stamp,
-                    regime, regime_note, initial_cash, stamp,
-                ),
-            )
-            bot_id = int(cur.lastrowid)
-
-        filled_count = 0
-        mv = 0.0
-        pos_count = 0
-        if regime != "risk_off" and ranked:
-            picks = ranked[:max_pos]
-            w_sum = sum(float(it.get("weight_hint", 1.0)) for it in picks) or 1.0
-            for idx, item in enumerate(picks, start=1):
-                code = item["code"]
-                px, trad, name, _ = _bot_quote_price(code, quotes, 0.0)
-                if px <= 0.0 or not trad:
-                    continue
-                q = quotes.get(code, {})
-                limit_up = q.get("limit_up")
-                if limit_up is not None and px >= float(limit_up) - 1e-4:
-                    _record_bot_order(
-                        db, bot_id, trade_date=latest_date, signal_date=latest_date,
-                        code=code, name=name, side="buy", quantity=0, exec_price=px,
-                        amount=0.0, fee=0.0, status="skipped", realized_pnl=None,
-                        reason=f"初始建仓触及涨停跳过（{item['reason']}）", stamp=stamp,
-                    )
-                    continue
-                cap_ratio = 1.0 if (strategy_id == "etf_rotation" and code == SAFE_HAVEN_ETF) else single_cap
-                target_val = min(initial_cash * (float(item.get("weight_hint", 1.0)) / w_sum), initial_cash * cap_ratio, cash * 0.996)
-                qty = _round_buy_qty(code, target_val, px)
-                if qty <= 0:
-                    continue
-                amount = px * qty
-                fee = workbench_v2.calc_trade_fee(code, "buy", amount)
-                if amount + fee > cash:
-                    qty = _round_buy_qty(code, max(0.0, cash - fee - 10.0), px)
-                    if qty <= 0:
-                        continue
-                    amount = px * qty
-                    fee = workbench_v2.calc_trade_fee(code, "buy", amount)
-                if amount + fee > cash:
-                    continue
-                cash -= amount + fee
-                mv += amount
-                pos_count += 1
-                filled_count += 1
-                # 买入手续费计入持仓均价成本，使已实现盈亏与现金账本完全闭环。
-                q_day = str(q.get("trade_date") or "")
-                buy_day = q_day if (len(q_day) == 10 and q_day > latest_date) else latest_date
-                avg_cost_incl_fee = (amount + fee) / qty
-                stop_p = round(px * (1.0 - stop_ratio), 3 if market_feed.is_etf_code(code) else 2)
-                reason = f"初始建仓（第 {idx} 名）· {item['reason']}"
-                db.execute(
-                    """
-                    INSERT INTO v2_quant_positions(
-                        bot_id, code, name, quantity, avg_cost, opened_date, last_buy_date,
-                        highest_price, stop_price, entry_reason
-                    )
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (bot_id, code, name, qty, avg_cost_incl_fee, buy_day, buy_day, px, stop_p, reason[:180]),
-                )
-                _record_bot_order(
-                    db, bot_id, trade_date=buy_day, signal_date=latest_date,
-                    code=code, name=name, side="buy", quantity=qty, exec_price=px,
-                    amount=amount, fee=fee, status="filled", realized_pnl=None,
-                    reason=reason, stamp=stamp,
-                )
-
-        cash_r = round(cash, 2)
-        mv_r = round(mv, 2)
-        equity = round(cash_r + mv_r, 2)
-        peak_eq = max(initial_cash, equity)
-        max_dd = round(max(0.0, (peak_eq - equity) / peak_eq * 100.0), 2)
-        db.execute(
-            """
-            UPDATE v2_quant_bots
-            SET cash = ?, peak_equity = ?, max_drawdown_pct = ?, total_trades = ?
-            WHERE id = ?
-            """,
-            (cash_r, round(peak_eq, 2), max_dd, filled_count, bot_id),
-        )
-        _upsert_bot_nav(
-            db, bot_id, day=latest_date, equity=equity, cash=cash_r, market_value=mv_r,
-            initial_cash=initial_cash, bench_close=bench_close, pos_count=pos_count, regime_note=regime_note,
-        )
-
+        returning = ' RETURNING id' if db_backend.is_postgres_conn(db) else ''
+        cur = db.execute("""INSERT INTO v2_quant_bots(
+            name, strategy_id, status, pool, initial_cash, cash, params_json, started_date,
+            last_synced_at, peak_equity, created_at, execution_version, predecessor_id)
+            VALUES(?,?,'active',?,?,?,?,?,?,?,?,'open-v2',?)""" + returning,
+            (bot_name, strategy_id, eff_pool, initial_cash, initial_cash, params_json, stamp[:10],
+             stamp, initial_cash, stamp, predecessor_id))
+        bot_id = int(cur.fetchone()[0] if returning else cur.lastrowid)
+        bot = dict(db.execute('SELECT * FROM v2_quant_bots WHERE id=?', (bot_id,)).fetchone())
+        _settle_close(db, bot, {}, signal_input, stamp)
     return get_bot_detail(db, bot_id, feed=feed)
 
 
-def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_feed.MarketFeed | None = None) -> dict:
-    """将指定自动策略舱推进至最新交易日：自动核验风控止损、择时避险、T+1 卖出与目标调仓买入。"""
-    feed = feed or market_feed.default_feed()
-    workbench_v2.ensure_v2_schema(db, feed=feed)
-    meta_row = db.execute("SELECT * FROM v2_quant_bots WHERE id = ?", (int(bot_id),)).fetchone()
-    if meta_row is None:
-        raise KeyError(f"未找到自动策略舱 #{bot_id}")
+def _lock_bot(db, bot_id: int) -> dict:
+    suffix = ' FOR UPDATE' if db_backend.is_postgres_conn(db) else ''
+    row = db.execute('SELECT * FROM v2_quant_bots WHERE id=?' + suffix, (bot_id,)).fetchone()
+    if row is None:
+        raise KeyError(f'未找到自动策略舱 #{bot_id}')
+    return dict(row)
 
-    strategy_id = str(meta_row["strategy_id"])
-    pool = str(meta_row["pool"])
-    params = normalize_strategy_params(strategy_id, json.loads(str(meta_row["params_json"])))
-    prev_regime = str(meta_row["regime_state"] or "risk_on")
-    held_codes = [
-        str(r["code"])
-        for r in db.execute("SELECT code FROM v2_quant_positions WHERE bot_id = ?", (int(bot_id),)).fetchall()
-    ]
 
-    # 网络行情、截面打分与分红除权事件预取均在事务锁外完成，避免持锁阻塞数据库连接池。
-    latest_date, regime, regime_note, ranked, quotes, bench_close, panel = _live_signals_for_bot(
-        db, strategy_id, pool, params, held_codes, prev_regime=prev_regime, feed=feed
-    )
-    corp_actions_map = workbench_v2.prefetch_corporate_actions(held_codes, feed=feed)
-    stamp = _now_iso(feed)
+def _unresolved_open(db, bot_id: int, day: str) -> bool:
+    return db.execute("""SELECT 1 FROM v2_quant_signals WHERE bot_id=? AND status='pending'
+                         AND (target_date<=? OR (target_date IS NULL AND signal_date<?)) LIMIT 1""",
+                      (bot_id, day, day)).fetchone() is not None
+
+
+def _settle_close(db, bot, positions, cycle, stamp: str) -> None:
+    """在同一写事务归档收盘、冻结下一期并推进完成日期，含无候选日。"""
+    day, regime, note, *_ = cycle
+    if day > stamp[:10] or (day == stamp[:10] and stamp[11:] < '15:00:00'):
+        return
+    if bot['last_run_date'] is not None and day <= bot['last_run_date']:
+        return
+    if _unresolved_open(db, bot['id'], day):
+        return
+    if workbench_v2._is_exchange_trading_day(db, day) != (True, True):
+        return
+    target, confirmed = workbench_v2.resolve_trade_date_offset(db, day)
+    if not confirmed:
+        target = None
+    if target is not None and stamp >= target + ' 09:30:00':
+        return
+    equity = _record_close(db, bot, positions, cycle, stamp)
+    rebalanced = _freeze_next_signals(db, bot, positions, cycle, stamp, target, equity)
+    db.execute('''UPDATE v2_quant_bots SET last_run_date=?, last_rebalance_date=?, last_synced_at=?,
+                  regime_state=?, regime_note=?, force_rebalance_date=NULL WHERE id=?''',
+               (day, day if rebalanced else bot['last_rebalance_date'], stamp, regime, note, bot['id']))
+
+
+def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | None, equity: float) -> bool:
+    day, regime, note, ranked, quotes, _, panel = cycle
+    params = json.loads(bot['params_json'])
+    strategy_id = bot['strategy_id']
+    max_pos = int(params['max_positions'])
+    rebal_days = int(params['rebalance_days'])
+    rank_buffer = int(round(max_pos * 1.8)) if strategy_id in ('low_vol_value', 'multifactor_core') else max_pos
+    stop_ratio = params['stop_loss_pct'] / 100
     t_latest = len(panel.dates) - 1
-    is_pg = db_backend.is_postgres_conn(db)
+    rebal_due = (bot['force_rebalance_date'] == day or bot['last_rebalance_date'] is None
+                 or strategy_id in ('turtle_breakout', 'short_reversal')
+                 or strategy_id == 'rsrs_timing' and bot['regime_state'] == 'risk_off' and regime == 'risk_on'
+                 or _trading_sessions_between(panel.dates, bot['last_rebalance_date'], day) >= rebal_days)
+    rank_pos = {it['code']: i for i, it in enumerate(ranked, start=1)}
+    sells = {}
+    for code, pos in positions.items():
+        px = quotes[code]['price']
+        if px > pos['highest_price']:
+            pos['highest_price'] = px
+            db.execute('UPDATE v2_quant_positions SET highest_price=? WHERE bot_id=? AND code=?', (px, bot['id'], code))
+        s_hist = panel.series.get(code)
+        if regime == 'risk_off' and strategy_id != 'etf_rotation':
+            sells[code] = note
+        elif code != SAFE_HAVEN_ETF and px <= pos['avg_cost'] * (1 - stop_ratio):
+            sells[code] = f"触及 {params['stop_loss_pct']:.0f}% 硬止损离场"
+        elif strategy_id == 'short_reversal':
+            sessions = _trading_sessions_between(panel.dates, pos['opened_date'], day)
+            ma10 = _series_ma(s_hist, t_latest, 10) if s_hist is not None else None
+            if px >= pos['avg_cost'] * 1.06:
+                sells[code] = '超跌反弹止盈 (+6%)'
+            elif sessions >= 2 and ma10 is not None and px >= ma10:
+                sells[code] = '均值回归站上MA10止盈'
+            elif sessions >= rebal_days:
+                sells[code] = '持满短线轮换期退出'
+        elif strategy_id == 'turtle_breakout':
+            lows = [v for v in s_hist.adj_low[max(0, t_latest - 10):t_latest] if v is not None] if s_hist is not None else []
+            atr = _series_atr(s_hist, t_latest, 14) if s_hist is not None else None
+            if lows and px < min(lows):
+                sells[code] = '跌破10日唐奇安低点'
+            elif atr is not None and px < pos['highest_price'] - 2 * atr:
+                sells[code] = '触及 2×ATR 移动止损'
+            elif atr is None and px <= pos['highest_price'] * (1 - min(0.12, stop_ratio)):
+                sells[code] = '高点回撤触及移动止损'
+        elif rebal_due and (code not in rank_pos or strategy_id != 'etf_rotation' and rank_pos[code] > rank_buffer):
+            sells[code] = '定期调仓：不再属于保留区间'
 
-    stop_ratio = float(params["stop_loss_pct"]) / 100.0
-    max_pos = int(params["max_positions"])
-    rebal_days = int(params["rebalance_days"])
-    single_cap = float(params["single_cap_pct"]) / 100.0
-    rank_buffer = int(round(max_pos * 1.8)) if strategy_id in ("low_vol_value", "multifactor_core") else max_pos
-    bot_name_for_notify = ""
-    new_trade_lines: list[str] = []
+    signals = [(c, positions[c]['name'], 'sell', 0, why) for c, why in sells.items()]
+    if rebal_due and (regime != 'risk_off' or strategy_id == 'etf_rotation'):
+        slots = max(0, max_pos - (len(positions) - len(sells)))
+        candidates = [it for it in ranked if it['code'] not in positions][:slots]
+        etf = strategy_id == 'etf_rotation'
+        weights = ranked if etf else candidates
+        total = sum(it['weight_hint'] for it in weights)
+        for item in weights:
+            code = item['code']
+            weight = item['weight_hint'] / total
+            side, why = 'buy', item['reason']
+            if not etf:
+                weight *= slots / max_pos
+            elif code == SAFE_HAVEN_ETF and code in positions:
+                diff = weight - positions[code]['quantity'] * quotes[code]['price'] / equity
+                if abs(diff) <= 0.08:
+                    continue
+                if diff < 0:
+                    side, why = 'sell', '国债 ETF 避险减仓'
+            elif item not in candidates:
+                continue
+            if code != SAFE_HAVEN_ETF:
+                weight = min(weight, params['single_cap_pct'] / 100)
+            signals.append((code, item['name'], side, weight, why))
+    decision = '待交易所日历确认' if target is None else '等待目标日开盘证据'
+    for seq, (code, name, side, weight, why) in enumerate(signals, 1):
+        status, explanation = 'pending', decision
+        # 收盘只筛除预算连一手都不够的目标，保留原排名与权重，不递补；成交量按次日开盘重算。
+        if side == 'buy' and code in quotes and quotes[code]['price'] is not None:
+            if not _round_buy_qty(code, equity * weight, quotes[code]['price']):
+                status, explanation = 'rejected', '信号日预算不足一手，未进入待执行名单'
+        db.execute('''INSERT INTO v2_quant_signals(bot_id,version,signal_date,available_at,target_date,code,name,
+                         side,seq,rank_num,weight,params_json,reason,status,decision,processed_at)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                   (bot['id'], bot['execution_version'], day, stamp, target, code, name, side, seq,
+                    rank_pos.get(code), weight, bot['params_json'], why, status, explanation,
+                    stamp if status == 'rejected' else None))
+    return rebal_due
 
+
+def _can_sync_day(bot, day: str) -> bool:
+    return (bot['execution_version'] == 'open-v2' and bot['status'] == 'active' and bot['archived_at'] is None
+            and (bot['last_run_date'] is None or bot['last_run_date'] < day)
+            and bot['last_synced_at'][:10] <= day)
+
+
+def _positions_locked(db, bot_id: int) -> dict:
+    return {r['code']: dict(r) for r in db.execute(
+        'SELECT * FROM v2_quant_positions WHERE bot_id=? ORDER BY opened_date, code', (bot_id,))}
+
+
+def _due_signals_locked(db, bot, stamp: str) -> list[dict]:
+    bot_id = bot['id']
+    day = stamp[:10]
+    signals = []
+    for row in db.execute("""SELECT * FROM v2_quant_signals WHERE bot_id=? AND status='pending'
+                           ORDER BY signal_date, side DESC, seq""", (bot_id,)).fetchall():
+        signal = dict(row)
+        if signal['target_date'] is None:
+            target, known = workbench_v2.resolve_trade_date_offset(db, signal['signal_date'])
+            if not known:
+                # 即使目标日期仍有歧义，信号形成后已经历的确定交易日也是有效期上界。
+                seen = bot['last_synced_at'][:10]
+                if (signal['signal_date'] < seen < day
+                        and workbench_v2._is_exchange_trading_day(db, seen) == (True, True)):
+                    db.execute("""UPDATE v2_quant_signals SET status='expired', decision='目标日未确认，已过可执行窗口',
+                                  processed_at=? WHERE id=?""", (stamp, signal['id']))
+                continue
+            db.execute('UPDATE v2_quant_signals SET target_date=? WHERE id=?', (target, signal['id']))
+            signal['target_date'] = target
+        if signal['target_date'] < day:
+            db.execute("""UPDATE v2_quant_signals SET status='expired', decision='已错过目标日，不追单',
+                       processed_at=? WHERE id=?""", (stamp, signal['id']))
+        elif signal['target_date'] == day:
+            signals.append(signal)
+    return signals
+
+
+def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_feed.MarketFeed | None = None) -> dict:
+    """开盘按冻结顺序独立入账。所有到期信号有结论后，才允许归档收盘并冻结下一期。"""
+    import quant_open
+    feed = market_feed.default_feed() if feed is None else feed
+    workbench_v2.ensure_v2_schema(db, feed=feed)
+    meta = db.execute('SELECT * FROM v2_quant_bots WHERE id=?', (bot_id,)).fetchone()
+    if meta is None:
+        raise KeyError(f'未找到自动策略舱 #{bot_id}')
+    stamp = _now_iso(feed)
+    day = stamp[:10]
+    if (not _can_sync_day(meta, day) or stamp[11:] < '09:30:00'
+            or workbench_v2._is_exchange_trading_day(db, day) != (True, True)):
+        return get_bot_detail(db, bot_id, feed=feed)
+
+    needed = [r[0] for r in db.execute("""SELECT code FROM v2_quant_signals WHERE bot_id=? AND status='pending'
+              AND (target_date IS NULL OR target_date=?)""", (bot_id, day))]
+    if needed:
+        held = db.execute('SELECT code FROM v2_quant_positions WHERE bot_id=?', (bot_id,))
+        needed = list(dict.fromkeys([*needed, *(r[0] for r in held)]))
+    quotes = feed.batch_quotes(needed) if needed else {}
+    actions = workbench_v2.prefetch_corporate_actions(needed, feed=feed)
+    notice = None
+    ready = False
     with db_backend.transaction(db):
-        # 写事务内对策略舱行加 FOR UPDATE 锁并重读最新持仓与现金，杜绝并发双击/定时任务叠加重复下单。
-        lock_sql = "SELECT * FROM v2_quant_bots WHERE id = ? FOR UPDATE" if is_pg else "SELECT * FROM v2_quant_bots WHERE id = ?"
-        row = db.execute(lock_sql, (int(bot_id),)).fetchone()
-        if row is None:
-            raise KeyError(f"未找到自动策略舱 #{bot_id}")
+        bot = _lock_bot(db, bot_id)
+        stamp = _now_iso(feed)
+        if _can_sync_day(bot, day) and stamp[:10] == day and stamp >= bot['last_synced_at']:
+            # 强制检查只对当日收盘有效。缺证据时保留请求，普通重试也能接续。
+            if force_rebalance and stamp[11:] >= '15:00:00' and bot['force_rebalance_date'] != day:
+                db.execute('UPDATE v2_quant_bots SET force_rebalance_date=? WHERE id=?', (day, bot_id))
+            signals = _due_signals_locked(db, bot, stamp)
+            if signals:
+                positions = _positions_locked(db, bot_id)
+                before = bot['total_trades']
+                quant_open.execute(db, bot, positions, signals, quotes, actions, stamp=stamp)
+                db.execute("""UPDATE v2_quant_bots SET cash=?, realized_pnl=?, total_trades=?, win_trades=?,
+                              closed_trades=?, last_synced_at=? WHERE id=?""",
+                           (bot['cash'], bot['realized_pnl'], bot['total_trades'], bot['win_trades'],
+                            bot['closed_trades'], stamp, bot_id))
+                if bot['total_trades'] > before:
+                    notice = workbench_v2.queue_alert(db, 'quant_rebalance', f'quant:{bot_id}:{day}:{bot["total_trades"]}', feed)
+            elif bot['last_synced_at'][:10] < day:
+                # 即使本次只处理了过期信号，也不能让旧工作线程再补上一日的收盘。
+                db.execute('UPDATE v2_quant_bots SET last_synced_at=? WHERE id=?', (stamp, bot_id))
+            ready = stamp[11:] >= '15:00:00' and not _unresolved_open(db, bot_id, day)
+    workbench_v2.start_delivery(db, notice, feed)
+    if ready:
+        held = [r[0] for r in db.execute('SELECT code FROM v2_quant_positions WHERE bot_id=?', (bot_id,))]
+        cycle = _live_signals_for_bot(db, bot['strategy_id'], bot['pool'], json.loads(bot['params_json']), held,
+                                      prev_regime=bot['regime_state'], feed=feed)
+        if cycle[0] == day:
+            closing_actions = workbench_v2.prefetch_corporate_actions(held, feed=feed)
+            with db_backend.transaction(db):
+                bot = _lock_bot(db, bot_id)
+                stamp = _now_iso(feed)
+                if stamp[:10] == day and stamp >= bot['last_synced_at'] and _can_sync_day(bot, day):
+                    positions = _positions_locked(db, bot_id)
+                    if any(not market_feed.is_etf_code(c) and c not in closing_actions for c in positions):
+                        raise market_feed.MarketDataError('持仓权益待核实，不生成新信号')
+                    bot['cash'] = workbench_v2.apply_quant_bot_corporate_actions_locked(
+                        db, bot_id, positions, bot['cash'], day, actions_by_code=closing_actions, stamp=stamp, quotes=cycle[4])
+                    db.execute('UPDATE v2_quant_bots SET cash=? WHERE id=?', (bot['cash'], bot_id))
+                    _settle_close(db, bot, positions, cycle, stamp)
+    return get_bot_detail(db, bot_id, feed=feed)
 
-        bot_name_for_notify = str(row["name"])
-        status = str(row["status"])
-        initial_cash = float(row["initial_cash"])
-        cash = float(row["cash"])
-        last_run_date = str(row["last_run_date"] or "")
-        last_rebal_date = str(row["last_rebalance_date"] or row["started_date"])
-        locked_prev_regime = str(row["regime_state"] or "risk_on")
-        realized_pnl_total = float(row["realized_pnl"])
-        peak_eq = float(row["peak_equity"])
-        max_dd = float(row["max_drawdown_pct"])
-        total_trades = int(row["total_trades"])
-        win_trades = int(row["win_trades"])
-        closed_trades = int(row["closed_trades"])
 
-        pos_rows = db.execute("SELECT * FROM v2_quant_positions WHERE bot_id = ?", (int(bot_id),)).fetchall()
-        positions = {
-            str(r["code"]): {
-                "code": str(r["code"]),
-                "name": str(r["name"]),
-                "quantity": int(r["quantity"]),
-                "avg_cost": float(r["avg_cost"]),
-                "opened_date": str(r["opened_date"]),
-                "last_buy_date": str(r["last_buy_date"]),
-                "highest_price": float(r["highest_price"]),
-                "stop_price": float(r["stop_price"]) if r["stop_price"] is not None else None,
-                "entry_reason": str(r["entry_reason"]),
-            }
-            for r in pos_rows
-        }
-        if corp_actions_map and positions:
-            cash = workbench_v2.apply_quant_bot_corporate_actions_locked(
-                db,
-                int(bot_id),
-                positions,
-                cash,
-                latest_date,
-                actions_by_code=corp_actions_map,
-                stamp=stamp,
-                quotes=quotes,
-            )
-
-        # 同交易日幂等：若当日已完成过自动同步且非手动强制调仓，仅刷新盯市净值，不重复发单。
-        already_ran_today = last_run_date == latest_date
-        sessions_since_rebal = _trading_sessions_between(panel.dates, last_rebal_date, latest_date)
-        regime_reentry = strategy_id == "rsrs_timing" and locked_prev_regime == "risk_off" and regime == "risk_on"
-        rebal_due = (
-            force_rebalance
-            or regime_reentry
-            or sessions_since_rebal >= rebal_days
-            or strategy_id in ("turtle_breakout", "short_reversal")
-        )
-        new_rebal_date = last_rebal_date
-
-        if status == "active" and (not already_ran_today or force_rebalance):
-            sells_to_run: dict[str, str] = {}
-            rank_pos = {it["code"]: idx + 1 for idx, it in enumerate(ranked)}
-            target_etf_map = {it["code"]: it for it in ranked} if strategy_id == "etf_rotation" else {}
-
-            for code, pos in list(positions.items()):
-                px, trad, _, _ = _bot_quote_price(code, quotes, pos["avg_cost"])
-                if px > pos["highest_price"]:
-                    pos["highest_price"] = px
-                s_hist = panel.series.get(code)
-                if regime == "risk_off" and strategy_id != "etf_rotation":
-                    sells_to_run[code] = regime_note
-                elif code != SAFE_HAVEN_ETF and px <= pos["avg_cost"] * (1.0 - stop_ratio):
-                    sells_to_run[code] = f"触及 {params['stop_loss_pct']:.0f}% 硬止损离场"
-                elif strategy_id == "short_reversal":
-                    held_sessions = _trading_sessions_between(panel.dates, pos["opened_date"], latest_date)
-                    ma10 = _series_ma(s_hist, t_latest, 10) if s_hist is not None else None
-                    if px >= pos["avg_cost"] * 1.06:
-                        sells_to_run[code] = "超跌反弹止盈 (+6%)"
-                    elif held_sessions >= 2 and ma10 is not None and px >= ma10:
-                        sells_to_run[code] = "均值回归站上MA10止盈"
-                    elif held_sessions >= rebal_days:
-                        sells_to_run[code] = f"持满 {rebal_days} 个交易日短线轮换退出"
-                elif strategy_id == "turtle_breakout":
-                    lows10 = (
-                        [s_hist.adj_low[i] for i in range(max(0, t_latest - 10), t_latest) if s_hist.adj_low[i] is not None]
-                        if s_hist is not None
-                        else []
-                    )
-                    atr14 = _series_atr(s_hist, t_latest, 14) if s_hist is not None else None
-                    if lows10 and px < min(lows10):
-                        sells_to_run[code] = "跌破10日唐奇安低点止盈/离场"
-                    elif atr14 is not None and px < pos["highest_price"] - 2.0 * atr14:
-                        sells_to_run[code] = "回撤触及 2×ATR 海龟移动止损"
-                    elif atr14 is None and px <= pos["highest_price"] * (1.0 - min(0.12, stop_ratio)):
-                        sells_to_run[code] = "高点回撤触及海龟移动止盈/止损"
-                elif rebal_due:
-                    if strategy_id == "etf_rotation":
-                        if code not in target_etf_map:
-                            sells_to_run[code] = "ETF 动量轮动切出"
-                    else:
-                        rk = rank_pos.get(code)
-                        if rk is None or rk > rank_buffer:
-                            sells_to_run[code] = f"定期调仓：综合排名跌出前 {rank_buffer} 名"
-
-            # 先执行可卖标的（严格遵守 T+1 与跌停拦截）
-            for code, reason in sells_to_run.items():
-                pos = positions[code]
-                px, trad, name, _is_st = _bot_quote_price(code, quotes, pos["avg_cost"])
-                if pos["last_buy_date"] >= latest_date:
-                    _record_bot_order(
-                        db, int(bot_id), trade_date=latest_date, signal_date=latest_date,
-                        code=code, name=name, side="sell", quantity=pos["quantity"],
-                        exec_price=px, amount=px * pos["quantity"], fee=0.0, status="skipped",
-                        realized_pnl=None, reason=f"T+1 锁仓顺延至次日卖出（原计划：{reason}）", stamp=stamp,
-                    )
-                    continue
-                if not trad or px <= 0.0:
-                    _record_bot_order(
-                        db, int(bot_id), trade_date=latest_date, signal_date=latest_date,
-                        code=code, name=name, side="sell", quantity=pos["quantity"],
-                        exec_price=px, amount=0.0, fee=0.0, status="skipped",
-                        realized_pnl=None, reason=f"停牌或无有效报价顺延（{reason}）", stamp=stamp,
-                    )
-                    continue
-                q = quotes.get(code, {})
-                limit_dn = q.get("limit_down")
-                if limit_dn is not None and px <= float(limit_dn) + 1e-4:
-                    _record_bot_order(
-                        db, int(bot_id), trade_date=latest_date, signal_date=latest_date,
-                        code=code, name=name, side="sell", quantity=pos["quantity"],
-                        exec_price=px, amount=0.0, fee=0.0, status="skipped",
-                        realized_pnl=None, reason=f"触及跌停无法卖出顺延（{reason}）", stamp=stamp,
-                    )
-                    continue
-
-                qty = pos["quantity"]
-                amount = round(px * qty, 2)
-                fee = workbench_v2.calc_trade_fee(code, "sell", amount)
-                cash += amount - fee
-                pnl = (px - pos["avg_cost"]) * qty - fee
-                realized_pnl_total += pnl
-                total_trades += 1
-                closed_trades += 1
-                if pnl > 0.0:
-                    win_trades += 1
-                db.execute("DELETE FROM v2_quant_positions WHERE bot_id = ? AND code = ?", (int(bot_id), code))
-                del positions[code]
-                _record_bot_order(
-                    db, int(bot_id), trade_date=latest_date, signal_date=latest_date,
-                    code=code, name=name, side="sell", quantity=qty, exec_price=px,
-                    amount=amount, fee=fee, status="filled", realized_pnl=pnl,
-                    reason=reason, stamp=stamp,
-                )
-                px_d = 3 if market_feed.is_etf_code(code) else 2
-                new_trade_lines.append(
-                    f"卖出 {name}({code}) {qty}股 @ {px:.{px_d}f}（盈亏 {pnl:+.2f}元 · {reason}）"
-                )
-
-            # ETF 轮动：若国债ETF当前持仓权重高于目标权重（例如风险ETF转强需释放仓位），先减仓至目标权重。
-            if strategy_id == "etf_rotation" and rebal_due and SAFE_HAVEN_ETF in positions and SAFE_HAVEN_ETF in target_etf_map:
-                sh_pos = positions[SAFE_HAVEN_ETF]
-                sh_px, sh_trad, sh_name, _ = _bot_quote_price(SAFE_HAVEN_ETF, quotes, sh_pos["avg_cost"])
-                cur_mv_pre = sum(
-                    p["quantity"] * _bot_quote_price(c, quotes, p["avg_cost"])[0]
-                    for c, p in positions.items()
-                )
-                cur_eq_pre = cash + cur_mv_pre
-                total_w_etf = sum(float(it.get("weight_hint", 1.0)) for it in ranked) or 1.0
-                target_sh_val = cur_eq_pre * (float(target_etf_map[SAFE_HAVEN_ETF].get("weight_hint", 1.0)) / total_w_etf)
-                cur_sh_val = sh_pos["quantity"] * sh_px
-                if sh_trad and sh_px > 0.0 and sh_pos["last_buy_date"] < latest_date and (cur_sh_val - target_sh_val) > cur_eq_pre * 0.08:
-                    trim_qty = _round_buy_qty(SAFE_HAVEN_ETF, cur_sh_val - target_sh_val, sh_px)
-                    if 0 < trim_qty < sh_pos["quantity"]:
-                        trim_amt = round(sh_px * trim_qty, 2)
-                        trim_fee = workbench_v2.calc_trade_fee(SAFE_HAVEN_ETF, "sell", trim_amt)
-                        cash += trim_amt - trim_fee
-                        trim_pnl = (sh_px - sh_pos["avg_cost"]) * trim_qty - trim_fee
-                        realized_pnl_total += trim_pnl
-                        total_trades += 1
-                        closed_trades += 1
-                        if trim_pnl > 0.0:
-                            win_trades += 1
-                        sh_pos["quantity"] -= trim_qty
-                        db.execute(
-                            "UPDATE v2_quant_positions SET quantity = ? WHERE bot_id = ? AND code = ?",
-                            (sh_pos["quantity"], int(bot_id), SAFE_HAVEN_ETF),
-                        )
-                        _record_bot_order(
-                            db, int(bot_id), trade_date=latest_date, signal_date=latest_date,
-                            code=SAFE_HAVEN_ETF, name=sh_name, side="sell", quantity=trim_qty, exec_price=sh_px,
-                            amount=trim_amt, fee=trim_fee, status="filled", realized_pnl=trim_pnl,
-                            reason="国债ETF避险减仓释放风险仓位", stamp=stamp,
-                        )
-                        new_trade_lines.append(
-                            f"减仓 {sh_name}({SAFE_HAVEN_ETF}) {trim_qty}股 @ {sh_px:.3f}（释放风险仓位）"
-                        )
-
-            # 再执行目标买入
-            if (regime != "risk_off" or strategy_id == "etf_rotation") and rebal_due and ranked:
-                new_rebal_date = latest_date
-                cur_mv = sum(
-                    p["quantity"] * _bot_quote_price(c, quotes, p["avg_cost"])[0]
-                    for c, p in positions.items()
-                )
-                cur_eq = cash + cur_mv
-
-                buy_candidates: list[tuple[dict, float]] = []
-                if strategy_id == "etf_rotation":
-                    total_w_etf = sum(float(it.get("weight_hint", 1.0)) for it in ranked) or 1.0
-                    for item in ranked:
-                        code = item["code"]
-                        target_val = cur_eq * (float(item.get("weight_hint", 1.0)) / total_w_etf)
-                        if code in positions:
-                            if code == SAFE_HAVEN_ETF:
-                                sh_px, _, _, _ = _bot_quote_price(code, quotes, positions[code]["avg_cost"])
-                                cur_sh_val = positions[code]["quantity"] * sh_px
-                                if target_val - cur_sh_val > cur_eq * 0.08:
-                                    buy_candidates.append((item, target_val - cur_sh_val))
-                            continue
-                        if len(positions) + len([c for c, _ in buy_candidates if c["code"] not in positions]) >= max_pos:
-                            continue
-                        buy_candidates.append((item, target_val))
-                else:
-                    open_slots = max(0, max_pos - len(positions))
-                    if open_slots > 0:
-                        picks = [it for it in ranked if it["code"] not in positions][:open_slots]
-                        w_sum = sum(float(it.get("weight_hint", 1.0)) for it in picks) or 1.0
-                        for item in picks:
-                            t_val = (cur_eq * (open_slots / max_pos)) * (float(item.get("weight_hint", 1.0)) / w_sum)
-                            buy_candidates.append((item, t_val))
-
-                for item, raw_target_val in buy_candidates:
-                    code = item["code"]
-                    px, trad, name, _ = _bot_quote_price(code, quotes, 0.0)
-                    if not trad or px <= 0.0:
-                        continue
-                    q = quotes.get(code, {})
-                    limit_up = q.get("limit_up")
-                    if limit_up is not None and px >= float(limit_up) - 1e-4:
-                        _record_bot_order(
-                            db, int(bot_id), trade_date=latest_date, signal_date=latest_date,
-                            code=code, name=name, side="buy", quantity=0, exec_price=px,
-                            amount=0.0, fee=0.0, status="skipped", realized_pnl=None,
-                            reason=f"触及涨停跳过买入（{item['reason']}）", stamp=stamp,
-                        )
-                        continue
-                    cap_ratio = 1.0 if (strategy_id == "etf_rotation" and code == SAFE_HAVEN_ETF) else single_cap
-                    existing_val = positions[code]["quantity"] * px if code in positions else 0.0
-                    target_val = min(raw_target_val, max(0.0, cur_eq * cap_ratio - existing_val), cash * 0.996)
-                    qty = _round_buy_qty(code, target_val, px)
-                    if qty <= 0:
-                        continue
-                    amount = px * qty
-                    fee = workbench_v2.calc_trade_fee(code, "buy", amount)
-                    if amount + fee > cash:
-                        qty = _round_buy_qty(code, max(0.0, cash - fee - 10.0), px)
-                        if qty <= 0:
-                            continue
-                        amount = px * qty
-                        fee = workbench_v2.calc_trade_fee(code, "buy", amount)
-                    if amount + fee > cash:
-                        continue
-                    cash -= amount + fee
-                    total_trades += 1
-                    q_day = str(q.get("trade_date") or "")
-                    buy_day = q_day if (len(q_day) == 10 and q_day > latest_date) else latest_date
-                    stop_p = round(px * (1.0 - stop_ratio), 3 if market_feed.is_etf_code(code) else 2)
-                    reason = f"自动调仓买入 · {item['reason']}"
-                    if code in positions:
-                        old = positions[code]
-                        new_qty = old["quantity"] + qty
-                        new_avg = (old["avg_cost"] * old["quantity"] + amount + fee) / new_qty
-                        old["quantity"] = new_qty
-                        old["avg_cost"] = new_avg
-                        old["last_buy_date"] = max(str(old["last_buy_date"]), buy_day)
-                        old["highest_price"] = max(old["highest_price"], px)
-                        db.execute(
-                            """
-                            UPDATE v2_quant_positions
-                            SET quantity = ?, avg_cost = ?, last_buy_date = ?, highest_price = ?
-                            WHERE bot_id = ? AND code = ?
-                            """,
-                            (new_qty, new_avg, old["last_buy_date"], old["highest_price"], int(bot_id), code),
-                        )
-                    else:
-                        avg_cost_incl_fee = (amount + fee) / qty
-                        positions[code] = {
-                            "code": code,
-                            "name": name,
-                            "quantity": qty,
-                            "avg_cost": avg_cost_incl_fee,
-                            "opened_date": buy_day,
-                            "last_buy_date": buy_day,
-                            "highest_price": px,
-                            "stop_price": stop_p,
-                            "entry_reason": reason[:180],
-                        }
-                        db.execute(
-                            """
-                            INSERT INTO v2_quant_positions(
-                                bot_id, code, name, quantity, avg_cost, opened_date, last_buy_date,
-                                highest_price, stop_price, entry_reason
-                            )
-                            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (int(bot_id), code, name, qty, avg_cost_incl_fee, buy_day, buy_day, px, stop_p, reason[:180]),
-                        )
-                    _record_bot_order(
-                        db, int(bot_id), trade_date=buy_day, signal_date=latest_date,
-                        code=code, name=name, side="buy", quantity=qty, exec_price=px,
-                        amount=amount, fee=fee, status="filled", realized_pnl=None,
-                        reason=reason, stamp=stamp,
-                    )
-                    px_d = 3 if market_feed.is_etf_code(code) else 2
-                    new_trade_lines.append(
-                        f"买入 {name}({code}) {qty}股 @ {px:.{px_d}f}（{item['reason']}）"
-                    )
-
-        # 更新持仓最高价并写入当日最新净值
-        mv = 0.0
-        for code, pos in positions.items():
-            px, _, _, _ = _bot_quote_price(code, quotes, pos["avg_cost"])
-            if px > pos["highest_price"]:
-                pos["highest_price"] = px
-                db.execute(
-                    "UPDATE v2_quant_positions SET highest_price = ? WHERE bot_id = ? AND code = ?",
-                    (px, int(bot_id), code),
-                )
-            mv += pos["quantity"] * px
-
-        cash_r = round(cash, 2)
-        mv_r = round(mv, 2)
-        equity = round(cash_r + mv_r, 2)
-        if equity > peak_eq:
-            peak_eq = equity
-        if peak_eq > 0.0:
-            max_dd = max(max_dd, round((peak_eq - equity) / peak_eq * 100.0, 2))
-
-        db.execute(
-            """
-            UPDATE v2_quant_bots
-            SET cash = ?, last_run_date = ?, last_rebalance_date = ?, last_synced_at = ?,
-                regime_state = ?, regime_note = ?, realized_pnl = ?, peak_equity = ?,
-                max_drawdown_pct = ?, total_trades = ?, win_trades = ?, closed_trades = ?
-            WHERE id = ?
-            """,
-            (
-                cash_r, latest_date, new_rebal_date, stamp,
-                regime, regime_note, round(realized_pnl_total, 2), round(peak_eq, 2),
-                round(max_dd, 2), total_trades, win_trades, closed_trades, int(bot_id),
-            ),
-        )
-        _upsert_bot_nav(
-            db, int(bot_id), day=latest_date, equity=equity, cash=cash_r, market_value=mv_r,
-            initial_cash=initial_cash, bench_close=bench_close, pos_count=len(positions), regime_note=regime_note,
-        )
-
-    if new_trade_lines:
-        workbench_v2.notify_quant_bot_trades(
-            db, int(bot_id), bot_name_for_notify, latest_date, new_trade_lines, feed=feed
-        )
-    return get_bot_detail(db, int(bot_id), feed=feed)
+def _editable_bot(db, bot_id: int) -> dict:
+    row = _lock_bot(db, bot_id)
+    if row['execution_version'] != 'open-v2' or row['archived_at'] is not None:
+        raise ValueError('历史策略只读，请另建新版独立策略舱')
+    return row
 
 
 def update_bot_status(db, bot_id: int, status: str, *, feed: market_feed.MarketFeed | None = None) -> dict:
-    if status not in ("active", "paused"):
-        raise ValueError("策略舱状态仅支持 active 或 paused")
+    if status not in ('active', 'paused', 'cancel_signals'):
+        raise ValueError('不支持的策略舱操作')
     workbench_v2.ensure_v2_schema(db, feed=feed)
     with db_backend.transaction(db):
-        row = db.execute("SELECT id FROM v2_quant_bots WHERE id = ?", (int(bot_id),)).fetchone()
-        if row is None:
-            raise KeyError(f"未找到自动策略舱 #{bot_id}")
-        db.execute("UPDATE v2_quant_bots SET status = ? WHERE id = ?", (status, int(bot_id)))
-    return get_bot_detail(db, int(bot_id), feed=feed)
+        _editable_bot(db, bot_id)
+        if status == 'cancel_signals':
+            db.execute("""UPDATE v2_quant_signals SET status='cancelled', decision='用户已撤销', processed_at=?
+                          WHERE bot_id=? AND status='pending'""", (_now_iso(feed), bot_id))
+        else:
+            db.execute('UPDATE v2_quant_bots SET status=? WHERE id=?', (status, bot_id))
+    return get_bot_detail(db, bot_id, feed=feed)
+
+
+def restart_bot(db, bot_id: int, *, feed) -> dict:
+    old = get_bot_detail(db, bot_id, feed=feed)
+    if old['execution_version'] != 'legacy-v1':
+        raise ValueError('仅旧版策略可迁移至独立新舱')
+    return create_bot(db, dict(strategy_id=old['strategy_id'], params=old['params'], pool=old['pool'],
+                               initial_cash=old['initial_cash']), predecessor_id=bot_id, feed=feed)
 
 
 def delete_bot(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -> dict:
     workbench_v2.ensure_v2_schema(db, feed=feed)
     with db_backend.transaction(db):
-        row = db.execute("SELECT id FROM v2_quant_bots WHERE id = ?", (int(bot_id),)).fetchone()
-        if row is None:
-            raise KeyError(f"未找到自动策略舱 #{bot_id}")
-        db.execute("DELETE FROM v2_quant_positions WHERE bot_id = ?", (int(bot_id),))
-        db.execute("DELETE FROM v2_quant_orders WHERE bot_id = ?", (int(bot_id),))
-        db.execute("DELETE FROM v2_quant_nav WHERE bot_id = ?", (int(bot_id),))
-        db.execute("DELETE FROM v2_corp_actions_applied WHERE scope_key = ?", (f"bot:{int(bot_id)}",))
-        db.execute("DELETE FROM v2_quant_bots WHERE id = ?", (int(bot_id),))
-    return {"ok": True, "deleted_id": int(bot_id)}
+        _editable_bot(db, bot_id)
+        stamp = _now_iso(feed)
+        db.execute("UPDATE v2_quant_bots SET archived_at=?, status='paused' WHERE id=?", (stamp, bot_id))
+        db.execute("""UPDATE v2_quant_signals SET status='cancelled', decision='策略舱已归档', processed_at=?
+                      WHERE bot_id=? AND status='pending'""", (stamp, bot_id))
+    return {'ok': True, 'deleted_id': bot_id, 'archived_at': stamp}
 
 
 def _index_closes(feed: market_feed.MarketFeed) -> dict[str, float]:
@@ -3109,8 +2943,9 @@ def _index_returns(days: list[str], closes: dict[str, float]) -> list[float | No
     return [round((closes[d] / base - 1) * 100, 2) if d in closes else None for d in days]
 
 
-def get_manual_performance(db, *, feed: market_feed.MarketFeed) -> dict:
-    account = workbench_v2.get_account_overview(db, feed=feed)
+def get_manual_performance(db, *, feed: market_feed.MarketFeed, maintain: bool = True) -> dict:
+    account = workbench_v2.get_account_overview(db, feed=feed, persist_equity=maintain,
+                                                persist_marks=maintain, reconcile_and_match=maintain)
     curve = account["equity_curve"]
     returns = _index_returns([p["date"] for p in curve], _index_closes(feed))
     for p, value in zip(curve, returns, strict=True):
@@ -3119,27 +2954,19 @@ def get_manual_performance(db, *, feed: market_feed.MarketFeed) -> dict:
     return account
 
 
-def _format_bot_row(
-    db,
-    row,
-    quotes: dict[str, dict],
-    *,
-    index_closes: dict[str, float],
-    include_orders: bool = False,
-    pos_rows: list | None = None,
-    nav_rows: list | None = None,
-    order_rows: list | None = None,
-) -> dict:
+def _closing_day(db, feed) -> str | None:
+    stamp = _now_iso(feed)
+    if stamp[11:] >= '15:00:00' and workbench_v2._is_exchange_trading_day(db, stamp[:10])[0]:
+        return stamp[:10]
+    return None
+
+
+def _format_bot_row(row, quotes, *, index_closes, closing_day, pos_rows, nav_rows, order_rows, signals) -> dict:
     bot_id = int(row["id"])
     strategy_id = str(row["strategy_id"])
     spec = STRATEGY_BY_ID.get(strategy_id, {"name": strategy_id, "category": "量化", "category_tone": "neutral"})
     initial_cash = float(row["initial_cash"])
     cash = float(row["cash"])
-    if pos_rows is None:
-        pos_rows = db.execute(
-            "SELECT * FROM v2_quant_positions WHERE bot_id = ? ORDER BY opened_date DESC, code ASC",
-            (bot_id,),
-        ).fetchall()
 
     positions: list[dict] = []
     mv = 0.0
@@ -3176,11 +3003,6 @@ def _format_bot_row(
     for p in positions:
         p["weight_pct"] = round(p["market_value"] / equity * 100.0, 1) if equity > 0.0 else 0.0
 
-    if nav_rows is None:
-        nav_rows = db.execute(
-            "SELECT day, equity, return_pct FROM v2_quant_nav WHERE bot_id = ? ORDER BY day ASC",
-            (bot_id,),
-        ).fetchall()
     index_returns = _index_returns([str(nr["day"]) for nr in nav_rows], index_closes)
     nav_curve = [
         {
@@ -3198,6 +3020,11 @@ def _format_bot_row(
     wins = int(row["win_trades"])
 
     out = {
+        "execution_version": row['execution_version'],
+        "predecessor_id": row['predecessor_id'],
+        "archived_at": row['archived_at'],
+        "pending_signals": [s for s in signals if s['status'] == 'pending'],
+        "signals": signals,
         "id": bot_id,
         "name": str(row["name"]),
         "strategy_id": strategy_id,
@@ -3224,122 +3051,105 @@ def _format_bot_row(
         "win_rate_pct": round(wins / closed * 100.0, 1) if closed > 0 else None,
         "started_date": str(row["started_date"]),
         "last_run_date": str(row["last_run_date"]) if row["last_run_date"] is not None else None,
+        "pending_close_date": closing_day if closing_day and _can_sync_day(row, closing_day) else None,
         "last_synced_at": str(row["last_synced_at"]),
         "regime_state": str(row["regime_state"]),
         "regime_note": str(row["regime_note"]),
         "positions": positions,
         "nav_curve": nav_curve,
     }
-    if include_orders:
-        if order_rows is None:
-            order_rows = db.execute(
-                "SELECT * FROM v2_quant_orders WHERE bot_id = ? ORDER BY id DESC LIMIT 60",
-                (bot_id,),
-            ).fetchall()
-        out["orders"] = [
-            {
-                "id": int(o["id"]),
-                "trade_date": str(o["trade_date"]),
-                "signal_date": str(o["signal_date"]),
-                "code": str(o["code"]),
-                "name": str(o["name"]),
-                "side": str(o["side"]),
-                "side_label": "买入" if str(o["side"]) == "buy" else "卖出",
-                "quantity": int(o["quantity"]),
-                "exec_price": round(float(o["exec_price"]), 3 if market_feed.is_etf_code(str(o["code"])) else 2),
-                "amount": round(float(o["amount"]), 2),
-                "fee": round(float(o["fee"]), 2),
-                "status": str(o["status"]),
-                "status_label": "已成交" if str(o["status"]) == "filled" else "已顺延",
-                "realized_pnl": round(float(o["realized_pnl"]), 2) if o["realized_pnl"] is not None else None,
-                "reason": str(o["reason"]),
-                "created_at": str(o["created_at"]),
-            }
-            for o in order_rows
-        ]
+    out["orders"] = [_format_order(o) for o in order_rows]
     return out
+
+
+def _format_order(o):
+    return {
+        "id": int(o["id"]),
+        "trade_date": str(o["trade_date"]),
+        "signal_date": str(o["signal_date"]),
+        "code": str(o["code"]),
+        "name": str(o["name"]),
+        "side": str(o["side"]),
+        "side_label": "买入" if str(o["side"]) == "buy" else "卖出",
+        "quantity": int(o["quantity"]),
+        "exec_price": round(float(o["exec_price"]), 3 if market_feed.is_etf_code(str(o["code"])) else 2) if o["exec_price"] is not None else None,
+        "amount": round(float(o["amount"]), 2) if o["amount"] is not None else None,
+        "net_cash_fen": workbench_v2.order_cash_fen(o["status"],o["side"],o["amount"],o["fee"]),
+        "fee": round(float(o["fee"]), 2) if o["fee"] is not None else None,
+        "status": str(o["status"]),
+        "status_label": "已成交" if str(o["status"]) == "filled" else "已顺延",
+        "realized_pnl": round(float(o["realized_pnl"]), 2) if o["realized_pnl"] is not None else None,
+        "reason": str(o["reason"]),
+        "created_at": str(o["created_at"]),
+    }
+
+
+def _read_bots(db, feed, index_closes, bot_id: int | None = None) -> list[dict]:
+    """一次快照取齐账本，释放事务后再询价，避免详情混用结算前后的现金与成交。"""
+    with db_backend.read_snapshot(db):
+        if bot_id is None:
+            rows = db.execute("SELECT * FROM v2_quant_bots WHERE archived_at IS NULL ORDER BY id DESC").fetchall()
+        else:
+            rows = db.execute("SELECT * FROM v2_quant_bots WHERE id=?", (bot_id,)).fetchall()
+            if not rows:
+                raise KeyError(f"未找到自动策略舱 #{bot_id}")
+        if not rows:
+            return []
+        ids = [r['id'] for r in rows]
+        selected = ','.join('?' for _ in ids)
+        positions = {bid: [] for bid in ids}
+        nav = {bid: [] for bid in ids}
+        orders = {bid: [] for bid in ids}
+        signals = {bid: [] for bid in ids}
+        for r in db.execute(f"""SELECT * FROM v2_quant_positions WHERE bot_id IN ({selected})
+                                ORDER BY bot_id, opened_date DESC, code""", ids):
+            positions[r['bot_id']].append(r)
+        current = {r['id'] for r in rows if r['execution_version'] == 'open-v2'}
+        for r in db.execute(f"""SELECT bot_id, day, equity, return_pct, regime_note FROM v2_quant_nav
+                                WHERE bot_id IN ({selected}) ORDER BY bot_id, day""", ids):
+            if r['bot_id'] in current and r['regime_note'] == '目标日开盘模拟':
+                continue
+            nav[r['bot_id']].append(r)
+        for r in db.execute(f"""SELECT * FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY bot_id ORDER BY id DESC) AS rn
+                FROM v2_quant_orders WHERE bot_id IN ({selected})
+            ) recent WHERE rn<=60 ORDER BY bot_id, rn""", ids):
+            orders[r['bot_id']].append(r)
+        for r in db.execute(f"""SELECT * FROM (
+                SELECT bot_id, id, signal_date, available_at, target_date, code, name, side, rank_num,
+                       weight, reason, status, decision, order_id, budget_fen, processed_at,
+                       ROW_NUMBER() OVER (PARTITION BY bot_id ORDER BY signal_date DESC, seq) AS rn
+                FROM v2_quant_signals WHERE bot_id IN ({selected})
+            ) recent WHERE rn<=60 ORDER BY bot_id, rn""", ids):
+            signals[r['bot_id']].append({k: r[k] for k in r.keys() if k not in ('bot_id', 'rn')})
+        closing_day = _closing_day(db, feed)
+
+    codes = list(dict.fromkeys(r['code'] for group in positions.values() for r in group))
+    quotes = feed.batch_quotes(codes) if codes else {}
+    return [_format_bot_row(r, quotes, index_closes=index_closes, closing_day=closing_day,
+                            pos_rows=positions[r['id']], nav_rows=nav[r['id']],
+                            order_rows=orders[r['id']], signals=signals[r['id']]) for r in rows]
 
 
 def get_bot_detail(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -> dict:
     feed = feed or market_feed.default_feed()
     workbench_v2.ensure_v2_schema(db, feed=feed)
-    bid = int(bot_id)
-    row = db.execute("SELECT * FROM v2_quant_bots WHERE id = ?", (bid,)).fetchone()
-    if row is None:
-        raise KeyError(f"未找到自动策略舱 #{bot_id}")
-    pos_rows = db.execute(
-        "SELECT * FROM v2_quant_positions WHERE bot_id = ? ORDER BY opened_date DESC, code ASC",
-        (bid,),
-    ).fetchall()
-    pos_codes = [str(r["code"]) for r in pos_rows]
-    quotes = feed.batch_quotes(pos_codes) if pos_codes else {}
-    return _format_bot_row(db, row, quotes, index_closes=_index_closes(feed), include_orders=True, pos_rows=pos_rows)
+    return _read_bots(db, feed, _index_closes(feed), int(bot_id))[0]
 
 
 def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dict:
     """返回量化自动模拟总览：7 套成熟策略体检卡、用户所有策略舱实盘态与手动账户同场 PK 榜。
 
-    性能优化：将原先 1 + 3B 次 N+1 策略舱逐表查询合并为 4 次常数级批量读取（窗口函数分区限流 Top 60 日志）。
+    一次快照按舱批量读取，信号和订单各取最近 60 条。
     """
     feed = feed or market_feed.default_feed()
     workbench_v2.ensure_v2_schema(db, feed=feed)
 
     strategies = _strategy_showcase_metrics(db, feed=feed)
     index_closes = _index_closes(feed)
-    bot_rows = db.execute("SELECT * FROM v2_quant_bots ORDER BY id DESC").fetchall()
-    if bot_rows:
-        all_pos_rows = db.execute(
-            "SELECT * FROM v2_quant_positions ORDER BY bot_id ASC, opened_date DESC, code ASC"
-        ).fetchall()
-        pos_by_bot: dict[int, list] = {}
-        seen_codes: dict[str, None] = {}
-        for pr in all_pos_rows:
-            pos_by_bot.setdefault(int(pr["bot_id"]), []).append(pr)
-            seen_codes[str(pr["code"])] = None
+    bots = _read_bots(db, feed, index_closes)
 
-        all_nav_rows = db.execute(
-            "SELECT bot_id, day, equity, return_pct FROM v2_quant_nav ORDER BY bot_id ASC, day ASC"
-        ).fetchall()
-        nav_by_bot: dict[int, list] = {}
-        for nr in all_nav_rows:
-            nav_by_bot.setdefault(int(nr["bot_id"]), []).append(nr)
-
-        all_order_rows = db.execute(
-            """
-            SELECT id, bot_id, trade_date, signal_date, code, name, side, quantity,
-                   exec_price, amount, fee, status, realized_pnl, reason, created_at
-            FROM (
-                SELECT id, bot_id, trade_date, signal_date, code, name, side, quantity,
-                       exec_price, amount, fee, status, realized_pnl, reason, created_at,
-                       ROW_NUMBER() OVER (PARTITION BY bot_id ORDER BY id DESC) AS _rn
-                FROM v2_quant_orders
-            ) _q
-            WHERE _rn <= 60
-            ORDER BY bot_id ASC, id DESC
-            """
-        ).fetchall()
-        orders_by_bot: dict[int, list] = {}
-        for orow in all_order_rows:
-            orders_by_bot.setdefault(int(orow["bot_id"]), []).append(orow)
-
-        quotes = feed.batch_quotes(list(seen_codes)) if seen_codes else {}
-        bots = [
-            _format_bot_row(
-                db,
-                r,
-                quotes,
-                index_closes=index_closes,
-                include_orders=True,
-                pos_rows=pos_by_bot.get(int(r["id"]), []),
-                nav_rows=nav_by_bot.get(int(r["id"]), []),
-                order_rows=orders_by_bot.get(int(r["id"]), []),
-            )
-            for r in bot_rows
-        ]
-    else:
-        bots = []
-
-    manual = workbench_v2.get_account_overview(db, feed=feed)
+    manual = get_manual_performance(db, feed=feed, maintain=False)
     ms = manual["summary"]
     manual_curve = manual["equity_curve"]
 
@@ -3350,6 +3160,8 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
         level = pt["performance_nav"]
         m_peak = max(m_peak, level)
         manual_max_dd = max(manual_max_dd, (1 - level / m_peak) * 100)
+    if ms['marked_nav'] is not None:
+        manual_max_dd = max(manual_max_dd, (1 - ms['marked_nav'] / m_peak) * 100)
 
     # 统一竞技榜（手动账户 + 全部自动策略舱 + 沪深300基准）
     arena_rows = [
@@ -3496,17 +3308,20 @@ def sync_all_active_bots_for_db(db, *, feed: market_feed.MarketFeed | None = Non
     feed = feed or market_feed.default_feed()
     if not db_backend.has_table(db, "v2_quant_bots", current_schema_only=True):
         return 0
-    rows = db.execute("SELECT id FROM v2_quant_bots WHERE status = 'active' ORDER BY id ASC").fetchall()
+    workbench_v2.ensure_v2_schema(db, feed=feed)
+    rows = db.execute("SELECT id FROM v2_quant_bots WHERE status='active' AND execution_version='open-v2' AND archived_at IS NULL ORDER BY id ASC").fetchall()
     count = 0
     for r in rows:
-        sync_bot(db, int(r["id"]), force_rebalance=False, feed=feed)
-        count += 1
+        result = sync_bot(db, int(r["id"]), force_rebalance=False, feed=feed)
+        if not result['pending_close_date']:
+            count += 1
     return count
 
 
 def run_scheduled_sync_all_users(db_target, *, feed: market_feed.MarketFeed | None = None) -> dict[str, int]:
     """盘后后台定时任务：遍历全部用户独立 Schema，隔离单舱/单用户异常，自动推进所有运行中的量化策略舱。"""
-    feed = feed or market_feed.default_feed()
+    import scheduler_health
+    feed = market_feed.default_feed() if feed is None else feed
     synced = 0
     failed = 0
 
@@ -3514,12 +3329,18 @@ def run_scheduled_sync_all_users(db_target, *, feed: market_feed.MarketFeed | No
         nonlocal synced, failed
         if not db_backend.has_table(conn, "v2_quant_bots", current_schema_only=True):
             return
-        rows = conn.execute("SELECT id FROM v2_quant_bots WHERE status = 'active' ORDER BY id ASC").fetchall()
+        workbench_v2.ensure_v2_schema(conn, feed=feed)
+        rows = conn.execute("SELECT id FROM v2_quant_bots WHERE status='active' AND execution_version='open-v2' AND archived_at IS NULL ORDER BY id ASC").fetchall()
+        synced_before = synced
         for r in rows:
             bid = int(r["id"])
             try:
-                sync_bot(conn, bid, force_rebalance=False, feed=feed)
-                synced += 1
+                result = sync_bot(conn, bid, force_rebalance=False, feed=feed)
+                if result.get('pending_close_date'):
+                    # 后台仅在全部完成后停止当天的重试。
+                    failed += 1
+                else:
+                    synced += 1
             except (
                 market_feed.MarketDataError,
                 *db_backend.OperationalError,
@@ -3534,6 +3355,9 @@ def run_scheduled_sync_all_users(db_target, *, feed: market_feed.MarketFeed | No
                 except (*db_backend.OperationalError,):
                     pass
                 print(f"[quant_bg] 同步失败 schema={label} bot_id={bid}: {exc}", file=sys.stderr, flush=True)
+        valid = synced - synced_before
+        reason = f'{len(rows) - valid} 个策略舱同步失败或待结算' if valid < len(rows) else ''
+        scheduler_health.record(conn, 'strategy', _now_iso(feed), len(rows), valid, reason)
 
     with closing(db_backend.connect(db_target)) as db:
         if db_backend.is_postgres_conn(db):

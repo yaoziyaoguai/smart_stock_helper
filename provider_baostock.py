@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager, redirect_stdout
 from datetime import date, datetime, timedelta
 import fcntl
+import logging
 from math import isfinite
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 PRICE_FIELDS = "date,code,open,high,low,close,preclose,volume,tradestatus,isST,adjustflag"
 HISTORY_DAYS = 121
 UNIVERSE = "沪深300"
+TRACKING_ETF = "sh.510300"
 
 
 class DataUnavailable(RuntimeError):
@@ -285,7 +287,7 @@ def collect_day(day: str, *, previous: dict | None = None, members: dict[str, st
                 track_codes: Iterable[str] = ()) -> dict:
     """采集 300 只成员。members 可传调用方核验的当日名单，缺省取供应商周快照。
 
-    紧邻交易日的 previous 可复用；更早的缓存触发冷采。track_codes 只为池外持仓估值。
+    紧邻交易日的 previous 可复用；更早的缓存触发冷采。track_codes 只为池外持仓及对照基准取价。
     """
     chosen = _date(day)
     start = (chosen - timedelta(days=220)).isoformat()
@@ -318,6 +320,8 @@ def collect_day(day: str, *, previous: dict | None = None, members: dict[str, st
         tracked.difference_update(members)
         if any(not re.fullmatch(r"(sh|sz)\.[0-9]{6}", code) for code in tracked):
             raise ValueError("持仓跟踪代码须为沪深证券代码")
+        track_etf = TRACKING_ETF in tracked
+        tracked.discard(TRACKING_ETF)
         if previous is not None or tracked:
             daily, factors = _market_update(bs, day, members, tracked)
         stocks = []
@@ -351,6 +355,15 @@ def collect_day(day: str, *, previous: dict | None = None, members: dict[str, st
             # 无先前归档的外部持仓只使用证券代码作为显示名，不引入今天的简称到历史。
             name = last_quotes[code]["name"] if code in last_quotes else code
             tracking_quotes.append(dict(_bar(daily[code], factor), code=code, name=name))
+        if track_etf:
+            # 全 A 日行情不保证包含基金。取价失败只影响对照，不阻塞个股日报。
+            try:
+                etf, = _initial_history(bs, TRACKING_ETF, [day])
+            except (DataUnavailable, OSError) as exc:
+                tracking_missing.append(TRACKING_ETF)
+                logging.getLogger("guanshi").warning("%s 510300 开盘基准待核验，%s", day, exc)
+            else:
+                tracking_quotes.append(dict(etf, code=TRACKING_ETF, name="沪深300ETF"))
     return {"date": day, "previous_trading_date": dates[-2], "market_dates": dates,
             "universe": UNIVERSE, "source": "BaoStock", "snapshot_date": snapshot_date,
             "universe_precision": precision, "universe_source": universe_source, "stocks": stocks,
