@@ -17,6 +17,11 @@ PG_DUMP_USER="${PG_DUMP_USER:-payload_prod}"
 PG_DUMP_DB="${PG_DUMP_DB:-guanshi_prod}"
 CONTAINER_NAME="${CONTAINER_NAME:-guanshi_prod}"
 IMAGE_TAG="guanshi:release-${RELEASE_SHA}"
+GUANSHI_KEEP_BACKUPS="${GUANSHI_KEEP_BACKUPS:-4}"
+GUANSHI_KEEP_HISTORY_IMAGES="${GUANSHI_KEEP_HISTORY_IMAGES:-1}"
+
+[[ "$GUANSHI_KEEP_BACKUPS" =~ ^[1-9][0-9]*$ ]] || { echo "GUANSHI_KEEP_BACKUPS 必须是正整数" >&2; exit 1; }
+[[ "$GUANSHI_KEEP_HISTORY_IMAGES" =~ ^[0-9]+$ ]] || { echo "GUANSHI_KEEP_HISTORY_IMAGES 必须是非负整数" >&2; exit 1; }
 
 mkdir -p "$GUANSHI_DATA_DIR" "$GUANSHI_BACKUP_DIR"
 chown 1000:1000 "$GUANSHI_DATA_DIR"
@@ -59,7 +64,7 @@ if [[ -f "$GUANSHI_ENV_FILE" ]] && grep -qE '^DATABASE_URL=' "$GUANSHI_ENV_FILE"
     chmod 600 "$pg_backup_tmp"
     mv "$pg_backup_tmp" "$pg_backup"
     trap - EXIT
-    ls -1t "${GUANSHI_BACKUP_DIR}"/guanshi-pg-*.dump 2>/dev/null | tail -n +15 | xargs -r rm -f
+    ls -1t "${GUANSHI_BACKUP_DIR}"/guanshi-pg-*.dump 2>/dev/null | tail -n +"$((GUANSHI_KEEP_BACKUPS + 1))" | xargs -r rm -f
   elif [[ "${ALLOW_SKIP_PG_BACKUP:-0}" != "1" ]]; then
     echo "检测到 DATABASE_URL 但未找到运行中的 PostgreSQL 容器 ${PG_CONTAINER_NAME}，已中止发布防止无备份切流（若使用外部 RDS 请先完成快照并设置 ALLOW_SKIP_PG_BACKUP=1）" >&2
     exit 1
@@ -78,7 +83,7 @@ finally:
     src.close()
 PY
   chmod 600 "$backup_file"
-  ls -1t "${GUANSHI_BACKUP_DIR}"/personal-*.sqlite3 2>/dev/null | tail -n +15 | xargs -r rm -f
+  ls -1t "${GUANSHI_BACKUP_DIR}"/personal-*.sqlite3 2>/dev/null | tail -n +"$((GUANSHI_KEEP_BACKUPS + 1))" | xargs -r rm -f
 fi
 
 start_container() {
@@ -179,12 +184,16 @@ fi
 mkdir -p "$PROJECT_PATH"
 printf '%s\n' "$RELEASE_SHA" > "${PROJECT_PATH}/.last-successful-release"
 
-# 4. 清理旧 release 镜像（保留当前与最近 2 个历史版本以便手工回退）。
+# 4. 清理旧 release 镜像（默认保留当前与最近 1 个历史版本以便手工回退，且必保留 PREVIOUS_IMAGE）。
+keep_extra="$GUANSHI_KEEP_HISTORY_IMAGES"
+if [[ -n "$PREVIOUS_IMAGE" && "$PREVIOUS_IMAGE" != "$IMAGE_TAG" && "$PREVIOUS_IMAGE" == guanshi:release-* && "$keep_extra" -gt 0 ]]; then
+  keep_extra=$((keep_extra - 1))
+fi
 keep_regex="^(${IMAGE_TAG}|${PREVIOUS_IMAGE:-__none__})$"
 docker images --format '{{.Repository}}:{{.Tag}}' 'guanshi' \
   | grep '^guanshi:release-' \
   | grep -Ev "$keep_regex" \
-  | tail -n +3 \
+  | tail -n +"$((keep_extra + 1))" \
   | xargs -r docker rmi -f >/dev/null 2>&1 || true
 
 echo "观市发布成功：${IMAGE_TAG}（127.0.0.1:${GUANSHI_PORT}，公开来源 ${GUANSHI_PUBLIC_ORIGIN}）"
