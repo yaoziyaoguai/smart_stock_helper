@@ -564,11 +564,15 @@ class _TTLCache:
             self._data.pop(key, None)
             return "miss", None
 
-    def set(self, key: str, value: object, ttl: float, stale_ttl: float | None = None) -> None:
+    def set(self, key: str, value: object, ttl: float, stale_ttl: float | None = None, *, should_replace=None) -> None:
         now_t = self._time()
         fresh_exp = now_t + ttl
         stale_exp = (now_t + max(ttl, stale_ttl)) if (stale_ttl is not None and stale_ttl > 0.0) else fresh_exp
         with self._lock:
+            if should_replace is not None:
+                hit = self._data.get(key)
+                if hit is not None and now_t < hit[0] and not should_replace(hit[2]):
+                    return
             if len(self._data) >= self._max_entries and key not in self._data:
                 expired = [k for k, v in self._data.items() if now_t >= v[1]]
                 for k in expired:
@@ -1192,6 +1196,47 @@ def _temperature_guidance(score: int) -> tuple[str, int]:
     return "市场情绪冰点防守期，严控总仓位保护本金，耐心等企稳右侧信号", 15
 
 
+_EM_SECTOR_REUSE_LIMIT = 86
+_EM_SECTOR_REUSE_TTL = 8.0
+_EM_SECTOR_REUSE_KEY = "sectors:em_raw"
+# 看盘和选股只相差第一页的行数，查询字段和排序必须始终一致。
+_EM_SECTORS_URL = (
+    "https://push2.eastmoney.com/api/qt/clist/get?"
+    "pn=1&pz={size}&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
+    "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
+)
+
+
+def _extract_reusable_em_sectors(data_node: dict, rows: list) -> tuple[dict, ...] | None:
+    """保守校验东财行业前 86 行完整性与有效性；任一字段缺失或异常即返回 None 回退原路径。"""
+    total = data_node.get("total")
+    if type(total) is not int or not _EM_SECTOR_REUSE_LIMIT <= len(rows) <= total:
+        return None
+    seen_codes: set[str] = set()
+    cloned: list[dict] = []
+    for r in rows[:_EM_SECTOR_REUSE_LIMIT]:
+        if not isinstance(r, dict):
+            return None
+        raw_code = r.get("f12")
+        bcode = raw_code.upper() if isinstance(raw_code, str) else ""
+        if not SECTOR_BOARD_RE.fullmatch(bcode) or bcode in seen_codes:
+            return None
+        for name in (r.get("f14"), r.get("f128")):
+            if not isinstance(name, str) or name.strip() in ("", "-", "—"):
+                return None
+        # 缺少市场标识时 _fmt_sector 会把沪市领涨股误作深市，不复用此类响应。
+        leader = str(r.get("f140", ""))
+        market = r.get("f141")
+        if not re.fullmatch(r"[0-9]{6}", leader) or type(market) is not int or market not in (0, 1):
+            return None
+        for pct in (r.get("f3"), r.get("f136")):
+            if isinstance(pct, bool) or _num(pct) is None:
+                return None
+        seen_codes.add(bcode)
+        cloned.append(dict(r))
+    return tuple(cloned)
+
+
 def _fmt_sector(r: dict) -> dict:
     raw_c6 = r.get("f140")
     lead_c6 = str(raw_c6) if raw_c6 is not None else ""
@@ -1786,17 +1831,25 @@ class MarketFeed:
             def _fetch_sectors() -> tuple[list[dict], list[dict]]:
                 try:
                     # 一次拉取全部一级行业（按涨跌幅降序），前 6 为领涨行业，末 4 逆序为领跌行业
-                    sectors_url = (
-                        "https://push2.eastmoney.com/api/qt/clist/get?"
-                        "pn=1&pz=128&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
-                        "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
-                    )
-                    rows = _list_node(_dict_node(self._get_em_json(sectors_url, timeout=5.0), "data"), "diff")
+                    sectors_url = _EM_SECTORS_URL.format(size=128)
+                    captured_at = self._time()
+                    data_node = _dict_node(self._get_em_json(sectors_url, timeout=5.0), "data")
+                    rows = _list_node(data_node, "diff")
                     valid = [r for r in rows if isinstance(r, dict) and _num(r.get("f3")) is not None]
                     ordered = valid if valid else [r for r in rows if isinstance(r, dict)]
                     leading = [_fmt_sector(r) for r in ordered[:6]]
                     lagging = [_fmt_sector(r) for r in reversed(ordered[-4:])] if ordered else []
                     if leading or lagging:
+                        reusable = _extract_reusable_em_sectors(data_node, rows)
+                        if reusable is not None:
+                            rem_ttl = _EM_SECTOR_REUSE_TTL - max(0.0, self._time() - captured_at)
+                            if rem_ttl > 0.0:
+                                self._cache.set(
+                                    _EM_SECTOR_REUSE_KEY,
+                                    (captured_at, reusable),
+                                    rem_ttl,
+                                    should_replace=lambda prev: captured_at > prev[0],
+                                )
                         return leading, lagging
                 except MarketDataError:
                     pass
@@ -2499,17 +2552,25 @@ class MarketFeed:
 
     def list_sectors(self, limit: int | None = None) -> list[dict]:
         """返回可穿透选股的一级行业板块列表（含板块代码 BKxxxx、涨跌幅与领涨股）。"""
+        reused_at: float | None = None
+
         def _load_sectors() -> list[dict]:
+            nonlocal reused_at
             rows_out: list[dict] = []
             seen_codes: set[str] = set()
             if not self._is_em_in_cooldown():
+                raw_rows: list[dict] | tuple[dict, ...] | None = None
+                snap = self._cache.get(_EM_SECTOR_REUSE_KEY)
+                if snap is not None:
+                    cap_t, snap_rows = snap
+                    age = self._time() - cap_t
+                    if 0.0 <= age < _EM_SECTOR_REUSE_TTL:
+                        raw_rows = snap_rows
+                        reused_at = cap_t
                 try:
-                    sectors_url = (
-                        "https://push2.eastmoney.com/api/qt/clist/get?"
-                        "pn=1&pz=86&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+s:4"
-                        "&fields=f12,f14,f2,f3,f128,f140,f141,f136"
-                    )
-                    raw_rows = _list_node(_dict_node(self._get_em_json(sectors_url, timeout=5.0), "data"), "diff")
+                    if raw_rows is None:
+                        sectors_url = _EM_SECTORS_URL.format(size=_EM_SECTOR_REUSE_LIMIT)
+                        raw_rows = _list_node(_dict_node(self._get_em_json(sectors_url, timeout=5.0), "data"), "diff")
                     for r in raw_rows:
                         if not isinstance(r, dict):
                             continue
@@ -2524,6 +2585,7 @@ class MarketFeed:
                 except MarketDataError:
                     rows_out = []
             if not rows_out:
+                reused_at = None
                 leading, lagging = self._fetch_qq_sectors()
                 for s in (*leading, *lagging):
                     bcode = str(s.get("board_code", "")).upper()
@@ -2545,19 +2607,38 @@ class MarketFeed:
                         )
             return rows_out
 
-        res = self._cache.get_or_load("sectors:list", _load_sectors, fresh_ttl=30.0, stale_ttl=300.0)
+        def _ttl_resolver(_loaded: list[dict]) -> tuple[float, float]:
+            if reused_at is None:
+                return (30.0, 300.0)
+            elapsed = max(0.0, self._time() - reused_at)
+            rem_fresh = max(0.0, 30.0 - elapsed)
+            rem_stale = max(rem_fresh, 300.0 - elapsed)
+            return (rem_fresh, rem_stale)
+
+        res = self._cache.get_or_load(
+            "sectors:list",
+            _load_sectors,
+            fresh_ttl=30.0,
+            stale_ttl=300.0,
+            ttl_resolver=_ttl_resolver,
+        )
         src = res[:limit] if (limit is not None and limit >= 0) else res
         return [dict(item) for item in src]
+
+    def _ready_stock_events(self, canon: str, day: str) -> dict | None:
+        """只读 stock_events 可立即返回的结果，保留有效期内的部分失败证据。"""
+        if is_etf_code(canon) or not self._enable_datacenter_funda:
+            return empty_stock_events(canon, day, fetch_status="not_applicable")
+        cached = self._current_events(canon, day)
+        return _clone_stock_events(cached) if cached is not None else None
 
     def stock_events(self, code: str) -> dict:
         """读取个股最新公告、分红送转除权、限售解禁与财报预约披露，并生成 K 线事件锚点与风险标签。"""
         canon = normalize_symbol(code)
         today_str = self._now().date().isoformat()
-        if is_etf_code(canon) or not self._enable_datacenter_funda:
-            return empty_stock_events(canon, today_str, fetch_status="not_applicable")
-        cached = self._current_events(canon, today_str)
-        if cached is not None:
-            return _clone_stock_events(cached)
+        ready = self._ready_stock_events(canon, today_str)
+        if ready is not None:
+            return ready
 
         def _load_events() -> dict:
             today_d = date.fromisoformat(today_str)

@@ -1,15 +1,18 @@
 """服务端性能与正确性回归测试：PostgreSQL 连接池、v2 Schema 缓存、HTTP/1.1 Gzip + ETag/304、单轮并发 Bootstrap。"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 import gzip
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import re
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -17,10 +20,12 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.pq import TransactionStatus
 
+import ai_facts
 import auth_service
 import db_backend
 import guanshi
 import live_http
+import market_feed
 import workbench_v2
 from test_postgres_auth import _cookie_pair, _start_test_server
 from test_workbench_v2 import FakeMarketFeed
@@ -566,6 +571,377 @@ class TestParallelBootstrapAndWorkbenchWaterfalls(unittest.TestCase):
                     set(boot_legacy.keys()),
                     {"overview", "watchlist", "account", "price_alerts", "llm"},
                 )
+
+
+class TestLatencyCriticalPathRegressions(unittest.TestCase):
+    day = "2026-12-09"
+    now = datetime(2026, 12, 9, 15, 30, tzinfo=SHANGHAI)
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def database(self, codes, name="review.db"):
+        db = self.enterContext(closing(guanshi.connect(self.root / name)))
+        workbench_v2.ensure_v2_schema(db)
+        with db_backend.transaction(db):
+            db.execute("DELETE FROM v2_watchlist")
+            for i, code in enumerate(codes):
+                db.execute(
+                    "INSERT INTO v2_watchlist(code,name,note,added_price,added_at,sort_order) VALUES(?,?,'',100,?,?)",
+                    (code, f"样本{i}", f"{self.day} 10:00:00", i),
+                )
+        return db
+
+    def test_review_events_global_cap_four_and_max_ten_across_concurrent_requests(self):
+        codes = [f"sh.6001{i:02d}" for i in range(12)]
+        pool = workbench_v2._REVIEW_EVENTS_EXEC
+        self.assertIsNot(pool, workbench_v2._EXEC)
+        self.assertEqual(pool._max_workers, 4)
+        lock = threading.Lock()
+        running, queued, release = threading.Event(), threading.Event(), threading.Event()
+        called, submitted = [], []
+        active = peak = 0
+        submit = pool.submit
+
+        def count_submit(*args, **kwargs):
+            fut = submit(*args, **kwargs)
+            with lock:
+                submitted.append(fut)
+                if len(submitted) == 20:
+                    queued.set()
+            return fut
+
+        class Probe(FakeMarketFeed):
+            def stock_events(self, code):
+                nonlocal active, peak
+                with lock:
+                    called.append(code)
+                    active += 1
+                    peak = max(peak, active)
+                    if active == 4:
+                        running.set()
+                try:
+                    if not release.wait(5):
+                        raise AssertionError("未能并发启动两份复盘")
+                    return super().stock_events(code)
+                finally:
+                    with lock:
+                        active -= 1
+
+        feed = Probe(self.now, self.day)
+        for code in codes:
+            feed.quotes[code] = dict(feed.quotes["sh.600519"], code=code)
+
+        def review(name):
+            with closing(guanshi.connect(self.root / name)) as db:
+                return workbench_v2.get_daily_review(db, feed=feed)
+
+        names = ["one.db", "two.db"]
+        for name in names:
+            self.database(codes, name)
+        with patch.object(pool, "submit", side_effect=count_submit), ThreadPoolExecutor(2) as clients:
+            requests = [clients.submit(review, name) for name in names]
+            try:
+                self.assertTrue(running.wait(5))
+                self.assertTrue(queued.wait(5))
+                self.assertEqual(active, 4)
+            finally:
+                release.set()
+            reviews = [r.result(5) for r in requests]
+        self.assertEqual(peak, 4)
+        expected = []
+        for rev in reviews:
+            self.assertEqual(len(rev["checkup"]), 12)
+            top = [item["code"] for item in rev["checkup"][:10]]
+            self.assertEqual(list(rev["event_summary"]), top)
+            expected.extend(top)
+        self.assertCountEqual(called, expected)
+
+    def test_holdings_load_in_parallel_and_warm_review_skips_saturated_pool(self):
+        cold = [f"sh.60000{i}" for i in range(4)]
+        warm, partial, etf = "sh.600519", "sh.688256", "sh.510300"
+        blocked, release = threading.Event(), threading.Event()
+        calls, waiting, lock = [], set(), threading.Lock()
+
+        def http(url, **kwargs):
+            with lock:
+                calls.append(url)
+            if "stock_list=" in url:
+                code = "sh." + url.split("stock_list=")[1].split("&")[0]
+                if code in cold:
+                    with lock:
+                        waiting.add(code)
+                        if waiting == set(cold):
+                            blocked.set()
+                    if not release.wait(5):
+                        raise AssertionError("持仓公告被串行加载，或缓存命中请求在排队")
+                return json.dumps({"data": {"list": [{"title": "公告证据", "notice_date": self.day}]}}).encode()
+            if "RPT_SHAREBONUS_DET" in url and "688256.SH" in url:
+                raise market_feed.MarketDataError("分红来源缺失")
+            if "datacenter-web.eastmoney.com" in url:
+                return b'{"result":{"data":[]}}'
+            raise AssertionError(url)
+
+        # 保留真实 stock_events、缓存和四个事件来源，隔离无关的报价与图表网络。
+        feed = market_feed.MarketFeed(http_get=http, clock=lambda: self.now, enable_datacenter_funda=True)
+        fake = FakeMarketFeed(self.now, self.day)
+        for code in cold + [etf]:
+            fake.quotes[code] = dict(fake.quotes[warm], code=code)
+        for method in ("market_overview", "batch_quotes", "stock_chart", "stock_raw_day_bars", "benchmark_bars"):
+            setattr(feed, method, getattr(fake, method))
+        self.assertEqual(feed.stock_events(warm)["fetch_status"], "ok")
+        self.assertEqual(feed.stock_events(partial)["fetch_status"], "partial")
+        warm_db = self.database([warm, partial, etf])
+        cold_db = self.database(cold, "cold.db")
+        raw = "\n".join(f"{code[3:]} 100 95.0" for code in cold)
+        workbench_v2.import_broker_positions(cold_db, {"raw_text": raw}, feed=fake)
+
+        def cold_review():
+            with closing(guanshi.connect(self.root / "cold.db")) as db:
+                return workbench_v2.get_daily_review(db, feed=feed)
+
+        with ThreadPoolExecutor(1) as client:
+            pending = client.submit(cold_review)
+            try:
+                self.assertTrue(blocked.wait(5))
+                with patch.object(workbench_v2._REVIEW_EVENTS_EXEC, "submit", side_effect=AssertionError("热请求排队")):
+                    events = workbench_v2.get_daily_review(warm_db, feed=feed)["event_summary"]
+                self.assertFalse(pending.done())
+                self.assertIn("公告证据", events[warm]["announcements"])
+                self.assertIn("公告证据", events[partial]["announcements"])
+                self.assertIn("未核验", events[partial]["bonus"])
+                self.assertIn("来源未启用或不适用", events[etf]["announcements"])
+            finally:
+                release.set()
+            result = pending.result(5)
+        self.assertEqual(sum(row["is_holding"] for row in result["checkup"]), 4)
+        self.assertCountEqual(result["event_summary"], cold)
+        self.assertEqual(len(calls), 4 * (len(cold) + 2))
+        self.assertEqual(len(calls), len(set(calls)))
+
+    def test_scorecard_shares_review_date_across_market_rollover(self):
+        feed = FakeMarketFeed(self.now, self.day)
+        first = feed.market_overview()
+        second = dict(first, trade_date="2026-12-10")
+        db = self.database(["sh.600519"])
+        for requested in (None, self.day, "2026-12-08"):
+            with self.subTest(requested=requested), patch.object(feed, "market_overview", side_effect=[first, second]) as read:
+                review = workbench_v2.get_daily_review(db, date_str=requested, feed=feed)
+                self.assertEqual(review["trade_date"], requested or self.day)
+                self.assertEqual(review["maturity_scorecard"]["cutoff_date"], review["trade_date"])
+                read.assert_called_once_with()
+
+    def test_review_events_order_market_error_fallback_ai_digest_and_unexpected_error(self):
+        trade_date = self.day
+        codes = [f"sh.6002{i:02d}" for i in range(1, 7)]
+        later_finished = threading.Event()
+        fail_code = codes[1]
+        ann_code = codes[2]
+        slow_first_code = codes[0]
+        trigger_code = codes[3]
+        raise_unexpected = False
+
+        class _OrderAndErrorFeed(FakeMarketFeed):
+            def stock_events(self, code: str) -> dict:
+                c = market_feed.normalize_symbol(code)
+                if raise_unexpected and c == fail_code:
+                    raise RuntimeError("unexpected parser crash")
+                if c == slow_first_code and not later_finished.wait(5):
+                    raise AssertionError("未能在首只股票等待时并发取得后续证据")
+                if c == fail_code:
+                    raise market_feed.MarketDataError("上游事件超时")
+                ev = super().stock_events(c)
+                if c == trigger_code:
+                    later_finished.set()
+                return ev
+
+        feed = _OrderAndErrorFeed(self.now, self.day)
+        for code in codes:
+            feed.quotes[code] = dict(feed.quotes["sh.600519"], code=code)
+        feed.events_by_code[ann_code] = {
+            "announcements": [{"date": trade_date, "category": "风险", "title": "并发保序公告证据"}],
+        }
+
+        class _EchoModel:
+            def __init__(self):
+                self.config = SimpleNamespace(model="fixture-review")
+                self.calls = 0
+
+            def generate_text_with_usage(self, system, messages, temperature):
+                self.calls += 1
+                return "复盘 AI 摘要内容", None
+
+        model = _EchoModel()
+        db = self.database(codes)
+        # 只读自选，等价行情保持插入顺序，避免持仓核验的独立取数干扰并发测试。
+        with patch.object(workbench_v2, "_active_llm_adapter", return_value=model):
+            rev = workbench_v2.get_daily_review(db, feed=feed)
+            expected_order = [item["code"] for item in rev["checkup"][:10]]
+            self.assertEqual(expected_order[0], slow_first_code)
+            self.assertEqual(list(rev["event_summary"].keys()), expected_order)
+            self.assertEqual(
+                rev["event_summary"][fail_code],
+                ai_facts.event_lines(market_feed.failed_stock_events(fail_code, trade_date), trade_date),
+            )
+            self.assertIn("并发保序公告证据", rev["event_summary"][ann_code]["announcements"])
+
+            # AI 摘要指纹与缓存契约保持不变
+            later_finished.clear()
+            gen = workbench_v2.generate_review_ai(db, feed=feed)
+            self.assertEqual(gen["ai_digest"], rev["ai_digest"])
+            later_finished.clear()
+            rev_cached = workbench_v2.get_daily_review(db, feed=feed)
+            self.assertEqual(rev_cached["market_wrap_source"], "ai")
+            self.assertFalse(rev_cached["ai_stale"])
+            self.assertEqual(model.calls, 1)
+
+        # 未预期异常必须原样向上传播，不得被吞为 failed_stock_events
+        later_finished.set()
+        raise_unexpected = True
+        with self.assertRaisesRegex(RuntimeError, "unexpected parser crash"):
+            workbench_v2.get_daily_review(db, feed=feed)
+
+    def test_review_historical_never_fetches_or_mixes_new_announcements(self):
+        live_date = self.day
+        hist_date = "2026-11-10"
+        event_calls: list[str] = []
+
+        class _NoHistEventsFeed(FakeMarketFeed):
+            def stock_events(self, code: str) -> dict:
+                event_calls.append(code)
+                raise AssertionError("历史复盘分支绝不得调用 stock_events")
+
+        feed = _NoHistEventsFeed(self.now, self.day)
+        feed.events_by_code["sh.600519"] = {
+            "announcements": [{"date": live_date, "category": "风险", "title": "今日突发绝不混入历史公告"}],
+        }
+
+        db = self.database(["sh.600519", "sh.688256"])
+        hist = workbench_v2.get_daily_review(db, date_str=hist_date, feed=feed)
+
+        self.assertTrue(hist["is_historical_view"])
+        self.assertEqual(event_calls, [])
+        self.assertEqual(hist["event_summary"], {})
+        self.assertNotIn("今日突发绝不混入历史公告", json.dumps(hist, ensure_ascii=False))
+
+    def test_watchlist_and_review_leaf_only_exec_no_pool_exhaustion_or_extra_queries(self):
+        codes = ["sh.600519", "sh.688256", "sz.002594"]
+        feed = FakeMarketFeed(self.now, self.day)
+        original_chart = feed.stock_chart
+        overview = self.enterContext(patch.object(feed, "market_overview", wraps=feed.market_overview))
+        quotes = self.enterContext(patch.object(feed, "batch_quotes", wraps=feed.batch_quotes))
+        charts = self.enterContext(patch.object(feed, "stock_chart", wraps=original_chart))
+
+        def check_calls(*expected):
+            self.assertEqual((overview.call_count, quotes.call_count, charts.call_count), expected)
+            for method in (overview, quotes, charts):
+                method.reset_mock()
+
+        db = self.database(codes)
+        caller = threading.current_thread()
+
+        class LeafPool(ThreadPoolExecutor):
+            def submit(self, *args, **kwargs):
+                # 回归时直接报告嵌套调用，避免单线程池互等而挂住整套 CI。
+                if threading.current_thread() != caller:
+                    raise AssertionError("行情任务向自身线程池提交子任务")
+                return super().submit(*args, **kwargs)
+
+        with LeafPool(max_workers=1) as single_exec, patch.object(workbench_v2, "_EXEC", single_exec):
+            wl = workbench_v2.get_watchlist(db, feed=feed)
+            self.assertEqual(len(wl), 3)
+            self.assertTrue(all(item["bar_scored"] for item in wl))
+            check_calls(0, 1, 3)
+
+            rev = workbench_v2.get_daily_review(db, feed=feed)
+            self.assertEqual(len(rev["checkup"]), 3)
+            check_calls(1, 1, 3)
+
+            # 自选传入预取行情且 allow_chart_fetch=False 时零行情/日K调用
+            prefetched_q = {c: dict(feed.quotes[c]) for c in codes}
+            wl_cached = workbench_v2.get_watchlist(
+                db,
+                feed=feed,
+                prefetched_quotes=prefetched_q,
+                allow_chart_fetch=False,
+            )
+            self.assertEqual(len(wl_cached), 3)
+            check_calls(0, 0, 0)
+
+            # 单股日K触发 MarketDataError 保持降级语义，不中断整页
+            def missing_chart(code, *args, **kwargs):
+                if code == "sh.688256":
+                    raise market_feed.MarketDataError("日K暂缺")
+                return original_chart(code, *args, **kwargs)
+
+            charts.side_effect = missing_chart
+            wl_deg = {item["code"]: item for item in workbench_v2.get_watchlist(db, feed=feed)}
+            self.assertFalse(wl_deg["sh.688256"]["bar_scored"])
+            self.assertTrue(wl_deg["sh.600519"]["bar_scored"])
+            rev_deg = workbench_v2.get_daily_review(db, feed=feed)
+            self.assertEqual(len(rev_deg["checkup"]), 3)
+
+            # 自选 batch_quotes 触发 MarketDataError 仍降级返回基础条目
+            charts.side_effect = None
+            quotes.side_effect = market_feed.MarketDataError("行情接口抖动")
+            wl_no_q = workbench_v2.get_watchlist(db, feed=feed)
+            self.assertEqual(len(wl_no_q), 3)
+            self.assertTrue(all(item["score"] is None for item in wl_no_q))
+
+            # 未预期异常必须原样传播（自选与复盘均不吞异常）
+            quotes.side_effect = None
+            charts.side_effect = RuntimeError("unexpected chart boom")
+            with self.assertRaisesRegex(RuntimeError, "unexpected chart boom"):
+                workbench_v2.get_watchlist(db, feed=feed)
+            with self.assertRaisesRegex(RuntimeError, "unexpected chart boom"):
+                workbench_v2.get_daily_review(db, feed=feed)
+
+    def test_quote_finishing_before_daily_chart_returns_the_same_detail(self):
+        code = "sh.688256"
+        feed = FakeMarketFeed(self.now, self.day)
+        db = self.database([code])
+        quote = dict(feed.quotes[code])
+        del quote["chg_5d"], quote["chg_60d"]
+        daily = feed.stock_chart(code, "day")
+        weekly = feed.stock_chart(code, "week")
+        bars = daily["bars"]
+        changes = {
+            f"chg_{n}d": round(100 * (bars[-1]["close"] / bars[-n-1]["close"] - 1), 2)
+            for n in (5, 60)
+        }
+
+        def inspect(detail, chart):
+            return workbench_v2.inspect_stock_workspace(
+                db, code, period="week", feed=feed, prefetched=(detail, chart, weekly), include_events=False,
+            )
+
+        with patch.object(feed, "stock_chart", side_effect=AssertionError("重复请求日线")):
+            first = inspect(quote, daily)
+            self.assertEqual(first, inspect({**quote, **changes}, daily))
+            self.assertNotIn("chg_5d", quote)
+            explicit = dict(quote, chg_5d=0, chg_60d=None)
+            self.assertEqual(inspect(explicit, daily)["detail"], explicit)
+            for other in (dict(daily, code="sh.600519"), dict(daily, trade_date="2026-12-10"),
+                          dict(daily, bars=bars[:-1]), weekly):
+                self.assertEqual(inspect(quote, other)["detail"], quote)
+            short = inspect(quote, dict(daily, bars=bars[-30:]))["detail"]
+            self.assertEqual(short["chg_5d"], changes["chg_5d"])
+            self.assertNotIn("chg_60d", short)
+
+    def test_live_html_boot_script_precedes_blocking_stylesheets_without_private_prefetch(self):
+        head = Path(__file__).with_name("live.html").read_text(encoding="utf-8").split("</head>")[0]
+        self.assertEqual(head.count("window.__guanshiBoot"), 1)
+        boot = head.index("window.__guanshiBoot")
+        first_sheet = head.index('rel="stylesheet"')
+        self.assertLess(boot, first_sheet)
+        self.assertIn("data-theme", head[:boot])
+        sheets = re.findall(r'<link rel="stylesheet" href="([^"]+)"', head)
+        self.assertEqual(sheets, ["app.css", "live.css", "workspace.css"])
+        self.assertGreater(head.index('src="live.js"'), head.rindex('rel="stylesheet"'))
+        self.assertEqual(
+            set(re.findall(r"""['"](/api/[^'"]+)['"]""", head[:first_sheet])),
+            {"/api/auth/session", "/api/v2/bootstrap?", "/api/v2/screener?", "/api/v2/review?"},
+        )
 
 
 if __name__ == "__main__":

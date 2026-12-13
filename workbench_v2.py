@@ -5,7 +5,7 @@ import base64
 from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 import csv
 from datetime import date, datetime, timedelta
@@ -94,6 +94,8 @@ _BENCH_PREV_DAY: dict[str, str] = {}
 _PLAN_CONVERT_LOCK = threading.Lock()
 _EXEC = ThreadPoolExecutor(max_workers=24, thread_name_prefix="guanshi-v2")
 _ALERT_EXEC = market_feed._DaemonThreadPoolExecutor(max_workers=4, thread_name_prefix="guanshi-alert")
+# 复盘前 10 股事件拉取专用全局有界池：避免每股内部 3 路子任务打满 _IO_EXECUTOR 或占用 _EXEC。
+_REVIEW_EVENTS_EXEC = market_feed._DaemonThreadPoolExecutor(max_workers=4, thread_name_prefix="guanshi-review-events")
 
 
 def _prev_weekday_str(day_str: str) -> str:
@@ -4007,7 +4009,7 @@ def match_conditional_orders(
     return len(_match_conditional_rows(db, active, quotes, feed=feed))
 
 
-def _parallel_day_charts(
+def _submit_day_charts(
     codes: list[str],
     *,
     feed: market_feed.MarketFeed,
@@ -4015,8 +4017,9 @@ def _parallel_day_charts(
     prefetched: dict[str, dict] | None = None,
     max_fetch: int | None = 25,
     limit: int = 160,
-) -> dict[str, list[dict]]:
-    """并发读取/复用多只股票的前复权日K序列，供自选列表、选股增强、盘后体检与到期成绩单复用。"""
+    inline_single: bool = True,
+) -> tuple[dict[str, list[dict]], dict[str, Future[list[dict] | None]]]:
+    """在请求线程筛选缓存/预取日K，并仅向 _EXEC 提交缺失标的叶任务，避免同池嵌套等待。"""
     bars_map: dict[str, list[dict]] = {}
     missing: list[str] = []
     is_real_feed = type(feed) is market_feed.MarketFeed
@@ -4037,7 +4040,7 @@ def _parallel_day_charts(
             missing.append(c)
 
     if not missing:
-        return bars_map
+        return bars_map, {}
 
     def _one(code: str) -> list[dict] | None:
         try:
@@ -4047,19 +4050,53 @@ def _parallel_day_charts(
         b = chart.get("bars")
         return b if isinstance(b, list) and b else None
 
-    target_missing = missing if max_fetch is None else missing[:max_fetch]
-    if len(target_missing) == 1:
+    target_missing = list(dict.fromkeys(missing[:max_fetch]))
+    if inline_single and len(target_missing) == 1:
         b0 = _one(target_missing[0])
         if b0 is not None:
             bars_map[target_missing[0]] = b0
-        return bars_map
+        return bars_map, {}
 
     futs = {c: _EXEC.submit(_one, c) for c in target_missing}
-    for c, fut in futs.items():
-        b = fut.result()
-        if b is not None:
-            bars_map[c] = b
+    return bars_map, futs
+
+
+def _collect_day_charts(
+    bars_map: dict[str, list[dict]],
+    futs: dict[str, Future[list[dict] | None]],
+) -> dict[str, list[dict]]:
+    """在请求线程汇总日K叶任务；未预期异常时取消未开始的剩余任务并原样传播。"""
+    try:
+        for c, fut in futs.items():
+            b = fut.result()
+            if b is not None:
+                bars_map[c] = b
+    except BaseException:
+        for fut in futs.values():
+            fut.cancel()
+        raise
     return bars_map
+
+
+def _parallel_day_charts(
+    codes: list[str],
+    *,
+    feed: market_feed.MarketFeed,
+    allow_fetch: bool = True,
+    prefetched: dict[str, dict] | None = None,
+    max_fetch: int | None = 25,
+    limit: int = 160,
+) -> dict[str, list[dict]]:
+    """并发读取/复用多只股票的前复权日K序列，供自选列表、选股增强、盘后体检与到期成绩单复用。"""
+    bars_map, futs = _submit_day_charts(
+        codes,
+        feed=feed,
+        allow_fetch=allow_fetch,
+        prefetched=prefetched,
+        max_fetch=max_fetch,
+        limit=limit,
+    )
+    return _collect_day_charts(bars_map, futs)
 
 
 PRICE_ALERT_RULES: dict[str, dict[str, str]] = {
@@ -4441,27 +4478,26 @@ def get_watchlist(
             trig_today_cnt_map[c_a] = trig_today_cnt_map.get(c_a, 0) + 1
 
     quotes: dict[str, dict] = {}
-    f_charts = _EXEC.submit(
-        _parallel_day_charts,
+    chart_bars, chart_futs = _submit_day_charts(
         codes,
         feed=feed,
         allow_fetch=allow_chart_fetch,
         prefetched=prefetched_charts,
-    ) if (prefetched_quotes is None and allow_chart_fetch) else None
-
-    if prefetched_quotes is not None:
-        quotes = {c: prefetched_quotes[c] for c in codes if c in prefetched_quotes}
-    else:
-        try:
-            quotes = feed.batch_quotes(codes)
-        except market_feed.MarketDataError:
-            quotes = {}
-
-    bars_by_code = (
-        f_charts.result()
-        if f_charts is not None
-        else _parallel_day_charts(codes, feed=feed, allow_fetch=allow_chart_fetch, prefetched=prefetched_charts)
+        inline_single=prefetched_quotes is not None,
     )
+    try:
+        if prefetched_quotes is not None:
+            quotes = {c: prefetched_quotes[c] for c in codes if c in prefetched_quotes}
+        else:
+            try:
+                quotes = feed.batch_quotes(codes)
+            except market_feed.MarketDataError:
+                quotes = {}
+    except BaseException:
+        for fut in chart_futs.values():
+            fut.cancel()
+        raise
+    bars_by_code = _collect_day_charts(chart_bars, chart_futs)
 
     items: list[dict] = []
     for r in rows:
@@ -6450,8 +6486,20 @@ def inspect_stock_workspace(
         evaluate_price_alerts(db, {canon: detail}, feed=feed, corp_reconciled=_corp_reconciled)
     stock_price_alerts = list_price_alerts(db, code=canon, limit=20, feed=feed)
 
+    # 报价可能先于日线返回，尚未读到多日涨幅缓存。只补响应缺键，保留来源的零值和显式空值。
+    response_detail = detail
+    bars = day_chart["bars"]
+    if (
+        ("chg_5d" not in detail or "chg_60d" not in detail)
+        and day_chart.get("period") == "day"
+        and day_chart.get("code") == detail.get("code") == canon
+        and bars and detail.get("trade_date")
+        and day_chart.get("trade_date") == bars[-1].get("date") == detail["trade_date"]
+    ):
+        response_detail = {**market_feed._compute_bar_returns(bars), **detail}
+
     return {
-        "detail": detail,
+        "detail": response_detail,
         "chart": chart,
         "score": score,
         "events": events_data,
@@ -7208,6 +7256,40 @@ def _build_historical_overview(
     }
 
 
+def _fetch_review_events(
+    symbols: list[str],
+    eff_trade_date: str,
+    *,
+    feed: market_feed.MarketFeed,
+) -> dict[str, dict[str, str]]:
+    """按输入顺序收集当前复盘前 10 股事件摘要：缓存命中直返不排队，冷请求经独立 4 并发池执行。"""
+    def _fetch_one(sym: str) -> dict:
+        try:
+            return feed.stock_events(sym)
+        except market_feed.MarketDataError:
+            return market_feed.failed_stock_events(sym, eff_trade_date)
+
+    # 自定义数据源可能覆盖 stock_events，不能绕过其取数契约。
+    native = type(feed) is market_feed.MarketFeed and "stock_events" not in vars(feed)
+    events = {}
+    pending = {}
+    try:
+        for symbol in dict.fromkeys(symbols):
+            if native:
+                ready = feed._ready_stock_events(market_feed.normalize_symbol(symbol), feed._now().date().isoformat())
+                if ready is not None:
+                    events[symbol] = ready
+                    continue
+            pending[symbol] = _REVIEW_EVENTS_EXEC.submit(_fetch_one, symbol)
+        for symbol, task in pending.items():
+            events[symbol] = task.result()
+    except BaseException:
+        for task in pending.values():
+            task.cancel()
+        raise
+    return {sym: ai_facts.event_lines(events[sym], eff_trade_date) for sym in symbols}
+
+
 def get_daily_review(
     db,
     *,
@@ -7239,10 +7321,23 @@ def get_daily_review(
     if all_codes:
         f_ov = _EXEC.submit(feed.market_overview)
         f_q = _EXEC.submit(feed.batch_quotes, all_codes)
-        f_charts = _EXEC.submit(_parallel_day_charts, checkup_codes[:25], feed=feed, allow_fetch=True)
-        overview = f_ov.result()
-        quotes = f_q.result()
-        bars_by_code = f_charts.result()
+        chart_futs: dict[str, Future[list[dict] | None]] = {}
+        try:
+            chart_bars, chart_futs = _submit_day_charts(
+                checkup_codes[:25],
+                feed=feed,
+                allow_fetch=True,
+                inline_single=False,
+            )
+            overview = f_ov.result()
+            quotes = f_q.result()
+        except BaseException:
+            f_ov.cancel()
+            f_q.cancel()
+            for fut in chart_futs.values():
+                fut.cancel()
+            raise
+        bars_by_code = _collect_day_charts(chart_bars, chart_futs)
     else:
         overview = feed.market_overview()
         quotes = {}
@@ -7449,16 +7544,25 @@ def get_daily_review(
         overview_trade_date=live_trade_date,
         feed=feed,
     )
+    # 当日先取体检摘要，成绩单可复用已核验的事件缓存。历史摘要不引入今天的公告。
+    event_summary = (
+        {}
+        if is_historical_view
+        else _fetch_review_events(
+            [item['code'] for item in checkup_items[:10]],
+            eff_trade_date,
+            feed=feed,
+        )
+    )
     maturity_scorecard = get_candidate_maturity_scorecard(
         db,
         mode=mode,
-        cutoff_date=eff_trade_date if req_date is not None else None,
+        cutoff_date=eff_trade_date,
         feed=feed,
     )
     next_td_info = resolve_next_trade_date_info(db, eff_trade_date, feed=feed)
 
     ai_digest, ai_stale = None, False
-    event_summary = {}
     if is_historical_view:
         view_overview = _build_historical_overview(db, eff_trade_date, overview, feed=feed)
         m_wrap = _historical_market_wrap(db, eff_trade_date, feed=feed)
@@ -7466,14 +7570,6 @@ def get_daily_review(
         m_wrap_model = None
     else:
         view_overview = overview
-        # 只读取当前可核验的来源；复盘历史分支绝不拼入今天的新公告。
-        for item in checkup_items[:10]:
-            symbol = item['code']
-            try:
-                events = feed.stock_events(symbol)
-            except market_feed.MarketDataError:
-                events = market_feed.failed_stock_events(symbol, eff_trade_date)
-            event_summary[symbol] = ai_facts.event_lines(events, eff_trade_date)
         public = {key: overview[key] for key in ('breadth', 'indices', 'leading_sectors', 'lagging_sectors')}
         holding_facts = sorted((c, row['quantity'], row['avg_cost']) for c, row in held_map.items())
         times = {code: quote.get('quote_at') for code, quote in quotes.items() if code in checkup_codes}

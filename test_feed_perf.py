@@ -922,6 +922,152 @@ class FeedPerfTests(unittest.TestCase):
         # 触发 WAF 501 熔断后，后续分时与基准K线直接走 proxy.finance.qq.com，不再重试已受限节点
         self.assertEqual(sum(1 for u in calls if "web.ifzq.gtimg.cn" in u), web_calls_before)
 
+    def test_overview_sectors_reuse_ttl_clear_cooldown_and_conservative_validation(self):
+        def _valid_rows(n: int = 90) -> list[dict]:
+            return [
+                {
+                    "f12": f"BK{1000 + i}",
+                    "f14": f"行业{i:02d}",
+                    "f2": 1000 + i,
+                    "f3": 0.0 if i == 0 else round(5.0 - i * 0.1, 2),
+                    "f128": "领涨股",
+                    "f140": "600519",
+                    "f141": 1,
+                    "f136": 2.5,
+                }
+                for i in range(n)
+            ]
+
+        idx_payload = json.dumps({
+            "data": {
+                "diff": [
+                    {"f12": "000001", "f13": 1, "f14": "上证指数", "f2": 3600.0, "f3": 0.5, "f4": 18.0, "f6": 8e11, "f104": 1800, "f105": 800, "f106": 50, "f124": 1764831600},
+                ]
+            }
+        }).encode("utf-8")
+
+        def _make_feed(data_ref: dict, mono: list[float], calls: list[str]) -> market_feed.MarketFeed:
+            def stub_http(url: str, timeout: float = 5.0) -> bytes:
+                calls.append(url)
+                if "ulist.np/get" in url:
+                    return idx_payload
+                if "clist/get" in url and "m:90+s:4" in url:
+                    payload = data_ref["pz86"] if ("pz=86" in url and "pz86" in data_ref) else data_ref["overview"]
+                    return json.dumps({"data": payload}).encode("utf-8")
+                if "qt.gtimg.cn/q=" in url:
+                    return b'v_sh688256="1~\\xba\\xae\\xce\\xe4\\xbc\\xcd~688256~600~588~592~1000~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~0~20261204150000~12~2.04~612~586~600/1000/600000";'
+                raise AssertionError(f"未预期 URL: {url}")
+
+            return market_feed.MarketFeed(
+                http_get=stub_http,
+                clock=lambda: datetime(2026, 12, 4, 14, 0, tzinfo=market_feed.SHANGHAI),
+                time_fn=lambda: mono[0],
+                em_cooldown_seconds=180.0,
+            )
+
+        # 1. 有效复用（8 秒内零二次 clist 请求、返回克隆、严格扣减 30s/300s 寿命且受 _cache.clear() 管理）
+        mono = [100.0]
+        calls: list[str] = []
+        rows90 = _valid_rows(90)
+        data_ref = {"overview": {"total": 90, "diff": rows90}}
+        feed = _make_feed(data_ref, mono, calls)
+
+        feed.market_overview()
+        self.assertEqual(sum("clist/get" in u for u in calls), 1)
+        mono[0] = 105.0
+        secs = feed.list_sectors()
+        self.assertEqual(sum("clist/get" in u for u in calls), 1)
+        self.assertEqual(len(secs), 86)
+        self.assertEqual(secs[0]["board_code"], "BK1000")
+        self.assertEqual(secs[0]["pct_change"], 0.0)
+        secs[0]["name"] = "被修改"
+        self.assertEqual(feed.list_sectors(1)[0]["name"], "行业00")
+
+        mono[0] = 129.9
+        self.assertEqual(feed._cache.inspect("sectors:list")[0], "fresh")
+        mono[0] = 130.0
+        self.assertEqual(feed._cache.inspect("sectors:list")[0], "stale")
+        mono[0] = 400.0
+        self.assertEqual(feed._cache.inspect("sectors:list")[0], "miss")
+
+        # _cache.clear() 同步清除短存复用键
+        mono[0] = 500.0
+        calls.clear()
+        feed.market_overview()
+        feed._cache.clear()
+        feed.list_sectors()
+        self.assertEqual(sum("pz=86" in u for u in calls), 1)
+
+        # 2. 超过 8 秒复用窗口必须回退原 pz=86 请求；熔断后不得复用旧东财短存，维持腾讯路径
+        mono[0] = 600.0
+        calls.clear()
+        feed._cache.clear()
+        feed.market_overview()
+        mono[0] = 608.0
+        feed.list_sectors()
+        self.assertEqual(sum("pz=86" in u for u in calls), 1)
+
+        mono[0] = 700.0
+        calls.clear()
+        feed._cache.clear()
+        feed.market_overview()
+        feed._trip_em_cooldown()
+        mono[0] = 701.0
+        qq_secs = feed.list_sectors()
+        self.assertEqual(sum("pz=86" in u for u in calls), 0)
+        self.assertTrue(any("qt.gtimg.cn" in u for u in calls))
+        self.assertTrue(len(qq_secs) > 0)
+
+        # 3. 较旧采集时刻不得覆盖更新结果
+        mono[0] = 1000.0
+        feed._cache.clear()
+        for captured_at in (1000.0, 999.0):
+            feed._cache.set(
+                market_feed._EM_SECTOR_REUSE_KEY,
+                (captured_at, tuple(rows90[:86])),
+                8.0,
+                should_replace=lambda prev: captured_at > prev[0],
+            )
+        self.assertEqual(feed._cache.get(market_feed._EM_SECTOR_REUSE_KEY)[0], 1000.0)
+
+        # 4. 保守校验：缺 total、total<86、行数不足、重复/非法代码、缺名、涨跌幅无效均不影响大盘且回退原 pz=86
+        bad_dup = _valid_rows(86)
+        bad_dup[1]["f12"] = "bk1000"
+        bad_code = _valid_rows(86)
+        bad_code[2]["f12"] = "INVALID"
+        bad_name = _valid_rows(86)
+        bad_name[3]["f14"] = "  "
+        bad_pct = _valid_rows(86)
+        bad_pct[4]["f3"] = "-"
+        missing_leader = _valid_rows(86)
+        del missing_leader[4]["f128"]
+        bad_leader = _valid_rows(86)
+        bad_leader[2]["f141"] = None
+        invalid_cases = {
+            "missing_total": {"diff": _valid_rows(86)},
+            "total_lt_86": {"total": 85, "diff": _valid_rows(86)},
+            "rows_lt_86": {"total": 86, "diff": _valid_rows(85)},
+            "dup_code": {"total": 86, "diff": bad_dup},
+            "invalid_code": {"total": 86, "diff": bad_code},
+            "missing_name": {"total": 86, "diff": bad_name},
+            "invalid_pct": {"total": 86, "diff": bad_pct},
+            "no_leader": {"total": 86, "diff": missing_leader},
+            "bad_leader_market": {"total": 86, "diff": bad_leader},
+        }
+        fallback_ok = {"total": 86, "diff": _valid_rows(86)}
+        for case_name, bad_payload in invalid_cases.items():
+            with self.subTest(case=case_name):
+                c_mono = [100.0]
+                c_calls: list[str] = []
+                c_feed = _make_feed({"overview": bad_payload, "pz86": fallback_ok}, c_mono, c_calls)
+                ov = c_feed.market_overview()
+                self.assertEqual(len(ov["leading_sectors"]), 6)
+                self.assertIsNone(c_feed._cache.get(market_feed._EM_SECTOR_REUSE_KEY))
+                c_mono[0] = 101.0
+                got = c_feed.list_sectors()
+                self.assertEqual(len(got), 86)
+                self.assertEqual(sum("pz=86" in u for u in c_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
