@@ -85,6 +85,17 @@ async function run(browser) {
     assert.ok(geometry.inside && geometry.clear && geometry.visible && geometry.aligned && geometry.width === 0,JSON.stringify(result.steps.at(-1)));
   }
   const gone = () => find('.lesson-coach, .lesson-ring, [data-tour-focus]').first().waitFor({state:'detached'});
+  const backtests = find('[data-qstrat-bt]');
+  async function checkBacktestReturn(action, expected = backtests.first()) {
+    await find('#quant-bt-modal').waitFor({state:'hidden'});
+    await settle();
+    const state = await expected.evaluate(el=>({
+      strategy: el.dataset.qstratBt, focused: document.activeElement === el,
+      active: document.activeElement.dataset.qstratBt || document.activeElement.tagName
+    }));
+    (result.backtestReturns ??= []).push({action,...state});
+    assert.ok(state.focused, action+' 后焦点应回到 '+state.strategy+'，实际为 '+state.active);
+  }
   async function walkthrough(key,count) {
     await click('#guide-toggle');
     await click('#guide-modal [data-tour="'+key+'"]');
@@ -102,8 +113,13 @@ async function run(browser) {
     await gone();
     if (key==='quant') {
       assert.equal(await find('#qbt-launch-btn').isEnabled(),true);
+      assert.ok(await find('#quant-bt-close').evaluate(el=>el===document.activeElement));
       await p.keyboard.press('Escape');
-      await find('#quant-bt-modal').waitFor({state:'hidden'});
+      await checkBacktestReturn('完成教学并按 Esc');
+      await p.keyboard.press('Enter');
+      await find('#qbt-result[data-outcome=ready]').waitFor();
+      await click('#quant-bt-close');
+      await checkBacktestReturn('按 Enter 重开并点关闭');
     }
     await click('.lesson-replay');
     await find('.lesson-coach').waitFor();
@@ -199,15 +215,28 @@ async function run(browser) {
     await find('#qbt-launch-btn:enabled').waitFor();
     await gone();
     await p.keyboard.press('Escape');
-    await find('#quant-bt-modal').waitFor({state:'hidden'});
+    await checkBacktestReturn('直接点回测调参并修改参数');
     await click('.lesson-replay');
     await click('.lesson-coach [data-next]');
     await click('.lesson-coach [data-next]');
     await find('#qbt-launch-btn[data-tour-focus]:enabled').waitFor();
+    await click('.lesson-coach [data-prev]');
+    await find('#quant-bt-modal').waitFor({state:'hidden'});
+    await find('[data-qstrat-bt][data-tour-focus]').waitFor();
+    await click('.lesson-coach [data-next]');
+    await find('#qbt-launch-btn[data-tour-focus]:enabled').waitFor();
     await p.keyboard.press('Escape');
     await gone();
+    assert.ok(await find('#quant-bt-close').evaluate(el=>el===document.activeElement));
     await p.keyboard.press('Escape');
-    await find('#quant-bt-modal').waitFor({state:'hidden'});
+    await checkBacktestReturn('返回上一步再进入并连续两次 Esc');
+    // 模拟点击时不自动聚焦的浏览器，并用另一张策略卡排除总是返回第一张的误判。
+    const second = backtests.nth(1);
+    await second.evaluate(el=>el.addEventListener('mousedown',ev=>ev.preventDefault(),{once:true}));
+    await click('[data-qstrat-bt]',1);
+    await find('#qbt-result[data-outcome=ready]').waitFor();
+    await click('#quant-bt-close');
+    await checkBacktestReturn('从第二张策略卡打开并关闭',second);
     await route('#screener','screener','screener');
     if(touch){
       for(const width of [320,390]){

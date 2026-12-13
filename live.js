@@ -6674,7 +6674,10 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   for (const b of screen.querySelectorAll('[data-qstrat-bt]')) {
     b.onclick = () => {
       const st = strategies.find(x => x.id === b.dataset.qstratBt);
-      if (st) openQuantBacktestModal(st, quantData.pools || [], refreshQuantInPlace);
+      if (!st) return;
+      // 教学代点或触屏点击时，弹窗应记住策略入口，不能记住即将移除的教学按钮。
+      b.focus({preventScroll:true});
+      openQuantBacktestModal(st, quantData.pools || [], refreshQuantInPlace);
     };
   }
 
