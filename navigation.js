@@ -10,7 +10,7 @@ function initQuickNavigation() {
 
   function refresh() {
     const query = filter.value.trim().toLowerCase();
-    for (const item of items) item.hidden = !item.textContent.toLowerCase().includes(query);
+    for (const item of items) item.hidden = !(item.textContent + ' ' + (item.dataset.keywords || '')).toLowerCase().includes(query);
     status.hidden = visible().length !== 0;
   }
 
@@ -19,11 +19,17 @@ function initQuickNavigation() {
     if (hasOpenModal() || redirectingToAuth || document.querySelector('[aria-modal="true"]:not([hidden])')) return;
     filter.value = '';
     refresh();
+    Guide.stop();
     dialog.showModal();
     filter.focus({preventScroll:true});
     dialog.scrollTop = 0;
   }
 
+  dialog.querySelector('[data-help]').onclick = event => {
+    event.preventDefault();
+    dismiss();
+    openGuideModal();
+  };
   trigger.onclick = toggle;
   dialog.querySelector('button').onclick = dismiss;
   filter.oninput = refresh;

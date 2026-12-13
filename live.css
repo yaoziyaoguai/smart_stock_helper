@@ -3260,21 +3260,6 @@ tr.order-row-highlight {
     display: flex;
     flex-direction: column;
   }
-  #closing-cand-section {
-    order: 1;
-  }
-  #plan-section {
-    order: 2;
-  }
-  #scorecard-section {
-    order: 3;
-  }
-  #checkup-section {
-    order: 4;
-  }
-  #wrap-section {
-    order: 5;
-  }
   .cand-diff-strip,
   .scorecard-grid,
   .scorecard-recon-grid,

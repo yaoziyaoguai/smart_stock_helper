@@ -66,6 +66,7 @@ COPY --chown=guanshi:guanshi \
     live.js \
     actions.js \
     personal.js \
+    guide.js \
     onboarding.js \
     navigation.js \
     workspace.css \

@@ -5,7 +5,7 @@ const PersonalRecords = (() => {
   const reportNames = {reported:'已操作', partial:'部分执行', skipped:'未做', changed_mind:'改主意', busy:'没时间', unfilled:'未成交', revoked:'撤销自报'};
   const entryNames = {snapshot:'持仓快照', dividend:'现金分红', bonus:'送转', tax:'补税', deposit:'入金', withdrawal:'出金'};
   const fees = {commission:'佣金', transfer:'过户费', stamp:'印花税', other:'其他费用'};
-  const classifications = {new:'新增', duplicate:'重复', conflict:'冲突', unidentified:'缺少稳定编号'};
+  const classifications = {new:'新增', duplicate:'重复', conflict:'冲突', unidentified:'未带券商成交号，请确认是否重复'};
   const fields = {date:'业务日期', time:'时间', direction:'业务类型', code:'证券代码', market:'市场', order_ref:'委托编号',
     trade_ref:'成交编号', quantity:'股数', price:'成交价', amount:'成交额', ...fees, fee:'费用合计', net:'净发生额', avg_cost:'成本价'};
   const sample = `日期,时间,方向,市场,证券代码,委托编号,成交编号,股数,成交价,成交额,佣金,过户费,印花税,其他费用,费用合计,净发生额
@@ -135,7 +135,7 @@ const PersonalRecords = (() => {
 
   function reports(data, history) {
     const missing = data.pending.filter(a => !data.reports.some(r => r.event_id === a.id));
-    return `<section class="v2-card ac-panel" id="pr-reports"><h2>我的自报 <small>不等于已核验成交</small></h2>
+    return `<section class="v2-card ac-panel" id="pr-reports"><h2>手动随手记 <small>成交以交割单为准</small></h2>
       <div id="pr-editor"></div>
       ${missing.map(a => `<article class="pr-row"><span>${escapeHtml(a.observed_at)} · ${escapeHtml(a.reason)}</span>
         ${history ? '' : `<button class="v2-btn sm" data-edit-report="${escapeHtml(a.id)}">登记本次操作</button>`}</article>`).join('')}
@@ -147,7 +147,7 @@ const PersonalRecords = (() => {
           <small>${escapeHtml(r.recorded_at)} 登记 · ${matches.length ? `已关联 ${matches.length} 笔凭证` : '未关联凭证'}</small>
         </article>`;
       }).join('')}
-      ${!missing.length && !data.reports.length ? '<p>暂无自报。可从<a href="#actions">今日行动</a>选择「我已在券商操作」。</p>' : ''}
+      ${!missing.length && !data.reports.length ? '<p>尚无随手记。可从<a href="#actions">今日行动</a>选择「我已在券商操作」。</p>' : ''}
     </section>`;
   }
 
@@ -169,7 +169,7 @@ const PersonalRecords = (() => {
         <label class="v2-field">实际价格（选填）<input id="pr-price" inputmode="decimal" value="${escapeHtml(prior?.price)}" placeholder="未知请留空"></label>
       </div>
       <label class="v2-field">备注（选填）<input id="pr-note" maxlength="240" value="${escapeHtml(prior?.note)}" placeholder="不要填写券商账号或身份信息"></label>
-      <div class="ac-buttons"><button class="v2-btn primary" id="pr-save-report">保存自报</button><button class="v2-btn" type="button" id="pr-close-report">取消</button></div>
+      <div class="ac-buttons"><button class="v2-btn primary" id="pr-save-report">保存随手记</button><button class="v2-btn" type="button" id="pr-close-report">取消</button></div>
     </form>`;
     if (prior) {
       byId('pr-side').value = prior.side;
@@ -192,11 +192,24 @@ const PersonalRecords = (() => {
     if (row.kind === 'snapshot') return `持仓 ${row.quantity} 股 · ${row.cost_basis === 'unknown' ? '成本未知' : `含费成本 ${escapeHtml(row.price)} 元/股`}`;
     if (row.kind === 'bonus') return `增加 ${row.quantity} 股`;
     const pieces = [];
-    if (row.unexplained_fen) pieces.push(`待解释差额 ${fen(row.unexplained_fen)} 元，请核对费用或税款`);
+    if (row.unexplained_fen) pieces.push(`相差 ${escapeHtml(fen(row.unexplained_fen))} 元，请核对费用或税款`);
     if (row.kind === 'trade') pieces.push(`${row.quantity} 股 × ${escapeHtml(row.price)} 元`);
     pieces.push(`金额 ${fen(row.amount_fen)}`, `税费 ${fen(row.fee_fen)}`, `净现金 ${fen(row.net_cash_fen)}`);
     const feeParts = row.kind === 'trade' ? `<details><summary>费用分项</summary>${Object.entries(fees).map(([key,name]) => `${name} ${fen(row.fees[key])}`).join(' · ')}</details>` : '';
     return `<div>${pieces.join(' · ')}</div>${feeParts}`;
+  }
+
+  function revealImport() {
+    const section = byId('pr-import');
+    if (section) {
+      section.open = true;
+      section.querySelector('summary').focus({preventScroll:true});
+      section.scrollIntoView({block:'start'});
+    } else if (byId('pr-alias')) {
+      byId('pr-new').open = true;
+      byId('pr-new').dataset.thenImport = 'yes';
+      byId('pr-alias').focus();
+    }
   }
 
   function importer() {
@@ -234,7 +247,7 @@ const PersonalRecords = (() => {
         const prior = row.classification === 'conflict' ? data.entries.find(e => e.entry_key === row.entry_key) : null;
         return `<article class="pr-item" data-classification="${row.classification}">
           <b>第 ${row.line} 行 · ${classifications[row.classification]} · ${title(row)}</b> ${escapeHtml(row.business_at)}
-          ${row.candidate_batch ? `<small>同号原批次 ${escapeHtml(row.candidate_batch.slice(0,10))} · ${escapeHtml(row.changes.join('、') || '经济内容相同，不重复入账')}</small>` : ''}
+          ${row.candidate_batch ? `<small>${escapeHtml(row.changes.join('、') || '与已导入内容一致，不重复记账')}</small><details><summary>查看核验依据</summary>同号原批次 ${escapeHtml(row.candidate_batch)}</details>` : ''}
           ${prior ? `<div class="pr-warning">上一版：${amounts(prior)}</div><b>本次：</b>` : ''}
           ${snapshot ? `<div>此前 ${row.before_qty === null ? '无记录' : row.before_qty+' 股'} → </div>` : ''}${amounts(row)}
         </article>`;
@@ -317,7 +330,7 @@ const PersonalRecords = (() => {
   function entries(data, history) {
     const linked = data.links;
     return `<section id="pr-entries" class="v2-card ac-panel"><h2>凭证流水 <small>共 ${data.entries.length} 条 · 元</small></h2>
-      ${data.entries.length ? '' : '<p>暂无已登记凭证。自报和交割分开核对。</p>'}
+      ${data.entries.length ? '' : '<p>暂无已登记凭证。随手记和交割单分开核对。</p>'}
       ${data.entries.map((row, i) => {
         const matches = linked.filter(m => m.entry_key === row.entry_key);
         const isTrade = row.kind === 'trade';
@@ -327,7 +340,7 @@ const PersonalRecords = (() => {
         return `<article class="pr-item" data-source="${escapeHtml(row.entry_key)}" data-entry="${i}" ${isTrade ? 'data-personal-trade' : ''}>
           <div class="pr-row"><b>${title(row)}</b><time>${escapeHtml(row.business_at)}</time></div>
           ${amounts(row)}
-          ${row.problem ? `<p class="pr-warning">${escapeHtml(row.problem)} · 批次 ${escapeHtml(row.batch_digest.slice(0,10))} · 数量和收益待核</p>` : ''}
+          ${row.problem ? `<p class="pr-warning">${escapeHtml(row.problem)} · 数量和收益待核</p><details><summary>查看核验依据</summary>批次 ${escapeHtml(row.batch_digest)}</details>` : ''}
           ${closed ? `<b>已实现净收益 ${fen(closed.realized_pnl_fen)} 元</b>` : ''}
           <small>${escapeHtml(row.recorded_at)} 记入 · 第 ${row.version} 版 · ${escapeHtml(row.reason)}</small>
           ${isTrade ? `<div>未分配 ${row.remaining_qty} 股 · 金额 ${fen(row.remaining_amount_fen)} · 税费 ${fen(row.remaining_fee_fen)}</div>` : ''}
@@ -335,16 +348,16 @@ const PersonalRecords = (() => {
             ${history ? '' : `<button class="v2-btn sm" data-unlink="${escapeHtml(m.event_id)}">解除错配</button>`}</p>`).join('')}
           ${matches.map(m => `<div class="pr-row">已关联 ${m.quantity} 股 · 金额 ${fen(m.amount_fen)} · 税费 ${fen(m.fee_fen)}
             ${history ? '' : `<button class="v2-btn sm" data-unlink="${m.event_id}">取消关联</button>`}</div>`).join('')}
-          ${!history && row.remaining_qty > 0 && available.length ? `<details data-match><summary>匹配我的自报</summary>
-            <form class="pr-row"><select aria-label="待对账自报" required><option value="">选择自报记录</option>
+          ${!history && row.remaining_qty > 0 && available.length ? `<details data-match><summary>匹配手动随手记</summary>
+            <form class="pr-row"><select aria-label="待对账的随手记" required><option value="">选择随手记</option>
             ${available.map(r => `<option value="${r.event_id}">${reportLabel(r)} · ${escapeHtml(r.note)}</option>`).join('')}</select>
             <input aria-label="关联股数" type="number" required min="1" max="${row.remaining_qty}" value="${row.remaining_qty}">
             <button class="v2-btn sm" data-link>确认关联</button></form></details>` : ''}
           ${history ? '' : `<details data-revoke><summary>撤销凭证</summary><form class="pr-row"><input required maxlength="240" placeholder="撤销原因" aria-label="撤销原因"><button class="v2-btn sm">确认撤销</button></form></details>`}
         </article>`;
       }).join('')}
-      <details id="pr-versions"><summary>核验历史 · 含更正与撤销</summary>
-        ${data.batches.map(b => `<p tabindex="-1" data-source="${escapeHtml(b.digest)}">批次 ${escapeHtml(b.digest.slice(0,10))} · ${escapeHtml(b.recorded_at)} · ${b.kind === 'snapshot' ? '持仓快照' : '交割单'} · ${escapeHtml(b.parser_version)} · ${b.row_count} 行${b.balance_fen === null ? '' : ` · 流水末时点 ${escapeHtml(b.balance_at)} 余额 ${fen(b.balance_fen)} 元`}</p>`).join('')}
+      <details id="pr-versions"><summary>查看核验依据 · 含更正与撤销</summary>
+        ${data.batches.map(b => `<p tabindex="-1" data-source="${escapeHtml(b.digest)}">批次 ${escapeHtml(b.digest)} · ${escapeHtml(b.recorded_at)} · ${b.kind === 'snapshot' ? '持仓快照' : '交割单'} · ${escapeHtml(b.parser_version)} · ${escapeHtml(b.row_count)} 行${b.balance_fen === null ? '' : ` · 流水末时点 ${escapeHtml(b.balance_at)} 余额 ${escapeHtml(fen(b.balance_fen))} 元`}</p>`).join('')}
         ${data.history.map(r => `<div class="pr-item"><b>${title(r)} · 第 ${r.version} 版</b> ${escapeHtml(r.business_at)}
           <div>${escapeHtml(r.recorded_at)} 记入 · ${r.status === 'revoked' ? '已撤销 · ' : ''}${escapeHtml(r.reason)}</div>${amounts(r)}</div>`).join('')}
         ${data.checkpoint_history.map(r => `<p>${escapeHtml(r.source)} · ${escapeHtml(r.as_at)} · 第 ${r.revision} 版 · ${fen(r.cash_fen)} 元 · ${escapeHtml(r.recorded_at)} 登记</p>`).join('')}
@@ -382,16 +395,16 @@ const PersonalRecords = (() => {
     const active = token => token === revision && navGeneration === seq && !redirectingToAuth;
     const {accounts} = await api(base+'accounts');
     if (!await ActionCenter.sameSession(seq)) return;
-    screen.innerHTML = `${renderTradeModeBarHtml('personal', '<a href="#actions">今日行动 →</a>')}
-      ${Onboarding.tip('personal')}
+    screen.innerHTML = `${renderTradeModeBarHtml('personal', '<button type="button" class="v2-btn sm" id="pr-import-start">导入我的实盘数据</button> <a href="#actions">今日待办 →</a>')}
       <div id="pr-root"><section class="v2-card ac-panel">
-        <div class="pr-row"><h2>个人记录</h2><div id="pr-switch"></div></div>
+        <div class="pr-row"><h2>实盘交割记账</h2><div id="pr-switch"></div></div>
         <p>仅登记和核对你在券商独立完成的操作。与手动、自动模拟分账，不合并收益。 ${accounts.length ? '' : '<button type="button" class="v2-btn sm" data-start="receipt">看交割示例</button>'}</p>
         <details id="pr-new" ${accounts.length ? '' : 'open'}><summary>新建个人账户</summary>
           <form class="pr-row"><input id="pr-alias" aria-label="账户别名" required maxlength="32" placeholder="仅填别名，不填账号"><button id="pr-add" class="v2-btn">新建</button></form></details>
         <div id="pr-receipt" hidden role="status"></div><div id="pr-error" hidden role="alert"></div>
       </section><div id="pr-body"></div></div>`;
     bindTradeModeBar(screen);
+    byId('pr-import-start').onclick = chooseImport;
     const body = byId('pr-body'), errorBox = byId('pr-error'), newBox = byId('pr-new');
     function showError(error) {
       errorBox.textContent = displayError(error);
@@ -425,11 +438,16 @@ const PersonalRecords = (() => {
         accounts.push(account);
         create.reset();
         await select(account,eventId);
+        if (navGeneration === seq && newBox.dataset.thenImport) {
+          delete newBox.dataset.thenImport;
+          revealImport();
+        }
       } catch (error) { if (active(token)) showError(error); }
       finally { button.disabled = false; }
     };
     async function load(account, history, selectedEvent, jump) {
       const token = ++revision;
+      byId('pr-import-start').hidden = Boolean(history);
       if (history) newBox.remove();
       else if (!newBox.isConnected) byId('pr-receipt').before(newBox);
       errorBox.hidden = true;
@@ -469,6 +487,10 @@ const PersonalRecords = (() => {
       for (const link of body.querySelectorAll('[data-balance]')) link.onclick = event => {
         event.preventDefault();
         focusEvidence(body,link.dataset.balance);
+      };
+      const fileBox = byId('pr-import');
+      if (fileBox) fileBox.querySelector('summary').onclick = event => {
+        if (!fileBox.open) { event.preventDefault(); chooseImport(); }
       };
       byId('pr-review-link').onclick = () => PeriodicReview.select(account.id, data.as_of.slice(0,10));
       byId('pr-cutoff').onsubmit = event => {event.preventDefault(); load(account,timestamp(byId('pr-as-of').value));};
@@ -527,7 +549,8 @@ const PersonalRecords = (() => {
       });
     }
     await select(accounts.find(a => a.id===target?.item.account_id) || accounts[0], eventId, target);
+    if (seq === navGeneration && parseRoute().params.get('view') === 'import') revealImport();
   }
 
-  return {open, fromAction, fen, locate};
+  return {open, fromAction, fen, locate, revealImport};
 })();

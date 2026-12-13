@@ -8,15 +8,6 @@ const Onboarding = (() => {
     plan: ['制定明日计划', '写下观察条件，明天回来核验', 'M5 5h14v15H5zM8 3v4m8-4v4M8 11h8m-8 4h5'],
     simulate: ['体验模拟交易', '用三道小题了解费用与成交规则', 'M4 4v16h16M8 16v-4m5 4V6m5 10V9'],
   };
-  const tips = {
-    screener: ['从候选开始', '先看入选理由，再点股票名称核对评分和风险。初筛分可能随精算更新。'],
-    review: ['核对昨天的判断', '在交易计划里看触发条件和核验依据。条件触及与实际成交分开记录。'],
-    trade: ['手动模拟', '这里使用模拟资金。委托可能成交并产生模拟费用，个人交割记录单独保存。'],
-    quant: ['自动模拟', '每个策略舱单独记账。待执行信号还没有成交，缺少开盘证据时收盘可能待结算。'],
-    personal: ['从一笔凭证开始', '先建一个账户别名，再登记或导入脱敏交割单。自报后仍可核对成交与费用。'],
-    periodic: ['回看执行差异', '先核对计划和交割凭证，再看买价、卖价与费用分别影响了多少。'],
-    actions: ['先看待处理事项', '打开一条记录查看依据。标记已读、稍后提醒都不会下单。'],
-  };
   const lessons = {
     fees: ['费用算在哪里？', '示例中，成交金额为 1,000 元，买入费用为 5 元。可用现金减少多少？',
       ['1,000 元', '1,005 元'], 1, '买入会同时扣除成交金额和买入费用。'],
@@ -31,27 +22,41 @@ const Onboarding = (() => {
   let pending = [];
   let writing = false;
   let showResult = false;
+  // 学习记录跨设备合并，当前操作的标的和业务回执不跨设备推断。
+  let selected = null, reviewed = null, receipt = null;
+  let replay = false;
   let justRegistered = false;
   let practiceAgain = null;
 
   function reset() {
     state = {hidden: true};
+    selected = reviewed = receipt = null;
+    replay = false;
     pending = [];
     practiceAgain = null;
     writing = showResult = justRegistered = false;
     status('');
   }
 
+  function isHidden() {
+    // 旧记录只存 dismissed。用户重新选目标后，显式的 hidden=false 优先。
+    return state.hidden ?? state.dismissed ?? false;
+  }
+
   function start(session) {
     reset();
     try {
       if (currentUser) {
-        state = session.onboarding ?? {hidden: true};
+        state = session.onboarding ?? {};
         justRegistered = sessionStorage.getItem('guanshi_welcome') === String(currentUser.id);
         sessionStorage.removeItem('guanshi_welcome');
       } else {
         const saved = localStorage.getItem(localKey);
-        state = saved ? JSON.parse(saved) : {hidden: Boolean(localStorage.getItem('guanshi_onboard_v1:local'))};
+        if (saved) state = JSON.parse(saved);
+        else {
+          const old = JSON.parse(localStorage.getItem('guanshi_onboard_v1:local') || 'null');
+          state = {hidden: (old?.hidden ?? old?.dismissed) === true};
+        }
         if (!state || typeof state !== 'object' || (state.goal && !Object.hasOwn(goals, state.goal))
             || (state.done && !Array.isArray(state.done)) || (state.mute && !Array.isArray(state.mute))) {
           throw new Error('本机保存的上手进度格式错误');
@@ -98,20 +103,36 @@ const Onboarding = (() => {
 
   function change(key, value) {
     if (key === 'goal' || key === 'hide') practiceAgain = null;
-    if (key === 'goal') state = {...state, goal: value, hidden: false};
+    if (key === 'goal') {
+      state = {...state, goal: value, hidden: false};
+      receipt = null;
+      replay = true;
+    }
     else if (key === 'hide') state.hidden = true;
     else {
-      if (state[key]?.includes(value)) return;
+      if (state[key]?.includes(value)) {
+        showResult = next() === null;
+        paint();
+        return;
+      }
       state[key] = [...(state[key] || []), value];
     }
     if (currentUser) pending.push({[key]: value});
     if (key !== 'mute') showResult = next() === null;
+    if (key === 'hide' || key === 'goal') {
+      const bar = document.querySelector('.lesson-bar');
+      if (bar) bar.outerHTML = tip(bar.dataset.lesson);
+    }
     paint();
     persist();
   }
 
-  function done(step) {
-    if (!state.hidden && state.goal && state.goal !== 'simulate' && next()) change('done', step);
+  function done(step, code = currentCode, saved = null) {
+    const underway = !isHidden() && state.goal && state.goal !== 'simulate' && next();
+    if (step === 'pick') { selected = code; reviewed = receipt = null; }
+    if (step === 'analysis' && selected === code) reviewed = code;
+    if (step === 'plan' || step === 'alert') receipt = {step, code, saved};
+    if (underway) change('done', step);
   }
 
   function steps() {
@@ -120,16 +141,15 @@ const Onboarding = (() => {
 
   function next() {
     if (practiceAgain !== null) return steps()[practiceAgain];
-    const items = state.done || [];
-    return steps().find(k => !items.includes(k) &&
-      !(state.goal === 'discover' && k === 'alert' && items.includes('plan'))) || null;
+    if (state.goal === 'simulate') return steps().find(k => !state.done?.includes(k)) || null;
+    if (!selected) return 'pick';
+    if (reviewed !== selected) return 'analysis';
+    const final = state.goal === 'plan' ? 'plan' : 'alert';
+    return receipt?.code === selected && (receipt.step === final || state.goal === 'discover') ? null : final;
   }
 
   function tip(key) {
-    if (state.hidden || !state.goal || state.mute?.includes(key)) return '';
-    const [title, text] = tips[key];
-    return `<aside class="start-tip" data-tip="${key}"><div><b>${title}</b> ${text}</div>
-      <button type="button" data-mute="${key}" aria-label="不再显示${title}提示">×</button></aside>`;
+    return Guide.how(key, Boolean(isHidden() || state.mute?.includes(key)));
   }
 
   function choices() {
@@ -148,16 +168,20 @@ const Onboarding = (() => {
   }
 
   const button = (action, label, primary = false) =>
-    `<button type="button" class="v2-btn${primary ? ' primary' : ''}" data-start="${action}">${escapeHtml(label)}</button>`;
+    `<button type="button" class="v2-btn${primary ? ' primary' : ''}" data-start="${escapeHtml(action)}">${escapeHtml(label)}</button>`;
 
   function task(step, name) {
-    if (!state.goal) return ['欢迎使用观市', '从你想做的事开始。自选中的示例股可以随时移除。', button('choose', '选择目标', true)];
+    if (!state.goal) return ['想从哪里开始？', '跟着页面练习，随时可以停。', `
+      <button data-tour="watch">读懂股票<small>评分与到价提醒</small></button>
+      <button data-tour="quant">模拟练手<small>回测与自动跟跑</small></button>
+      <button data-tour="review">收盘复盘<small>体检与明日计划</small></button>
+      ${button('choose', '更多练习')}`];
     if (!step) {
       if (state.goal === 'simulate') return ['练习完成', '模拟账户与个人记录分开保存。本次练习没有产生委托。', button('trade', '看看模拟账户', true) + button('again', '再练一次')];
-      if (state.goal === 'plan' || (state.goal === 'discover' && state.done.includes('plan'))) {
-        return ['已记录明日计划', '下个交易日回到「每日复盘」核验条件是否触及。', button('review', '查看每日复盘', true)];
+      if (state.goal === 'plan' || receipt?.step === 'plan') {
+        return ['已记录' + name + '的明日计划', '下个交易日回到「复盘 · 计划」核验条件是否触及。', button('review', '查看每日复盘', true)];
       }
-      return ['已设置到价提醒', '在顶部铃铛查看提醒，后续可以从「今日行动」回看触发依据。', button('inbox', '查看提醒', true)];
+      return ['已设置' + name + '的到价提醒', '点顶部铃铛查看提醒，触发后可从「今日待办」查看依据。', button('inbox', '查看提醒', true)];
     }
     if (lessons[step]) {
       const [title, prompt, options] = lessons[step];
@@ -178,7 +202,9 @@ const Onboarding = (() => {
     const host = byId('onboard-strip');
     if (!host) return;
     const step = next();
-    host.hidden = Boolean(state.hidden || (state.goal && !step && !showResult));
+    const previouslyFinished = !replay && state.goal && state.goal !== 'simulate' &&
+      (state.done?.includes(steps()[2]) || (state.goal === 'discover' && state.done?.includes('plan')));
+    host.hidden = Boolean(isHidden() || (!showResult && (previouslyFinished || (state.goal && !step))));
     if (host.hidden) {
       host.replaceChildren();
       rendered.delete(host);
@@ -186,12 +212,13 @@ const Onboarding = (() => {
     }
     const index = steps().indexOf(step);
     const [title, text, actions] = task(step, host.dataset.name);
+    host.classList.toggle('lesson-choices', !state.goal);
     const nextHtml = `<div class="start-main">
-      ${state.goal ? `<div class="start-progress"><span>${goals[state.goal][0]}</span>
+      ${state.goal ? `<div class="start-progress"><span>${escapeHtml(goals[state.goal][0])}</span>
         <span class="start-meter" aria-hidden="true">${[0,1,2].map(i => `<i class="${!step || i <= index ? 'lit' : ''}"></i>`).join('')}</span>
         ${step ? `${index + 1} / 3` : '已完成'}${lessons[step] ? ' · 示例' : ''}
         <button type="button" data-start="choose">换目标</button></div>` : ''}
-      <h2 tabindex="-1">${escapeHtml(title)}</h2><p>${text}</p>
+      <h2 tabindex="-1">${escapeHtml(title)}</h2><p>${escapeHtml(text)}</p>
       <div class="start-feedback" role="status"></div></div>
       <div class="start-controls">${actions}</div>
       <button type="button" class="start-hide" data-start="hide" aria-label="收起上手引导">×</button>`;
@@ -205,9 +232,10 @@ const Onboarding = (() => {
 
   function mount(boot, detail) {
     const host = byId('onboard-strip');
+    if (selected !== detail.code) selected = reviewed = receipt = null;
     host.dataset.name = detail.name;
     paint();
-    if (justRegistered && !state.goal && !state.hidden && !hasOpenModal() && !parseRoute().params.size
+    if (justRegistered && !state.goal && !isHidden() && !hasOpenModal() && !parseRoute().params.size
         && !boot.account.positions.length && !boot.account.orders.length && !boot.price_alerts?.length) {
       choose();
     }
@@ -231,6 +259,7 @@ const Onboarding = (() => {
     }
     if (key === 'pick') return done('pick');
     if (key === 'search') return byId('global-search').focus();
+    if (key === 'review' && receipt?.saved?.plan_id) return navigateTo('review',{plan_id:receipt.saved.plan_id});
     if (['trade', 'screener', 'review'].includes(key)) return navigateTo(key);
     if (key === 'inbox') return byId('alerts-center-btn').click();
     if (key === 'plan') return byId('jump-plan-btn').click();
@@ -276,12 +305,23 @@ const Onboarding = (() => {
     };
     byId('screen').addEventListener('click', e => {
       if (!e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
-          e.target.closest('#screener-tbody a[href^="#watch?code="]')) done('pick');
-      const btn = e.target.closest('button[data-start],button[data-mute]');
+          e.target.closest('#screener-tbody a[href^="#watch?code="]')) {
+        const url = e.target.closest('a').hash.split('?')[1];
+        done('pick', new URLSearchParams(url).get('code'));
+      }
+      const btn = e.target.closest('button[data-start]');
       if (btn?.dataset.start) act(btn.dataset.start);
-      if (btn?.dataset.mute) {
-        change('mute', btn.dataset.mute);
-        btn.closest('[data-tip]').remove();
+    });
+    byId('workspace-tools').addEventListener('click', e => {
+      const toggle = e.target.closest('.lesson-handle, [data-mute]');
+      if (!toggle) return;
+      const bar = toggle.closest('.lesson-bar');
+      const path = bar.querySelector('.lesson-path');
+      path.hidden = !path.hidden;
+      bar.querySelector('.lesson-handle').setAttribute('aria-expanded', String(!path.hidden));
+      if (path.hidden) {
+        change('mute', bar.dataset.lesson);
+        bar.querySelector('.lesson-handle').focus();
       }
     });
   }

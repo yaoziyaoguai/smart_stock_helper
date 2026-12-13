@@ -287,7 +287,12 @@ test('v2.2 深链保真路由、事件雷达三态分类、买前组合影响预
   assert.match(liveSrc,/mobile-stock-focus-bar/);
   assert.match(cssSrc,/\.mobile-market-compact/);
   assert.match(cssSrc,/\.mobile-stock-focus-bar/);
-  assert.match(cssSrc,/#closing-cand-section/);
+  const sectionIds=['wrap-section','checkup-section','plan-section','review-evidence','closing-cand-section','scorecard-section'];
+  const sections=sectionIds.map(id=>liveSrc.indexOf('id="'+id+'"'));
+  assert.ok(sections.every((value,i)=>value>=0 && (!i||value>sections[i-1])));
+  assert.match(liveSrc,/<details id="review-evidence"/);
+  assert.doesNotMatch(cssSrc+readFileSync(join(__dirname,'workspace.css'),'utf8'),
+    /#(?:wrap|checkup|plan|closing-cand|scorecard)-section\s*\{[^}]*\border\s*:/);
 });
 
 test('v2.2 复审回归：历史复盘顶部大盘条与手机速览条隔离最新日实时数据，且模拟跟单 snapshot_id 贯穿交易票据/普通单/条件单并在切股时清理',()=>{
@@ -450,4 +455,66 @@ test('自动成交卡片沿用原单，ETF 三位价、零盈亏和顺延单不�
   const skipped = renderBotOrder({...sale, status: 'skipped', status_label: '已顺延', realized_pnl: null});
   assert.match(skipped, /已顺延/);
   assert.doesNotMatch(skipped, /4\.123|5\.00元|成交额/);
+});
+
+test('看盘主线沿用上海交易时段，空状态与巡检失败可区分',async()=>{
+  const actions=readFileSync(join(__dirname,'actions.js'),'utf8');
+  const data={items:[],health:{jobs:{}},windows:[],last_success_at:null,next_window:null};
+  const center=runInNewContext(actions+'\nActionCenter',{
+    api:async path=>path==='/api/auth/session'?{user:{id:1}}:data,
+    navGeneration:4,redirectingToAuth:false,currentUser:{id:1},
+    escapeHtml:value=>String(value).replaceAll('<','&lt;'),logBackgroundWarning:err=>{throw err;}
+  });
+  const root={isConnected:true,querySelectorAll:()=>[]};
+  for(const [state,clock,label,dest] of [
+    ['closed','08:00','盘前','#review'],['pre_open','09:23','盘前','#review'],
+    ['trading','10:10','盘中','#actions'],['lunch','12:10','午间休市','#actions'],
+    ['closed','20:00','盘后','#review'],['weekend','12:00','周末休市','#periodic?source=simulation'],
+    ['holiday','15:00','休市或行情未更新','#review'],['unknown','10:10','时段待确认','#actions']
+  ]){
+    await center.home(root,4,{state,now:'2026-12-09 '+clock+':00'});
+    const primary=root.innerHTML.split('<details>')[0];
+    assert.ok(primary.includes('>'+label+'</strong>')&&primary.includes('href="'+dest+'"'),state);
+    assert.doesNotMatch(primary,/暂无巡检记录|未排定|没有风险/);
+    assert.match(root.innerHTML,/<details><summary>检查状态<\/summary>[\s\S]*未排定/);
+  }
+  data.health.jobs.patrol={status:'failed',reason:'<b>异常</b>'};
+  await center.home(root,4,{state:'trading'});
+  assert.match(root.innerHTML,/<summary>部分检查未完成<\/summary>/);
+  assert.doesNotMatch(root.innerHTML,/<b>异常/);
+});
+
+test('四大主入口只决定高亮，不丢失历史日期、凭证和订单参数',()=>{
+  const guide=runInNewContext(readFileSync(join(__dirname,'guide.js'),'utf8')+'\nGuide',{
+    resolveTradeTab:params=>params.get('tab')||'manual'
+  });
+  for(const [route,query,view,parent] of [
+    ['actions','date=2026-12-09','actions','review'],['personal','view=import','personal','trade'],
+    ['periodic','source=personal','periodic','review'],['periodic','source=simulation','simulation','review'],
+    ['screener','view=selection','selection','screener'],['trade','order_id=7&tab=manual','trade','trade'],
+    ['trade','tab=quant','quant','trade'],['trade','tab=analytics','analytics','trade']
+  ]){
+    const params=new URLSearchParams(query);
+    assert.equal(guide.identify(route,params),view);
+    assert.equal(guide.parent(view),parent);
+    assert.equal(params.toString(),query);
+  }
+});
+
+test('本机 v1 使用痕迹不能替代关闭选择，v2 明确偏好始终优先',()=>{
+  const saved = new Map();
+  const onboard = runInNewContext(readFileSync(join(__dirname,'onboarding.js'),'utf8')+'\nOnboarding',{
+    currentUser:null,localStorage:{getItem:k=>saved.get(k)??null},
+    Guide:{how:(_view,folded)=>folded},byId:()=>({querySelector:()=>({})}),
+    logBackgroundWarning:err=>{throw err;}
+  });
+  for(const [legacy,v2,folded] of [
+    [{done:['analysis']},null,false],[{dismissed:true},null,true],[{hidden:true},null,true],
+    [{hidden:true},{hidden:false},false],[{}, {dismissed:true},true]
+  ]){
+    saved.set('guanshi_onboard_v1:local',JSON.stringify(legacy));
+    saved.set('guanshi_onboard_v2:local',v2 && JSON.stringify(v2));
+    onboard.start({});
+    assert.equal(onboard.tip('watch'),folded);
+  }
 });

@@ -33,6 +33,8 @@ async function checkEntry(page) {
   await page.locator('#screen[aria-busy=false]').waitFor();
   assertReadOnly(evidence.requests);
   assert.equal(await page.locator('#action-center').count(), 1);
+  assert.doesNotMatch(await page.locator('#action-center').innerText(), /最近成功/);
+  await activate(page.locator('.ac-meta summary'));
   const copy = await page.locator('#action-center').innerText();
   assert.match(copy, /最近成功/);
   assert.match(copy, /下次/);

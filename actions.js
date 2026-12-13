@@ -100,24 +100,44 @@ const ActionCenter = (() => {
     if (data.windows.some(w => w.status === 'retry' || w.status === 'expired')) alerts.push('部分窗口缺少有效数据，请核对运行记录');
     const times = [`最近成功：${data.last_success_at === null ? '暂无巡检记录' : data.last_success_at}`];
     if (!history) times.push(`下次窗口：${data.next_window === null ? '未排定' : data.next_window}`);
-    return `${alerts.length ? `<strong class="ac-warn">${escapeHtml(alerts.join('；'))}</strong>` : ''}
+    return `<summary>${alerts.length ? '部分检查未完成' : '检查状态'}</summary>
+      ${alerts.length ? `<strong class="ac-warn">${escapeHtml(alerts.join('；'))}</strong>` : ''}
       <span class="ac-time">${escapeHtml(times.join(' · '))}</span>`;
   }
 
-  async function home(root, seq) {
+  // 使用服务端上海时间和休市判断。凌晨的 closed 属于当日开盘前。
+  function direction(session) {
+    const state = session?.state;
+    if (state === 'weekend') return ['周末休市','回顾这一周的计划与执行','#periodic?source=simulation','看周月总结'];
+    if (state === 'holiday') return ['休市或行情未更新','先看上次有记录的交易日','#review','查看复盘'];
+    if (state === 'pre_open' || (state === 'closed' && session.now?.slice(11,16) < '09:30'))
+      return ['盘前','先核对观察价位与今天的计划','#review','核对计划'];
+    if (state === 'trading' || state === 'lunch')
+      return [state === 'lunch' ? '午间休市' : '盘中','优先核对持仓风险和到价提醒','#actions','查看待办'];
+    if (state === 'closed') return ['盘后','先查持仓，再写明天的观察条件','#review','开始 3 分钟复盘'];
+    return ['时段待确认','核对报价时间后再做判断','#actions','查看检查范围'];
+  }
+
+  async function home(root, seq, session) {
     try {
       const data = await api('/api/v2/actions');
       if (!root.isConnected || !await sameSession(seq)) return;
       const items = data.items.filter(pending);
-      root.innerHTML = `<a class="ac-home-title" href="#actions">今日行动 →
-          ${items.length > 3 ? `<small>另有 ${items.length - 3} 条</small>` : ''}</a>
-        <a class="pd-link" href="#periodic">周月复盘</a>
-        ${items.length ? `<div class="ac-preview-rows">${items.slice(0, 3).map(i => row(i)).join('')}</div>`
-          : `<div class="ac-home-empty">${health(data, false)}</div>`}`;
+      const [phase, label, url, operation] = direction(session);
+      root.innerHTML = `<div class="daily-next"><strong>${escapeHtml(phase)}</strong>
+        <span>${escapeHtml(label)}</span>
+        <a href="${escapeHtml(url)}" class="v2-btn sm primary">${escapeHtml(operation)}</a></div>
+        <div class="daily-links">
+          ${url === '#actions' ? '' : `<a class="ac-home-title" href="#actions">待办 ${escapeHtml(items.length)}</a>`}
+          ${url === '#periodic?source=simulation' ? '' : '<a class="pd-link" href="#periodic?source=simulation">周月总结</a>'}
+          <details>${health(data, false)}</details>
+        </div>
+        ${items.length > 3 ? `<a href="#actions">另有 ${escapeHtml(items.length-3)} 条</a>` : ''}
+        ${items.length ? `<div class="ac-preview-rows">${items.slice(0, 3).map(i => row(i)).join('')}</div>` : ''}`;
       bindCopy(root);
     } catch (error) {
       if (visible(seq) && root.isConnected) {
-        root.innerHTML = '<a href="#actions">今日行动 →</a><span class="ac-warn">读取失败，打开行动中心重试</span>';
+        root.innerHTML = '<a href="#actions">今日待办 →</a><span class="ac-warn">读取失败，打开行动中心重试</span>';
         logBackgroundWarning(error);
       }
     }
@@ -138,7 +158,7 @@ const ActionCenter = (() => {
         <div class="ac-time">静默期合入下次摘要。重要条件独立于普通通知限额，站内保留全部记录。</div>
         <label class="v2-field"><span>关闭这些证券的持仓成本预警</span>
           <input id="ac-mute" name="mute" value="${escapeHtml(s.muted_codes.map(c => c.split('.').at(-1)).join('，'))}" placeholder="多个六位代码用逗号分开"></label>
-        <div class="ac-line"><a href="#settings">通知渠道设置</a><button class="v2-btn primary" type="submit">保存偏好</button></div>
+        <div class="ac-line"><span id="channel-brief" role="status"></span><a href="#settings?view=alerts">绑定与管理通知渠道</a><button class="v2-btn primary" type="submit">保存偏好</button></div>
       </form></details>`;
   }
 
@@ -305,10 +325,10 @@ const ActionCenter = (() => {
       return;
     }
     screen.innerHTML = `<div id="action-center">
-      <header class="ac-header"><div class="ac-line"><h1>${day ? '行动回看' : '今日行动'}</h1>
-        <div class="ac-buttons"><a class="pd-link" href="#periodic">周月复盘</a><input type="date" id="ac-day" aria-label="按日期回看" value="${escapeHtml(day)}">${day ? '<a href="#actions">回到今天</a>' : ''}</div>
-      </div><div class="ac-meta">${health(data, day)}</div></header>
-      ${day || id ? '' : Onboarding.tip('actions')}
+      <header class="ac-header"><div class="ac-line"><h1>${day ? '行动回看' : '今日待办'}</h1>
+        <div class="ac-buttons"><a class="pd-link" href="#periodic?source=simulation">周月总结</a><input type="date" id="ac-day" aria-label="按日期回看" value="${escapeHtml(day)}">${day ? '<a href="#actions">回到今天</a>' : ''}</div>
+      </div><details class="ac-meta">${health(data, day)}</details></header>
+
       <div class="ac-content"><div>${id ? detail(data, day) : `
         ${data.checks?.total ? `<section id="ac-checks" class="v2-card ac-panel"><h2>盘后核账 <small>${data.checks.total} 项待核</small></h2>
           ${data.checks.items.map((item,i) => `<a href="#personal" class="pr-jump" data-check="${i}">${escapeHtml(item.alias)} · ${escapeHtml(item.kind)} · ${escapeHtml(item.reason)} →</a>`).join('')}
@@ -320,6 +340,26 @@ const ActionCenter = (() => {
           <div id="ac-results"></div></section>`}</div>
         <aside>${coverage(data)}${day ? '' : settingsForm(data.settings)}${windows(data, day)}</aside></div></div>`;
     const center = byId('action-center');
+    const schedule = byId('ac-preferences');
+    if (schedule) {
+      schedule.ontoggle = async () => {
+        if (!schedule.open) return;
+        const status = schedule.querySelector('#channel-brief');
+        status.textContent = '查询推送状态…';
+        try {
+          const cfg = await api('/api/v2/alerts/settings');
+          if (!schedule.isConnected || !await sameSession(seq)) return;
+          status.textContent = cfg.has_webhook ? `${cfg.channel_label} · ${cfg.enabled ? '通道已启用' : '已绑定但未启用'}` : '尚未绑定推送渠道';
+        } catch (error) {
+          if (schedule.isConnected) status.textContent = '推送状态暂不可用，请重试';
+          logBackgroundWarning(error);
+        }
+      };
+      if (params.get('view') === 'schedule') {
+        schedule.open = true;
+        schedule.scrollIntoView({block:'start'});
+      }
+    }
     for (const link of center.querySelectorAll('[data-manage]')) {
       link.onclick = () => {
         const a = data.checks.coverage.accounts[Number(link.dataset.manage)];

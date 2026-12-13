@@ -64,7 +64,10 @@ async function checkRisk(page) {
   const checkCoverage = async (risk, where) => {
     assert.equal(risk.status, status);
     const section = page.locator(`.risk-coverage[data-status="${status}"]`);
+    if (await page.locator('#review-evidence:not([open])').count()) await activate(page.locator('#review-evidence > summary'));
     await section.waitFor();
+    assert.ok(await section.locator('details').first().evaluate(el=>!el.open));
+    await activate(section.locator('summary').first());
     const before = await section.innerText();
     assert.ok(before.includes(risk.rule));
     assert.match(before, /45 日内大额解禁，比例 ≥3% 或市值 ≥8 亿元/);
@@ -73,7 +76,6 @@ async function checkRisk(page) {
     assert.ok(before.includes(`命中 ${Object.keys(risk.flags).length} 只`));
     assert.ok(before.includes(`不适用 ${risk.excluded.length} 只`));
     assert.doesNotMatch(before, /排雷通过/);
-    await activate(section.locator('summary').first());
     const text = await section.innerText();
     assert.ok(text.includes(risk.version));
     assert.ok(text.includes(risk.sources.unlocks.through_date));
@@ -94,8 +96,7 @@ async function checkRisk(page) {
   };
   await page.goto(origin + '/live.html#screener');
   await page.locator('#sc-toggle-adv').waitFor();
-  assert.equal(await coverage.count(), 1, '选股首页须声明是否启用了排雷');
-  assert.match(await coverage.innerText(), /未启用/);
+  assert.equal(await coverage.count(), 0, '未选择排除条件时隐藏灰条');
   await activate(page.locator('#sc-toggle-adv'));
   const response = page.waitForResponse(r => r.url().includes('/api/v2/screener?') && r.url().includes('exclude_event_risk=1'));
   await activate(page.locator('[data-sc-preset=safe]'));
@@ -105,6 +106,7 @@ async function checkRisk(page) {
   if (phase === 'unavailable' || phase === 'all-risk') assert.equal(rows.length, 0);
   else assert.ok(rows.length > 0);
   await activate(page.locator('a[data-route=review]'));
+  await activate(page.locator('#review-evidence > summary'));
   await page.locator('#freeze-cand-btn').waitFor();
   const freeze = page.waitForResponse(origin + '/api/v2/candidates/freeze');
   const refreshed = page.waitForResponse(r => r.url().includes('/api/v2/review?'));
@@ -123,8 +125,9 @@ async function checkRisk(page) {
     assert.equal(previous.risk_attempts.length, 3);
     assert.equal(Object.keys(previous.risk_coverage.flags).length, 0);
     await page.locator('#backfill-cand-btn').waitFor({state: 'hidden'});
-    await page.locator('[data-cand-follow-link]').first().waitFor();
+    await page.locator('[data-cand-follow-link]').first().waitFor({state:'attached'});
     await checkCoverage(previous.risk_coverage, 'history');
+    assert.ok(await page.locator('[data-cand-follow-link]').first().isVisible());
     assert.match(evidence.history.text, /失败/);
     const detail = page.waitForResponse(r => r.url().includes('/api/v2/candidates/closing?'));
     await activate(page.locator('#closing-cand-section a[href^="#watch?"]').first());
@@ -303,6 +306,11 @@ async function checkQuant(page) {
     for (const [strategy, expected] of [['etf_rotation', 2], ['low_vol_value', 5]]) {
       await activate(page.locator(`[data-qstrat-bt="${strategy}"]`));
       await page.locator('#qbt-cash').fill('10');
+      assert.equal(await page.locator('#qbt-launch-btn').isDisabled(),true);
+      const rerun = page.waitForResponse(r=>r.url()===origin+'/api/v2/quant/backtest' &&
+        r.request().postDataJSON().initial_cash===100000 && r.request().postDataJSON().strategy_id===strategy);
+      await activate(page.locator('#qbt-run-btn'));
+      assert.equal((await rerun).status(),200);
       await page.locator('#qbt-launch-btn:enabled').waitFor();
       const created = page.waitForResponse(origin + '/api/v2/quant/bots');
       await activate(page.locator('#qbt-launch-btn'));
@@ -393,6 +401,7 @@ async function checkAi(page) {
   const button = page.locator('#run-ai-stock-btn');
   await page.goto(stock);
   await button.waitFor();
+  await activate(page.locator('.analysis-proof summary').first());
   assert.equal(await facts.count(), 1, '无模型也应显示本地核验卡');
   assert.match(await page.locator('#ai-stock-card').innerText(), /公开行情.*公告.*评分/);
   assert.match(await page.locator('#ai-stock-card').innerText(), /问题.*历史/);
@@ -437,6 +446,7 @@ async function checkAi(page) {
     releaseStock();
     // 手机顶栏隐藏姓名；核实真实会话和重载后的用户，再检查可见的本地证据。
     await page.locator('#user-badge', {hasText: '测试乙'}).waitFor({state: touch ? 'attached' : 'visible'});
+    await activate(page.locator('.analysis-proof summary').first());
     await facts.waitFor();
     assert.equal(await page.evaluate(() => currentUser.id), nextId);
     assert.equal((await (await page.context().request.get(origin + '/api/auth/session')).json()).user.id, nextId);
@@ -461,6 +471,7 @@ async function checkAi(page) {
   await page.reload();
   await page.locator('#ai-stock-box', {hasText: '98456'}).waitFor();
   assert.equal(posted.length, 1);
+  await activate(page.locator('.analysis-proof summary').first());
   if (!changed) {
     await page.locator('#ai-ask-input').fill('这只股票的公告是否核验？');
     await activate(page.locator('#ai-ask-form button'));

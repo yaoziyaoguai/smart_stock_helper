@@ -42,7 +42,7 @@ _RE_LLM_PROVIDER_DEL = re.compile(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]
 _RE_DECISION_ACK = re.compile(r"/api/decisions/[0-9]+/ack")
 _RE_WATCHLIST_DEL = re.compile(r"/api/watchlist/(?:sh|sz)\.[0-9]{6}")
 _RE_ORDER_CANCEL = re.compile(r"/api/orders/[0-9]+/cancel")
-ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js onboarding.js actions.js personal.js periodic.js selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
+ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 GZIP_MIN_BYTES = 512
 
@@ -297,6 +297,9 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
     if path == "/api/v2/patrol/health" and method == "GET":
         return scheduler_health.read(db)
     feed = market_feed.default_feed() if feed is None else feed
+    if path == '/api/v2/simulation/review' and method == 'GET':
+        import periodic_review
+        return periodic_review.simulation(db, query.get('period', 'week'), workbench_v2._now_iso(feed))
     if path == '/api/v2/personal/review' and method == 'GET':
         import periodic_review
         return periodic_review.report(db, query, workbench_v2._now_iso(feed), user, feed)

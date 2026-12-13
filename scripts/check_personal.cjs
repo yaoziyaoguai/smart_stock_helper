@@ -51,9 +51,21 @@ async function entry(page) {
   await page.locator('#screen[aria-busy=false]').waitFor();
   assert.ok(!evidence.requests.some(r => r.includes('bootstrap')), '个人记录不可加载模拟账户');
   await capture(page, 'new', '#pr-new');
+  await activate(page.locator('#pr-import-start'));
+  await activate(page.locator('#choice-real'));
+  await page.locator('#pr-alias:focus').waitFor();
   await create(page, '通勤账户');
+  await page.locator('#pr-import[open]').waitFor();
+  await activate(page.locator('#pr-import summary'));
+  await activate(page.locator('.lesson-replay'));
+  for(let step=0;step<2;step++) await activate(page.locator('.lesson-coach [data-next]'));
+  await activate(page.locator('#pr-import summary[data-tour-focus]'));
+  await page.locator('#import-choice').waitFor();
+  assert.equal(await page.locator('.lesson-coach,.lesson-ring,[data-tour-focus]').count(),0,'导入弹窗不能被教学遮挡');
+  await activate(page.locator('#choice-real'));
+  await page.locator('#pr-import[open]').waitFor();
   const names = await page.locator('.trade-subnav').innerText();
-  for (const mode of ['手动模拟','自动模拟','个人记录']) assert.ok(names.includes(mode));
+  for (const mode of ['手动模拟盘','自动量化舱','实盘交割记账']) assert.ok(names.includes(mode));
 }
 
 const heading='日期,时间,方向,市场,证券代码,委托编号,成交编号,股数,成交价,成交额,佣金,过户费,印花税,其他费用,费用合计,净发生额';
@@ -66,7 +78,10 @@ async function choose(page, alias) {
 
 async function openImport(page) {
   const raw=page.locator('#pr-text');
-  if (!await raw.isVisible()) await activate(page.locator('#pr-import summary'));
+  if (!await raw.isVisible()) {
+    await activate(page.locator('#pr-import summary'));
+    await activate(page.locator('#choice-real'));
+  }
   return raw;
 }
 
@@ -203,7 +218,7 @@ async function correction(page,context) {
   await page.locator('#pr-as-of').fill('2026-12-11T10:00');
   await activate(page.locator('#pr-history-query'));
   await verifyProfit(page,'118.39');
-  assert.equal(await page.locator('#pr-confirm, #pr-add, #pr-delete').count(),0);
+  assert.equal(await page.locator('#pr-confirm, #pr-add, #pr-delete, #pr-import-start:visible').count(),0);
   await activate(page.locator('#pr-current'));
   await verifyProfit(page,'118.38');
   const exported=page.waitForResponse(r=>r.url().startsWith(base+'export'));

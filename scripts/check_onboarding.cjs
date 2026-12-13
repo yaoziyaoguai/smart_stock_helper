@@ -109,7 +109,7 @@ async function run() {
       await at('[data-sort-key="total_score"][aria-pressed="true"]').waitFor({state:'attached'});
     }
     await saved('[data-mute="screener"]');
-    const first = '#screener-tbody tr:first-child a[href^="#watch?code="]';
+    const first = '#screener-tbody a[href="#watch?code=sh.600519"]';
     const chosen = page.waitForResponse(endpoint);
     if (touch) await at(first).first().tap();
     else await at(first).first().press('Enter');
@@ -117,6 +117,7 @@ async function run() {
     await at(action('analysis')).waitFor();
     await saved(action('analysis'));
     await at('#score-reading[open]').waitFor();
+    assert.equal(await at(strip).getAttribute('data-name'),'贵州茅台');
     await shot('score');
     await click('#score-reading [data-start="alert"]');
     await at('#pa-submit-btn').waitFor();
@@ -128,8 +129,14 @@ async function run() {
     // 新的浏览器上下文只有账号相同，不能依靠本地缓存完成恢复。
     page = await pageFor(browser, email);
     await page.goto(base);
-    await at(action('alert')).waitFor();
+    await at(action('pick')).waitFor();
+    assert.equal(await at(strip).getAttribute('data-name'),'寒武纪');
+    assert.equal(await at(action('alert')).count(),0,'不能默认给另一只股票设提醒');
+    assert.deepEqual((await (await page.context().request.get(origin+'/api/auth/session')).json()).onboarding.done,['analysis','pick']);
     await shot('restored');
+    await click(action('pick'));
+    await click(action('analysis'));
+    await at(action('alert')).waitFor();
     await click(action('choose'));
     await saved(goal('risk'));
     await click(action('alert'));
@@ -182,7 +189,9 @@ async function run() {
     await saved(action('hide'));
     await page.goto(base+'#screener');
     await at('#screener-tbody').waitFor();
-    assert.equal(await at('[data-tip="screener"]').count(),0);
+    await at('.lesson-handle').waitFor();
+    assert.ok(await at('[data-tip="screener"]').isHidden());
+    assert.ok(await at('.lesson-replay').isVisible());
     await page.goto(base+'#watch');
     await at('#toggle-watch-btn').waitFor();
     assert.equal(await at(strip).isVisible(),false);
@@ -191,7 +200,8 @@ async function run() {
     page = await pageFor(browser,'one@example.com');
     await page.goto(base);
     await at('#toggle-watch-btn').waitFor();
-    assert.equal(await at(strip).isVisible(),false);
+    assert.ok(await at(strip).isVisible());
+    assert.equal(await at(strip+' [data-tour]').count(),3);
     assert.equal(await at('#onboard-modal').isVisible(),false);
     await click('#guide-toggle');
     await click('#guide-reset-strip');
@@ -227,6 +237,24 @@ async function run() {
     await at('#bt-modal').waitFor();
     await page.keyboard.press('Escape');
     assert.equal(await at(action('analysis')).isVisible(), true);
+    await page.context().close();
+
+    // 旧偏好只有 dismissed。临时展开再收起本页说明，不能重新打开首页分流。
+    page = await pageFor(browser,'two@example.com');
+    await page.goto(base);
+    await at('.lesson-handle[aria-expanded=false]').waitFor();
+    assert.equal(await at(strip).isVisible(),false);
+    await click('.lesson-handle');
+    await saved('[data-mute=watch]');
+    await page.waitForLoadState('networkidle');
+    assert.equal(await at(strip).isVisible(),false,'保存单页偏好后意外重开引导');
+    await page.reload();
+    await at('.lesson-handle[aria-expanded=false]').waitFor();
+    assert.equal(await at(strip).isVisible(),false);
+    await click('#guide-toggle');
+    await click('#guide-reset-strip');
+    await saved(goal('risk'));
+    await at(action('search')).waitFor();
     assert.deepEqual(result.errors, []);
     assert.equal(result.writes.filter(p => p === '/api/v2/plans').length, 1);
     assert.equal(result.writes.filter(p => p === '/api/v2/price-alerts').length, 1);

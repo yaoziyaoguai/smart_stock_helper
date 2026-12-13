@@ -18,7 +18,7 @@ class OnboardingCases:
         guanshi.initialize(self.target)
         self.db = self.enterContext(closing(guanshi.connect(self.target)))
         password = secrets.token_hex(18)
-        self.owner = auth.ensure_admin_user(self.db, email='guide@example.org', password=password)['id']
+        self.owner = auth.ensure_admin_user(self.db, email='guide-'+secrets.token_hex(8)+'@example.org', password=password)['id']
         self.new = auth.register_user(
             self.db, email=secrets.token_hex(8)+'@example.org', display_name='初次使用', password=password,
             invite_code=auth.get_auth_settings(self.db)['invite_code'])['id']
@@ -31,6 +31,18 @@ class OnboardingCases:
         auth.ensure_auth_schema(self.db)
         self.assertEqual(auth.onboarding_progress(self.db, self.owner),
                          dict(goal='risk', hidden=False, done=['pick']))
+        self.assertEqual(auth.onboarding_progress(self.db, self.new), {})
+
+    def test_first_collapse_does_not_dismiss_old_account_and_replay_does_not_reset_it(self):
+        self.assertIsNone(auth.onboarding_progress(self.db, self.owner))
+        auth.update_onboarding(self.db, self.owner, {"mute": "watch"})
+        auth.update_onboarding(self.db, self.owner, {"done": "pick"})
+        with closing(guanshi.connect(self.target)) as second:
+            self.assertEqual(auth.onboarding_progress(second, self.owner), {"mute": ["watch"], "done": ["pick"]})
+            auth.update_onboarding(second, self.owner, {"hide": "yes"})
+        state = auth.update_onboarding(self.db, self.owner, {"mute": "selection"})
+        self.assertTrue(state["hidden"])
+        self.assertEqual(state["mute"], ["selection", "watch"])
         self.assertEqual(auth.onboarding_progress(self.db, self.new), {})
 
     def test_two_devices_merge_and_dismissal_survives_late_updates(self):

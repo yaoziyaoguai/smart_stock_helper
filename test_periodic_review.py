@@ -151,6 +151,98 @@ class PeriodicReview(unittest.TestCase):
                 self.assertNotIn("999999", answer["answer"])
         self.assertEqual(guard(db), before)
 
+    def simulation(self, db, period="week"):
+        return live_http.dispatch(db, "GET", "/api/v2/simulation/review", {"period": period}, {}, feed=self.feed)
+
+    def check_simulation(self, db):
+        w.ensure_v2_schema(db, feed=self.feed)
+        today = "2026-12-09"
+        now = w._now_iso(self.feed)
+
+        def order(day, side, amount, fee, profit=None, status="filled", settled=now):
+            db.execute(
+                """INSERT INTO v2_orders(code,name,side,order_type,quantity,status,filled_amount,fee,realized_pnl,
+                   submitted_at,submitted_trade_date,filled_trade_date,settled_at)
+                   VALUES(?,'测试',?,'market',100,?,?,?,?,?,?,?,?)""",
+                (CODE, side, status, amount, fee, profit, now, day, day, settled),
+            )
+
+        order("2026-12-01", "sell", 800, 5, -20.01)
+        order("2026-12-07", "buy", 1234.56, 5.01)
+        order(today, "sell", 1350.32, 6.08, 104.67)
+        order(today, "sell", 500, 0, 0)
+        order(today, "buy", None, None, status="pending")
+        order(today, "sell", 900, 1, 89, settled="2026-12-10T10:00:00+08:00")
+        with patch.object(w, "get_account_overview", side_effect=AssertionError("总结不能更新账户")):
+            weekly = self.simulation(db)
+            self.assertEqual((weekly["start"], weekly["sales"], len(weekly["fills"])), ("2026-12-07", 2, 3))
+            self.assertEqual((weekly["fees"], weekly["profit"], weekly["cash"]), (1109, 10467, 60467))
+            self.assertEqual([f["cash"] for f in weekly["fills"]], [50000, 134424, -123957])
+            self.assertEqual(weekly["contributions"], [dict(code=CODE, sales=2, profit=10467)])
+            self.assertEqual(self.simulation(db, "month")["profit"], 8466)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_orders WHERE status='pending'").fetchone()[0], 1)
+            order(today, "sell", 1000, None)
+            unknown = self.simulation(db)
+            self.assertIsNone(unknown["profit"])
+            self.assertIsNone(unknown["cash"])
+            self.assertIsNone(unknown["fees"])
+
+    def check_legacy_orders(self, db):
+        db.execute("""CREATE TABLE v2_orders(
+                   id INTEGER PRIMARY KEY, code TEXT, name TEXT, side TEXT, status TEXT,
+                   filled_amount REAL, fee REAL, realized_pnl REAL, submitted_trade_date TEXT, settled_at TEXT)""")
+        db.execute("""INSERT INTO v2_orders VALUES
+                   (1, 'sh.600036','样本','sell','filled',1200,5,0,'2026-12-04','2026-12-07 10:00:00'),
+                   (2, 'sh.600036','样本','buy','filled',1000,5,NULL,'2026-12-08',NULL),
+                   (3, 'sh.600036','样本','sell','filled',2000,5,100,'2026-12-09','2026-12-10 10:00:00')""")
+        old = self.simulation(db)
+        self.assertEqual([(r["id"],r["day"]) for r in old["fills"]], [(2,"2026-12-08"),(1,"2026-12-07")])
+        self.assertEqual((old["fees"], old["cash"], old["profit"]), (1000, 19000, 0))
+        self.assertTrue(all(r["estimated_day"] for r in old["fills"]))
+        # 能加列证明上次汇总没有在读路径上偷偷迁移。
+        db.execute("ALTER TABLE v2_orders ADD COLUMN filled_trade_date TEXT")
+        db.execute("UPDATE v2_orders SET filled_trade_date='' WHERE id=2")
+        self.assertEqual(self.simulation(db), old)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_orders WHERE filled_trade_date IS NULL").fetchone()[0], 2)
+        db.execute("UPDATE v2_orders SET filled_trade_date='2026-12-04' WHERE id=1")
+        weekly = self.simulation(db)
+        self.assertEqual([r["id"] for r in weekly["fills"]], [2])
+        self.assertIsNone(weekly["profit"])
+        self.assertFalse(self.simulation(db, "month")["fills"][-1]["estimated_day"])
+
+    def test_simulation_before_order_date_migration(self):
+        self.check_legacy_orders(self.db)
+
+    def test_simulation_is_read_only_and_does_not_require_receipts(self):
+        self.assertIsNone(self.simulation(self.db)["profit"])
+        self.assertFalse(db_backend.has_table(self.db, "v2_orders"))
+        with self.assertRaises(ValueError):
+            self.simulation(self.db, "invalid")
+        self.check_simulation(self.db)
+
+    @unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "需要独立测试 PostgreSQL")
+    def test_pg_simulation_uses_only_current_schema(self):
+        dsn = os.environ["TEST_DATABASE_URL"]
+        guanshi.initialize(dsn)
+        with closing(guanshi.connect(dsn)) as db:
+            for schema in ("user_5403", "user_5404"):
+                db_backend.init_pg_user_schema(db, schema)
+        with closing(guanshi.connect(dsn, user_schema="user_5403")) as db:
+            self.check_simulation(db)
+        with closing(guanshi.connect(dsn, user_schema="user_5403")) as same:
+            self.assertEqual(len(self.simulation(same)["fills"]), 4)
+        with closing(guanshi.connect(dsn, user_schema="user_5404")) as db:
+            self.assertEqual(self.simulation(db)["fills"], [])
+            # 正常开户会自动建最新表。独立的旧租户只在本事务中存在。
+            db.execute("BEGIN")
+            try:
+                db.execute("CREATE SCHEMA user_5405")
+                db.set_search_path("user_5405", "public", local=True)
+                self.assertEqual(self.simulation(db)["fills"], [])
+                self.check_legacy_orders(db)
+            finally:
+                db.rollback()
+
     def test_amounts_and_local_assistant(self):
         self.compare(self.db)
 

@@ -14,6 +14,62 @@ import workbench_v2 as w
 STATES = ("immature", "insufficient", "unverified", "skipped", "missed", "matched")
 
 
+def simulation(db, period, now):
+    """仅汇总本期手动模拟原单。打开总结不能顺便撮合、校准持仓或创建账户。"""
+    if period not in ("week", "month"):
+        raise ValueError("请选择本周或本月")
+    day = date.fromisoformat(now[:10])
+    start = day - timedelta(days=day.weekday()) if period == "week" else day.replace(day=1)
+    rows = []
+    if db_backend.is_postgres_conn(db):
+        columns = {r[0] for r in db.execute(
+            """SELECT column_name FROM information_schema.columns
+               WHERE table_schema=current_schema() AND table_name='v2_orders'""")}
+    else:
+        columns = {r[1] for r in db.execute("PRAGMA table_info(v2_orders)")}
+    if columns:
+        # 升级后可能先打开周月页。沿用 workbench_v2 的成交日迁移规则，只读推定并标注。
+        recorded = "NULLIF(filled_trade_date, '')" if "filled_trade_date" in columns else "NULL"
+        rows = db.execute(
+            f"""WITH executed AS (
+                    SELECT id, code, name, side, fee, realized_pnl, filled_amount,
+                           {recorded} IS NULL AS estimated_day,
+                           COALESCE({recorded}, CASE
+                               WHEN LENGTH(settled_at)>=10 AND SUBSTR(settled_at,1,10)>=submitted_trade_date
+                               THEN SUBSTR(settled_at,1,10) ELSE submitted_trade_date END) AS trade_day
+                    FROM v2_orders WHERE status='filled' AND (settled_at IS NULL OR settled_at<=?)
+                )
+                SELECT * FROM executed WHERE trade_day BETWEEN ? AND ?
+                ORDER BY trade_day DESC, id DESC""",
+            (now, start.isoformat(), day.isoformat()),
+        ).fetchall()
+
+    def cents(amount):
+        if amount is None:
+            return None
+        return int((Decimal(str(amount)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+    def total(values):
+        return sum(values) if values and None not in values else None
+
+    fills = [dict(id=r["id"], code=r["code"], name=r["name"], side=r["side"], day=r["trade_day"],
+                  estimated_day=bool(r["estimated_day"]),
+                  fee=cents(r["fee"]), profit=cents(r["realized_pnl"]) if r["side"] == "sell" else None,
+                  cash=w.order_cash_fen("filled", r["side"], r["filled_amount"], r["fee"])) for r in rows]
+    # 只累计卖单已记录的实现盈亏，跨期持仓不按本期成交金额重新计算成本。
+    by_code = {}
+    for fill in fills:
+        if fill["side"] == "sell":
+            by_code.setdefault(fill["code"], []).append(fill["profit"])
+    contributions = [
+        dict(code=code, sales=len(values), profit=total(values)) for code, values in by_code.items()
+    ]
+    return dict(period=period, start=start.isoformat(), end=day.isoformat(), fills=fills,
+                contributions=contributions, sales=sum(r["sales"] for r in contributions),
+                profit=total([r["profit"] for r in contributions]),
+                fees=total([r["fee"] for r in fills]), cash=total([r["cash"] for r in fills]))
+
+
 def _signals(db, day, mode, feed):
     # 独立显示工作台的整份候选成绩单，不能把个人选择作为筛选器。
     results = {str(n): dict(total=0, mature=0, unknown=0, unmatured=0, avg_return_pct=None) for n in (5, 20)}

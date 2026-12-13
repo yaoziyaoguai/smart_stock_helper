@@ -32,12 +32,20 @@ async function checkEmpty(page) {
   await page.goto(home+'#periodic');
   await page.locator('#screen[aria-busy=false]').waitFor();
   assert.ok(!evidence.requests.some(r => r.includes('bootstrap')),'直达周月复盘不可预载模拟账户');
+  await page.locator('#sim-summary').waitFor();
+  await activate(page.locator('.work-tabs a[href="#periodic?source=personal"]'));
   await capture(page, 'no-account', '#periodic-empty');
 }
 
 async function checkEvidence(page, context) {
   const actions = [], report = page.locator('#periodic-report');
   await page.goto(home+'#personal');
+  // 同一用户已有真实凭证。通用入口先看模拟，从个人记录进来仍回到凭证。
+  await activate(page.locator('#quick-go'));
+  await activate(page.locator('#quick-dialog a[data-keywords="周月复盘"]'));
+  await page.locator('#sim-summary').waitFor();
+  assert.equal(page.url(),home+'#periodic?source=simulation');
+  await page.goBack();
   await activate(page.locator('#pr-review-link'));
   await report.waitFor();
   assert.equal(page.url(),home+'#periodic');
@@ -57,6 +65,9 @@ async function checkEvidence(page, context) {
   stop('看异动',2);
   await step('[data-stage=candidates]','核对候选');
   await page.locator('#pd-experiment [data-budget="100000"]').first().waitFor();
+  assert.equal(await page.locator('#pd-variant').inputValue(),'substitute');
+  await step('.pd-advanced summary','对照预算规则');
+  await page.locator('#pd-variant').selectOption('cash');
   const initial = page.locator('#pd-experiment [data-budget]');
   assert.equal(await initial.count(),3);
   for (const [budget,eligible] of [[30000,0],[50000,0],[100000,1]]) {
@@ -155,8 +166,25 @@ async function checkEvidence(page, context) {
   await capture(page,'history','#pd-fills');
   await login(context,'two');
   await page.reload();
+  await page.locator('#sim-summary').waitFor();
+  await activate(page.locator('.work-tabs a[href="#periodic?source=personal"]'));
   await page.locator('#periodic-empty').waitFor();
   assert.doesNotMatch(await page.locator('#screen').innerText(),/通勤复盘|600036|70\.00/);
+}
+
+async function checkSimulation(page) {
+  await page.goto(home+'#periodic?source=simulation');
+  const summary = page.locator('#sim-summary');
+  await activate(summary.locator('summary'));
+  assert.equal(await summary.locator('#sim-contributions dd').innerText(),'104.67 元');
+  assert.equal(await summary.locator('.pr-item').count(),2);
+  assert.match(await summary.innerText(),/1344.24 元 · 费用 6.08 元 · 已实现盈亏 104.67 元/);
+  assert.match(await summary.innerText(),/−1239.57 元 · 费用 5.01 元/);
+  assert.doesNotMatch(await summary.innerText(),/通勤复盘|70\.00/);
+  await capture(page,'weekly','#sim-summary');
+  await activate(summary.locator('a[href*="period=month"]'));
+  await summary.locator('#sim-contributions dd').filter({hasText:'19.67 元'}).waitFor();
+  await capture(page,'monthly','#sim-summary');
 }
 
 async function main() {
@@ -175,9 +203,10 @@ async function main() {
     page.on('pageerror',e=>evidence.errors.push(e.message));
     page.on('console',msg=>{ if(msg.type()==='error') evidence.errors.push(msg.text()); });
     if (phase==='empty') await checkEmpty(page);
+    else if (phase==='simulation') await checkSimulation(page);
     else await checkEvidence(page,context);
     assert.deepEqual(evidence.errors,[]);
-    const allowed = ['GET /api/auth/session','GET /api/v2/personal/accounts','GET /api/v2/personal/book',
+    const allowed = ['GET /api/v2/simulation/review','GET /api/auth/session','GET /api/v2/personal/accounts','GET /api/v2/personal/book',
       'GET /api/v2/personal/review','GET /api/v2/actions','POST /api/v2/personal/review/ask','GET /api/v2/experiments/workday'];
     assert.deepEqual(evidence.requests.filter(x=>!allowed.includes(x)),[]);
   } finally {

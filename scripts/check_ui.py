@@ -29,6 +29,33 @@ def loopback_only(event, args):
         raise PermissionError('浏览器测试仅允许本机回环请求')
 
 
+def check_ledger(db, feed, browse, target: Path):
+    import live_http
+    from test_workbench_v2 import GuanshiV21CapabilitiesTests
+
+    fixture = GuanshiV21CapabilitiesTests()
+    sid = fixture._sc_insert_snap(db, '2026-12-02', 599)
+    for day, side, price in ((3, 'buy', 599), (4, 'sell', 620)):
+        fixture._sc_set_quote(feed, datetime.fromisoformat(f'2026-12-{day:02d}T10:10:00+08:00'), price)
+        order = live_http.dispatch(db, 'POST', '/api/v2/orders', {}, {
+            'code': 'sh.688256', 'side': side, 'quantity': 400, 'order_type': 'limit',
+            'limit_price': price, 'source_snapshot_id': sid,
+        }, feed=feed)['order']
+        assert order['status'] == 'filled'
+
+    def original():
+        return dict(cash=db.execute('SELECT cash FROM v2_account').fetchone()[0],
+                    orders=[dict(r) for r in db.execute('SELECT * FROM v2_orders ORDER BY id')])
+
+    before = original()
+    assert before['cash'] == 1008149.22
+    assert [r['fee'] for r in before['orders']] == [62.30, 188.48]
+    assert before['orders'][1]['realized_pnl'] == 8149.22
+    browse('check_tours.cjs', 'ledger')
+    assert original() == before
+    target.write_text(json.dumps(before, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
 def check_plan(db, feed, browse, target: Path):
     import market_feed
     import workbench_v2 as w
@@ -303,6 +330,10 @@ def run(view: str, home: Path, evidence: Path, case: str):
                                    invite_code=auth_service.get_auth_settings(db)['invite_code'])
         workbench_v2.ensure_v2_schema(db, feed=feed)
         invite = auth_service.get_auth_settings(db)['invite_code'] if case == 'onboarding' else ''
+        if case == 'onboarding':
+            db.execute("UPDATE auth_onboarding SET progress=? WHERE user_id=(SELECT id FROM auth_users WHERE email=?)",
+                       (json.dumps({"dismissed": True}), "two@example.com"))
+            db.commit()
 
     def browse(script, *args):
         subprocess.run(['node', str(ROOT / 'scripts' / script), f'http://127.0.0.1:{port}', view, str(evidence), *args],
@@ -311,7 +342,25 @@ def run(view: str, home: Path, evidence: Path, case: str):
     with patch.object(market_feed, 'default_feed', return_value=feed):
         port, stop = _start_test_server(path)
         try:
-            if case == 'onboarding':
+            if case == 'tours':
+                import live_http
+                from test_quant_auto import QuantFakeFeed
+                quant_feed = QuantFakeFeed()
+                dispatch = live_http._dispatch_v2
+
+                def with_market(db, method, path, *args, **kwargs):
+                    # 策略回测另需 ETF 与长历史；其余页面使用有盘口指标的看盘夹具。
+                    if path.startswith('/api/v2/quant/'):
+                        kwargs['feed'] = quant_feed
+                    return dispatch(db, method, path, *args, **kwargs)
+
+                with patch.object(live_http, '_dispatch_v2', with_market):
+                    browse('check_tours.cjs')
+                with closing(guanshi.connect(path)) as db:
+                    for table in ('v2_orders','v2_quant_bots','v2_quant_orders','v2_conditional_orders',
+                                  'v2_trade_plans','v2_price_alerts','auth_ai_usage'):
+                        assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0, table
+            elif case == 'onboarding':
                 browse('check_onboarding.cjs')
                 with closing(guanshi.connect(path)) as db:
                     for table in ('v2_orders', 'v2_quant_bots', 'v2_quant_orders', 'v2_conditional_orders', 'auth_ai_usage'):
@@ -332,7 +381,7 @@ def run(view: str, home: Path, evidence: Path, case: str):
                 browse('check_import.cjs')
             else:
                 with closing(guanshi.connect(path)) as db:
-                    scenario = {'plan': check_plan, 'risk': check_risk, 'patrol': check_patrol,
+                    scenario = {'ledger': check_ledger, 'plan': check_plan, 'risk': check_risk, 'patrol': check_patrol,
                                 'delivery': check_delivery, 'quant': check_quant, 'ai': check_ai}[case]
                     scenario(db, feed, browse, evidence / f'{view}-{case}-history.json')
         finally:
@@ -342,7 +391,7 @@ def run(view: str, home: Path, evidence: Path, case: str):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence-dir', required=True, type=Path)
-    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection'), default='import')
+    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'tours', 'ledger'), default='import')
     args = parser.parse_args()
     evidence = args.evidence_dir.resolve()
     evidence.mkdir(parents=True)

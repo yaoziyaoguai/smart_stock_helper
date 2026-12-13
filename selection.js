@@ -82,7 +82,7 @@ const SelectionLab = (() => {
     const rows = f.results.map(v=>`<div>${metric(v.label+' · 期均净收益',rate(v.mean_pct))}
       <p>${v.key==='base'?'原规则对照':'较原版中位差 '+pp(v.median_delta)}</p>
       <p>晚一天的均值变化 ${pp(v.delay_delta)}</p></div>`).join('');
-    return `<details class="sl-method v2-card sl-forward"><summary>前瞻观察 · 已封存 ${f.frozen} 期，四组可核验 ${f.paired} 期</summary>
+    return `<details class="sl-method v2-card sl-forward"><summary>当晚记录 · 已留存 ${escapeHtml(f.frozen)} 期，四组可核验 ${escapeHtml(f.paired)} 期</summary>
       <p>${f.latest ? '最近一次封存 '+escapeHtml(f.latest)+'。等待到期或日历确认 '+f.waiting+' 期，证据不足 '+f.incomplete+' 期。' : '暂无当晚封存的真实排名。工作日晚 20:30 后，调度仅在当天真实归档和研究库均就绪时保存，过期不补。'}</p>
       ${f.missing_dates.length?`<p class="sl-caution">本版开始后，最近 60 个已知开市日里有 ${f.missing_dates.length} 天没留下排名。最近缺档 ${escapeHtml(f.missing_dates.at(-1))}。</p>`:''}
       ${rows ? `<p>不重叠且已核验 ${f.disjoint} 期 · ETF 期均 ${pct(f.benchmark)} · 可对照晚一天买入 ${f.delay_pairs} 期</p>
@@ -147,7 +147,7 @@ const SelectionLab = (() => {
     document.title='选股实验室 · 观市';
     screen.innerHTML=`<div class="sl-page">
       <div class="sl-line"><h1>选股实验室</h1><a class="v2-btn" href="#screener">返回选股</a></div>
-      <p>用同一笔钱比较四套规则。这里只做模拟与前瞻观察，无法预测未来收益，也不会创建委托。</p>
+      <p>用同一笔钱比较四套规则。可以比较历史模拟和当晚留下的记录。结果不能预测未来收益，也不会创建委托。</p>
       <form class="v2-card sl-form">
         <label>模拟本金（元）<input name="cash" type="number" step="1" min="10000" max="100000000" value="100000" required></label>
         <div class="sl-presets">${[3,5,10].map(n=>`<button class="v2-btn" type="button" data-cash="${n*10000}">${n} 万</button>`).join('')}</div>
@@ -172,7 +172,7 @@ const SelectionLab = (() => {
       try {
         const data=await api('/api/v2/quant/selection','POST',payload);
         if (!active(id) || !await ActionCenter.sameSession(seq) || !active(id)) return;
-        if (!data.ready) {status.textContent=data.reason; target.innerHTML=forwardPanel(data.forward); return;}
+        if (!data.ready) {status.textContent=data.reason+' 仍可返回实时选股榜查看候选。'; target.innerHTML=forwardPanel(data.forward); return;}
         show(target,data);
         status.textContent=`数据截至 ${data.end}${data.end<data.cutoff ? "，与所选截止日有间隔，候选为历史快照" : ""} · 点选下方规则查看风险与候选`;
       } catch(err) {

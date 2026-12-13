@@ -701,7 +701,7 @@ def update_onboarding(db, user_id: int, change: dict) -> dict:
     options = {
         "goal": ("discover", "risk", "plan", "simulate"),
         "done": ("pick", "analysis", "alert", "plan", "fees", "opening", "records"),
-        "mute": ("screener", "review", "trade", "quant", "personal", "periodic", "actions"),
+        "mute": ("screener", "review", "trade", "quant", "personal", "periodic", "actions", "watch", "selection", "settings", "analytics", "simulation"),
         "hide": ("yes",),
     }
     if len(change) != 1:
@@ -714,7 +714,7 @@ def update_onboarding(db, user_id: int, change: dict) -> dict:
     with db_backend.transaction(db):
         # 多设备只合并这次完成的动作。延迟到达的进度不能重开已关闭的引导。
         db.execute(f"INSERT INTO {table}(user_id,progress) VALUES(?,?) ON CONFLICT(user_id) DO NOTHING",
-                   (user_id, '{"hidden":true}'))
+                   (user_id, '{}'))
         row = db.execute(f"SELECT progress FROM {table} WHERE user_id=?{lock}", (user_id,)).fetchone()
         state = json.loads(row[0])
         if key == "goal":

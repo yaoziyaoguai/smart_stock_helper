@@ -34,7 +34,12 @@ async function check(context) {
   const apply = page.locator('#imp-apply-btn');
   const preview = page.locator('#imp-preview-box');
   const click = selector => touch ? page.locator(selector).tap() : page.locator(selector).click();
-  const open = () => click('#open-import-pos-btn');
+  const open = async () => {
+    await click('#open-import-pos-btn');
+    await page.locator('#choice-real').waitFor();
+    assert.ok(await page.locator('#import-pos-modal').isHidden());
+    await click('#choice-sim');
+  };
   async function login(name) {
     const response = await context.request.post(origin + '/api/auth/login', {
       data: {email: name + '@example.com', password: process.env.UI_TEST_PASSWORD}, maxRedirects: 0,

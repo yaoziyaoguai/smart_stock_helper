@@ -5,7 +5,7 @@ const PeriodicReview = (() => {
   const states = {immature:'未到期', insufficient:'资料不足', unverified:'未验证', skipped:'主动不做', missed:'错过', matched:'已匹配'};
   const choices = {read:'已读', keep:'保留计划', later:'稍后提醒', skip:'未操作', pending_reconcile:'待对账'};
   const reports = {reported:'已操作', partial:'部分执行', skipped:'未做', changed_mind:'改主意', busy:'没时间', unfilled:'未成交', revoked:'已撤销'};
-  const variants = {original:'原始前列', cash:'不可买留现', substitute:'可买递补'};
+  const variants = {original:'只看原排名', cash:'买不起就留现金', substitute:'按预算顺延买入'};
   const timings = {next_open:'下一交易日开盘', late_open:'再晚一个交易日开盘', skip:'明确跳过'};
   const periodStates = {verified:'已核对', skipped:'明确跳过', pending:'未到期', insufficient:'资料不足',
     calendar_unknown:'交易日历待核验', no_t1_window:'未满足 T+1', late_signal:'信号形成过晚'};
@@ -22,7 +22,7 @@ const PeriodicReview = (() => {
   function reset() { state = null; }
   function select(id, day) {
     state = {owner:currentUser?.id, id, day, period:'month', horizon:5, reference:'gross', mode:currentMode,
-      phase:'changes', filter:'all', expanded:new Set(), variant:'cash', timing:'next_open', provenance:'live_frozen'};
+      phase:'changes', filter:'all', expanded:new Set(), variant:'substitute', timing:'next_open', provenance:'live_frozen'};
   }
 
   function originButton(key, side, label) {
@@ -47,7 +47,7 @@ const PeriodicReview = (() => {
       <p><b>提醒</b> ${item.alerts.length ? item.alerts.map(a => actionLink(a.id, day, escapeHtml(a.reason), 'data-alert')+' · '+a.observed_at+
         (a.quality === 'verified' ? ' 核验通过' : ' 盘中未确认')).join('<br>') : '缺少提醒证据'}</p>
       <p><b>我的选择</b> ${item.decision ? `${choices[item.decision.action]} · ${item.decision.created_at} ${escapeHtml(item.decision.reason)}` : '未记录原因'}
-        ${item.report ? ` · 自报：${reports[item.report.status]} ${escapeHtml(item.report.note)}` : ''}</p>
+        ${item.report ? ` · 随手记：${escapeHtml(reports[item.report.status])} ${escapeHtml(item.report.note)}` : ''}</p>
       ${item.fills.map(f => `<div class="pd-fill"><b>${f.side === 'buy' ? '买入' : '卖出'} · ${escapeHtml(f.business_at)}</b>
         <div>${moneyRow(f)}</div>${originButton(f.entry_key,'paired','核对原始凭证')}</div>`).join('')}
       ${notes(item.gaps)}
@@ -94,11 +94,11 @@ const PeriodicReview = (() => {
 
   function experiment(node, report) {
     const p = report.params;
-    node.innerHTML = `<div class="pd-controls">
-      <label>信号来源<select id="pd-provenance">${options({live_frozen:'前瞻冻结', backfill:'历史回填'},state.provenance)}</select></label>
+    node.innerHTML = `<details class="pd-advanced"><summary>高级实验参数</summary><div class="pd-controls">
+      <label>信号来源<select id="pd-provenance">${options({live_frozen:'当晚存档', backfill:'事后补算'},state.provenance)}</select></label>
       <label>预算规则<select id="pd-variant">${options(variants,state.variant)}</select></label>
       <label>执行选择<select id="pd-timing">${options(timings,state.timing)}</select></label>
-      </div><div id="pd-samples"></div>
+      </div></details><div id="pd-samples"></div>
       <details><summary>实验口径及参数 · ${escapeHtml(report.version)}</summary>
         <p>上限前 ${p.top_n} 名 · 单票 ${p.cap_pct}% · 基准 ${escapeHtml(p.benchmark)} · 滑点 ${p.slippage_bps} 基点</p>
         <p>${escapeHtml(p.price_basis)} · ${escapeHtml(p.fees)} · ${escapeHtml(p.horizon)}</p>
@@ -106,8 +106,8 @@ const PeriodicReview = (() => {
     function draw() {
       const group = report.groups.find(g => g.provenance === state.provenance);
       const rows = group.rows.filter(row => row.timing === state.timing && row.variant === state.variant);
-      byId('pd-samples').innerHTML = `<p>信号 ${group.sample_count} 期 · 共同可核 ${group.common_dates.length} 期 · 单票上限 ${p.cap_pct}% · 观察 ${report.horizon} 日</p>
-        ${group.common_dates.length ? `<p>共同信号日：${group.common_dates.join('、')}</p>` : ''}
+      byId('pd-samples').innerHTML = `<b>${escapeHtml(state.provenance === 'live_frozen' ? '当晚存档' : '事后补算')} · ${escapeHtml(variants[state.variant])} · ${escapeHtml(timings[state.timing])}</b><p>信号 ${escapeHtml(group.sample_count)} 期 · 共同可核 ${escapeHtml(group.common_dates.length)} 期 · 单票上限 ${escapeHtml(p.cap_pct)}% · 观察 ${escapeHtml(report.horizon)} 日</p>
+        ${group.common_dates.length ? `<p>共同信号日：${escapeHtml(group.common_dates.join('、'))}</p>` : ''}
         ${notes(group.issues)}${group.common_dates.length < 2 ? '<p class="pd-note">共同样本不足，不判断哪个方案更好。</p>' : ''}
         <div class="pd-budgets">${rows.map(r => `<article class="pd-budget" data-budget="${r.budget}">
           <h3>${r.budget/10000} 万元预算</h3>
@@ -124,7 +124,7 @@ const PeriodicReview = (() => {
 
   function attribution(item) {
     const labels = {reference_pnl_fen:'触发价对照', actual_pnl_fen:'实际净收益', buy_gap_fen:'买入价差',sell_gap_fen:'卖出价差',
-      reference_fee_fen:'参考扣费',actual_fee_fen:'凭证费用',fee_gap_fen:'费用差',residual_fen:'残差'};
+      reference_fee_fen:'参考扣费',actual_fee_fen:'凭证费用',fee_gap_fen:'费用差',residual_fen:'其余未拆分差额'};
     return `<article class="pd-attribution" data-attribution><h3>${escapeHtml(item.code)} · ${item.quantity} 股</h3>
       <p>${escapeHtml(item.reason)}</p>
       ${item.status === 'verified' ? facts(Object.entries(labels).map(([key,label]) => [label, `<span data-money="${key}">${fen(item[key])}</span>`]))
@@ -155,7 +155,7 @@ const PeriodicReview = (() => {
          ${facts(Object.entries(feeParts).map(([key, label]) => [label,fen(row.fees[key])]))}</div>`
         : `<div>金额 ${fen(row.amount_fen)} 元 · 净现金 ${fen(row.net_cash_fen)} 元 · 数量 ${number(row.quantity)}</div>`}
       <h3>关联证据</h3>${linked.map(l => `<p>${l.quantity} 股 · 金额 ${fen(l.amount_fen)} 元 · 分摊费 ${fen(l.fee_fen)} 元 · ${actionLink(l.event_id,data.as_of.slice(0,10),'当时行动')}</p>`).join('')}
-      <small>原始行摘要 ${escapeHtml(row.entry_key.slice(0,12))} · 批次 ${escapeHtml(row.batch_digest.slice(0,12))}</small>`;
+      <small>原始行摘要 ${escapeHtml(row.entry_key)} · 批次 ${escapeHtml(row.batch_digest)}</small>`;
   }
 
   function controls(accounts) {
@@ -170,12 +170,42 @@ const PeriodicReview = (() => {
       </form>`;
   }
 
+  async function simulation(screen, seq) {
+    const period = parseRoute().params.get('period') === 'month' ? 'month' : 'week';
+    const data = await api('/api/v2/simulation/review?period='+period);
+    if (seq !== navGeneration || !await ActionCenter.sameSession(seq)) return;
+    const money = value => value == null ? '待核对' : escapeHtml(fen(value))+' 元';
+    const periods = [['week','本周'],['month','本月']];
+    screen.innerHTML = `<section id="sim-summary" class="v2-card ac-panel">
+      <div class="ac-line"><h2>手动模拟盘 · ${escapeHtml(data.start)} 至 ${escapeHtml(data.end)}</h2>
+        <div class="gs-tools">${periods.map(([key,label])=>`<a class="v2-btn sm${period===key?' primary':''}" href="#periodic?source=simulation&period=${escapeHtml(key)}">${escapeHtml(label)}</a>`).join('')}</div>
+      </div>
+      ${data.fills.length ? `<dl class="ac-facts">
+        <dt>成交</dt><dd>${escapeHtml(data.fills.length)} 笔</dd>
+        <dt>已实现盈亏</dt><dd>${data.sales ? money(data.profit) : '没有卖出'}</dd>
+        <dt>买卖费用</dt><dd>${money(data.fees)}</dd>
+        <dt>交易净现金</dt><dd>${money(data.cash)}</dd></dl>
+        <p>按成交日统计。已实现盈亏沿用卖单记录，不含未卖持仓的浮动盈亏。费用已计入，不再重复扣除。</p>
+        ${data.fills.some(r=>r.estimated_day) ? '<p class="ac-warn">部分旧委托没有单独的成交日，按结算日或提交日推定，请展开逐笔核对。</p>' : ''}
+        ${data.sales ? `<h3>哪些股票贡献了已实现盈亏</h3><dl class="ac-facts" id="sim-contributions">
+          ${data.contributions.map(row=>`<dt>${escapeHtml(row.code)} · 卖出 ${escapeHtml(row.sales)} 笔</dt><dd>${money(row.profit)}</dd>`).join('')}</dl>` : ''}
+        <details><summary>查看逐笔原单与费用</summary>${data.fills.map(r=>`<div class="pr-item">
+          <a href="#trade?tab=manual&order_id=${escapeHtml(r.id)}">${escapeHtml(r.day)}${r.estimated_day?'（推定）':''} · ${escapeHtml(r.name)} ${escapeHtml(r.code)} · ${r.side==='sell'?'卖出':'买入'} #${escapeHtml(r.id)}</a>
+          <p>整单净现金 ${money(r.cash)} · 费用 ${money(r.fee)}${r.side==='sell'?' · 已实现盈亏 '+money(r.profit):''}</p></div>`).join('')}</details>`
+        : '<p>这段时间还没有手动模拟成交。可以先核对计划，不需要导入真实账户。</p>'}
+      <div class="gs-tools"><a class="v2-btn" href="#review">核对我的计划</a>
+        <a class="v2-btn" href="#trade?tab=analytics">看累计归因与持仓风险 →</a></div>
+      <small>打开原单或完整分析时，模拟盘会照常更新挂单与持仓。本页只汇总已记录的成交。</small>
+    </section>`;
+  }
+
   async function open(screen, seq) {
     const {accounts} = await api('/api/v2/personal/accounts');
     if (!await ActionCenter.sameSession(seq)) return;
     if (!accounts.length) {
       reset();
-      screen.innerHTML = '<section class="v2-card ac-panel" id="periodic-empty"><h2>周月复盘</h2><p>还没有个人记录账户。请先登记计划执行情况或导入脱敏交割单。</p><a href="#personal">前往个人记录 →</a></section>';
+      if (parseRoute().params.get('source') !== 'personal') return simulation(screen,seq);
+      screen.innerHTML = '<section class="v2-card ac-panel" id="periodic-empty"><h2>周月复盘</h2><p>尚未登记真实凭证。只核对计划无需开户。</p><a href="#personal">前往个人记录 →</a>　<a href="#review">核对计划</a>　<a href="#periodic?source=simulation">看模拟盘归因</a></section>';
       return;
     }
     if (state?.owner !== currentUser?.id || !accounts.some(a => a.id === state?.id)) select(accounts[0].id,null);
@@ -186,10 +216,10 @@ const PeriodicReview = (() => {
     if (!await ActionCenter.sameSession(seq)) return;
     state.day = r.end;
     params.as_of = r.end;
-    screen.innerHTML = `${Onboarding.tip('periodic')}<div id="periodic-report" data-period="${r.period}" data-horizon="${r.horizon}" data-day="${r.end}" data-reference="${r.reference}">
+    screen.innerHTML = `<div id="periodic-report" data-period="${escapeHtml(r.period)}" data-horizon="${escapeHtml(r.horizon)}" data-day="${escapeHtml(r.end)}" data-reference="${escapeHtml(r.reference)}">
       <div id="pd-body">${controls(accounts)}
         <nav aria-label="十分钟复盘" class="pd-stages">${Object.entries(phases).map(([key, label]) => `<button data-stage="${key}" class="v2-btn">${label}</button>`).join('')}</nav>
-        <p class="pd-scope">${r.start} 至 ${r.end} · 上海时间截至 ${r.cutoff} · ${r.mode === 'swing' ? '短线波段' : '中线趋势'} · ${r.horizon} 日观察</p>
+        <p class="pd-scope">${escapeHtml(r.start)} 至 ${escapeHtml(r.end)} · 上海时间截至 ${escapeHtml(r.cutoff)} · ${r.mode === 'swing' ? '短线波段' : '中线趋势'} · ${escapeHtml(r.horizon)} 日观察</p>
         <section class="ac-panel v2-card" id="pd-changes" data-pane="changes">${changes(r)}</section>
         <section class="ac-panel v2-card" id="pd-candidates" data-pane="candidates">${signalResults(r)}</section>
         <section class="ac-panel v2-card" id="pd-plans" data-pane="plans">
@@ -285,7 +315,7 @@ const PeriodicReview = (() => {
           const item = r.items.find(i => i.id===key);
           return item ? actionLink(key,r.end,'计划 #'+item.plan_id) : originButton(key,'answer','凭证 '+escapeHtml(key.slice(0,8)));
         });
-        answer.innerHTML = `<p>样本 ${result.sample_count} 项 · ${r.start} 至 ${r.end} · 缺口 ${result.gaps.length} 处</p>
+        answer.innerHTML = `<p>样本 ${result.sample_count} 项 · ${escapeHtml(r.start)} 至 ${escapeHtml(r.end)} · 缺口 ${result.gaps.length} 处</p>
           <div class="ac-buttons">${links.join(' ')}</div>${notes(result.gaps)}<p data-answer>${escapeHtml(result.answer)}</p>`;
       } catch (error) { if (seq===navGeneration) answer.textContent=displayError(error); }
       finally { ask.disabled=false; }
@@ -298,5 +328,5 @@ const PeriodicReview = (() => {
     window.scrollTo(0,0);
   }
 
-  return {open, select, reset};
+  return {open, select, reset, simulation};
 })();

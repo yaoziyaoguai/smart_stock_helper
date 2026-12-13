@@ -172,7 +172,7 @@ html:has(#quick-dialog[open]) {overflow:hidden;}
   .gs-phone-score {display:inline;font-size:11px;color:var(--text-sub);}
   .gs-expand {display:block;flex:none;padding:6px 0 6px 4px;font-size:12px;background:transparent;border:0;color:var(--brand-c);font-weight:600;}
   .gs-candidate td:nth-child(11) {grid-area:ops;}
-  .gs-candidate td:nth-child(11)>div {display:grid !important;grid-template-columns:repeat(4,minmax(0,1fr));}
+  .gs-candidate td:nth-child(11)>div {display:grid !important;grid-template-columns:repeat(3,minmax(0,1fr));}
   .gs-candidate .v2-btn.sm {min-height:36px;padding-inline:2px;}
   .gs-candidates tr.gs-candidate:not(.expanded) {grid-template-areas:"name price grade" "name price score" "reason reason reason" "ops ops ops";}
   .gs-candidate:not(.expanded) :is(td:nth-child(4),td:nth-child(5),td:nth-child(6),td:nth-child(9)) {display:none;}
@@ -242,3 +242,189 @@ html[data-theme="dark"] {--series-benchmark:#eab36b;--series-base:#bd9ae8;}
 .sl-forward .sl-stats {grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));}
 @media(max-width:600px) {.sl-history.gs-monthly .gs-year>div {grid-template-columns:repeat(4,minmax(0,1fr));}}
 @media(max-width:365px) {.sl-history.gs-monthly .gs-year>div {grid-template-columns:repeat(3,minmax(0,1fr));}}
+
+/* 任务导航与页内教学共用原有浅色 / 深色主题。 */
+.v2-header #guide-toggle {
+  width:auto; padding-inline:10px; border-radius:20px; gap:4px; font-size:13px;
+  font-weight:650; color:var(--brand-c); background:var(--brand-soft);
+  border:1px solid color-mix(in srgb,var(--brand-c) 24%,transparent); white-space:nowrap;
+}
+.work-tabs,.gs-tools,.lesson-bar,.lesson-path,.daily-next,.daily-links,.coach-controls,.coach-meta {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px; min-width:0;
+}
+.work-tabs {gap:20px; border-bottom:1px solid var(--border); margin-bottom:9px;}
+.work-tabs a {
+  padding:7px 2px 11px; text-decoration:none; color:var(--text-sub); font-weight:600;
+  font-size:14px; border-bottom:3px solid transparent; margin-bottom:-1px;
+}
+.work-tabs a[aria-current],.work-tabs a:hover {color:var(--brand-c);border-color:currentColor;}
+.work-tabs+.work-tabs {gap:6px;border:0;}
+.work-tabs+.work-tabs a {padding:7px 12px;border-radius:8px;border:1px solid var(--border);font-size:13px;}
+.work-tabs+.work-tabs a[aria-current] {background:var(--brand-soft);border-color:var(--brand-c);}
+.lesson-bar {margin:0 0 10px; font-size:13px; gap:6px 16px; color:var(--text-sub);}
+.lesson-bar button,.layout-toggle,.coach-meta button {
+  color:var(--brand-c); background:none; font-weight:600; font-size:13px;
+  border:0; padding:3px; min-height:32px;
+}
+.lesson-replay {margin-left:auto;}
+#jump-plan-btn,#mob-focus-plan-btn {background:var(--brand-soft);border-color:var(--border-strong);color:var(--brand-c);}
+#open-bt-btn {color:var(--text-sub);}
+.lesson-path {flex:1;gap:6px 16px;}
+.lesson-path span {display:flex;gap:5px;align-items:center;}
+.lesson-path b {
+  background:var(--brand-soft);color:var(--brand-c);border-radius:50%;font-size:11px;
+  line-height:20px;text-align:center;width:20px;
+}
+.lesson-path [data-mute] {width:32px;font-size:18px;color:var(--text-sub);}
+.lesson-list,.lesson-choices .start-controls,.book-switch .trade-subnav {
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;
+}
+.lesson-list button,.lesson-choices [data-tour],.book-switch .trade-subnav button {
+  display:flex;align-items:flex-start;flex-direction:column;gap:4px;padding:12px 14px;
+  background:var(--surface);color:var(--text);border-radius:11px;text-align:left;
+  border:1px solid var(--border);font-size:14px;font-weight:650;line-height:1.45;
+}
+.lesson-list small,.lesson-choices small,.book-switch small {font-size:12px;font-weight:450;color:var(--text-sub);}
+.lesson-list button:hover,.lesson-choices [data-tour]:hover,.book-switch .trade-subnav button:hover,
+.book-switch .trade-subnav [aria-pressed=true] {background:var(--brand-soft);border-color:var(--brand-c);color:var(--brand-c);}
+.lesson-choices .start-main {flex:0 0 auto;}
+.lesson-choices .start-controls {flex:1;grid-template-columns:repeat(3,minmax(0,1fr)) auto;}
+.lesson-choices .start-controls [data-tour] {padding:8px 12px;}
+.book-switch {margin-bottom:12px;}
+.book-switch .trade-subnav {grid-template-columns:repeat(3,minmax(0,1fr));padding:0;background:none;border:none;margin-bottom:10px;}
+.book-switch .trade-subnav [aria-pressed=true] {box-shadow:inset 3px 0 var(--brand-c);}
+.book-switch .gs-tools {gap:8px;}
+.daily-next {flex:1 1 auto;}
+.daily-next strong {color:var(--brand-c);font-weight:700;}
+.daily-links {font-size:12px;gap:12px;}
+.daily-links details[open] {flex-basis:100%;}
+.v2-body .ac-preview {flex-wrap:wrap; padding-block:9px;}
+.v2-body .ac-preview-rows {flex-basis:100%;}
+.v2-body .ac-preview .daily-next a.primary {padding:7px 12px;color:#fff;text-decoration:none;}
+.layout-toggle {font-size:12px;color:var(--text-sub);margin-left:auto;}
+.quick-deal>summary,.event-summary>summary,.review-evidence>summary,.analysis-proof>summary,.pd-advanced>summary {
+  cursor:pointer; color:var(--brand-c); font-size:13px; font-weight:600; line-height:1.65;
+}
+.analysis-proof {margin:8px 0;}
+.event-summary,.review-evidence {padding:14px;}
+.review-evidence>summary {font-size:15px;}
+.review-evidence>summary small {font-weight:450;color:var(--text-sub);display:block;margin:5px 0 0 15px;}
+.review-evidence[open]>.v2-card,.event-summary>.v2-card {border:none;box-shadow:none;margin-top:10px;padding-inline:0;}
+.quick-deal[open]>summary {margin-bottom:12px;}
+#screen.watch-simple .quick-deal {order:3;}
+#screen.watch-simple .quote-metrics {display:none;}
+#screen.watch-simple .stock-banner .gs-quote-tools {margin-left:0;}
+#screen.watch-simple .rail-filter-bar {flex-wrap:wrap;}
+.plan-located {background:var(--brand-soft);outline:2px solid var(--brand-c);outline-offset:-2px;}
+.trade-terms,.push-link {font-size:13px;color:var(--text-sub);margin-block:8px;line-height:1.6;}
+.push-link a {color:var(--brand-c);}
+#pr-root details,#pd-proof,.lesson-coach {overflow-wrap:anywhere;}
+.term-help {background:var(--brand-soft);border:1px solid var(--border-strong);border-radius:50%;width:25px;height:25px;color:var(--brand-c);font-size:14px;}
+.term-popup,.lesson-coach {
+  position:fixed; background:var(--surface);color:var(--text);border:1px solid var(--border);
+  border-radius:15px;box-shadow:0 15px 54px #0c1b3840;padding:14px;z-index:12010;
+}
+.term-popup {font-size:13px;line-height:1.65;width:min(285px,calc(100vw - 20px));z-index:12020;}
+.lesson-ring {
+  position:fixed;pointer-events:none;z-index:12000;border-radius:10px;box-sizing:border-box;
+  box-shadow:0 0 0 3px #72abff,0 0 0 9999px rgb(8 21 46 / 62%);
+}
+.lesson-coach {width:min(344px,calc(100vw - 24px));max-height:62dvh;overflow:auto;outline:0;}
+.lesson-coach h2 {font-size:17px;margin:4px 0 5px;}
+.lesson-coach p {margin:0 0 10px;color:var(--text-sub);font-size:13px;line-height:1.6;}
+.coach-controls,.coach-meta {justify-content:space-between;}
+.coach-meta {color:var(--brand-c);font-size:12px;font-weight:650;}
+.coach-meta button {color:var(--text-sub);}
+@media(max-width:1200px) {
+  .lesson-choices .start-main {flex:1 1 100%;}
+  .lesson-choices {flex-wrap:wrap;}
+  .lesson-choices .start-controls {flex-basis:86%;}
+}
+@media(max-width:760px) {
+  .v2-header #guide-toggle {padding-inline:8px;font-size:12px;}
+  .v2-header .v2-nav :is(a,button) {font-size:11.5px;letter-spacing:-.25px;}
+  .lesson-bar {font-size:12px;gap:2px 6px;margin-bottom:6px;}
+  .lesson-path {order:3;flex-basis:100%;gap:4px;justify-content:space-between;line-height:1.4;}
+  .lesson-path b {font-size:10px;line-height:16px;width:16px;}
+  .lesson-path span {gap:3px;}
+  .lesson-bar button {min-height:36px;font-size:12px;}
+  .lesson-choices .start-controls {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;}
+  .lesson-choices .start-controls [data-tour] {padding:8px 6px;align-items:center;font-size:13px;}
+  .lesson-choices small {font-size:11px;letter-spacing:-.4px;}
+  .lesson-choices .start-controls [data-start=choose] {position:absolute;top:5px;right:44px;border:none;background:none;color:var(--brand-c);min-height:34px;font-size:12px;}
+  #onboard-strip.lesson-choices {position:relative;padding:10px 12px;gap:6px;}
+  .lesson-choices .start-main h2 {padding-right:90px;}
+  .lesson-choices .start-main p {display:none;}
+  .lesson-list button {padding:10px;font-size:13px;}
+  .work-tabs {gap:12px;justify-content:space-between;}
+  .work-tabs a {font-size:13px;}
+  .daily-next {display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:3px 8px;align-items:center;}
+  .daily-next strong {font-size:14px;}
+  .daily-next span {font-size:12px;line-height:1.5;}
+  .daily-next a {grid-column:3;justify-self:end;}
+  .daily-links {width:100%;justify-content:space-between;}
+  .v2-body .daily-links .ac-home-title {font-size:12px;}
+  .book-switch .trade-subnav {gap:6px;width:100%;}
+  .book-switch .trade-subnav button {font-size:12px;padding:9px 6px;white-space:normal;}
+  .book-switch small {font-size:11px;white-space:normal;}
+  .stock-banner-top .layout-toggle {margin:0;min-height:32px;font-size:12px;}
+  .stock-banner .stock-id-group {width:100%;}
+  .stock-banner .stock-banner-top {gap:4px;}
+  .lesson-coach .coach-controls button {min-height:38px;}
+  .coach-meta [data-skip] {min-height:34px;}
+  .stock-banner .gs-quote-tools #open-bt-btn {background:transparent;border-color:transparent;color:var(--text-sub);}
+  #screen.watch-simple .mobile-focus-actions #mob-focus-order-btn {display:none;}
+  #screen.watch-simple .mobile-focus-actions {grid-template-columns:1fr 1fr;}
+  #screen.watch-simple .stage-stack,#screen.watch-simple .right-stack {display:contents;}
+  #screen.watch-simple .terminal-grid :is(.stage-stack,.right-stack)>* {order:3;width:100%;min-width:0;}
+  #screen.watch-simple .stage-stack>.stock-banner {order:0;}
+  #screen.watch-simple .right-stack>.evaluation {order:1;}
+  #screen.watch-simple .stage-stack>.chart-card {order:2;}
+  #screen.watch-simple .rail-card {order:4;}
+  /* 触控端让证券、风险点位与操作在同一张卡上，聚光灯无需把代码滚到屏幕外。 */
+  :is(#checkup-section,.account-positions,.account-conditions) :is(table,tbody,td) {
+    display:block;min-width:0;width:100%;max-width:100%!important;
+    white-space:normal;overflow-wrap:anywhere;
+  }
+  :is(#checkup-section,.account-positions,.account-conditions) thead {
+    position:absolute;clip-path:inset(100%);width:1px;height:1px;
+  }
+  :is(#checkup-section,.account-positions,.account-conditions) tbody tr {
+    display:grid;grid-template-columns:1fr 1fr;align-items:start;gap:8px 10px;
+    padding:12px;border:1px solid var(--border);border-radius:12px;margin-top:10px;
+  }
+  :is(#checkup-section,.account-positions,.account-conditions) tbody td {text-align:left;padding:0;border:none;}
+  :is(#checkup-section,.account-positions,.account-conditions) td:is([colspan],:last-child),
+  #checkup-section td:nth-child(n+4),.account-conditions td:nth-child(7),.account-positions td:first-child {grid-column:1/-1;}
+  #checkup-section tbody tr {grid-template-columns:1fr auto auto;align-items:center;}
+  #checkup-section td:nth-child(5) span {display:inline-block;}
+  #checkup-section td:last-child :is(a,button) {flex:1;min-height:38px;}
+  #checkup-section [data-fill-plan] {color:var(--brand-c);border-color:var(--brand-c);background:var(--brand-soft);}
+  :is(.account-positions,.account-conditions) td:before {display:block;color:var(--text-sub);font-size:11px;}
+  .account-positions td:nth-child(2):before {content:'持仓 / 可卖';}
+  .account-positions td:nth-child(3):before {content:'成本 / 现价';}
+  .account-positions td:nth-child(4):before {content:'今日涨跌';}
+  .account-positions td:nth-child(5):before {content:'浮动盈亏';}
+  .account-positions td:nth-child(6):before {content:'市值 / 仓位';}
+  .account-conditions td:nth-child(4):before {content:'触发价 / 峰值';}
+  .account-conditions td:nth-child(5):before {content:'数量 / 方式';}
+  .account-conditions td:nth-child(7):before {content:'监控与触发记录';}
+  #plan-section .plan-layout {display:flex;flex-direction:column;}
+  #plan-section :is(.v2-table-wrap,table,tbody,tr,td) {display:block;min-width:0;width:100%;max-width:100%!important;white-space:normal;overflow-wrap:anywhere;}
+  #plan-section thead {position:absolute;clip-path:inset(100%);width:1px;height:1px;}
+  #plan-section tr[data-plan-row] {padding:10px;border:1px solid var(--border);border-radius:12px;margin-bottom:10px;}
+  #plan-section tr[data-plan-row] td {padding:5px 2px;text-align:left;border:none;}
+  #plan-section td:nth-child(1):before {content:'目标日　';color:var(--text-sub);}
+  #plan-section td:nth-child(5):before {content:'观察理由　';color:var(--text-sub);}
+  #plan-section td:nth-child(6):before {content:'核验　';color:var(--text-sub);}
+  #plan-section tr[data-plan-row] td:last-child {display:flex;gap:6px;flex-wrap:wrap;}
+  #plan-section .plan-layout:has(.plan-located) .v2-table-wrap {order:-1;}
+  .review-evidence {padding:10px;}
+}
+@media(max-width:366px) {
+  .v2-header .v2-nav :is(a,button) {font-size:10.5px;letter-spacing:-.5px;}
+  .v2-header .v2-icon-btn {width:31px;}
+  .v2-brand span {font-size:16px;}
+  .v2-header #guide-toggle {padding-inline:5px;}
+  .lesson-path {justify-content:flex-start;}
+}

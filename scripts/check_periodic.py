@@ -68,6 +68,20 @@ def run(view, root, output):
                 (output/f'{view}-protected.json').write_text(json.dumps(dict(before=before, after=after,
                     external_model_calls=ai.call_count), indent=2))
                 assert before == after, [k for k in before if before[k] != after[k]]
+                # 独立模拟成交与实盘凭证故意同代码，防止两个来源的利润被相加。
+                for day, side, amount, fee, profit in (
+                    ('2026-12-01', 'sell', 920, 5, -85),
+                    ('2026-12-07', 'buy', 1234.56, 5.01, None),
+                    ('2026-12-08', 'sell', 1350.32, 6.08, 104.67),
+                ):
+                    stamp = day + ' 10:00:00'
+                    db.execute("""INSERT INTO v2_orders(code,name,side,order_type,quantity,status,filled_amount,
+                               fee,realized_pnl,submitted_at,submitted_trade_date,filled_trade_date,settled_at)
+                               VALUES('sh.600036','模拟测试',?,'market',100,'filled',?,?,?,?,?,?,?)""",
+                               (side, amount, fee, profit, stamp, day, day, stamp))
+                before = fingerprint(db)
+                browse('simulation')
+                assert before == fingerprint(db), '周月查看不得触发模拟交易或改变任何凭证'
             finally:
                 stop()
 

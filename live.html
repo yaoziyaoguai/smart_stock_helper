@@ -55,6 +55,7 @@
       window.__guanshiBoot = {session: sessReq, url: dataUrl, response: dataReq};
     }
   </script>
+  <script src="guide.js" defer></script>
   <script src="onboarding.js" defer></script>
   <script src="actions.js" defer></script>
   <script src="personal.js" defer></script>
@@ -97,10 +98,10 @@
       </a>
 
       <nav class="v2-nav" aria-label="核心工作台导航">
-        <a href="#watch" data-route="watch"><svg class="gs-icon" aria-hidden="true"><use href="#i-watch"/></svg><span>看盘</span></a>
-        <a href="#screener" data-route="screener"><svg class="gs-icon" aria-hidden="true"><use href="#i-screener"/></svg><span>选股 · 预测</span></a>
-        <a href="#review" data-route="review"><svg class="gs-icon" aria-hidden="true"><use href="#i-review"/></svg><span>每日复盘</span></a>
-        <a href="#trade" data-route="trade"><svg class="gs-icon" aria-hidden="true"><use href="#i-trade"/></svg><span>模拟交易</span></a>
+        <a href="#watch" data-route="watch"><svg class="gs-icon" aria-hidden="true"><use href="#i-watch"/></svg><span>盯盘 · 看股</span></a>
+        <a href="#screener" data-route="screener"><svg class="gs-icon" aria-hidden="true"><use href="#i-screener"/></svg><span>选股雷达</span></a>
+        <a href="#review" data-route="review"><svg class="gs-icon" aria-hidden="true"><use href="#i-review"/></svg><span>复盘 · 计划</span></a>
+        <a href="#trade" data-route="trade"><svg class="gs-icon" aria-hidden="true"><use href="#i-trade"/></svg><span>模拟与账本</span></a>
         <button type="button" id="quick-go" aria-label="更多功能" aria-haspopup="dialog" aria-controls="quick-dialog" title="快速前往 (⌘/Ctrl + K)"><svg class="gs-icon" aria-hidden="true"><use href="#i-more"/></svg><span>更多</span></button>
       </nav>
 
@@ -124,7 +125,7 @@
           <svg class="gs-icon" aria-hidden="true"><use href="#i-bell"/></svg><span id="alerts-center-badge" class="alert-center-badge" hidden></span>
         </button>
 
-        <button type="button" class="v2-icon-btn" id="guide-toggle" aria-label="新手引导与使用说明" title="新手引导与口径说明"><svg class="gs-icon" aria-hidden="true"><use href="#i-help"/></svg></button>
+        <button type="button" class="v2-icon-btn" id="guide-toggle" aria-label="玩法引导与新手教学" title="随时重播教学"><span aria-hidden="true">🧭</span> 玩法引导</button>
 
         <button type="button" class="v2-icon-btn" id="theme-toggle" aria-label="切换深浅色主题" title="切换浅色/深色盯盘模式">
           <svg class="gs-icon" aria-hidden="true"><use id="theme-icon" href="#i-moon"/></svg>
@@ -144,16 +145,17 @@
     </div>
     <input type="search" aria-label="筛选功能" placeholder="查找功能，如 交割单、实验室" autocomplete="off" spellcheck="false">
     <nav aria-label="所有功能">
-        <a href="#actions"><svg class="gs-icon" aria-hidden="true"><use href="#i-bell"/></svg><span><b>今日行动</b><small>异动、提醒与待办</small></span></a>
-        <a href="#screener?view=selection"><svg class="gs-icon" aria-hidden="true"><use href="#i-lab"/></svg><span><b>选股实验室</b><small>预算、回撤与前瞻表现</small></span></a>
-        <a href="#personal"><svg class="gs-icon" aria-hidden="true"><use href="#i-personal"/></svg><span><b>个人记录</b><small>导入交割单与核对差异</small></span></a>
-        <a href="#periodic"><svg class="gs-icon" aria-hidden="true"><use href="#i-periodic"/></svg><span><b>周月复盘</b><small>计划与个人成交归因</small></span></a>
-        <a href="#trade?tab=quant"><svg class="gs-icon" aria-hidden="true"><use href="#i-quant"/></svg><span><b>自动模拟</b><small>策略舱与回测</small></span></a>
+        <a href="#actions" data-keywords="今日行动"><svg class="gs-icon" aria-hidden="true"><use href="#i-bell"/></svg><span><b>今日待办</b><small>异动、提醒与待办</small></span></a>
+        <a href="#screener?view=selection"><svg class="gs-icon" aria-hidden="true"><use href="#i-lab"/></svg><span><b>选股实验室</b><small>预算、回撤与当晚记录</small></span></a>
+        <a href="#personal" data-keywords="个人记录 持仓 收益 账本 实盘 导入"><svg class="gs-icon" aria-hidden="true"><use href="#i-personal"/></svg><span><b>实盘交割记账</b><small>导入交割单与核对差异</small></span></a>
+        <a href="#periodic?source=simulation" data-keywords="周月复盘"><svg class="gs-icon" aria-hidden="true"><use href="#i-periodic"/></svg><span><b>周月总结</b><small>模拟与实盘分别看</small></span></a>
+        <a href="#trade?tab=quant" data-keywords="自动模拟 持仓 收益 账本"><svg class="gs-icon" aria-hidden="true"><use href="#i-quant"/></svg><span><b>自动量化舱</b><small>策略舱与回测</small></span></a>
         <a href="#settings"><svg class="gs-icon" aria-hidden="true"><use href="#i-settings"/></svg><span><b>设置</b><small>模型与个人空间</small></span></a>
-        <a href="#watch"><svg class="gs-icon" aria-hidden="true"><use href="#i-watch"/></svg><span><b>看盘</b><small>自选与行情</small></span></a>
-        <a href="#screener"><svg class="gs-icon" aria-hidden="true"><use href="#i-screener"/></svg><span><b>选股 · 预测</b><small>候选与多因子筛选</small></span></a>
-        <a href="#review"><svg class="gs-icon" aria-hidden="true"><use href="#i-review"/></svg><span><b>每日复盘</b><small>计划与到期成绩单</small></span></a>
-        <a href="#trade"><svg class="gs-icon" aria-hidden="true"><use href="#i-trade"/></svg><span><b>模拟交易</b><small>手动委托与原始成交</small></span></a>
+        <a href="#watch"><svg class="gs-icon" aria-hidden="true"><use href="#i-watch"/></svg><span><b>盯盘 · 看股</b><small>自选与行情</small></span></a>
+        <a href="#screener"><svg class="gs-icon" aria-hidden="true"><use href="#i-screener"/></svg><span><b>选股雷达</b><small>候选与多因子筛选</small></span></a>
+        <a href="#review" data-keywords="明日计划 写计划 看计划"><svg class="gs-icon" aria-hidden="true"><use href="#i-review"/></svg><span><b>复盘 · 计划</b><small>计划与到期成绩单</small></span></a>
+        <a href="#trade" data-keywords="持仓 收益 账本"><svg class="gs-icon" aria-hidden="true"><use href="#i-trade"/></svg><span><b>模拟与账本</b><small>手动委托与原始成交</small></span></a>
+        <a href="#guide" data-help data-keywords="帮助 教程 新手 引导 新手教程 使用说明 怎么选股"><svg class="gs-icon" aria-hidden="true"><use href="#i-help"/></svg><span><b>玩法引导</b><small>跟着页面走一遍</small></span></a>
     </nav>
     <p role="status" hidden>没有匹配功能，请换个关键词。</p>
     <footer>按 ↑ ↓ 切换，回车打开，Esc 关闭</footer>
@@ -163,6 +165,7 @@
     <div id="onboard-error" class="start-tip" role="alert" hidden>
       <span></span><button type="button" class="v2-btn sm">重试保存</button>
     </div>
+    <div id="workspace-tools"></div>
     <div id="screen" aria-busy="true">
       <div class="v2-loading" role="status">正在连接实时行情与个人工作台…</div>
     </div>
@@ -191,18 +194,25 @@
       </div>
 
       <div class="guide-section">
-        <button type="button" class="v2-btn primary" id="guide-reset-strip">选择或更换上手目标</button>
-        <div class="guide-kicker">按任务查找</div>
-        <div class="guide-flow">
-          <a class="guide-node" href="#screener" data-guide-jump><b>选股 · 预测</b><span>发现候选</span></a>
-          <a class="guide-node" href="#watch" data-guide-jump><b>看盘</b><span>读评分、设提醒</span></a>
-          <a class="guide-node" href="#actions" data-guide-jump><b>今日行动</b><span>处理待办</span></a>
-          <a class="guide-node" href="#review" data-guide-jump><b>每日复盘</b><span>核验计划</span></a>
-          <a class="guide-node" href="#trade" data-guide-jump><b>手动模拟</b><span>查看委托和费用</span></a>
-          <a class="guide-node" href="#trade?tab=quant" data-guide-jump><b>自动模拟</b><span>跟踪策略舱</span></a>
-          <a class="guide-node" href="#personal" data-guide-jump><b>个人记录</b><span>核对交割凭证</span></a>
-          <a class="guide-node" href="#periodic" data-guide-jump><b>周月复盘</b><span>回看执行差异</span></a>
+        <div class="lesson-list">
+          <button data-tour="watch">读评分，设提醒<small>看盘 · 1 分钟</small></button>
+          <button data-tour="screener">选两只股票对比<small>选股 · 3 步</small></button>
+          <button data-tour="review">写下明日计划<small>盘后 · 3 分钟</small></button>
+          <button data-tour="quant">回测与启动模拟舱<small>策略 · 3 步</small></button>
         </div>
+        <button type="button" class="v2-btn" id="guide-reset-strip">选择或更换上手目标</button>
+        <details class="start-example"><summary>查找其他功能</summary>
+        <div class="guide-flow">
+          <a class="guide-node" href="#screener" data-guide-jump><b>选股雷达</b><span>发现候选</span></a>
+          <a class="guide-node" href="#watch" data-guide-jump><b>盯盘 · 看股</b><span>读评分、设提醒</span></a>
+          <a class="guide-node" href="#actions" data-guide-jump><b>今日待办</b><span>处理待办</span></a>
+          <a class="guide-node" href="#review" data-guide-jump><b>复盘 · 计划</b><span>核验计划</span></a>
+          <a class="guide-node" href="#trade" data-guide-jump><b>手动模拟</b><span>查看委托和费用</span></a>
+          <a class="guide-node" href="#trade?tab=quant" data-guide-jump><b>自动量化舱</b><span>跟踪策略舱</span></a>
+          <a class="guide-node" href="#personal" data-guide-jump><b>实盘交割记账</b><span>核对交割凭证</span></a>
+          <a class="guide-node" href="#periodic?source=simulation" data-guide-jump><b>周月总结</b><span>回看执行差异</span></a>
+        </div>
+        </details>
       </div>
       <div class="guide-section">
         <details class="start-example" id="guide-examples">
@@ -224,29 +234,29 @@
       </div>
 
       <div class="guide-section">
-        <div class="guide-kicker">核心口径速查</div>
+        <div class="guide-kicker">常见问题</div>
         <dl class="guide-defs">
           <div>
             <dt>短线波段 / 中线趋势</dt>
             <dd>右上角一键切换，分别按 5–10 日量价动量与 20–60 日业绩趋势加权，并同步调整支撑、压力与止损带宽。</dd>
           </div>
           <div>
-            <dt>全池初筛分 vs 160日K线精算分</dt>
-            <dd>选股榜默认标「初筛」（按实时盘口与财报极速扫描全池），点击顶栏「⚡ 160日K线精算」或点进看盘页后，会结合 160 日复权均线、MACD、KDJ、RSI 升级为「K线精算」完整分。</dd>
+            <dt>为什么同一只股票有两种评分？</dt>
+            <dd>选股榜的「盘口快评」用当前行情和财务数据。打开「K线深评」或进入个股，还会看近 160 日的历史走势。比较多只股票时，先看是否用了相同的数据和周期。</dd>
           </div>
           <div>
             <dt>到价提醒与模拟条件单</dt>
-            <dd>看盘页的到价提醒只通知，不下单。智能条件单在模拟账户执行，双边止盈止损一端成交后会撤销另一端。</dd>
+            <dd>看盘页的到价提醒只通知，不下单。智能条件单在模拟账户执行，双边止盈止损一端触发并提交模拟委托后会撤销另一端，委托仍可能未成交。</dd>
           </div>
           <div>
             <dt>单股「技术信号回测」 vs 复盘「收盘候选到期成绩单」</dt>
-            <dd>看盘页「技术信号回测」仅回放该股近 160 日复权量价指标（MA/MACD/RSI/ATR），不含历史时点财报；复盘页「收盘候选记录 + 5日/20日到期成绩单」则冻结每日真实入选依据，并将选股信号收益与你的模拟执行及税费损耗分开归因。</dd>
+            <dd>看盘页「技术信号回测」仅回放该股近 160 日复权量价指标（MA/MACD/RSI/ATR），不含历史时点财报；复盘页「收盘候选记录 + 5日/20日到期成绩单」会区分当晚存档和事后补算，并将选股信号收益与你的模拟执行及税费损耗分开归因。</dd>
           </div>
         </dl>
       </div>
 
       <div class="v2-modal-foot">
-        <button type="button" class="v2-btn sm primary" id="guide-ok">开始使用</button>
+        <button type="button" class="v2-btn sm primary" id="guide-ok">关闭指南</button>
       </div>
     </div>
   </div>
@@ -297,10 +307,20 @@
     </div>
   </div>
 
+  <div id="import-choice" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="choice-title" hidden>
+    <div class="v2-modal">
+      <div class="v2-modal-head"><h2 id="choice-title">要把数据放在哪本账？</h2><button type="button" class="v2-icon-btn" aria-label="取消导入" id="choice-cancel">×</button></div>
+      <div class="lesson-list">
+        <button id="choice-sim" type="button">导进手动模拟盘<small>用持仓做风控演练。确认后覆盖同代码的模拟持仓，其他持仓保留。</small></button>
+        <button id="choice-real" type="button">核对真实券商凭证<small>单独登记脱敏交割单或持仓快照。核对真实费用，不计入模拟盈亏。</small></button>
+      </div>
+      <p>选择后仍需预览与确认。自动量化舱不会改变。</p>
+    </div>
+  </div>
   <div id="import-pos-modal" class="v2-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="import-pos-title" hidden>
     <div class="v2-modal wide">
       <div class="v2-modal-head">
-        <h2 id="import-pos-title">导入实盘券商持仓（CSV / 文本）</h2>
+        <h2 id="import-pos-title">将券商持仓导入手动模拟盘（CSV / 文本）</h2>
         <button type="button" class="v2-icon-btn" id="import-pos-close" aria-label="关闭持仓导入弹窗">✕</button>
       </div>
       <div id="import-pos-body"></div>
