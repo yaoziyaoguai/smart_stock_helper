@@ -6084,7 +6084,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
       </div>
       <span id="qbt-meta-hint" style="font-size:11.5px;color:var(--text-sub)">严格 T 日收盘出信号 → T+1 开盘撮合，扣真实税费与万5滑点</span>
     </div>
-    <div id="qbt-result"></div>
+    <div id="qbt-result" role="region" aria-label="历史回测结果" tabindex="0"></div>
   `;
 
   openModalEl(modal, byId('quant-bt-close'));
@@ -6117,17 +6117,19 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
     };
   }
 
-  async function runBt() {
+  async function runBt(focusResult = false) {
     if (qbtForm && !qbtForm.reportValidity()) return;
     const myReq = ++qbtReqSeq;
     const resBox = byId('qbt-result');
     const runBtn = byId('qbt-run-btn');
     const launchBtn = byId('qbt-launch-btn');
-    runBtn.disabled = true;
     if (launchBtn) launchBtn.disabled = true;
     resBox.dataset.outcome = 'pending';
     runBtn.textContent = '回测计算中…';
     resBox.innerHTML = '<div style="padding:20px 0;text-align:center;color:var(--text-sub);font-size:13px">正在历史真实行情库上逐日撮合推演…</div>';
+    // 手动重跑时在禁用按钮前移交焦点，异步响应不打断用户后续操作。
+    if (focusResult) resBox.focus();
+    runBtn.disabled = true;
     try {
       const bt = await api('/api/v2/quant/backtest', 'POST', collectCfg());
       if (myReq !== qbtReqSeq || modal.hidden) return;
@@ -6239,7 +6241,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
       runBt();
     };
   }
-  byId('qbt-run-btn').onclick = runBt;
+  byId('qbt-run-btn').onclick = () => runBt(true);
   byId('qbt-launch-btn').onclick = async () => {
     if (qbtForm && !qbtForm.reportValidity()) return;
     const btn = byId('qbt-launch-btn');

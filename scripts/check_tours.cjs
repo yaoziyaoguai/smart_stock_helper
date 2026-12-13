@@ -19,7 +19,9 @@ async function run(browser) {
     data:{email:'one@example.com', password:process.env.UI_TEST_PASSWORD}
   });
   assert.equal(login.status(),200);
-  await ctx.route('**/*', route => {
+  const p = await ctx.newPage();
+  const activeId = () => p.evaluate(()=>document.activeElement.id || document.activeElement.tagName);
+  await ctx.route('**/*', async route => {
     const req = route.request();
     const url = new URL(req.url());
     if (url.origin !== origin) {
@@ -32,10 +34,10 @@ async function run(browser) {
         result.errors.push('意外写入 ' + url.pathname);
         return route.abort();
       }
+      if (url.pathname==='/api/v2/quant/backtest' && result.pendingFocus===null) result.pendingFocus = await activeId();
     }
     return route.continue();
   });
-  const p = await ctx.newPage();
   p.setDefaultTimeout(7000);
   p.on('pageerror', e => result.errors.push(e.message));
   p.on('console', m => { if (m.type() === 'error') result.errors.push(m.text()); });
@@ -211,9 +213,14 @@ async function run(browser) {
     await p.keyboard.press('Escape');
     await find('#qbt-cash').fill('80');
     assert.equal(await find('#qbt-launch-btn').isDisabled(),true);
+    result.pendingFocus = null;
     await click('#qbt-run-btn');
     await find('#qbt-launch-btn:enabled').waitFor();
     await gone();
+    result.readyFocus = await activeId();
+    assert.deepEqual([result.pendingFocus,result.readyFocus],['qbt-result','qbt-result'],'手动重跑时焦点应留在回测结果区');
+    await p.keyboard.press('Tab');
+    assert.ok(await find('#quant-bt-modal').evaluate(el=>el.contains(document.activeElement)));
     await p.keyboard.press('Escape');
     await checkBacktestReturn('直接点回测调参并修改参数');
     await click('.lesson-replay');
