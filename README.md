@@ -1,12 +1,12 @@
 # 观市 · A 股盘后投研工作台
 
-下班后打开观市，可以先看今天值得跟踪的股票，再查当时为什么入选，最后核对模拟跟单扣完费用赚了多少。观市把收盘候选、次日计划和模拟成交保存在一起。隔几天再看，也能回到当时的那份记录。
+**下班后用十分钟，挑出明天想跟踪的股票，写好观察条件，再核对上次判断的结果。** 观市保留每晚的候选、当时的理由和模拟成交。隔几天回来，仍能查到每笔买卖扣了多少费用、最后赚了多少。
 
-[打开线上工作台](https://stock.wangjinkun333.me/) · [选股实验室](#选股实验室) · [本机运行](#本机运行) · [系统架构](#系统架构) · [跟单怎么算](docs/scorecard-attribution.md)
+[打开工作台](https://stock.wangjinkun333.me/) · [第一次使用](#第一次使用) · [手机图解](#跟着手机走三步) · [系统架构](#系统架构) · [本机运行](#本机运行) · [跟单怎么算](docs/scorecard-attribution.md)
 
-![观市看盘工作台，左侧为自选股，中间为行情与 K 线，右侧为评分和操作](docs/images/ui-watch-light.png)
+![观市看盘工作台。四个主入口下方有读懂股票、模拟练手和收盘复盘三种练习，下面是自选股、行情和评分](docs/images/ui-watch-light.png)
 
-*本页界面图使用测试账户和示例行情。图中价格、排名与盈亏仅用于演示。*
+*界面图来自测试账户，行情、凭证和收益均为演示数据。观市不连接券商下单，手动模拟、自动模拟与实盘交割记录分开保存。*
 
 ## 第一次使用
 
@@ -21,7 +21,18 @@
 
 「📖 本页怎么用」可以收起或展开，点「▶ 跟着走一遍」可以重播。按 Esc 或点「跳过」退出教学。注册时的目标练习仍可从「玩法引导」切换。没有设置过引导的老账户会看到三种玩法，主动收起后不再自动展开。登录后，目标、完成步骤和收起偏好随账号保存。不登录的本机模式使用浏览器存储。
 
-桌面按 `/` 查股票，按 `⌘ K` 或 `Ctrl K` 搜功能。手机从底栏切换，点「更多」可搜教学、交割单和实验室。上面的图片和下文部分截图展示早期界面，当前入口以表中名称为准。
+桌面按 `/` 查股票，按 `⌘ K` 或 `Ctrl K` 搜功能。手机从底栏切换，点「更多」可搜教学、交割单和实验室。
+
+### 跟着手机走三步
+
+到下面任一页面，点「▶ 跟着走一遍」。只想试试复盘，直接打开[模拟盘归因](https://stock.wangjinkun333.me/#periodic?source=simulation)，无需导入券商记录。
+
+| ① 看分数里的短板 | ② 查当时的收益 | ③ 查这笔钱从哪来 |
+| :---: | :---: | :---: |
+| <img src="docs/images/ui-score-guide-mobile.png" width="270" alt="看股教学高亮四项分数及支撑、压力和止损参考位"> | <img src="docs/images/ui-history-guide-mobile.png" width="270" alt="按登记时间回看，已实现净收益为 118.39 元"> | <img src="docs/images/ui-proof-guide-mobile.png" width="270" alt="周月复盘里的分红凭证，金额和净现金都是 20 元"> |
+| [盯盘 · 看股](https://stock.wangjinkun333.me/#watch)里，总分 80，动量位置只有 45。先看拖累评分的项目，再决定要不要设提醒。 | [实盘交割记账](https://stock.wangjinkun333.me/#personal)里，选上海时间并点「回看」。示例中当时显示 118.39 元，后来更正费用，最新值为 118.38 元。 | [实盘凭证复盘](https://stock.wangjinkun333.me/#periodic?source=personal)里，点开原始记录。这里的 20 元来自分红。买卖凭证还能逐项核对税费。 |
+
+**「完成」只结束教学。** 在历史账本里点「返回最新」才能继续登记。在原始凭证里点「返回复盘」会回到刚才那一行，保留筛选条件。
 
 ## 盘后核对个人记录
 
@@ -47,9 +58,9 @@
 <details>
 <summary>查看选股雷达和盘后计划界面</summary>
 
-![选股页的候选排序、量化维度和价格区间](docs/images/ui-screener.png)
+![选股雷达按评分排列候选，勾选两只后，页面底部出现并排对比入口](docs/images/ui-screener.png)
 
-![每日复盘页的持仓体检和次日计划](docs/images/ui-review.png)
+![复盘页从市场综述开始，接着检查持仓与自选，点填入计划可以继续制定明日计划](docs/images/ui-review.png)
 
 </details>
 
@@ -101,14 +112,20 @@
 
 ## 系统架构
 
-![观市系统架构图。桌面和手机浏览器连接 Python 服务。行情网关接收行情，评分、模拟撮合与收益归因在服务内完成。数据保存到本机 SQLite 或多用户 PostgreSQL，AI 解读为可选项。](docs/images/architecture-visual.jpg)
+桌面和手机共用一套原生网页，通过 HTTP API 访问同一个 Python 服务。行情和历史快照供评分、回测使用。模拟撮合写入模拟账本，券商交割单只进个人凭证账本。关闭 AI 解读后仍可选股、回测和对账。
+
+[![观市系统架构。左侧行情与历史快照流入 Python 单体服务，服务内含量化评分、选股回测、模拟撮合和凭证核对。右侧连接桌面与手机浏览器，下方为单机 SQLite 或多用户 PostgreSQL。](docs/images/architecture-visual.jpg)](docs/images/architecture-visual.jpg)
+
+*架构图由 Gemini 生成。点图可查看 2720 × 1530 原图。*
 
 | 从哪里开始读 | 负责什么 |
 | --- | --- |
+| [页面入口](live.html) · [导航](navigation.js) · [实操教学](guide.js) | 同一网址下切换历史账本、原始凭证或空账户时，按当前可见的控件引导。 |
 | [行情网关](market_feed.py) · [历史研究库](research_history.py) | 工作台查询东方财富与腾讯行情。历史研究使用 BaoStock、指数成分文件与周快照，保存数据来源和日期。 |
 | [量化评分](quant_v2.py) · [自动模拟](quant_auto.py) | 为候选评分、冻结信号，按规则推进独立的模拟账户。滚动样本外评估见[研究模型](research_model.py)。 |
 | [选股实验室](selection_lab.py) · [实验室交互](selection.js) | 历史研究对比、成本压力测试与当晚前瞻观察。只读模拟账户。 |
 | [工作台与账本](workbench_v2.py) · [HTTP 接口](live_http.py) | 记录委托、成交、费用、公司行动和持仓调整。按查看日回放，连接账户原单与候选批次。 |
+| [个人账本](personal_book.py) · [周月复盘](periodic_review.py) | 按登记时间还原当时可见的凭证，核对成交、费用和净现金。手动模拟汇总单独按成交日统计。 |
 | [存储](db_backend.py) · [认证](auth_service.py) | 个人使用 SQLite。多人部署使用 PostgreSQL，为每名用户分配独立 schema，统一管理登录和邀请。 |
 | [模型接入](llm_provider.py) · [本机研究助手](local_planner.py) | 按配置提供自然语言解读。候选、费用和盈亏由行情、规则与账本计算。 |
 
@@ -182,5 +199,15 @@ node --test
 ```
 
 桌面和手机触控视口的注册、引导与隔离验收使用已有的 Playwright 和 Chrome。设置 `GUANSHI_AUDIT_PLAYWRIGHT` 为本机 Playwright 模块目录、`GUANSHI_AUDIT_CHROME` 为 Chrome 可执行文件，指定全新的证据目录后运行 `.venv/bin/python -IB scripts/check_ui.py --case onboarding --evidence-dir <新目录>`。将 `--case onboarding` 换为 `--case selection` 可核验键盘导航、不同屏宽、迟到响应、月度跳转、曲线和预算。使用 `--case tours` 核对新旧入口、触控和键盘教学以及聚光灯遮挡，使用 `--case ledger` 从候选跟单逐笔跳转到原单再返回。各场景分别指定证据目录。脚本只启动本地测试服务，使用临时数据库和模拟行情。
+
+个人账本和周月复盘另有两组双端检查。它们使用临时库，核对历史金额、凭证版本、教学结束后的焦点和账本数据。
+
+```sh
+evidence="$(mktemp -d)"
+.venv/bin/python -IB scripts/check_personal.py --evidence-dir "$evidence/personal"
+.venv/bin/python -IB scripts/check_periodic.py --evidence-dir "$evidence/periodic"
+```
+
+[CI 镜像检查](.github/workflows/ci-cd.yml)和[部署预检](scripts/deploy-guanshi.sh)都会加载周月复盘和上班族实验的接口。候选镜像缺少这些模块或导入项时，部署会在备份和切换线上容器前停止。
 
 [产品与验收记录](PRODUCT.md) · [MIT 许可证](LICENSE)

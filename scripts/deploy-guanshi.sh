@@ -48,7 +48,10 @@ fi
 # 1. 候选镜像断网启动前校验，未通过绝不触碰线上容器（通过环境变量传参，禁止脚本插值）。
 docker image inspect "$IMAGE_TAG" >/dev/null
 docker run --rm --network none -e "GUANSHI_PUBLIC_ORIGIN=${GUANSHI_PUBLIC_ORIGIN}" --entrypoint python "$IMAGE_TAG" -c \
-  "import os, db_backend, auth_service, guanshi, live_http, llm_provider, quant_auto; assert live_http.parse_public_origin(os.environ['GUANSHI_PUBLIC_ORIGIN']) is not None"
+  "import os, db_backend, auth_service, guanshi, live_http, llm_provider, quant_auto
+from periodic_review import simulation, report, answer, parameters
+from workday_experiment import report as experiment_report
+assert live_http.parse_public_origin(os.environ['GUANSHI_PUBLIC_ORIGIN']) is not None"
 
 # 2. 记录当前线上镜像用于失败自动回滚，并在停服前对 PostgreSQL（或旧 SQLite）做热备份。
 PREVIOUS_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"

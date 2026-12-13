@@ -90,6 +90,9 @@ jobs:
             serve --host 0.0.0.0 --port 8765 --no-schedule
           docker exec -i guanshi-ci-smoke python - <<'PY'
           import json, time, urllib.error, urllib.request
+          # 健康探针不访问登录后才加载的复盘与实验接口。
+          from periodic_review import simulation, report, answer, parameters
+          from workday_experiment import report as experiment_report
 
           for _ in range(25):
               try:

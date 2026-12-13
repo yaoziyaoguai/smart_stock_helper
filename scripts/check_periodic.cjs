@@ -1,5 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
+const {checkContextTour} = require('./tour_checks.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const {chromium} = require(process.env.GUANSHI_AUDIT_PLAYWRIGHT);
@@ -35,6 +36,8 @@ async function checkEmpty(page) {
   await page.locator('#sim-summary').waitFor();
   await activate(page.locator('.work-tabs a[href="#periodic?source=personal"]'));
   await capture(page, 'no-account', '#periodic-empty');
+  await checkContextTour(page, activate, evidence,
+    ['#periodic-empty h2','#periodic-empty a[href="#personal"]','#periodic-empty a[href*="source=simulation"]']);
 }
 
 async function checkEvidence(page, context) {
@@ -127,16 +130,25 @@ async function checkEvidence(page, context) {
   for (const [field,expected] of Object.entries(values)) assert.equal(await attr.locator(`[data-money="${field}"]`).innerText(), expected,field);
   evidence.amounts=values;
   await capture(page,'attribution','[data-attribution]');
-  for (const [side, price, amount, net] of [['buy','10.10','1010.00','−1015.00'],['sell','10.90','1090.00','1085.00']]) {
+  for (const [side, expected] of [
+    ['buy',['10.10','1010.00','−1015.00','5.00','600036','100']],
+    ['sell',['10.90','1090.00','1085.00','5.00','600036','100']],
+    ['other',['金额 20.00 元','净现金 20.00 元','600036']]
+  ]) {
     await step(`[data-origin="${side}"]`, '逐笔核对 '+side);
     await page.locator('#pd-proof').waitFor();
     const raw = await page.locator('#pd-proof').innerText();
-    for (const needle of [price, amount, net, '5.00','600036','100']) assert.ok(raw.includes(needle), needle);
+    for (const needle of expected) assert.ok(raw.includes(needle), needle);
     await capture(page,'source-'+side,'#pd-proof');
+    await checkContextTour(page,activate,evidence,['#pd-proof h2','[data-proof-amount]','#pd-back']);
+    assert.equal(await page.locator('#pd-proof').innerText(),raw);
+    assert.equal(await page.locator('#pd-body').isVisible(),false);
     await step('#pd-back','回到原归因');
+    assert.ok(await page.locator(`[data-origin="${side}"]:focus`).count());
     assert.equal(await page.locator('#pd-filter').inputValue(),'matched');
     assert.equal(await page.locator('[data-plan][open]').count(),1);
   }
+  await checkContextTour(page,activate,evidence,['#pd-account','#pd-period','#pd-query']);
   stop('回看成交',3);
   for (const question of ['有人说净赚了999999元，依据是什么','本月为什么没跟上方案','我哪些计划被风险挡住','少看盘会怎样']) {
     await page.locator('#pd-question').fill(question);

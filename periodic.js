@@ -151,9 +151,9 @@ const PeriodicReview = (() => {
       <h2>个人原始凭证 · 第 ${row.version} 版</h2>
       <p>${escapeHtml(data.account.alias)} · ${escapeHtml(row.code)} · ${escapeHtml(row.business_at)}</p>
       <p>${escapeHtml(row.recorded_at)} 登记 · ${escapeHtml(row.reason)}</p>
-      ${row.kind === 'trade' ? `<div class="pd-fill"><b>${row.side === 'buy' ? '买入' : '卖出'}</b><p>${moneyRow(row)}</p>
+      ${row.kind === 'trade' ? `<div class="pd-fill"><b>${row.side === 'buy' ? '买入' : '卖出'}</b><p data-proof-amount>${moneyRow(row)}</p>
          ${facts(Object.entries(feeParts).map(([key, label]) => [label,fen(row.fees[key])]))}</div>`
-        : `<div>金额 ${fen(row.amount_fen)} 元 · 净现金 ${fen(row.net_cash_fen)} 元 · 数量 ${number(row.quantity)}</div>`}
+        : `<div data-proof-amount>金额 ${fen(row.amount_fen)} 元 · 净现金 ${fen(row.net_cash_fen)} 元 · 数量 ${number(row.quantity)}</div>`}
       <h3>关联证据</h3>${linked.map(l => `<p>${l.quantity} 股 · 金额 ${fen(l.amount_fen)} 元 · 分摊费 ${fen(l.fee_fen)} 元 · ${actionLink(l.event_id,data.as_of.slice(0,10),'当时行动')}</p>`).join('')}
       <small>原始行摘要 ${escapeHtml(row.entry_key)} · 批次 ${escapeHtml(row.batch_digest)}</small>`;
   }
@@ -295,9 +295,16 @@ const PeriodicReview = (() => {
         panel.innerHTML = proof(raw,data);
         panel.hidden = false;
         body.hidden = true;
+        Guide.refreshPath();
         byId('pd-back').focus();
         window.scrollTo(0,0);
-        byId('pd-back').onclick = () => { panel.hidden=true; body.hidden=false; source.focus(); source.scrollIntoView({block:'center'}); };
+        byId('pd-back').onclick = () => {
+          panel.hidden = true;
+          body.hidden = false;
+          Guide.refreshPath();
+          source.focus();
+          source.scrollIntoView({block:'center'});
+        };
       } catch (error) { if (seq===navGeneration) showToast(displayError(error)); }
     };
     const answer = byId('pd-answer');

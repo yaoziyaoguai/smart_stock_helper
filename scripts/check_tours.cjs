@@ -2,6 +2,7 @@
 
 // 与 scripts/check_ui.py --case tours 一起运行。只允许写入教学偏好，另两项 POST 只读测算。
 const assert = require('node:assert/strict');
+const {tourGeometry} = require('./tour_checks.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const {chromium} = require(process.env.GUANSHI_AUDIT_PLAYWRIGHT);
@@ -78,18 +79,7 @@ async function run(browser) {
   async function check(key,i) {
     await find('.lesson-coach[data-lesson="'+key+'"][data-step="'+i+'"]').waitFor();
     await settle();
-    const geometry = await p.evaluate(() => {
-      const box = selector => document.querySelector(selector).getBoundingClientRect();
-      const c = box('.lesson-coach'), r = box('.lesson-ring'), el = document.querySelector('[data-tour-focus]');
-      const t = el.getBoundingClientRect();
-      const inside = a => a.width>0 && a.height>0 && a.top>=0 && a.left>=0 && a.right<=innerWidth+.5 && a.bottom<=innerHeight+.5;
-      const apart = (a,b) => a.bottom<=b.top || b.bottom<=a.top || a.right<=b.left || b.right<=a.left;
-      const hit = document.elementFromPoint(t.x+t.width/2,t.y+t.height/2);
-      return {inside:inside(r)&&inside(c)&&inside(t), clear:apart(t,c)&&apart(r,c), visible:el.contains(hit),
-        aligned:r.top<=t.top+.5&&r.bottom>=t.bottom-.5&&r.left<=t.left+.5&&r.right>=t.right-.5,
-        target:el.id||el.className, overlay:hit?.id||hit?.className, width:document.documentElement.scrollWidth-innerWidth,
-        bounds:[t,c,r].map(a=>[a.x,a.y,a.width,a.height].map(Math.round))};
-    });
+    const geometry = await p.evaluate(tourGeometry);
     result.steps.push({key,i,...geometry});
     await snap(key+i);
     assert.ok(geometry.inside && geometry.clear && geometry.visible && geometry.aligned && geometry.width === 0,JSON.stringify(result.steps.at(-1)));

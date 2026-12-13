@@ -418,6 +418,7 @@ const PersonalRecords = (() => {
         revision++;
         byId('pr-switch').replaceChildren();
         body.replaceChildren();
+        Guide.refreshPath();
         return;
       }
       byId('pr-switch').innerHTML = `<select id="pr-account" aria-label="个人账户">${accounts.map(a => `<option value="${a.id}">${escapeHtml(a.alias)}</option>`).join('')}</select>`;
@@ -447,6 +448,7 @@ const PersonalRecords = (() => {
     };
     async function load(account, history, selectedEvent, jump) {
       const token = ++revision;
+      Guide.stop(false);
       byId('pr-import-start').hidden = Boolean(history);
       if (history) newBox.remove();
       else if (!newBox.isConnected) byId('pr-receipt').before(newBox);
@@ -463,6 +465,7 @@ const PersonalRecords = (() => {
           showError(error);
           body.innerHTML = '<button class="v2-btn" id="pr-retry">重新加载</button>';
           byId('pr-retry').onclick = () => load(account,history,selectedEvent,jump);
+          Guide.refreshPath();
         }
         return;
       }
@@ -484,6 +487,7 @@ const PersonalRecords = (() => {
         <div class="pr-layout"><div>${reports(data,history)}${history ? '' : importer()}${entries(data,history)}</div>
           <aside>${summary(data)}${history ? '' : `<section class="v2-card ac-panel"><div class="pr-row"><button class="v2-btn sm" id="pr-export">导出脱敏 CSV</button><button class="v2-btn sm" id="pr-delete">删除此账户…</button></div><div id="pr-delete-area"></div></section>`}</aside></div>
       </div>`;
+      Guide.refreshPath();
       for (const link of body.querySelectorAll('[data-balance]')) link.onclick = event => {
         event.preventDefault();
         focusEvidence(body,link.dataset.balance);

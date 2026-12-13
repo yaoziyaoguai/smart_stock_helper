@@ -41,13 +41,38 @@ const Guide = (() => {
     ],
     personal: [
       ['[data-trade-tab=personal]', '真实交割单单独记账', '记录你在券商完成的交易，不会改变模拟仓位。'],
-      ['#pr-account, #pr-add', '核对账户别名', '先选账户。未建账户时只填别名，别上传账号、姓名或联系方式。'],
-      ['#pr-import summary, #pr-add', '预览后再确认', '导入前核对日期、股数、费用和疑似重复项。个人持仓检查需要另行开启。']
+      ['#pr-account', '核对账户别名', '先选要记账的账户。不同账户的流水、费用和持仓分开核算。'],
+      ['#pr-import summary', '预览后再确认', '导入前核对日期、股数、费用和疑似重复项。个人持仓检查需要另行开启。']
+    ],
+    personalNew: [
+      ['[data-trade-tab=personal]', '先分清三本账', '这里核对你在券商完成的交易。体验手动模拟或自动策略，无需先建个人账本。'],
+      ['#pr-new[open] #pr-alias, #pr-new > summary', '给账本取一个别名', '展开「新建个人账户」后只填别名，例如「长期投资」。不用填券商账号、姓名或联系方式。'],
+      ['#pr-import-start', '准备好再导入', '选择实盘交割记账，建好账本后先预览脱敏凭证。今天只看教学，可以直接完成。']
+    ],
+    personalHistory: [
+      ['#pr-as-of', '先看回看时间', '按上海时间查看当时已登记的记录。后来补登或更正的凭证不会改写这次回看。'],
+      ['#pr-realized', '核对当时的已实现收益', '结合凭证流水核对已卖出的部分。回看金额可能与今天不同，请先确认登记时间。'],
+      ['#pr-current', '需要修改时再返回最新', '当前为只读回看。点「完成」会留在这里。要导入或更正凭证，请自己点「返回最新」。']
+    ],
+    personalRetry: [
+      ['#pr-account', '确认要查看的账户', '先核对账户别名。当前记录尚未读取成功。'],
+      ['#pr-error', '查看读取失败的原因', '暂时读不到记录，不能据此判断账户为空或收益为零。'],
+      ['#pr-retry', '重新读取', '点「重新加载」会按原来的账户和时间再查一次。结束教学不会发起请求。']
     ],
     periodic: [
-      ['#pd-account, #periodic-empty h2', '选择真实记录', '查看个人记录需要凭证。只看模拟盘时切换上方来源。'],
-      ['#pd-period, #periodic-empty a', '按周或按月回看', '选截止日，将计划和实际执行放在同一期间。'],
-      ['#pd-query, #periodic-empty a', '找出差异', '先核对交割明细，再看买入、卖出和费用带来的差异。']
+      ['#pd-account', '选择真实记录', '查看个人记录需要凭证。只看模拟盘时切换上方来源。'],
+      ['#pd-period', '按周或按月回看', '选截止日，将计划和实际执行放在同一期间。'],
+      ['#pd-query', '找出差异', '先核对交割明细，再看买入、卖出和费用带来的差异。']
+    ],
+    periodicEmpty: [
+      ['#periodic-empty h2', '还没有实盘凭证', '这里只汇总独立登记的券商记录。没有凭证也能复盘计划和手动模拟。'],
+      ['#periodic-empty a[href="#personal"]', '准备好凭证再登记', '从个人记录建立账本，预览脱敏交割单。确认导入后再回来核对。'],
+      ['#periodic-empty a[href*="source=simulation"]', '先看手动模拟盘', '这里可以直接查看模拟盘按周或按月的成交和费用。']
+    ],
+    periodicProof: [
+      ['#pd-proof h2', '确认原始凭证版本', '核对账户别名、证券、业务时间和登记时间，确认这是你要查的那笔记录。'],
+      ['#pd-proof [data-proof-amount]', '核对这笔钱的去向', '先看原始金额和净现金。成交凭证还会列出税费，下面的关联证据只说明分给了哪些计划。'],
+      ['#pd-back', '回到刚才的复盘', '点「完成」会保留凭证。点「返回复盘」才回到原来的明细，筛选条件会保留。']
     ],
     simulation: [
       ['#sim-summary h2', '先看统计区间', '只汇总手动模拟账户已记录的成交。没有卖出时，没有已实现盈亏。'],
@@ -77,7 +102,12 @@ const Guide = (() => {
     simulation: ['确认统计区间','核对成交与费用','再看累计归因'],
     analytics: ['看模拟表现','检查持仓风险','选择导入方式'],
     periodic: ['选个人账户','按周月筛选','核对执行差异'],
-    personal: ['选择账户','导入脱敏凭证','核对成交与费用'],
+    periodicEmpty: ['确认来源','登记凭证','看模拟归因'],
+    periodicProof: ['看版本','核对净现金','返回复盘'],
+    personal: ['分清账本','选择账户','预览凭证'],
+    personalNew: ['分清账本','填写别名','预览凭证'],
+    personalHistory: ['看登记时间','核对收益','返回最新'],
+    personalRetry: ['确认账户','查看原因','重新读取'],
     settings: ['确认渠道','配置通知','安排检查时间']
   };
   const terms = {
@@ -121,12 +151,33 @@ const Guide = (() => {
   function advanceFilter(step) {
     if (running?.view === 'screener' && running.index === step-1) waiting = {view:'screener',step};
   }
+  // 同一路由内可切换到只读凭证。只换教学内容，保留本页的折叠偏好和返回焦点。
+  function lessonKey(view) {
+    if (view === 'personal') {
+      if (byId('pr-current')) return 'personalHistory';
+      if (byId('pr-retry')) return 'personalRetry';
+      if (!byId('pr-account')) return 'personalNew';
+    }
+    if (view === 'periodic') {
+      if (byId('pd-proof')?.hidden === false) return 'periodicProof';
+      if (byId('periodic-empty')) return 'periodicEmpty';
+    }
+    return view;
+  }
+  function pathItems(view) {
+    return flows[lessonKey(view)].map((t,i)=>`<span><b>${i+1}</b>${escapeHtml(t)}</span>`).join('') +
+      `<button type="button" data-mute="${escapeHtml(view)}" aria-label="收起本页玩法">×</button>`;
+  }
+  function refreshPath() {
+    const path = byId('workspace-tools').querySelector('.lesson-path');
+    if (!path) return;
+    stop(false);
+    path.innerHTML = pathItems(current);
+  }
   function how(view, folded) {
-    const steps = flows[view];
     return `<div class="lesson-bar" data-lesson="${escapeHtml(view)}">
       <button class="lesson-handle" type="button" title="30 秒看懂本页" aria-expanded="${!folded}">📖 本页怎么用</button>
-      <div class="lesson-path" ${folded ? 'hidden' : ''} data-tip="${escapeHtml(view)}">${steps.map((t,i)=>`<span><b>${i+1}</b>${escapeHtml(t)}</span>`).join('')}
-      <button type="button" data-mute="${escapeHtml(view)}" aria-label="收起本页玩法">×</button></div>
+      <div class="lesson-path" ${folded ? 'hidden' : ''} data-tip="${escapeHtml(view)}">${pathItems(view)}</div>
       <button class="lesson-replay" type="button" data-tour="${escapeHtml(view)}">▶ 跟着走一遍</button></div>`;
   }
   function showTerm(button) {
@@ -170,10 +221,14 @@ const Guide = (() => {
     }
   }
   function start(view, step = 0) {
-    if (hasOpenModal() || byId('screen').getAttribute('aria-busy') === 'true') {
-      showToast('请等页面载入后再开始教学');
+    const loading = '请等页面载入后再开始教学';
+    if (hasOpenModal() || byId('screen').getAttribute('aria-busy') === 'true' ||
+        (view === 'personal' && document.querySelector('#pr-body > [role=status]'))) {
+      showToast(loading);
       return;
     }
+    const toast = byId('toast');
+    if (toast?.textContent === loading) toast.hidden = true;
     stop(false);
     ring = document.createElement('div');
     ring.className = 'lesson-ring';
@@ -206,7 +261,8 @@ const Guide = (() => {
       find('[data-qstrat-bt]')?.click();
     }
     if (view === 'quant' && index < 2 && !byId('quant-bt-modal').hidden) closeQuantBacktestModal();
-    const steps = lessons[view];
+    const key = lessonKey(view);
+    const steps = lessons[key];
     let [selectors,title,words] = steps[index];
     if (view === 'screener' && index === 2 && byId('sc-pk-open')?.getClientRects().length && !byId('sc-pk-open').disabled) {
       selectors = '#sc-pk-open';
@@ -232,7 +288,7 @@ const Guide = (() => {
     if (modal) running.observer.observe(modal);
     bubble.dataset.step = String(index+1);
     bubble.dataset.lesson = view;
-    bubble.innerHTML = `<div class="coach-meta"><span>${index+1} / ${steps.length}　${escapeHtml(flows[view][view === 'watch' && index > 1 ? index-1 : index])}</span>
+    bubble.innerHTML = `<div class="coach-meta"><span>${index+1} / ${steps.length}　${escapeHtml(flows[key][view === 'watch' && index > 1 ? index-1 : index])}</span>
       <button type="button" data-skip>跳过</button></div>
       <h2 id="lesson-title">${escapeHtml(title)}</h2><p id="lesson-body">${escapeHtml(words)}</p>
       <div class="coach-controls"><button type="button" class="v2-btn sm" data-prev ${index ? '' : 'disabled'}>上一步</button>
@@ -331,5 +387,5 @@ const Guide = (() => {
     window.addEventListener('resize', () => { hideTerm(); place(true); });
     window.addEventListener('scroll', () => { hideTerm(); schedule(); },true);
   }
-  return {init,identify,parent,paint,ready,advanceFilter,how,term,stop,active:()=>Boolean(running)};
+  return {init,identify,parent,paint,ready,advanceFilter,how,refreshPath,term,stop,active:()=>Boolean(running)};
 })();

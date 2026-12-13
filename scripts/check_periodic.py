@@ -57,9 +57,10 @@ def run(view, root, output):
 
                 browse('empty')
                 from test_workday_experiment import seed_sample
-                from test_periodic_review import seed_case
+                from test_periodic_review import HEADER, _import, seed_case
                 seed_sample(db)
-                seed_case(db, feed)
+                aid = seed_case(db, feed)
+                _import(db, feed, aid, HEADER + "\n2026-12-09,09:52:00,分红,600036,M8,,,20,0,20")
                 before = fingerprint(db)
                 with patch.object(w, '_active_llm_adapter', side_effect=AssertionError('复盘严禁调用模型')) as ai:
                     browse('evidence')
