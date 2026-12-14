@@ -99,7 +99,9 @@ test('live.js 量化回测数值输入框默认值严格满足 HTML5 min/step �
   const step=Number(/step="([^"]+)"/.exec(attrs)[1]);
   const val=Number(/value="([^"]+)"/.exec(attrs)[1]);
   assert.ok(val>=min&&val<=max,'默认值应在 min/max 区间内');
-  assert.equal((val-min)%step,0,'默认值 100 必须对齐 min+k*step 步长');
+  assert.equal(val,100);
+  assert.equal(step * 10000,1,'按元试算应保留到 0.0001 万');
+  assert.equal(((val-min)*10000)%(step*10000),0,'以整数元核对步长');
   assert.match(liveSrc,/id="qbt-lb"[^>]*min="10"[^>]*max="120"[^>]*step="1"/);
   assert.match(liveSrc,/id="qbt-bth"[^>]*min="0\.2"[^>]*max="1\.5"[^>]*step="0\.05"/);
   assert.match(liveSrc,/id="qbt-sth"[^>]*min="-1\.5"[^>]*max="-0\.2"[^>]*step="0\.05"/);

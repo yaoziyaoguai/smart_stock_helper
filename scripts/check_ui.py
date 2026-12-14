@@ -342,24 +342,39 @@ def run(view: str, home: Path, evidence: Path, case: str):
     with patch.object(market_feed, 'default_feed', return_value=feed):
         port, stop = _start_test_server(path)
         try:
-            if case == 'tours':
+            if case in ('tours', 'opportunities'):
                 import live_http
                 from test_quant_auto import QuantFakeFeed
                 quant_feed = QuantFakeFeed()
                 dispatch = live_http._dispatch_v2
+                if case == 'opportunities':
+                    from test_selection_lab import build_history
+                    from test_workday_experiment import CODES, seed_signals
+                    history = home / 'research.sqlite3'
+                    if not history.exists():
+                        build_history(history, 310)
+                    with closing(guanshi.connect(path)) as db, db:
+                        seed_signals(db, '2026-12-07', {CODES[2]: 8})
+                        seed_signals(db, '2026-12-08', dict(zip(CODES, (93.47, 25, 8))))
+                        db.execute("UPDATE v2_candidate_snapshots SET entry_reason=?,invalidation_rule=?",
+                                   ("收盘走强，近 20 日换手趋稳", "跌破观察位时重新核对走势"))
+
 
                 def with_market(db, method, path, *args, **kwargs):
                     # 策略回测另需 ETF 与长历史；其余页面使用有盘口指标的看盘夹具。
-                    if path.startswith('/api/v2/quant/'):
+                    if path.startswith('/api/v2/quant/') and path != '/api/v2/quant/tonight':
                         kwargs['feed'] = quant_feed
                     return dispatch(db, method, path, *args, **kwargs)
 
                 with patch.object(live_http, '_dispatch_v2', with_market):
-                    browse('check_tours.cjs')
+                    browse('check_tours.cjs' if case == 'tours' else 'check_opportunities.cjs')
                 with closing(guanshi.connect(path)) as db:
-                    for table in ('v2_orders','v2_quant_bots','v2_quant_orders','v2_conditional_orders',
+                    for table in ('v2_orders','v2_quant_orders','v2_conditional_orders',
                                   'v2_trade_plans','v2_price_alerts','auth_ai_usage'):
                         assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0, table
+                    bots = [tuple(row) for row in db.execute('SELECT initial_cash, cash FROM v2_quant_bots')]
+                    assert bots == ([(30001, 30001)] if case == 'opportunities' else [])
+                    assert db.execute('SELECT cash FROM v2_account').fetchone()[0] == 1000000
             elif case == 'onboarding':
                 browse('check_onboarding.cjs')
                 with closing(guanshi.connect(path)) as db:
@@ -397,7 +412,7 @@ def run(view: str, home: Path, evidence: Path, case: str):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence-dir', required=True, type=Path)
-    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'tours', 'ledger', 'latency'), default='import')
+    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'opportunities', 'tours', 'ledger', 'latency'), default='import')
     args = parser.parse_args()
     evidence = args.evidence_dir.resolve()
     evidence.mkdir(parents=True)

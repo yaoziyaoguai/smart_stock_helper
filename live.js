@@ -654,6 +654,7 @@ function invalidateDataCache() {
 }
 
 function resetClientSessionState() {
+  Tonight.clear();
   navGeneration += 1;
   cancelScreenerChunkRender();
   reviewOrderOrigin = null;
@@ -4984,6 +4985,7 @@ function mountScreenerDom(screen, seq, data) {
     : '';
 
   screen.innerHTML = `
+    <div id="tonight-panel"></div>
     <section class="v2-card screener-head">
       <div class="screener-controls">
         <div class="seg-group" id="pool-switcher">
@@ -5098,6 +5100,7 @@ function mountScreenerDom(screen, seq, data) {
     </div>
   `;
 
+  Tonight.mount(screen.querySelector('#tonight-panel'), seq);
   const paintPkTray = () => {
     const tray = byId('sc-pk-tray');
     const chipsBox = byId('sc-pk-chips');
@@ -6494,7 +6497,7 @@ async function fetchTradeAnalytics(force = false) {
   return fetchCached('trade_analytics', '/api/v2/analytics');
 }
 
-function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
+function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = false) {
   const modal = byId('quant-bt-modal');
   const titleEl = byId('quant-bt-title');
   const bodyEl = byId('quant-bt-body');
@@ -6502,6 +6505,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
 
   const isEtf = strategyCard.asset_class === 'etf';
   const dp = strategyCard.default_params;
+  const hasHistory = strategyCard.metrics?.universe_mode === 'pit_weekly';
   titleEl.textContent = `${strategyCard.name} · 历史组合回测与调参`;
 
   const poolControlHtml = isEtf
@@ -6513,6 +6517,14 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
           ${pools.map(p => `<option value="${escapeHtml(p.id)}"${p.id === strategyCard.default_pool ? ' selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}
         </select>
       </label>
+      <label class="v2-field" id="qbt-range">
+        <span>回测选股范围</span>
+        <select id="qbt-scope">
+          <option value="">策略卡原区间</option>
+          <option value="weekly">历史周名单 · 全池</option>
+          <option value="active36">成交额前 36 + 持仓</option>
+        </select>
+      </label>
     `;
 
   bodyEl.innerHTML = `
@@ -6521,7 +6533,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
       ${poolControlHtml}
       <label class="v2-field">
         <span>初始资金 (万)</span>
-        <input type="number" id="qbt-cash" min="1" max="10000" step="1" value="100">
+        <input type="number" id="qbt-cash" min="1" max="10000" step="0.0001" value="100" required>
       </label>
       <label class="v2-field">
         <span>持仓只数</span>
@@ -6562,22 +6574,76 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
           <span>弱市自动避险</span>
         </label>
       </label>
+      <div class="qbt-budget">
+        <span>试算本金</span>
+        ${[3,5,10].map(n => `<button type="button" class="v2-btn sm" data-qbt-cash="${n}">${n} 万</button>`).join('')}
+        <small id="qbt-scope-hint"></small>
+      </div>
     </form>
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button type="button" class="v2-btn sm" id="qbt-run-btn">运行历史回测</button>
         <button type="button" class="v2-btn sm primary" id="qbt-launch-btn">以此参数启动自动模拟舱</button>
       </div>
-      <span id="qbt-meta-hint" style="font-size:11.5px;color:var(--text-sub)">严格 T 日收盘出信号 → T+1 开盘撮合，扣真实税费与万5滑点</span>
+      <span id="qbt-meta-hint" style="font-size:11.5px;color:var(--text-sub)">收盘后出信号，下一交易日开盘模拟成交，计入模拟税费和万分之五滑点</span>
     </div>
     <div id="qbt-result" role="region" aria-label="历史回测结果" tabindex="0"></div>
   `;
 
   openModalEl(modal, byId('quant-bt-close'));
   const qbtForm = byId('qbt-form');
+  const cashField = byId('qbt-cash');
+  const scope = byId('qbt-scope');
+  const pool = byId('qbt-pool');
+  if (useBudget) {
+    cashField.value = (Tonight.amount() ?? 100000) / 10000;
+    if (scope && hasHistory && pool.value === 'hs300') scope.value = 'active36';
+  }
+  for (const field of qbtForm.querySelectorAll('input[type=number]')) field.required = true;
+  function syncBudget() {
+    for (const button of qbtForm.querySelectorAll('[data-qbt-cash]')) {
+      button.setAttribute('aria-pressed', String(Number(button.dataset.qbtCash) === cashField.valueAsNumber));
+    }
+    if (!scope) return;
+    scope.disabled = pool.value !== 'hs300';
+    byId('qbt-range').hidden = scope.disabled;
+    byId('qbt-scope-hint').textContent = (scope.disabled || (!hasHistory && !scope.value)) ? '' :
+      (scope.value ? '保持参数不变，切换两种历史范围重跑可并排比较。' : '保留原回测区间，可能包含周名单启用前的空仓期。') +
+      '回测用历史估值与万分之五滑点。自动舱按当时行情筛选活跃股和持仓，用次日开盘原价模拟。切换范围只影响回测。';
+  }
+  for (const button of qbtForm.querySelectorAll('[data-qbt-cash]')) {
+    button.onclick = () => {
+      cashField.value = button.dataset.qbtCash;
+      cashField.dispatchEvent(new Event('input', {bubbles:true}));
+    };
+  }
+  syncBudget();
   let qbtReqSeq = 0;
+  let testedConfig = null;
+  let comparisonKey = null;
+  const comparison = new Map();
+
+  function compareRanges(bt, range, config) {
+    if (!range || !bt.research_revision) return '';
+    const key = JSON.stringify([config, bt.research_revision, bt.period_start, bt.period_end,
+      bt.trading_days, bt.fee_version, bt.slippage_bps, bt.benchmark_code]);
+    if (comparisonKey !== key) comparison.clear();
+    comparisonKey = key;
+    comparison.set(range, {gain:bt.total_return_pct, drawdown:bt.max_drawdown_pct, count:bt.trade_count});
+    if (comparison.size < 2) return '';
+    return `<div class="qbt-pair" aria-label="同本金同区间对照">
+      <span>选股范围</span><span>累计收益</span><span>最大回撤</span><span>成交</span>
+      ${['weekly','active36'].map(id => {
+        const row = comparison.get(id);
+        return `<b>${id === 'weekly' ? '全池' : '前 36 + 持仓'}</b>
+          <strong class="${signClass(row.gain)}">${escapeHtml(fmtPct(row.gain))}</strong>
+          <span>${escapeHtml(fmtNum(row.drawdown))}%</span><span>${escapeHtml(row.count)} 笔</span>`;
+      }).join('')}
+    </div>`;
+  }
   let manualDirty = false;
   modalCloseHooks.set(modal, () => {
+    ++qbtReqSeq;
     if (manualDirty && onBotCreated) onBotCreated();
   });
 
@@ -6598,7 +6664,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
     return {
       strategy_id: strategyCard.id,
       pool: isEtf ? 'etf_core' : byId('qbt-pool').value,
-      initial_cash: Math.round(parseFloat(byId('qbt-cash').value || '100') * 10000),
+      initial_cash: Math.round(cashField.valueAsNumber * 10000),
       params,
     };
   }
@@ -6606,6 +6672,9 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
   async function runBt(focusResult = false) {
     if (qbtForm && !qbtForm.reportValidity()) return;
     const myReq = ++qbtReqSeq;
+    testedConfig = null;
+    const config = collectCfg();
+    const range = scope && !scope.disabled ? scope.value : '';
     const resBox = byId('qbt-result');
     const runBtn = byId('qbt-run-btn');
     const launchBtn = byId('qbt-launch-btn');
@@ -6617,16 +6686,18 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
     if (focusResult) resBox.focus();
     runBtn.disabled = true;
     try {
-      const bt = await api('/api/v2/quant/backtest', 'POST', collectCfg());
+      const bt = await api('/api/v2/quant/backtest', 'POST', range ? {...config, universe_mode:range} : config);
       if (myReq !== qbtReqSeq || modal.hidden) return;
-      resBox.dataset.outcome = 'ready';
+      if (range && bt.universe_mode !== (range === 'weekly' ? 'pit_weekly' : 'pit_active36')) {
+        throw new Error('回测选股范围与选择不一致，请刷新重试。');
+      }
       const sigRows = (bt.current_signals || []).map(sig => `
         <tr>
           <td><a href="#watch?code=${encodeURIComponent(sig.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(sig.name)}</a> <small class="flat">${escapeHtml(sig.code)}</small></td>
           <td>${fmtNum(sig.price, priceDigitsForCode(sig.code))}</td>
           <td><b>${fmtNum(sig.target_weight_pct, 1)}%</b></td>
           <td style="font-size:12px;color:var(--text-sub)">${escapeHtml(sig.reason)}</td>
-          <td><button type="button" class="v2-btn sm" data-q-copy="${escapeHtml(sig.code)}" data-q-w="${escapeHtml(sig.target_weight_pct)}">抄单买入</button></td>
+          <td><button type="button" class="v2-btn sm" data-q-copy="${escapeHtml(sig.code)}" data-q-w="${escapeHtml(sig.target_weight_pct)}">手动模拟跟单</button></td>
         </tr>
       `).join('');
 
@@ -6643,6 +6714,10 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
       `).join('');
 
       resBox.innerHTML = `
+        <p class="qbt-capital">模拟本金 <b>${escapeHtml(fmtMoney(config.initial_cash))}</b>
+          ${bt.final_equity != null ? ` → 期末 <b>${escapeHtml(fmtMoney(bt.final_equity))}</b>` : ''}
+          <span>${escapeHtml(bt.period_start)} 至 ${escapeHtml(bt.period_end)}</span></p>
+        ${compareRanges(bt, range, config)}
         <div class="q-kpi-6" style="margin-bottom:12px">
           <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(bt.total_return_pct)}">${fmtPct(bt.total_return_pct)}</strong></div>
           <div class="q-kpi-cell"><span>年化收益</span><strong class="${signClass(bt.annual_return_pct)}">${fmtPct(bt.annual_return_pct)}</strong></div>
@@ -6652,16 +6727,17 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
           <div class="q-kpi-cell"><span>胜率 / 笔数</span><strong>${fmtNum(bt.win_rate_pct, 1)}% · ${bt.trade_count}笔</strong></div>
         </div>
         <div class="universe-prov-bar">
-          <span class="pill ${bt.universe_mode === 'pit_weekly' ? 'bull' : (bt.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(bt.universe_label || (bt.universe_mode === 'pit_weekly' ? '沪深300历史周名单' : '当前活跃股近似回看'))}</span>
-          ${bt.covered_symbol_count ? `<span>覆盖标的 <b>${bt.covered_symbol_count}</b> 只</span>` : ''}
+          ${bt.universe_mode === 'pit_weekly' ? `<span>${range === 'weekly' ? '有效名单起算' : '策略卡原区间'}</span>` : ''}
+          <span class="pill ${['pit_weekly','pit_active36'].includes(bt.universe_mode) ? 'bull' : (bt.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(bt.universe_label || (bt.universe_mode === 'pit_weekly' ? '沪深300历史周名单' : '当前活跃股近似回看'))}</span>
+          ${bt.covered_symbol_count ? `<span>行情库覆盖 <b>${escapeHtml(bt.covered_symbol_count)}</b> 只</span>` : ''}
           <span>数据源 <code>${escapeHtml(bt.data_source || '')}</code></span>
         </div>
         <div class="q-regime-note" style="margin-bottom:10px">
-          回测区间：<b>${escapeHtml(bt.period_start)} 至 ${escapeHtml(bt.period_end)}</b>（${bt.trading_days} 个交易日 · 标的池 ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}%） · 当前状态：${escapeHtml(bt.regime_note)}
+          ${escapeHtml(bt.trading_days)} 个交易日 · ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}% · 当前状态：${escapeHtml(bt.regime_note)}
           <br>沿用模拟成交日对应的费用版本。选股实验室统一用现行费用重算，历史结果可能有差异。
         </div>
         ${renderDualCurveSvg(bt.equity_curve, 'strategy_return_pct', 'benchmark_return_pct', bt.strategy_name, '沪深300ETF（510300）')}
-        <div class="bt-section-h">最新一期量化目标信号（可一键抄单至手动模拟账户）</div>
+        <div class="bt-section-h">${escapeHtml(bt.period_end)} 回测目标 · 手动跟单按手动账户资产另算</div>
         <div class="v2-table-wrap">
           <table class="v2-table">
             <thead><tr><th>标的</th><th>参考价</th><th>目标权重</th><th>入选依据</th><th>跟单</th></tr></thead>
@@ -6679,12 +6755,19 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
 
       for (const cb of resBox.querySelectorAll('[data-q-copy]')) {
         cb.onclick = async () => {
+          const weight = Number(cb.dataset.qW);
+          if (!Number.isFinite(weight) || weight <= 0) {
+            showToast('缺少有效的目标权重，无法跟单');
+            return;
+          }
+          const ratio = fmtNum(Math.min(50, Math.max(5, weight)));
+          if (!window.confirm(`确认在手动模拟盘按市价买入 ${cb.dataset.qCopy}？\n信号来自 ${bt.period_end} 回测。下单按手动模拟盘总资产的 ${ratio}% 与可用现金的 95% 取较小值计算，不受回测本金 ${fmtMoney(config.initial_cash)} 限制，可能立即模拟成交。`)) return;
           cb.disabled = true;
           try {
             const ordRes = await api('/api/v2/quant/copy-order', 'POST', {
               code: cb.dataset.qCopy,
               side: 'buy',
-              weight_pct: parseFloat(cb.dataset.qW || '18'),
+              weight_pct: weight,
               strategy_name: strategyCard.name,
             });
             invalidateDataCache();
@@ -6697,10 +6780,25 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
           }
         };
       }
+      testedConfig = config;
+      resBox.dataset.outcome = 'ready';
     } catch (err) {
       if (myReq !== qbtReqSeq || modal.hidden) return;
       resBox.dataset.outcome = 'failed';
-      resBox.innerHTML = `<p style="color:var(--up-c);font-size:13px">${escapeHtml(displayError(err))}</p>`;
+      resBox.innerHTML = `<p role="alert" style="color:var(--up-c);font-size:13px">${escapeHtml(displayError(err))}</p>`;
+      if (range) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'v2-btn sm';
+        retry.id = 'qbt-use-original';
+        retry.textContent = '保留本金，改用策略卡原区间重跑';
+        retry.onclick = () => {
+          scope.value = '';
+          syncBudget();
+          runBt(true);
+        };
+        resBox.append(retry);
+      }
     } finally {
       if (myReq === qbtReqSeq) {
         if (runBtn.isConnected) {
@@ -6715,6 +6813,8 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
   if (qbtForm) {
     qbtForm.oninput = () => {
       ++qbtReqSeq;
+      testedConfig = null;
+      syncBudget();
       byId('qbt-launch-btn').disabled = true;
       byId('qbt-run-btn').disabled = false;
       byId('qbt-run-btn').textContent = '运行历史回测';
@@ -6730,22 +6830,27 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
   byId('qbt-run-btn').onclick = () => runBt(true);
   byId('qbt-launch-btn').onclick = async () => {
     if (qbtForm && !qbtForm.reportValidity()) return;
+    if (!testedConfig || qbtForm.inert || JSON.stringify(collectCfg()) !== JSON.stringify(testedConfig)) return;
     const btn = byId('qbt-launch-btn');
     const runBtn = byId('qbt-run-btn');
     btn.disabled = true;
     if (runBtn) runBtn.disabled = true;
     btn.textContent = '正在建立策略舱…';
-    const config = collectCfg();
+    const config = testedConfig;
+    const launchSeq = qbtReqSeq;
     qbtForm.inert = true;
     try {
       const bot = await api('/api/v2/quant/bots', 'POST', config);
       invalidateDataCache();
+      // 请求期间用户可能已关闭并打开另一套策略，旧请求不能关闭新弹窗。
+      if (launchSeq !== qbtReqSeq || !qbtForm.isConnected || modal.hidden) return;
       manualDirty = false;
       modalCloseHooks.delete(modal);
       closeQuantBacktestModal();
       showToast(`已启动自动策略舱「${bot.name}」，待执行 ${bot.pending_signals.length} 条信号`);
       if (onBotCreated) onBotCreated(bot);
     } catch (err) {
+      if (launchSeq !== qbtReqSeq || !qbtForm.isConnected || modal.hidden) return;
       showToast(displayError(err));
       btn.disabled = false;
       if (runBtn) runBtn.disabled = false;
@@ -6756,6 +6861,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated) {
   };
 
   runBt();
+  if (useBudget && !matchMedia('(pointer:coarse)').matches) cashField.focus({preventScroll:true});
 }
 
 function tradeDisclosure(id, title, content) {
@@ -7034,7 +7140,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           <span style="font-size:11px;color:var(--text-sub)">回测 ${escapeHtml(m.period_start)}~${escapeHtml(m.period_end)}（${m.trade_count}笔） · <span class="pill ${m.universe_mode === 'pit_weekly' ? 'bull' : (m.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(m.universe_mode === 'pit_weekly' ? '历史周名单' : (m.universe_mode === 'etf_fixed' ? '固定核心ETF池' : '当前活跃股回看'))}</span></span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="v2-btn sm" data-qstrat-bt="${escapeHtml(st.id)}">回测调参</button>
-            <button type="button" class="v2-btn sm primary" data-qstrat-start="${escapeHtml(st.id)}">一键启动</button>
+            <button type="button" class="v2-btn sm primary" data-qstrat-start="${escapeHtml(st.id)}">按本金试跑</button>
           </div>
         </div>
       </div>
@@ -7079,7 +7185,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         <h2>
           <span>经典策略 · 7 套模拟规则</span>
           <a class="v2-btn sm" href="#screener?view=selection">按本金比较选股策略 →</a>
-          <span style="font-size:12px;color:var(--text-sub);font-weight:500">历史体检均已扣双边税费与滑点，可自定义参数回测再启动</span>
+          <span style="font-size:12px;color:var(--text-sub);font-weight:500">下方按 100 万元回测，已计税费和滑点。按自己的本金试算后，可另行确认启动模拟。</span>
         </h2>
         <div class="quant-strategy-grid">${stratCardsHtml}</div>
       </section>
@@ -7170,27 +7276,11 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   }
 
   for (const b of screen.querySelectorAll('[data-qstrat-start]')) {
-    b.onclick = async () => {
+    b.onclick = () => {
       const st = strategies.find(x => x.id === b.dataset.qstratStart);
       if (!st) return;
-      b.disabled = true;
-      const orig = b.textContent;
-      b.textContent = '正在建立策略舱…';
-      try {
-        const bot = await api('/api/v2/quant/bots', 'POST', {
-          strategy_id: st.id,
-          pool: st.default_pool,
-          initial_cash: 1000000,
-          params: st.default_params,
-        });
-        invalidateDataCache();
-        showToast(`已启动「${bot.name}」，待执行 ${bot.pending_signals.length} 条信号`);
-        renderRoute(false);
-      } catch (err) {
-        showToast(displayError(err));
-        b.disabled = false;
-        b.textContent = orig;
-      }
+      b.focus({preventScroll:true});
+      openQuantBacktestModal(st, quantData.pools || [], refreshQuantInPlace, true);
     };
   }
 }

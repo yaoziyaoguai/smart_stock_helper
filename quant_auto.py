@@ -229,6 +229,7 @@ class _Series:
     # 研究库有未复权 OHLC 和交易状态；普通图表不一定有同等级证据。
     open_evidence: list[str] | None = None
     open_tradable: list[bool] | None = None
+    amount: list[float | None] | None = None
     # 1-indexed O(1) 前缀和缓存数组：彻底消除多策略组合回测中的 O(W) 列表推导与重复浮点除法
     _p_ready: bool = field(default=False, init=False, repr=False)
     _p_ac_sum: list[float] = field(default_factory=list, init=False, repr=False)
@@ -852,6 +853,7 @@ def _stream_research_panel_from_cursor(
     table_prefix: str,
     has_securities: bool,
     has_member_tables: bool,
+    has_amount: bool = True,
     data_source: str,
     revision: str,
 ) -> _MarketPanel | None:
@@ -902,10 +904,11 @@ def _stream_research_panel_from_cursor(
             probe_cur.close()
 
     series_map: dict[str, _Series] = {}
+    amount_col = ", amount" if has_amount else ""
     bar_cur = exec_raw(
         f"""
         SELECT code, date, open, high, low, close, previous_close, adjusted_close,
-               volume, turnover, pe_ttm, pb, tradable, is_st, back_adjust_factor
+               volume, turnover, pe_ttm, pb, tradable, is_st, back_adjust_factor{amount_col}
         FROM {table_prefix}bars
         """
     )
@@ -940,6 +943,7 @@ def _stream_research_panel_from_cursor(
                     is_st=[False] * n_days,
                     in_universe=[True] * n_days if (is_etf or not has_pit_members) else [False] * n_days,
                     open_evidence=["raw"] * n_days,
+                    amount=[None] * n_days,
                 )
                 series_map[code] = s
             op = float(r[2]) if r[2] is not None else None
@@ -954,6 +958,9 @@ def _stream_research_panel_from_cursor(
             pb = float(r[11]) if r[11] is not None else None
             trad = r[12] == 1 and r[13] in (0, 1)
             st = r[13] == 1
+            amt = float(r[15]) if (has_amount and len(r) > 15 and r[15] is not None) else None
+            if amt is not None and not math.isfinite(amt):
+                amt = None
 
             s.open[idx] = op
             s.high[idx] = hi
@@ -975,6 +982,8 @@ def _stream_research_panel_from_cursor(
                 s.roe[idx] = (pb / pe) * 100.0
             s.tradable[idx] = trad
             s.is_st[idx] = st
+            if s.amount is not None:
+                s.amount[idx] = amt
     finally:
         bar_cur.close()
 
@@ -1075,11 +1084,22 @@ def _load_research_panel(db) -> _MarketPanel | None:
                     """
                 ).fetchall()
             }
+            has_amount = (
+                db.execute(
+                    """
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'research' AND table_name = 'bars' AND column_name = 'amount'
+                    LIMIT 1
+                    """
+                ).fetchone()
+                is not None
+            )
             panel = _stream_research_panel_from_cursor(
                 exec_fn,
                 table_prefix="research.",
                 has_securities="securities" in meta_tbls,
                 has_member_tables={"calendar", "weeks", "members"}.issubset(meta_tbls),
+                has_amount=has_amount,
                 data_source="research_pg",
                 revision=rev,
             )
@@ -1090,11 +1110,16 @@ def _load_research_panel(db) -> _MarketPanel | None:
             ro_uri = sq_path.as_uri() + ("?mode=ro&immutable=1" if (is_priv or not Path(str(sq_path) + "-wal").exists()) else "?mode=ro")
             with closing(sqlite3.connect(ro_uri, uri=True, timeout=15)) as rdb:
                 meta_tbls = {str(r[0]) for r in rdb.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                has_amount = any(
+                    str(r[1]) == "amount"
+                    for r in rdb.execute("PRAGMA table_info(bars)").fetchall()
+                )
                 panel = _stream_research_panel_from_cursor(
                     lambda sql: rdb.execute(sql),
                     table_prefix="",
                     has_securities="securities" in meta_tbls,
                     has_member_tables={"calendar", "weeks", "members"}.issubset(meta_tbls),
+                    has_amount=has_amount,
                     data_source="research_sqlite",
                     revision=rev,
                 )
@@ -1436,6 +1461,66 @@ def _evaluate_regime_at(
     return regime, regime_note
 
 
+def _is_active36_eligible(s: _Series, t: int) -> bool:
+    ac = s.adj_close[t]
+    return (
+        not s.is_etf
+        and s.in_universe[t]
+        and s.tradable[t]
+        and not s.is_st[t]
+        and ac is not None
+        and ac > 0.0
+        and s.volume[t] > 0.0
+    )
+
+
+def _check_history_range(panel: _MarketPanel, start: int, end: int, require_amount: bool) -> None:
+    """与选股实验室共用完整周名单和最低九成行情覆盖要求，避免把缺失误当空仓。"""
+    benchmark = panel.series.get(panel.bench_code)
+    stocks = [s for s in panel.series.values() if not s.is_etf]
+    for t in range(start, end):
+        day = panel.dates[t]
+        if panel.member_counts[t] != 300:
+            raise ValueError(f"{day} 沪深300历史周名单不完整，无法比较")
+        price = benchmark.adj_close[t] if benchmark is not None else None
+        if price is None or not math.isfinite(price) or price <= 0:
+            raise ValueError(f"{day} 缺少基准收盘价，无法比较")
+        observed = 0
+        for stock in stocks:
+            if not stock.in_universe[t]:
+                continue
+            raw, adj = stock.close[t], stock.adj_close[t]
+            if raw and adj and raw > 0 and adj > 0 and math.isfinite(raw) and math.isfinite(adj):
+                observed += 1
+            if require_amount and _is_active36_eligible(stock, t):
+                amt = stock.amount[t] if stock.amount is not None else None
+                if amt is None or not math.isfinite(amt) or amt <= 0:
+                    raise ValueError(f"{day} {stock.code} 缺少有效原始成交额，无法比较")
+        if observed < 270:
+            raise ValueError(f"{day} 有效行情不足九成，无法比较")
+
+
+def _active36_codes_at(
+    panel: _MarketPanel,
+    t: int,
+    held_codes: set[str] | frozenset[str] = frozenset(),
+) -> set[str]:
+    """按第 t 日当时历史周名单内真实原始成交额取前 36 只，并保留当日已持仓。"""
+    ranked_amt: list[tuple[float, str]] = []
+    for code, s in panel.series.items():
+        if not _is_active36_eligible(s, t):
+            continue
+        amt = s.amount[t] if s.amount is not None else None
+        if amt is None or not math.isfinite(amt) or amt <= 0.0:
+            raise ValueError(f"{panel.dates[t]} {code} 缺少有效原始成交额，无法运行 active36 回测")
+        ranked_amt.append((amt, code))
+    ranked_amt.sort(key=lambda pair: (-pair[0], pair[1]))
+    allowed = {code for _, code in ranked_amt[:36]}
+    if held_codes:
+        allowed.update(held_codes)
+    return allowed
+
+
 def _score_universe_at(
     panel: _MarketPanel,
     t: int,
@@ -1443,6 +1528,7 @@ def _score_universe_at(
     params: dict,
     *,
     prev_regime: str = "risk_on",
+    allowed_codes: set[str] | None = None,
 ) -> tuple[str, str, list[dict]]:
     """严格基于截至第 t 个交易日收盘的已知数据，计算当日择时状态与候选目标排序。"""
     regime, regime_note = _evaluate_regime_at(panel, t, strategy_id, params, prev_regime=prev_regime)
@@ -1499,7 +1585,12 @@ def _score_universe_at(
     # 3. 股票策略通用候选池过滤（剔除基准ETF、非当时成分股、停牌、ST、无量）
     tradable_stocks: list[_Series] = []
     for code, s in panel.series.items():
-        if s.is_etf or not s.in_universe[t] or not s.tradable[t] or s.is_st[t] or s.adj_close[t] is None or s.volume[t] <= 0.0:
+        if s.is_etf or not s.tradable[t] or s.is_st[t] or s.adj_close[t] is None or s.volume[t] <= 0.0:
+            continue
+        if allowed_codes is None:
+            if not s.in_universe[t]:
+                continue
+        elif code not in allowed_codes:
             continue
         tradable_stocks.append(s)
 
@@ -1824,6 +1915,7 @@ def run_portfolio_backtest(
     slippage_bps: float = SLIPPAGE_BPS,
     feed: market_feed.MarketFeed | None = None,
     restated_fees: bool = False,
+    universe_mode: str | None = None,
     _study=None,
 ) -> dict:
     """T 日收盘冻结权重、次日开盘撮合。保留默认万五滑点，零滑点用于与自动模拟同口径核对。"""
@@ -1835,6 +1927,15 @@ def run_portfolio_backtest(
     eff_pool = "etf_core" if spec["asset_class"] == "etf" else (pool or spec["default_pool"])
     if eff_pool not in POOL_LABELS:
         raise ValueError(f"不支持的标的池：{eff_pool}")
+    if universe_mode is not None:
+        if type(universe_mode) is not str or universe_mode not in ("weekly", "active36"):
+            raise ValueError("不支持的样本范围口径，仅支持默认、weekly 或 active36")
+        if _study is not None:
+            raise ValueError(f"研究分支不支持叠加 {universe_mode} 口径")
+        if spec["asset_class"] == "etf" or eff_pool != "hs300":
+            raise ValueError(f"{universe_mode} 口径仅支持沪深300股票策略")
+    explicit_pit_mode = universe_mode in ("weekly", "active36")
+    active36_mode = universe_mode == "active36"
     clean_params = normalize_strategy_params(strategy_id, params)
     if isinstance(initial_cash, bool) or not isinstance(initial_cash, (int, float)) or not math.isfinite(float(initial_cash)):
         raise ValueError("回测初始资金须为有限数字")
@@ -1852,16 +1953,26 @@ def run_portfolio_backtest(
             raise ValueError("回测截止日期格式须为 YYYY-MM-DD") from exc
         clean_end_date = ed_txt
 
-    feed = feed or market_feed.default_feed()
-    panel = _study.panel if _study else _resolve_panel(db, strategy_id, eff_pool, feed=feed)
+    if explicit_pit_mode:
+        panel = _load_research_panel(db)
+        if panel is None or panel.universe_mode != "pit_weekly" or panel.member_counts is None:
+            raise ValueError(f"{universe_mode} 回测需要本地完整沪深300历史周名单研究面板，不支持联网回退")
+    else:
+        feed = feed or market_feed.default_feed()
+        panel = _study.panel if _study else _resolve_panel(db, strategy_id, eff_pool, feed=feed)
     rank = _study.rank if _study else _score_universe_at
     eff_n_days = bisect_right(panel.dates, clean_end_date) if clean_end_date is not None else len(panel.dates)
     warmup = 62 if eff_n_days >= 120 else max(22, eff_n_days // 4)
-    if lookback_days is not None and type(lookback_days) is int and lookback_days >= 40:
-        start_t = max(warmup, eff_n_days - lookback_days)
-    else:
-        start_t = warmup
+    start_t = warmup
+    if explicit_pit_mode:
+        # 研究库开头可能只有指标预热数据。两种显式范围从同一有效交易日开始。
+        first_pit = next((i for i in range(eff_n_days) if panel.member_counts[i] > 0), eff_n_days)
+        start_t = max(start_t, first_pit)
+    if type(lookback_days) is int and lookback_days >= 40:
+        start_t = max(start_t, eff_n_days - lookback_days)
     if eff_n_days - start_t < 15:
+        if explicit_pit_mode:
+            raise ValueError(f"历史有效周名单交易日不足，无法完成 {universe_mode} 组合回测")
         raise ValueError("历史交易日不足，无法完成组合回测")
 
     end_day_key = panel.dates[eff_n_days - 1] if eff_n_days > 0 else ""
@@ -1870,6 +1981,7 @@ def run_portfolio_backtest(
         end_day_key,
         strategy_id,
         eff_pool,
+        universe_mode,
         tuple(sorted(clean_params.items())),
         init_cash,
         slippage_bps,
@@ -1881,6 +1993,9 @@ def run_portfolio_backtest(
         bt_hit = None if _study else _BACKTEST_CACHE.get(bt_cache_key)
     if bt_hit is not None:
         return _clone_backtest_result(bt_hit)
+
+    if explicit_pit_mode:
+        _check_history_range(panel, start_t, eff_n_days, active36_mode)
 
     cash = init_cash
     positions: dict[str, dict] = {}
@@ -1944,6 +2059,18 @@ def run_portfolio_backtest(
         # 冻结时若连一手都不够，不到次晨用降价后的名额递补。
         if close is not None and _round_buy_qty(code, equity * weight, close):
             pending_buys.append((code, weight, reason, atr))
+
+    def score_at(day_t: int) -> tuple[str, str, list[dict]]:
+        if active36_mode:
+            return _score_universe_at(
+                panel,
+                day_t,
+                strategy_id,
+                clean_params,
+                prev_regime=regime,
+                allowed_codes=_active36_codes_at(panel, day_t, set(positions.keys())),
+            )
+        return rank(panel, day_t, strategy_id, clean_params, prev_regime=regime)
 
     for t in range(start_t, eff_n_days):
         day = panel.dates[t]
@@ -2199,7 +2326,7 @@ def run_portfolio_backtest(
         # 末日只计算最新一期信号预览，不再排队 T+1 成交。
         is_last_day = t == eff_n_days - 1
         if is_last_day:
-            regime, regime_note, latest_ranked = rank(panel, t, strategy_id, clean_params, prev_regime=regime)
+            regime, regime_note, latest_ranked = score_at(t)
             break
 
         # Step 3a：O(1) 评估大盘择时状态（非调仓日避免重复扫描全市场 381 只股票）
@@ -2258,7 +2385,7 @@ def run_portfolio_backtest(
         if regime_reentry or (t - last_rebal_t) >= rebal_days:
             last_rebal_t = t
 
-        regime, regime_note, ranked = rank(panel, t, strategy_id, clean_params, prev_regime=regime)
+        regime, regime_note, ranked = score_at(t)
         rank_pos = {item["code"]: idx + 1 for idx, item in enumerate(ranked)}
         if strategy_id == "etf_rotation":
             target_codes = {item["code"] for item in ranked}
@@ -2364,6 +2491,12 @@ def run_portfolio_backtest(
     )
     has_surv_bias = panel.universe_mode in ("live_active_lookback", "research_static")
 
+    out_universe_mode = "pit_active36" if active36_mode else panel.universe_mode
+    out_universe_label = (
+        "历史周名单成交额前36+持仓（仅模拟范围近似，非线上复刻）"
+        if active36_mode
+        else panel.universe_label
+    )
     bt_result = {
         "strategy_id": strategy_id,
         "strategy_name": spec["name"],
@@ -2374,8 +2507,8 @@ def run_portfolio_backtest(
         "benchmark_code": panel.bench_code,
         "slippage_bps": slippage_bps,
         "fee_version": workbench_v2.FEE_VERSION if restated_fees else "ledger-by-trade-date",
-        "universe_mode": panel.universe_mode,
-        "universe_label": panel.universe_label,
+        "universe_mode": out_universe_mode,
+        "universe_label": out_universe_label,
         "has_survivorship_bias": has_surv_bias,
         "universe_as_of": curve[-1]["date"],
         "covered_symbol_count": covered_symbol_count,
@@ -2402,6 +2535,8 @@ def run_portfolio_backtest(
         "recent_trades": list(reversed(trades[-40:])),
         "current_signals": current_signals,
     }
+    if explicit_pit_mode:
+        bt_result["research_revision"] = panel.revision
     if _study:
         bt_result["diagnostics"] = _study.diagnostics(trades, positions, curve, init_cash, equity)
         return bt_result  # 研究窗口单独汇总，不能挤占已有的普通回测缓存。

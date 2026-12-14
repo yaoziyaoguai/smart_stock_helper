@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from datetime import timedelta
+from datetime import date, timedelta
 import json
 import math
 import threading
@@ -40,6 +40,136 @@ def _factors(series, t):
 
 def _lot(code):
     return 200 if code.startswith(("sh.688", "sh.689")) else 100
+
+
+def _recent_closes(db, stamp):
+    """只比较相邻两次已收盘的交易日。日历不明时不跨过缺口。"""
+    today = date.fromisoformat(stamp[:10])
+    state = workbench._load_db_calendar_state(db, (today - timedelta(days=30)).isoformat())
+    days = []
+    for offset in range(0 if stamp[11:] >= "15:00:00" else 1, 31):
+        day = today - timedelta(days=offset)
+        opened, known = workbench._classify_calendar_day(day, *state)
+        if not known:
+            break
+        if opened:
+            days.append(day.isoformat())
+            if len(days) == 2:
+                break
+    return days
+
+
+def _closing_rows(db, day, stamp, mode):
+    # 首次失败、同晚补采成功时，recorded_at 仍是失败时间。
+    run = db.execute("""SELECT status,item_count,updated_at FROM v2_candidate_runs
+        WHERE snapshot_date=? AND mode=? AND pool='hs300' AND provenance='live_frozen'""",
+        (day, mode)).fetchone()
+    if not run or not day+" 15:00:00" <= run["updated_at"] <= min(stamp, day+" 23:59:59"):
+        return None
+    rows = db.execute("""SELECT code,name,rank_num,rule_version,rating,signal_close,min_lot,
+        entry_reason,invalidation_rule,risk_flags_json FROM v2_candidate_snapshots
+        WHERE snapshot_date=? AND mode=? AND pool='hs300' AND provenance='live_frozen'
+        AND created_at BETWEEN ? AND ? ORDER BY rank_num""",
+        (day, mode, day+" 15:00:00", run["updated_at"])).fetchall()
+    if run["status"] == "empty_valid" and run["item_count"] == 0 and not rows:
+        return []
+    if (run["status"] != "succeeded" or not rows or len(rows) != run["item_count"]
+            or any(r["rank_num"] != i for i, r in enumerate(rows, 1))
+            or len({r["rule_version"] for r in rows}) != 1):
+        return None
+    return [dict(code=r["code"], name=r["name"], rank=r["rank_num"], version=r["rule_version"],
+                 price=r["signal_close"], lot=r["min_lot"], reason=r["entry_reason"],
+                 invalidation=r["invalidation_rule"], risks=json.loads(r["risk_flags_json"]),
+                 eligible=r["rating"] in ("strong_bull", "pullback_watch"))
+            for r in rows[:3]]
+
+
+def _quiet_rows(db, day, stamp):
+    import guanshi
+    row = db.execute("""SELECT o.ranking,a.compact FROM selection_observations o
+        JOIN archives a ON a.day=o.day WHERE o.day=? AND o.version=?
+        AND o.recorded_at BETWEEN ? AND ? AND a.mode='forward' AND a.verified=1
+        AND a.origin='provider' AND substr(replace(a.created,'T',' '),1,19)
+        BETWEEN ? AND o.recorded_at""", (day, VERSION, day+" 20:30:00",
+        min(stamp, day+" 23:59:59"), day+" 15:00:00")).fetchone()
+    if not row:
+        return None
+    snapshot = guanshi.decoded(row["compact"])
+    if snapshot.get("date") != day or snapshot.get("source") != "BaoStock":
+        return None
+    names = {item["code"]: item["name"] for item in snapshot["stocks"]}
+    return [dict(code=c, name=names.get(c, c), rank=i, version=VERSION, price=px, lot=_lot(c),
+                 reason="在合格股中，近 20 日平均换手率较低。",
+                 invalidation="交易清淡也可能意味着流动性弱，需核对公告和行业集中度。", risks=[], eligible=True)
+            for i, (c, px) in enumerate(json.loads(row["ranking"])["quiet"][:3], 1)]
+
+
+def _risk_codes(db, owner, day, stamp):
+    """风险只作当晚复盘的排除条件，不把其他账户的备注或事件带入公共排名。"""
+    until = min(stamp, day + " 23:59:59")
+    codes = set()
+    if owner == "local" and db_backend.has_table(db, "v2_candidate_snapshots", current_schema_only=True):
+        rows = db.execute("""SELECT code,risk_flags_json FROM v2_candidate_snapshots
+            WHERE snapshot_date=? AND provenance='live_frozen' AND created_at BETWEEN ? AND ?
+            AND risk_flags_json <> '[]'""", (day, day + " 15:00:00", until))
+        for row in rows:
+            flags = json.loads(row["risk_flags_json"])
+            if not isinstance(flags, list):
+                raise ValueError("收盘风险标记格式异常，需核对")
+            if flags:
+                codes.add(row["code"])
+    if db_backend.has_table(db, "v2_action_events", current_schema_only=True):
+        # 盘中预警虽已过提醒窗口，仍需纳入同一天的收盘复盘。
+        rows = db.execute("""SELECT DISTINCT code FROM v2_action_events WHERE owner=?
+            AND kind IN ('risk','holding_risk') AND quality='verified' AND code IS NOT NULL
+            AND observed_at BETWEEN ? AND ? AND (source_at IS NULL OR source_at<=?)""",
+            (owner, day+" 00:00:00", until, until))
+        codes.update(r[0] for r in rows)
+    return codes
+
+
+def tonight(db, stamp, *, owner):
+    """只读收盘记录，预算在浏览器计算。缺档与有记录但无新增分开。"""
+    with db_backend.read_snapshot(db):
+        days = _recent_closes(db, stamp)
+        result = dict(day=days[0] if days else None, previous=days[1] if len(days) > 1 else None,
+                      sources=[])
+        if not days:
+            return result
+        local = owner == "local"
+        flagged = _risk_codes(db, owner, days[0], stamp)
+        radar = local and db_backend.has_table(db, "v2_candidate_runs", current_schema_only=True)
+        lab = db_backend.has_table(db, "selection_observations")
+        sources = []
+        if local:
+            sources.extend([("swing", "短线波段"), ("trend", "中线趋势")])
+        sources.append(("quiet", "低换手研究"))
+
+        def read(day, mode):
+            if mode == "quiet":
+                return _quiet_rows(db, day, stamp) if lab else None
+            return _closing_rows(db, day, stamp, mode) if radar else None
+
+        for mode, label in sources:
+            current = read(days[0], mode)
+            prior = read(days[1], mode) if current and len(days) == 2 else None
+            for item in current or ():
+                if (not math.isfinite(item["price"]) or item["price"] <= 0
+                        or item["lot"] != _lot(item["code"]) or not isinstance(item["risks"], list)):
+                    raise ValueError("收盘候选价格、起购数量或风险数据待核对")
+                if item["code"] in flagged and not item["risks"]:
+                    item["risks"] = ["当日有已记录的风险"]
+                gross = round(item["price"] * item["lot"], 2)
+                fee = workbench.calc_trade_fee(item["code"], "buy", gross)
+                before = next((r["rank"] for r in prior or () if r["code"] == item["code"] and r["eligible"]), None)
+                comparable = prior is not None and all(r["version"] == item["version"] for r in prior)
+                item.update(minimum_fen=round(gross*100) + round(fee*100), fee_fen=round(fee*100),
+                            previous_rank=before if comparable else None,
+                            change="first" if not comparable else "new" if before is None else
+                            "up" if item["rank"] < before else "held")
+            result["sources"].append(dict(key=mode, label=label, ready=current is not None,
+                                          rows=[r for r in current or () if r["eligible"]]))
+        return result
 
 
 class Study:

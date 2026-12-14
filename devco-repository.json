@@ -26,6 +26,7 @@
     "test_selection_lab.py": "选股实验的时点、数据质量、金额及前瞻配对回归",
     "test_quant_auto.py": "策略组合、资金与费用边界回归",
     "watch.test.cjs": "自选、模拟账单与交互逻辑回归",
+    "scripts/check_opportunities.cjs": "收盘变化、试算本金与两种历史选股范围的双端检查",
     "scripts/check_selection.cjs": "实验室、快捷跳转及搜索双端验收",
     "docs/images/ui-selection.png": "实验室桌面示例",
     "docs/images/ui-selection-mobile.png": "手机深色逐日曲线示例",

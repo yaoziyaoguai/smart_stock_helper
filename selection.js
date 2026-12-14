@@ -159,6 +159,7 @@ const SelectionLab = (() => {
     const form=screen.querySelector('.sl-form'), status=screen.querySelector('.sl-status'), target=screen.querySelector('.sl-result');
     let request=0;
     const cash=form.elements.cash, day=form.elements.as_of;
+    if (Tonight.amount() !== null) cash.value = Tonight.amount();
     const active=id=>id===request && seq===navGeneration && form.isConnected && !redirectingToAuth;
     async function load() {
       const id=++request;
@@ -187,4 +188,111 @@ const SelectionLab = (() => {
     await load();
   }
   return {open};
+})();
+
+/* 仅在当前页面会话复用主动填写的试算本金，不读取余额或创建委托。 */
+const Tonight = (() => {
+  let cash = null, cap = 25;
+  const clear = () => { cash = null; cap = 25; };
+  const amount = () => cash;
+
+  function select(sources, limit) {
+    const rows = sources.flatMap(s => s.rows);
+    const flagged = new Set(rows.filter(r => r.risks.length).map(r => r.code));
+    const seen = new Set(), over = new Set(), blocked = new Set();
+    const cards = [];
+    for (const source of sources) {
+      for (const item of source.rows) {
+        if (item.change === 'held' || seen.has(item.code)) continue;
+        if (flagged.has(item.code)) { blocked.add(item.code); continue; }
+        if (limit !== null && item.minimum_fen > limit) { over.add(item.code); continue; }
+        seen.add(item.code);
+        cards.push({item, label:source.label});
+        break;
+      }
+    }
+    return {cards, over:over.size, blocked:blocked.size};
+  }
+
+  function render(el, data) {
+    const limit = cash === null ? null : cash * cap; // 元 × 整数百分数，结果为分
+    const {cards, over, blocked} = select(data.sources, limit);
+    const waiting = data.sources.filter(s => !s.ready).map(s => s.label);
+    const note = [];
+    if (limit !== null) note.push(`单只上限 ${fmtMoney(limit / 100)}`);
+    if (over) note.push(`${over} 只超预算`);
+    if (blocked) note.push(`${blocked} 只有风险标记`);
+    if (waiting.length) note.push(waiting.join('、') + '待核实');
+    const empty = waiting.length === data.sources.length
+      ? '这次收盘还没有可核对的记录。可先看实时榜，稍后再查。'
+      : '暂无符合条件的变化，不必凑满名单。';
+    el.innerHTML = `<p class="tn-status">${escapeHtml(note.join(' · ') || '未限制预算')}</p>
+      ${cards.length ? `<div class="tn-list">${cards.map(({item:r,label}) => {
+        const change = r.change === 'new' ? '新进候选' : r.change === 'first' ? '无上期对照' :
+          `第 ${r.previous_rank} → ${r.rank} 名`;
+        return `<article>
+          <div class="tn-meta">${escapeHtml(label)} <b>${escapeHtml(change)}</b></div>
+          <a href="#watch?code=${encodeURIComponent(r.code)}">${escapeHtml(r.name)} <small>${escapeHtml(r.code)}</small> ↗</a>
+          <div>${escapeHtml(r.lot)} 股含费约 <strong>${escapeHtml(fmtMoney(r.minimum_fen / 100))}</strong></div>
+          <p>${escapeHtml(r.reason || '入选收盘榜前三，详情见复盘。')}</p>
+          <details><summary>何时需重看</summary>
+            <p>${escapeHtml(r.invalidation || '缺少失效条件，先核对走势与公告。')}</p>
+            收盘 ${escapeHtml(fmtMoney(r.price))} · 买入费 ${escapeHtml(fmtMoney(r.fee_fen / 100))}
+          </details>
+        </article>`;
+      }).join('')}</div>` : `<p>${empty}</p>`}`;
+  }
+
+  function mount(host, seq, expand = false) {
+    if (!host) return;
+    host.innerHTML = `<details class="v2-card tn-panel"><summary>今晚先看 <span>收盘变化 · 按本金筛选</span></summary>
+      <div class="tn-body"></div></details>`;
+    const panel = host.firstElementChild, body = panel.querySelector('.tn-body');
+    const current = () => panel.isConnected && seq === navGeneration && !redirectingToAuth;
+    async function load() {
+      body.textContent = '正在核对最近两次收盘…';
+      try {
+        const d = await api('/api/v2/quant/tonight');
+        if (!current() || !await ActionCenter.sameSession(seq) || !current()) return;
+        if (!d.day) { body.textContent = '交易日历待确认，暂不比较。'; return; }
+        body.innerHTML = `<p>${escapeHtml(d.day)} 收盘${d.previous ? ' · 对比 '+escapeHtml(d.previous) : ''}。每组从前三名中取一只新入选或排名上升的股票，没有上期记录时单独标明。</p>
+          <form class="tn-budget">
+            <label>模拟本金（元）<input name="cash" type="number" min="10000" max="100000000" step="1" placeholder="不限制" value="${escapeHtml(cash ?? '')}"></label>
+            <label>单只上限（%）<input name="cap" type="number" min="1" max="100" step="1" value="${escapeHtml(cap)}" required></label>
+            <button class="v2-btn primary" type="submit">筛选</button>
+            <button class="v2-btn" type="button">清除</button>
+          </form>
+          <div class="tn-picks" aria-live="polite"></div>
+          <div class="tn-foot"><span>仅排除已有风险标记，未全面核验公告。开盘价可能变化。</span>
+            <a href="#screener?view=selection">比较选股规则 →</a><a href="#trade?tab=quant">试跑模拟策略 →</a></div>`;
+        const form = body.querySelector('form'), picks = body.querySelector('.tn-picks');
+        form.oninput = () => { picks.textContent = '预算已修改，点筛选查看结果。'; };
+        form.onsubmit = event => {
+          event.preventDefault();
+          cash = form.elements.cash.value === '' ? null : form.elements.cash.valueAsNumber;
+          cap = form.elements.cap.valueAsNumber;
+          render(picks, d);
+        };
+        form.querySelector('[type=button]').onclick = () => {
+          clear();
+          form.elements.cash.value = '';
+          form.elements.cap.value = cap;
+          render(picks, d);
+        };
+        render(picks, d);
+      } catch (error) {
+        if (!current()) return;
+        body.textContent = displayError(error);
+        const retry = document.createElement('button');
+        retry.className = 'v2-btn sm';
+        retry.textContent = '重新核对';
+        retry.onclick = load;
+        body.append(retry);
+      }
+    }
+    panel.ontoggle = () => { if (panel.open && !body.hasChildNodes()) load(); };
+    if (expand) panel.open = true;
+  }
+
+  return {mount, clear, amount};
 })();

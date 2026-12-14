@@ -380,6 +380,7 @@ const ActionCenter = (() => {
         ${data.checks?.total ? `<section id="ac-checks" class="v2-card ac-panel"><h2>盘后核账 <small>${data.checks.total} 项待核</small></h2>
           ${data.checks.items.map((item,i) => `<a href="#personal" class="pr-jump" data-check="${i}">${escapeHtml(item.alias)} · ${escapeHtml(item.kind)} · ${escapeHtml(item.reason)} →</a>`).join('')}
           <small>同一行动计一次，现金与股数差异分别列出。</small></section>` : ''}
+        ${day ? '' : '<div id="tonight-panel"></div>'}
         <section class="v2-card ac-panel"><div class="ac-line"><h2>行动记录 <small>共 ${data.total} 条</small></h2>
           <select id="ac-filter" aria-label="筛选行动"><option value="all">全部</option><option value="pending_only">待处理</option>
             ${Object.entries(kinds).map(([value, name]) => `<option value="${value}">${name}</option>`).join('')}
@@ -387,6 +388,7 @@ const ActionCenter = (() => {
           <div id="ac-results"></div></section>`}</div>
         <aside>${coverage(data)}${day ? '' : settingsForm(data.settings)}${windows(data, day)}</aside></div></div>`;
     const center = byId('action-center');
+    if (!day && !id) Tonight.mount(center.querySelector('#tonight-panel'), seq, params.get('view') === 'tonight');
     const schedule = byId('ac-preferences');
     if (schedule) {
       schedule.ontoggle = async () => {

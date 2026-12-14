@@ -815,6 +815,370 @@ class QuantAutoTests(unittest.TestCase):
             self.assertEqual(bt_live_fallback["universe_mode"], "live_active_lookback")
             self.assertTrue(bt_live_fallback["has_survivorship_bias"])
 
+    def test_active36_backtest_validation_no_lookahead_cache_isolation_and_held_retention(self):
+        """active36：非法参数/缺研究库或原始成交额严拒不联网、逐日动态前36+保留持仓+期末预览、无前瞻且与全池缓存隔离。"""
+        import sqlite3
+        from unittest.mock import patch as _patch
+        import research_history
+
+        # 1) 非法参数、非沪深300股票策略、无本地研究库（严禁联网回退）全部抛 ValueError
+        for bad_mode in ("", "invalid", "pit_active36", True, 36):
+            with self.assertRaises(ValueError):
+                quant_auto.run_portfolio_backtest(self.db, "low_vol_value", pool="hs300", universe_mode=bad_mode, feed=self.feed)
+        with self.assertRaises(ValueError):
+            quant_auto.run_portfolio_backtest(self.db, "etf_rotation", universe_mode="active36", feed=self.feed)
+        with self.assertRaises(ValueError):
+            quant_auto.run_portfolio_backtest(self.db, "low_vol_value", pool="zz500", universe_mode="active36", feed=self.feed)
+        with _patch.object(quant_auto, "_load_live_stock_panel", side_effect=AssertionError("不得联网回退")):
+            with self.assertRaises(ValueError):
+                quant_auto.run_portfolio_backtest(self.db, "low_vol_value", pool="hs300", universe_mode="active36", feed=self.feed)
+
+        days = _weekdays("2026-04-01", 100)
+
+        def _write_pit_db(res_path: Path, *, include_members: bool = True, drop_amount_col: bool = False, null_amount: bool = False):
+            with sqlite3.connect(res_path) as rdb:
+                research_history._setup(rdb)
+                if drop_amount_col:
+                    # 模拟旧测试库 bars 表缺少 amount 列，验证默认回测兼容、active36 拒绝
+                    rdb.execute("DROP TABLE bars")
+                    rdb.execute(
+                        """
+                        CREATE TABLE bars(
+                            date TEXT, code TEXT, open REAL, high REAL, low REAL, close REAL,
+                            previous_close REAL, adjusted_close REAL, back_adjust_factor REAL,
+                            volume REAL, turnover REAL, pe_ttm REAL, pb REAL,
+                            tradable INTEGER NOT NULL, is_st INTEGER NOT NULL,
+                            PRIMARY KEY(date, code)
+                        ) WITHOUT ROWID
+                        """
+                    )
+                rdb.execute("INSERT INTO span(start, end, warmup_start) VALUES (?, ?, ?)", (days[0], days[-1], days[0]))
+                rdb.execute("INSERT INTO build_state(id, pid, status, error, revision) VALUES (1, 0, 'ready', '', 'rev_act36_1')")
+                week_map: dict[str, list[str]] = {}
+                prev_d = None
+                for d_str in days:
+                    iso_y, iso_w, _ = date.fromisoformat(d_str).isocalendar()
+                    wk = f"{iso_y}-W{iso_w:02d}"
+                    week_map.setdefault(wk, []).append(d_str)
+                    rdb.execute("INSERT INTO calendar(date, previous, week) VALUES (?, ?, ?)", (d_str, prev_d, wk))
+                    prev_d = d_str
+                codes = [f"sh.{600001 + i:06d}" for i in range(300)]
+                if include_members:
+                    for wk, wk_days in week_map.items():
+                        anchor = wk_days[0]
+                        rdb.execute("INSERT INTO weeks(week, anchor, stamp) VALUES (?, ?, ?)", (wk, anchor, anchor))
+                        for c_sym in codes:
+                            rdb.execute("INSERT INTO members(stamp, code, name) VALUES (?, ?, ?)", (anchor, c_sym, f"样本{c_sym[-2:]}"))
+                bench_bars = _synth_bars(days, start_price=4.0, drift=0.0005, amp=0.003, phase=0.1)
+                for b in bench_bars:
+                    if drop_amount_col:
+                        rdb.execute(
+                            "INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (b["date"], "sh.510300", b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["volume"], 1.0, 12.0, 1.4, 1, 0),
+                        )
+                    else:
+                        rdb.execute(
+                            research_history.INSERT_BAR,
+                            (b["date"], "sh.510300", b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, None if null_amount else b["amount"], b["volume"], 1.0, 12.0, 1.4, 1, 0),
+                        )
+                for idx_c, c_sym in enumerate(codes):
+                    rdb.execute("INSERT INTO symbols(code, done) VALUES (?, 1)", (c_sym,))
+                    rdb.execute(
+                        "INSERT INTO securities(code, name, ipo_date, out_date, security_type, status) VALUES (?, ?, '2018-01-01', '', '1', '1')",
+                        (c_sym, f"样本{c_sym[-2:]}"),
+                    )
+                    # 其余成员停牌，保留完整历史名单和收盘行情。
+                    tradable = int(idx_c < 42)
+                    # sh.600041 估值/波动最优，但前 99 天成交额排第 41（前 36 外），仅第 100 天（末日）飙至成交额第 1
+                    # sh.600001 估值/波动次优，前 40 天成交额排第 1（被买入持仓），第 41 天起成交额跌至第 42（前 36 外）
+                    if c_sym == "sh.600041":
+                        amp_v, pe_v, pb_v, drift_v = 0.0012, 4.0, 0.55, 0.0010
+                    elif c_sym == "sh.600001":
+                        amp_v, pe_v, pb_v, drift_v = 0.0015, 4.5, 0.60, 0.0012
+                    else:
+                        amp_v = 0.006 + (idx_c % 10) * 0.0012
+                        pe_v = 14.0 + (idx_c % 15) * 2.0
+                        pb_v = 1.6 + (idx_c % 8) * 0.3
+                        drift_v = 0.0004 + (idx_c % 5) * 0.0001
+                    s_bars = _synth_bars(days, start_price=18.0 + (idx_c % 7), drift=drift_v, amp=amp_v, phase=idx_c * 0.2)
+                    for t_i, b in enumerate(s_bars):
+                        if null_amount:
+                            amt_val = None
+                        elif c_sym == "sh.600041":
+                            amt_val = 9e9 if t_i == len(days) - 1 else 2e6
+                        elif c_sym == "sh.600001":
+                            amt_val = 8e9 if t_i <= 40 else 1e6
+                        else:
+                            # 其余 40 只里前 35 只（idx_c 1..35）保持高成交额，确保前 36 稳定排满
+                            amt_val = (5e9 - idx_c * 5e7) if idx_c <= 35 else (5e6 - idx_c * 1e4)
+                        if drop_amount_col:
+                            rdb.execute(
+                                "INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (b["date"], c_sym, b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["volume"], 1.5, pe_v, pb_v, tradable, 0),
+                            )
+                        else:
+                            rdb.execute(
+                                research_history.INSERT_BAR,
+                                (b["date"], c_sym, b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, amt_val, b["volume"], 1.5, pe_v, pb_v, tradable, 0),
+                            )
+                rdb.commit()
+
+        # 2) 非 PIT 静态研究库、无 amount 列旧测试库、全 NULL 成交额均拒绝 active36（同时旧测试库不破坏默认全池回测）
+        for tag, kw in (
+            ("static", {"include_members": False}),
+            ("legacy_no_amt_col", {"drop_amount_col": True}),
+            ("null_amt", {"null_amount": True}),
+        ):
+            with self.subTest(case=tag), tempfile.TemporaryDirectory() as td:
+                app_p = Path(td) / "app.sqlite3"
+                _write_pit_db(Path(td) / "research.sqlite3", **kw)
+                quant_auto.invalidate_quant_caches()
+                with guanshi.connect(app_p) as app_db:
+                    workbench_v2.ensure_v2_schema(app_db)
+                    if tag == "static":
+                        with self.assertRaises(ValueError):
+                            quant_auto.run_portfolio_backtest(
+                                app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="weekly", feed=self.feed
+                            )
+                    elif tag == "legacy_no_amt_col":
+                        bt_compat = quant_auto.run_portfolio_backtest(app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, feed=self.feed)
+                        self.assertEqual(bt_compat["universe_mode"], "pit_weekly")
+                        bt_wk_compat = quant_auto.run_portfolio_backtest(
+                            app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="weekly", feed=self.feed
+                        )
+                        self.assertEqual(bt_wk_compat["universe_mode"], "pit_weekly")
+                    with self.assertRaises(ValueError):
+                        quant_auto.run_portfolio_backtest(
+                            app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="active36", feed=self.feed
+                        )
+
+        # 3) 主验证：动态前36、不倒灌最后一天、保留已持仓、期末预览、缓存隔离、end_date 无前瞻
+        with tempfile.TemporaryDirectory() as td:
+            app_p = Path(td) / "app.sqlite3"
+            res_p = Path(td) / "research.sqlite3"
+            _write_pit_db(res_p)
+            quant_auto.invalidate_quant_caches()
+            lv_params = {"max_positions": 3, "rebalance_days": 10, "single_cap_pct": 35.0, "stop_loss_pct": 25.0}
+            with guanshi.connect(app_p) as app_db:
+                workbench_v2.ensure_v2_schema(app_db)
+                with _patch.object(quant_auto, "_load_live_stock_panel", side_effect=AssertionError("不得联网回退")):
+                    bt_full = quant_auto.run_portfolio_backtest(
+                        app_db, "low_vol_value", pool="hs300", params=lv_params, initial_cash=200_000.0, feed=self.feed
+                    )
+                    bt_a36 = quant_auto.run_portfolio_backtest(
+                        app_db, "low_vol_value", pool="hs300", params=lv_params, initial_cash=200_000.0, universe_mode="active36", feed=self.feed
+                    )
+                    # 不清缓存反复交错调用，验证 _BACKTEST_CACHE 严格按 universe_mode 隔离
+                    bt_full_2 = quant_auto.run_portfolio_backtest(
+                        app_db, "low_vol_value", pool="hs300", params=lv_params, initial_cash=200_000.0, feed=self.feed
+                    )
+                    bt_a36_2 = quant_auto.run_portfolio_backtest(
+                        app_db, "low_vol_value", pool="hs300", params=lv_params, initial_cash=200_000.0, universe_mode="active36", feed=self.feed
+                    )
+
+                self.assertEqual(bt_full["universe_mode"], "pit_weekly")
+                self.assertEqual(bt_a36["universe_mode"], "pit_active36")
+                self.assertIn("成交额前36+持仓", bt_a36["universe_label"])
+                self.assertIn("非线上复刻", bt_a36["universe_label"])
+                self.assertFalse(bt_a36["has_survivorship_bias"])
+                self.assertEqual(bt_full, bt_full_2)
+                self.assertEqual(bt_a36, bt_a36_2)
+
+                # sh.600041 在全池应被买入；但在 active36 历史期不能因末日成交额飙升倒灌而被提前买入，且末日预览应包含它
+                full_bought = {t["code"] for t in bt_full["recent_trades"] if t["side"] == "buy"}
+                a36_bought = {t["code"] for t in bt_a36["recent_trades"] if t["side"] == "buy"}
+                a36_sold = {t["code"] for t in bt_a36["recent_trades"] if t["side"] == "sell"}
+                self.assertIn("sh.600041", full_bought)
+                self.assertNotIn("sh.600041", a36_bought)
+                self.assertIn("sh.600041", {s["code"] for s in bt_a36["current_signals"]})
+
+                # sh.600001 早期成交额第 1 买入后，第 46 天起成交额跌至第 42，因保留已持仓绝不被清仓卖出且仍留在期末信号
+                self.assertIn("sh.600001", a36_bought)
+                self.assertNotIn("sh.600001", a36_sold)
+                self.assertIn("sh.600001", {s["code"] for s in bt_a36["current_signals"]})
+
+                # 晚起点冷启动（第 54 天后开跑，此时未持有 sh.600001）不应买到成交额第 42 的 sh.600001
+                bt_late = quant_auto.run_portfolio_backtest(
+                    app_db, "low_vol_value", pool="hs300", params=lv_params, initial_cash=200_000.0,
+                    lookback_days=45, end_date=days[-2], universe_mode="active36", feed=self.feed,
+                )
+                self.assertNotIn("sh.600001", {t["code"] for t in bt_late["recent_trades"]})
+                self.assertNotIn("sh.600001", {s["code"] for s in bt_late["current_signals"]})
+
+                # end_date 截断无前瞻：篡改 cutoff 之后全部日期的成交额与价格，截断回测逐笔与期末信号必须恒等
+                cutoff = days[75]
+                bt_cut_before = quant_auto.run_portfolio_backtest(
+                    app_db, "low_vol_value", pool="hs300", params=lv_params, initial_cash=200_000.0,
+                    end_date=cutoff, universe_mode="active36", feed=self.feed,
+                )
+            with sqlite3.connect(res_p) as rdb:
+                rdb.execute("UPDATE bars SET amount = 9.9e10, close = close * 2.0, adjusted_close = adjusted_close * 2.0 WHERE date > ?", (cutoff,))
+                rdb.execute("UPDATE build_state SET revision = 'rev_act36_mutated' WHERE id = 1")
+                rdb.commit()
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_p) as app_db:
+                bt_cut_after = quant_auto.run_portfolio_backtest(
+                    app_db, "low_vol_value", pool="hs300", params=lv_params, initial_cash=200_000.0,
+                    end_date=cutoff, universe_mode="active36", feed=self.feed,
+                )
+                self.assertEqual(bt_cut_before["equity_curve"], bt_cut_after["equity_curve"])
+                self.assertEqual(bt_cut_before["recent_trades"], bt_cut_after["recent_trades"])
+                self.assertEqual(bt_cut_before["current_signals"], bt_cut_after["current_signals"])
+                self.assertEqual(bt_cut_before["total_return_pct"], bt_cut_after["total_return_pct"])
+
+    def test_active36_skips_leading_warmup_rejects_middle_pit_gap_short_span_and_partial_missing_amount(self):
+        """active36：跳过真实研究库前 120 日预热（默认路径不变），中间断档/有效日不足/单只可交易股成交额缺失均严格抛错，停牌无成交额放行。"""
+        import sqlite3
+        import research_history
+
+        days = _weekdays("2025-10-01", 160)
+        pit_start_idx = 120
+        codes = [f"sh.{600101 + i:06d}" for i in range(300)]
+
+        def _build_warmup_db(res_path: Path, *, gap_day_idx: int | None = None, bad_amt: tuple[int, str, float | None, int, float] | None = None):
+            with sqlite3.connect(res_path) as rdb:
+                research_history._setup(rdb)
+                rdb.execute("INSERT INTO span(start, end, warmup_start) VALUES (?, ?, ?)", (days[pit_start_idx], days[-1], days[0]))
+                rdb.execute("INSERT INTO build_state(id, pid, status, error, revision) VALUES (1, 0, 'ready', '', 'rev_warm_160')")
+                week_map: dict[str, list[tuple[int, str]]] = {}
+                prev_d = None
+                for idx_d, d_str in enumerate(days):
+                    iso_y, iso_w, _ = date.fromisoformat(d_str).isocalendar()
+                    wk = f"{iso_y}-W{iso_w:02d}"
+                    week_map.setdefault(wk, []).append((idx_d, d_str))
+                    rdb.execute("INSERT INTO calendar(date, previous, week) VALUES (?, ?, ?)", (d_str, prev_d, wk))
+                    prev_d = d_str
+
+                gap_wk = None
+                if gap_day_idx is not None:
+                    gy, gw, _ = date.fromisoformat(days[gap_day_idx]).isocalendar()
+                    gap_wk = f"{gy}-W{gw:02d}"
+
+                for wk, pairs in week_map.items():
+                    valid_days = [d for idx_d, d in pairs if idx_d >= pit_start_idx]
+                    if not valid_days or wk == gap_wk:
+                        continue
+                    anchor = valid_days[0]
+                    rdb.execute("INSERT INTO weeks(week, anchor, stamp) VALUES (?, ?, ?)", (wk, anchor, anchor))
+                    for c_sym in codes:
+                        rdb.execute("INSERT INTO members(stamp, code, name) VALUES (?, ?, ?)", (anchor, c_sym, f"预热{c_sym[-2:]}"))
+
+                bench_bars = _synth_bars(days, start_price=4.0, drift=0.0005, amp=0.003, phase=0.1)
+                for b in bench_bars:
+                    rdb.execute(
+                        research_history.INSERT_BAR,
+                        (b["date"], "sh.510300", b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["amount"], b["volume"], 1.0, 12.0, 1.4, 1, 0),
+                    )
+                for idx_c, c_sym in enumerate(codes):
+                    rdb.execute("INSERT INTO symbols(code, done) VALUES (?, 1)", (c_sym,))
+                    rdb.execute(
+                        "INSERT INTO securities(code, name, ipo_date, out_date, security_type, status) VALUES (?, ?, '2018-01-01', '', '1', '1')",
+                        (c_sym, f"预热{c_sym[-2:]}"),
+                    )
+                    s_bars = _synth_bars(days, start_price=15.0 + (idx_c % 8), drift=0.0006 + idx_c * 1e-5, amp=0.004 + (idx_c % 5) * 0.001, phase=idx_c * 0.2)
+                    for t_i, b in enumerate(s_bars):
+                        trad_v = int(idx_c < 40)
+                        amt_v = 2e9 - idx_c * 2e7 if trad_v else None
+                        vol_v = b["volume"] if trad_v else 0.0
+                        if bad_amt is not None and bad_amt[0] == t_i and bad_amt[1] == c_sym:
+                            amt_v, trad_v, vol_v = bad_amt[2], bad_amt[3], bad_amt[4]
+                        rdb.execute(
+                            research_history.INSERT_BAR,
+                            (b["date"], c_sym, b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, amt_v, vol_v, 1.5, 12.0 + idx_c * 0.3, 1.5, trad_v, 0),
+                        )
+                rdb.commit()
+
+        # 1) 正常前 120 日预热：weekly 与 active36 同起点同日期轴且均不联网，默认路径仍按原 warmup=62 不变；有效 PIT 日不足 15 天仍拒测
+        from unittest.mock import patch as _patch
+        with _patch.object(quant_auto, "_load_live_stock_panel", side_effect=AssertionError("不得联网回退")):
+            with self.assertRaises(ValueError):
+                quant_auto.run_portfolio_backtest(self.db, "low_vol_value", pool="hs300", universe_mode="weekly", feed=self.feed)
+        with self.assertRaises(ValueError):
+            quant_auto.run_portfolio_backtest(self.db, "etf_rotation", universe_mode="weekly", feed=self.feed)
+        with self.assertRaises(ValueError):
+            quant_auto.run_portfolio_backtest(self.db, "low_vol_value", pool="zz500", universe_mode="weekly", feed=self.feed)
+
+        with tempfile.TemporaryDirectory() as td:
+            app_p = Path(td) / "app.sqlite3"
+            _build_warmup_db(Path(td) / "research.sqlite3")
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_p) as app_db:
+                workbench_v2.ensure_v2_schema(app_db)
+                with _patch.object(quant_auto, "_load_live_stock_panel", side_effect=AssertionError("不得联网回退")):
+                    bt_weekly = quant_auto.run_portfolio_backtest(
+                        app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="weekly", feed=self.feed
+                    )
+                    bt_a36 = quant_auto.run_portfolio_backtest(
+                        app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="active36", feed=self.feed
+                    )
+                self.assertEqual(bt_weekly["universe_mode"], "pit_weekly")
+                self.assertEqual(bt_a36["universe_mode"], "pit_active36")
+                self.assertFalse(bt_weekly["has_survivorship_bias"])
+                self.assertEqual(bt_weekly["period_start"], days[pit_start_idx])
+                self.assertEqual(bt_weekly["period_start"], bt_a36["period_start"])
+                self.assertEqual(bt_weekly["period_end"], bt_a36["period_end"])
+                self.assertEqual(bt_weekly["trading_days"], bt_a36["trading_days"])
+                self.assertEqual([p["date"] for p in bt_weekly["equity_curve"]], [p["date"] for p in bt_a36["equity_curve"]])
+
+                bt_default = quant_auto.run_portfolio_backtest(
+                    app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, feed=self.feed
+                )
+                self.assertEqual(bt_default["universe_mode"], "pit_weekly")
+                self.assertEqual(bt_default["period_start"], days[62])
+                # 校验默认、weekly、active36 缓存三方隔离
+                bt_weekly_2 = quant_auto.run_portfolio_backtest(
+                    app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="weekly", feed=self.feed
+                )
+                self.assertEqual(bt_weekly_2["period_start"], days[pit_start_idx])
+
+                for umode in ("weekly", "active36"):
+                    with self.assertRaises(ValueError):
+                        quant_auto.run_portfolio_backtest(
+                            app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0,
+                            end_date=days[pit_start_idx + 10], universe_mode=umode, feed=self.feed,
+                        )
+
+        # 2) 中间周名单断档：weekly 与 active36 均必须继续报错
+        with tempfile.TemporaryDirectory() as td:
+            app_p = Path(td) / "app.sqlite3"
+            _build_warmup_db(Path(td) / "research.sqlite3", gap_day_idx=140)
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_p) as app_db:
+                workbench_v2.ensure_v2_schema(app_db)
+                for umode in ("weekly", "active36"):
+                    with self.assertRaises(ValueError):
+                        quant_auto.run_portfolio_backtest(
+                            app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode=umode, feed=self.feed
+                        )
+
+        # 3) 仅 1 只有效可交易成分股缺失成交额（NULL 或 0）：active36 必须报错，weekly 不依赖 amount 照常全池通过；停牌无成交额两者均放行
+        for tag, spec_bad, expect_err in (
+            ("partial_null_amount", (135, codes[3], None, 1, 50000.0), True),
+            ("partial_zero_amount", (135, codes[3], 0.0, 1, 50000.0), True),
+            ("halted_null_amount", (135, codes[3], None, 0, 0.0), False),
+        ):
+            with self.subTest(case=tag), tempfile.TemporaryDirectory() as td:
+                app_p = Path(td) / "app.sqlite3"
+                _build_warmup_db(Path(td) / "research.sqlite3", bad_amt=spec_bad)
+                quant_auto.invalidate_quant_caches()
+                with guanshi.connect(app_p) as app_db:
+                    workbench_v2.ensure_v2_schema(app_db)
+                    bt_wk_ok = quant_auto.run_portfolio_backtest(
+                        app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="weekly", feed=self.feed
+                    )
+                    self.assertEqual(bt_wk_ok["universe_mode"], "pit_weekly")
+                    self.assertEqual(bt_wk_ok["period_start"], days[pit_start_idx])
+                    if expect_err:
+                        with self.assertRaises(ValueError):
+                            quant_auto.run_portfolio_backtest(
+                                app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="active36", feed=self.feed
+                            )
+                    else:
+                        bt_ok = quant_auto.run_portfolio_backtest(
+                            app_db, "low_vol_value", pool="hs300", initial_cash=200_000.0, universe_mode="active36", feed=self.feed
+                        )
+                        self.assertEqual(bt_ok["universe_mode"], "pit_active36")
+
 
 if __name__ == "__main__":
     unittest.main()

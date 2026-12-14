@@ -599,6 +599,10 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
                                               force=bool(body.get("force")), user=user, feed=feed)
     if path == "/api/v2/ai/chat" and method == "POST":
         return workbench_v2.chat_stock_ai(db, body, user=user, feed=feed)
+    if path == "/api/v2/quant/tonight" and method == "GET":
+        import selection_lab
+        return selection_lab.tonight(db, workbench_v2._now_iso(feed),
+                                     owner=action_center.workspace(db, user))
     if path == "/api/v2/quant/selection" and method == "POST":
         import selection_lab
         return selection_lab.compare(db, body, feed)
@@ -615,6 +619,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             pool=body.get("pool"),
             params=body.get("params"),
             initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH),
+            universe_mode=body.get("universe_mode"),
             lookback_days=raw_lb,
             end_date=str(raw_end) if raw_end not in (None, "") else None,
             feed=feed,

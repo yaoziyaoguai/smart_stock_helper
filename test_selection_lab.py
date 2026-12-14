@@ -58,6 +58,106 @@ class SelectionTests(unittest.TestCase):
     def report(self, **params):
         return live_http.dispatch(self.db, 'POST', '/api/v2/quant/selection', {}, params, feed=self.feed)
 
+    def tonight(self, user=None):
+        return live_http.dispatch(self.db, 'GET', '/api/v2/quant/tonight', {}, {}, feed=self.feed, user=user)
+
+    def test_tonight_reads_adjacent_closed_days_without_orders_or_cross_user_rows(self):
+        from test_workday_experiment import CODES, seed_signals
+        a, b, c = CODES
+        seed_signals(self.db, '2026-12-07', {a: 82, b: 90})
+        seed_signals(self.db, '2026-12-08', {b: 93.47, c: 100, a: 80})
+        seed_signals(self.db, '2026-12-09', {a: 81})
+        self.db.execute("UPDATE v2_candidate_runs SET recorded_at='2026-12-08 15:15:00' WHERE snapshot_date='2026-12-08'")
+        self.db.execute("UPDATE v2_candidate_snapshots SET risk_flags_json=? WHERE code=?", (json.dumps(["风险"]), c))
+        self.db.commit()
+        changes = self.db.total_changes
+        data = self.tonight()
+        self.assertEqual((data["day"], data["previous"]), ('2026-12-08', '2026-12-07'))
+        rows = data["sources"][0]["rows"]
+        self.assertEqual([(r["code"], r["change"]) for r in rows], [(b, "up"), (c, "new"), (a, "held")])
+        self.assertEqual(rows[1]["risks"], ["风险"])
+        fee = round(100 * workbench_v2.calc_trade_fee(b, "buy", 18694))
+        self.assertEqual((rows[0]["minimum_fen"], rows[0]["fee_fen"]), (1869400 + fee, fee))
+        self.assertEqual([r["key"] for r in self.tonight(dict(role="user", id=19))["sources"]], ["quiet"])
+        self.assertEqual(self.db.total_changes, changes)
+
+    def test_tonight_unknown_empty_failed_version_and_backfill_are_distinct(self):
+        from test_workday_experiment import CODES, seed_signals
+        seed_signals(self.db, '2026-12-04', {CODES[1]: 10})
+        seed_signals(self.db, '2026-12-08', {CODES[0]: 20})
+        def swing():
+            return self.tonight()["sources"][0]
+        self.assertEqual(swing()["rows"][0]["change"], "first")
+        seed_signals(self.db, '2026-12-07', {}, status="empty_valid")
+        self.assertEqual(swing()["rows"][0]["change"], "new")
+        self.db.execute("UPDATE v2_candidate_runs SET status='failed' WHERE snapshot_date='2026-12-07'")
+        self.assertEqual(swing()["rows"][0]["change"], "first")
+        self.db.execute("DELETE FROM v2_candidate_runs WHERE snapshot_date='2026-12-07'")
+        seed_signals(self.db, '2026-12-07', {CODES[1]: 10})
+        self.db.execute("UPDATE v2_candidate_snapshots SET rule_version='old' WHERE snapshot_date='2026-12-07'")
+        self.assertEqual(swing()["rows"][0]["change"], "first")
+        self.db.execute("UPDATE v2_candidate_runs SET item_count=2 WHERE snapshot_date='2026-12-08'")
+        self.assertFalse(swing()["ready"])
+        self.db.execute("UPDATE v2_candidate_runs SET item_count=1,provenance='backfill' WHERE snapshot_date='2026-12-08'")
+        self.assertFalse(swing()["ready"])
+        self.assertEqual(lab.tonight(self.db, "2026-12-06 17:00:00", owner="local")["day"], "2026-12-04")
+        self.assertIsNone(lab.tonight(self.db, "2040-02-08 17:00:00", owner="local")["day"])
+
+    def test_tonight_requires_actual_forward_archive_and_contemporaneous_quiet_rank(self):
+        code = "sh.688001"
+        for day, mode in (("2026-12-07", "backfill"), ("2026-12-08", "forward")):
+            compact = guanshi.encoded(dict(date=day, source="BaoStock", stocks=[dict(code=code, name="合成")]))
+            self.db.execute("""INSERT INTO archives(day,mode,strategy,created,fingerprint,verified,origin,snapshot,compact,report)
+                VALUES(?,?,'fixture',?,'test',1,'provider',?,?,?)""",
+                (day, mode, day+" 20:31:00", compact, compact, guanshi.encoded({})))
+            self.db.execute("INSERT INTO selection_observations(day,version,recorded_at,revision,ranking) VALUES(?,?,?,?,?)",
+                            (day, lab.VERSION, day+" 20:32:00", "test", json.dumps({"quiet": [[code, 10]]})))
+        def latest(stamp):
+            return lab.tonight(self.db, stamp, owner="user:19")["sources"][0]
+        self.assertFalse(latest("2026-12-07 20:33:00")["ready"])
+        self.assertFalse(latest("2026-12-08 20:31:59")["ready"])
+        self.assertEqual(latest("2026-12-08 20:32:00")["rows"][0]["name"], "合成")
+
+        import action_center
+        from test_workday_experiment import seed_signals
+        seed_signals(self.db, day, {"sh.688002": 20, "sh.688003": 30, "sh.688004": 40, code: 10})
+        self.db.execute("UPDATE v2_candidate_snapshots SET risk_flags_json=? WHERE code=?", (json.dumps(["风险"]), code))
+        self.assertTrue(self.tonight()["sources"][-1]["rows"][0]["risks"])
+        self.assertEqual(latest("2026-12-08 20:34:00")["rows"][0]["risks"], [])
+        action_center.emit(self.db, "holding_risk", "held", 1, code=code, observed_at=day+" 20:35:00",
+                           reason="不可外传", owner="user:19")
+        self.assertEqual(latest("2026-12-08 20:34:59")["rows"][0]["risks"], [])
+        risks = latest("2026-12-08 20:35:00")["rows"][0]["risks"]
+        self.assertTrue(risks)
+        self.assertNotIn("不可外传", str(risks))
+        self.assertEqual(self.tonight(dict(role="user", id=17))["sources"][0]["rows"][0]["risks"], [])
+
+    def test_explicit_ranges_reject_damaged_week_list_benchmark_or_coverage(self):
+        days = build_history(self.history)
+        panel = qa._load_research_panel(self.db)
+        for mode in ("weekly", "active36"):
+            with self.subTest(mode=mode), patch.object(qa, "_load_research_panel", return_value=panel):
+                def run():
+                    return live_http.dispatch(self.db, "POST", "/api/v2/quant/backtest", {},
+                                              dict(strategy_id=lab.CONTROL, universe_mode=mode), feed=self.feed)
+                t = days.index(days[-2])
+                panel.member_counts[t] -= 1
+                with self.assertRaisesRegex(ValueError, "周名单不完整"):
+                    run()
+                panel.member_counts[t] += 1
+                bench = panel.series[qa.BENCHMARK_CODE].adj_close
+                price, bench[t] = bench[t], None
+                with self.assertRaisesRegex(ValueError, "基准"):
+                    run()
+                bench[t] = price
+                missing = [(s, s.close[t]) for s in panel.series.values() if not s.is_etf][:31]
+                for stock, _ in missing:
+                    stock.close[t] = None
+                with self.assertRaisesRegex(ValueError, "行情不足"):
+                    run()
+                for stock, value in missing:
+                    stock.close[t] = value
+
     def test_no_live_fallback_and_no_arbitrary_parameters(self):
         with patch.object(qa, '_load_live_stock_panel', side_effect=AssertionError):
             self.assertFalse(self.report()['ready'])

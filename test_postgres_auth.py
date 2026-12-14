@@ -679,6 +679,27 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
         _reset_pg_test_db(self.dsn)
         app.initialize(self.dsn)
 
+    def test_tonight_uses_current_schema_for_each_user(self):
+        import workbench_v2
+        from test_workbench_v2 import FakeMarketFeed
+        from test_workday_experiment import CODES, seed_signals
+        feed = FakeMarketFeed(datetime.fromisoformat("2026-12-09T10:00:00+08:00"), "2026-12-09")
+        with closing(app.connect(self.dsn)) as db:
+            owner = auth_service.ensure_admin_user(
+                db, email="owner@example.invalid", password="OwnerPassword!123", display_name="管理员")
+            member = auth_service.register_user(
+                db, email="member@example.invalid", password="MemberPass!123", display_name="成员",
+                invite_code=auth_service.get_auth_settings(db)["invite_code"])
+        for index, user in enumerate((owner, member)):
+            with closing(app.connect(self.dsn, user_schema=user["schema_name"])) as db:
+                workbench_v2.ensure_v2_schema(db, feed=feed)
+                with db_backend.transaction(db):
+                    seed_signals(db, "2026-12-08", {CODES[index]: 28})
+        for index, user in enumerate((owner, member)):
+            with closing(app.connect(self.dsn, user_schema=user["schema_name"])) as db:
+                data = live_http.dispatch(db, "GET", "/api/v2/quant/tonight", {}, {}, user=user, feed=feed)
+                self.assertEqual([row["code"] for row in data["sources"][0]["rows"]], [CODES[index]])
+
     def test_pg_immutability_triggers_and_multiuser_isolation(self):
         snap1 = make_snapshot("2026-12-03", previous="2026-12-02")
         snap2 = make_snapshot("2026-12-04", previous="2026-12-03")
