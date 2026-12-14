@@ -524,7 +524,8 @@ const SWR_FRESH_MS = 6000;
 const SWR_STALE_MS = 60000;
 const HOVER_PREFETCH_MS = 140;
 const MAX_PREFETCH_INFLIGHT = 2;
-const SCREENER_FIRST_BATCH = 20;
+const SCREENER_FIRST_BATCH_DESKTOP = 10;
+const SCREENER_FIRST_BATCH_MOBILE = 6;
 const SCREENER_CHUNK_SIZE = 24;
 const swrCache = new Map();
 const inflightGets = new Map();
@@ -559,7 +560,12 @@ function appendScreenerRows(tbody, seq, rows, start, renderRow) {
     tbody.insertAdjacentHTML('beforeend', html);
     if (start < rows.length) screenerFrame = requestAnimationFrame(flush);
   };
-  screenerFrame = requestAnimationFrame(flush);
+  // 首次回调仍在绘制前。先让首批显示，再从下一帧开始补榜。
+  screenerFrame = requestAnimationFrame(() => {
+    screenerFrame = null;
+    if (seq !== navGeneration || !tbody.isConnected) return;
+    screenerFrame = requestAnimationFrame(flush);
+  });
 }
 
 function sameWatchSnapshot(prev, next) {
@@ -681,6 +687,7 @@ function resetClientSessionState() {
     screen.classList.remove('watch-switching');
     screen.replaceChildren();
   }
+  byId('workspace-tools')?.replaceChildren();
   const badge = byId('user-badge');
   if (badge) {
     badge.textContent = '';
@@ -3749,8 +3756,10 @@ function consumePendingWatchFocus(screen, seq) {
   if (Guide.active()) return false;
   const banner = screen.querySelector('.stock-banner');
   if (!banner) return false;
-  const {top} = banner.getBoundingClientRect();
-  if (!isCompactWatchViewport() && top >= 60 && top <= window.innerHeight * 0.45) return false;
+  if (!isCompactWatchViewport()) {
+    const {top} = banner.getBoundingClientRect();
+    if (top >= 60 && top <= window.innerHeight * 0.45) return false;
+  }
   banner.scrollIntoView({block: 'start', behavior: 'auto'});
   return true;
 }
@@ -3758,7 +3767,6 @@ function consumePendingWatchFocus(screen, seq) {
 function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepLinkArchive = null) {
   let stockWs = initialStockWs;
   const prevMountedCode = lastWatchMountedCode;
-  screen.classList.remove('watch-switching');
   cachedBootstrap = boot;
   activeOrderDirty = false;
   currentCode = stockWs.detail.code;
@@ -3784,12 +3792,6 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   const initPriceVal = (detail.price !== null && detail.price !== undefined && Number.isFinite(Number(detail.price)))
     ? Number(detail.price).toFixed(pDigits)
     : '';
-
-  if (Array.isArray(boot.price_alerts)) {
-    syncGlobalPriceAlertsBadge(boot.price_alerts);
-  }
-  const prevRailEl = byId('watch-rail-list');
-  const prevRailScrollTop = (prevRailEl && prevRailEl.dataset.railTab === railTab) ? prevRailEl.scrollTop : 0;
 
   const degradedBannerHtml = accSummary.valuation_degraded
     ? `<div class="status-notice-banner warn"><div><span class="pill watch">估值保护中</span> ${escapeHtml(accSummary.valuation_note || '实时行情源短暂未响应，持仓沿用最近确认报价，日终净值曲线已保护锁定。')}</div></div>`
@@ -4018,6 +4020,13 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   const existingRight = screen.querySelector('.right-stack');
   const canReuseShell = Boolean(sameWatchSnapshot(screen._watchShell, snapshot)
     && existingStage && existingRight && screen.querySelector('#watch-rail-list') && screen.querySelector('#watch-actions'));
+
+  const prevRailEl = canReuseShell ? null : byId('watch-rail-list');
+  const prevRailScrollTop = prevRailEl?.dataset.railTab === railTab ? prevRailEl.scrollTop : 0;
+  screen.classList.remove('watch-switching');
+  if (Array.isArray(boot.price_alerts)) {
+    syncGlobalPriceAlertsBadge(boot.price_alerts);
+  }
 
   cleanupActiveChart();
   if (canReuseShell) {
@@ -4781,12 +4790,12 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     }
   };
 
-  // 全部 DOM 写入完成后统一执行布局读取、首帧 K 线绘制与单次定位，避免读写交替引发布局抖动。
+  // 先定位再按当前容器尺寸画图，避免写入图表指标后又同步读取布局。
   if (!canReuseShell && railListEl && prevRailScrollTop > 0) {
     railListEl.scrollTop = prevRailScrollTop;
   }
-  mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, lv, currentSubInd, getChartMarkers(stockWs));
   consumePendingWatchFocus(screen, seq);
+  mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, lv, currentSubInd, getChartMarkers(stockWs));
 }
 
 function bindSectorJumps(root) {
@@ -4966,7 +4975,10 @@ function mountScreenerDom(screen, seq, data) {
       </tr>
     `;
   };
-  const firstBatchEnd = Math.min(initialRows.length, SCREENER_FIRST_BATCH);
+  const firstBatchEnd = Math.min(
+    initialRows.length,
+    isCompactWatchViewport() ? SCREENER_FIRST_BATCH_MOBILE : SCREENER_FIRST_BATCH_DESKTOP,
+  );
   const rowsHtml = firstBatchEnd > 0
     ? initialRows.slice(0, firstBatchEnd).map((row, i) => renderRow(row, i)).join('')
     : '';
@@ -9715,9 +9727,12 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
 
   const selection = route === 'screener' && params.get('view') === 'selection';
   document.body.dataset.view = selection ? 'selection' : route;
-  byId('workspace-tools').replaceChildren();
+  // 先确定工具栏高度，防止定位后页面又下移。冷启动和依赖凭证内容的教学仍等数据就绪。
+  const toolsReady = sessionChecked && ['watch','screener','review'].includes(view);
+  if (toolsReady) Guide.paint(view);
+  else byId('workspace-tools').replaceChildren();
   if (!selection && tryPaintRouteFromCache(route, params, screen, seq, routeCtx)) {
-    Guide.paint(view);
+    if (!toolsReady) Guide.paint(view);
     Guide.ready();
     return;
   }
@@ -9866,7 +9881,7 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
     clearTimeout(slowHint);
     if (seq === navGeneration && !redirectingToAuth) {
       screen.setAttribute('aria-busy', 'false');
-      Guide.paint(route === 'periodic' && byId('sim-summary') ? 'simulation' : view);
+      if (!toolsReady) Guide.paint(route === 'periodic' && byId('sim-summary') ? 'simulation' : view);
       Guide.ready();
     }
   }

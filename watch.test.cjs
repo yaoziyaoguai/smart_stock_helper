@@ -1048,7 +1048,7 @@ test('选股分帧补齐、刷新接续与切页取消不混入旧行', () => {
   };
   runInNewContext(js.slice(js.indexOf('let screenerFrame ='),js.indexOf('function syncGlobalPriceAlertsBadge')),ctx);
   const rows = Array.from({length:120},(_,i)=>'旧'+i);
-  const output = rows.slice(0,20);
+  const output = rows.slice(0,6);
   const body = {isConnected:true,insertAdjacentHTML(where,html) {
     assert.equal(where,'beforeend');
     output.push(...html.trim().split(' '));
@@ -1065,25 +1065,34 @@ test('选股分帧补齐、刷新接续与切页取消不混入旧行', () => {
   };
   paint(rows);
   step();
-  assert.equal(output.length,44);
-  const fresh = rows.map((v,i)=>i<44 ? v : '新'+i);
+  assert.equal(output.length,6, '首批要单独留出一次绘制机会');
+  step();
+  assert.equal(output.length,30);
+  const fresh = rows.map((v,i)=>i<30 ? v : '新'+i);
   paint(fresh);
-  for (let i=0;i<4;i++) step();
+  for (const count of [30,54,78,102,120]) {
+    step();
+    assert.equal(output.length,count);
+  }
   assert.deepEqual(output,fresh);
   assert.equal(queue.size,0);
-  output.length=20;
-  paint(rows);
-  ctx.cancelScreenerChunkRender();
-  assert.equal(queue.size,0);
-  paint(rows);
-  ctx.navGeneration++;
-  step();
-  ctx.navGeneration=1;
-  paint(rows);
-  body.isConnected=false;
-  step();
-  assert.equal(output.length,20);
-  assert.equal(queue.size,0);
+  output.length=6;
+  for (const beforeAppend of [false,true]) {
+    for (const reason of ['cancel','navigate','detach']) {
+      ctx.navGeneration=1;
+      body.isConnected=true;
+      paint(rows);
+      if (beforeAppend) step();
+      if (reason==='cancel') ctx.cancelScreenerChunkRender();
+      else {
+        if (reason==='navigate') ctx.navGeneration++;
+        if (reason==='detach') body.isConnected=false;
+        step();
+      }
+      assert.equal(output.length,6);
+      assert.equal(queue.size,0,reason);
+    }
+  }
 });
 
 test('看盘只在同账户、同一快照、同版本和提示不变时局部更新', () => {

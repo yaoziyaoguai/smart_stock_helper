@@ -137,9 +137,15 @@ const Guide = (() => {
       (summary ? row([['simulation','#periodic?source=simulation','模拟盘归因'],['periodic','#periodic?source=personal','实盘凭证复盘']],'复盘数据来源',view) : '');
   }
   let current, waiting, running, bubble, ring, tipButton, popup, frame;
+  let paintedHtml = '';
   function paint(view) {
     current = view;
-    byId('workspace-tools').innerHTML = tabs(view) + Onboarding.tip(view);
+    const host = byId('workspace-tools');
+    const next = tabs(view) + Onboarding.tip(view);
+    if (!host.childElementCount || paintedHtml !== next) {
+      host.innerHTML = next;
+      paintedHtml = next;
+    }
     if (waiting && waiting.view !== view) waiting = null;
   }
   function ready() {
@@ -172,6 +178,7 @@ const Guide = (() => {
     const path = byId('workspace-tools').querySelector('.lesson-path');
     if (!path) return;
     stop(false);
+    paintedHtml = '';
     path.innerHTML = pathItems(current);
   }
   function how(view, folded) {

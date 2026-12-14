@@ -74,7 +74,9 @@ async function run(browser) {
       const box = s => document.querySelector(s).getBoundingClientRect();
       const h = box('.stock-code-sub'), k = box('#kline-stage canvas');
       const chart = document.querySelector('#kline-stage canvas');
-      const drawn = chart.width === Math.round(chart.parentElement.clientWidth * devicePixelRatio)
+      const drawn = chart.width > 0 && chart.height > 0
+        && chart.width === Math.round(chart.parentElement.clientWidth * devicePixelRatio)
+        && chart.height === Math.round(chart.parentElement.clientHeight * devicePixelRatio)
         && !!document.querySelector('#chart-hud').textContent.trim();
       const nav = box('a[data-route="watch"]');
       const bottom = nav.top > innerHeight / 2 ? nav.top : innerHeight;
@@ -100,7 +102,12 @@ async function run(browser) {
       const table = document.getElementById('screener-tbody');
       if (table?.rows.length && !seen.has(table)) {
         seen.add(table);
-        window.batches.push(table.rows.length);
+        const batch = {mounted:table.rows.length};
+        window.batches.push(batch);
+        // 观察表格挂载后的第一次绘制机会，防止补榜又挤进首帧。
+        requestAnimationFrame(() => {
+          if (table.isConnected) batch.firstFrame = table.rows.length;
+        });
       }
     }).observe(document, {childList:true,subtree:true});
   });
@@ -138,6 +145,7 @@ async function run(browser) {
     await find('#qo-submit').waitFor();
   }
   await find('#quick-order-form').evaluate(form => { window.previousOrder = form; });
+  await find('#workspace-tools [data-lesson="watch"]').evaluate(el=>{ window.watchLesson = el; });
   release = hold('/api/v2/stock',slow);
   const delayed = page.waitForRequest(req => new URL(req.url()).searchParams.get('code') === slow);
   await click(pick(slow));
@@ -187,6 +195,19 @@ async function run(browser) {
   await click(pick(first));
   await ready(first);
   await geometry('cached');
+  assert.ok(await page.evaluate(()=>window.watchLesson.isConnected),
+    '同一看盘页连续切股不应拆掉教学栏');
+  // 视口改变后，缓存切股也必须用当前舞台尺寸绘制。
+  const viewport = page.viewportSize();
+  await page.setViewportSize({...viewport, width:mobile ? 360 : 1200});
+  await frames();
+  await geometry('resized');
+  if (mobile) await click(find('#mob-focus-rail-btn'));
+  await click(pick(fast));
+  await ready(fast);
+  await geometry('resized-switch');
+  await page.setViewportSize(viewport);
+  await frames();
   // 模拟离开页面 7 秒后返回，先看缓存，再放行完全相同的响应或一份变化的榜单。
   for (const changed of [false,true]) {
     await nav('review');
@@ -240,7 +261,12 @@ async function run(browser) {
     }
   }
   const batches = await page.evaluate(()=>window.batches);
-  assert.ok(batches.length >= 3 && batches.every(n=>n>0 && n<120), JSON.stringify(batches));
+  const head = mobile ? 6 : 10;
+  assert.ok(batches.length >= 3 && batches.every(b=>b.mounted===head), JSON.stringify(batches));
+  assert.ok(batches.filter(b=>b.firstFrame!==undefined).length>=2, JSON.stringify(batches));
+  for (const batch of batches) {
+    if (batch.firstFrame!==undefined) assert.equal(batch.firstFrame, head, JSON.stringify(batches));
+  }
   // 首次刷新有变化必须可见。第二次刷新前输入委托，迟到数据不能清空草稿或抢走焦点。
   for (const editing of [false, true]) {
     alternateName = editing ? '等待确认' : '报价已刷新';
