@@ -230,4 +230,8 @@ evidence="$(mktemp -d)"
 
 [CI 镜像检查](.github/workflows/ci-cd.yml)和[部署预检](scripts/deploy-guanshi.sh)都会加载周月复盘和上班族实验的接口。候选镜像缺少这些模块或导入项时，部署会在备份和切换线上容器前停止。
 
+### 体验设计归档
+
+[首次使用图文走查](docs/first-session-walkthrough.md)和[新手教学审计](docs/ux-onboarding-audit.md)记录了 `f120abf` 版本的旧界面和改进建议。截图均来自隔离的演示账户。当前操作请以工作台里的「玩法引导」为准。
+
 [产品与验收记录](PRODUCT.md) · [MIT 许可证](LICENSE)
