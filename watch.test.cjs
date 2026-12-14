@@ -1036,3 +1036,64 @@ test('手机切股即时反馈、旧股 inert 锁定、左栏可继续点击、�
   assert.match(liveSrc, /ActionCenter\.clearCache/);
   assert.match(liveSrc, /if \(nextSig !== prevSig\)/);
 });
+
+test('选股分帧补齐、刷新接续与切页取消不混入旧行', () => {
+  const js = readFileSync(join(__dirname,'live.js'),'utf8');
+  const queue = new Map();
+  let id = 0;
+  const ctx = {
+    navGeneration:1, SCREENER_CHUNK_SIZE:24,
+    requestAnimationFrame(fn){ queue.set(++id,fn); return id; },
+    cancelAnimationFrame(n){ queue.delete(n); }
+  };
+  runInNewContext(js.slice(js.indexOf('let screenerFrame ='),js.indexOf('function syncGlobalPriceAlertsBadge')),ctx);
+  const rows = Array.from({length:120},(_,i)=>'旧'+i);
+  const output = rows.slice(0,20);
+  const body = {isConnected:true,insertAdjacentHTML(where,html) {
+    assert.equal(where,'beforeend');
+    output.push(...html.trim().split(' '));
+  }};
+  const paint = data => ctx.appendScreenerRows(body,1,data,output.length,(r,i)=>{
+    assert.equal(data[i],r);
+    return r+' ';
+  });
+  const step = () => {
+    assert.equal(queue.size,1);
+    const [n,fn] = queue.entries().next().value;
+    queue.delete(n);
+    fn();
+  };
+  paint(rows);
+  step();
+  assert.equal(output.length,44);
+  const fresh = rows.map((v,i)=>i<44 ? v : '新'+i);
+  paint(fresh);
+  for (let i=0;i<4;i++) step();
+  assert.deepEqual(output,fresh);
+  assert.equal(queue.size,0);
+  output.length=20;
+  paint(rows);
+  ctx.cancelScreenerChunkRender();
+  assert.equal(queue.size,0);
+  paint(rows);
+  ctx.navGeneration++;
+  step();
+  ctx.navGeneration=1;
+  paint(rows);
+  body.isConnected=false;
+  step();
+  assert.equal(output.length,20);
+  assert.equal(queue.size,0);
+});
+
+test('看盘只在同账户、同一快照、同版本和提示不变时局部更新', () => {
+  const js = readFileSync(join(__dirname,'live.js'),'utf8');
+  const ctx = {};
+  runInNewContext(js.slice(js.indexOf('function sameWatchSnapshot'),js.indexOf('function syncGlobalPriceAlertsBadge')),ctx);
+  const snapshot = {boot:{},epoch:5,userId:1,deepLinkBannerHtml:'',degradedBannerHtml:''};
+  assert.equal(ctx.sameWatchSnapshot(null,snapshot),false);
+  assert.equal(ctx.sameWatchSnapshot(snapshot,{...snapshot}),true);
+  for (const change of [{boot:{}},{epoch:6},{userId:2},{deepLinkBannerHtml:'历史'},{degradedBannerHtml:'估值保护'}]) {
+    assert.equal(ctx.sameWatchSnapshot(snapshot,{...snapshot,...change}),false);
+  }
+});

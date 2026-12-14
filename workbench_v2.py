@@ -5937,12 +5937,26 @@ def screen_pool(
         str(r["code"]) for r in db.execute("SELECT code FROM v2_watchlist ORDER BY sort_order ASC").fetchall()
     ]
     watch_set = set(watch_codes)
+    is_real_feed = type(feed) is market_feed.MarketFeed
+    # 首次打开普通榜单时，两份公共行情互不依赖。沿用各自的缓存、熔断及备用源。
+    # 命中缓存、自选、板块穿透和需要额外核验的查询都保持原来的读取顺序。
+    parallel_sectors = (
+        is_real_feed and bcode is None and norm_pool != "watchlist"
+        and not (enrich_bars or above_ma20 or exclude_event_risk)
+        and feed._cache.inspect("sectors:list")[0] == "miss"
+        and feed._cache.inspect(f"pool:{norm_pool}")[0] == "miss"
+    )
+    sector_job = _EXEC.submit(feed.list_sectors, 24) if parallel_sectors else None
     raw_items = feed.pool_snapshot(norm_pool, watch_codes=watch_codes)
+
+    def read_sectors():
+        if sector_job is not None:
+            return sector_job.result()
+        return feed.list_sectors(24) if is_real_feed and bcode is None else feed.list_sectors()
 
     can_cache = norm_pool != "watchlist" and len(raw_items) > 0
     risk = dict(status='disabled', checked=[], unknown={}, excluded=[], flags={}, cached_announcements=[],
                 sources={}, rule='未启用排雷', version=None, fetched_at=None)
-    is_real_feed = type(feed) is market_feed.MarketFeed
     feed_key = weakref.ref(feed)
     cache_key = (feed_key, norm_pool, mode)
     cached_scored: list[dict] | None = None
@@ -6014,7 +6028,7 @@ def screen_pool(
         # 释放全局锁后再调用 list_sectors（可能触发网络 I/O）及组装响应，防止慢请求阻塞全站选股。
         if q_hit_matched is not None:
             _, _, total_cnt_c, matched_cnt_c, counts_c, inds_c, tmpl_rows = q_hit_matched
-            sectors_list_c = feed.list_sectors(24) if (is_real_feed and bcode is None) else feed.list_sectors()
+            sectors_list_c = read_sectors()
             pool_opts_c = [dict(p) for p in _POOL_OPTIONS]
             if bcode is not None:
                 sec_hit_c = next((sec for sec in sectors_list_c if sec.get("board_code") == bcode), None)
@@ -6273,7 +6287,7 @@ def screen_pool(
     ]
 
     sector_name_resolved: str | None = None
-    sectors_list = feed.list_sectors(24) if (is_real_feed and bcode is None) else feed.list_sectors()
+    sectors_list = read_sectors()
     if bcode is not None:
         sec_hit = next((sec for sec in sectors_list if sec.get("board_code") == bcode), None)
         if sec_hit is not None:

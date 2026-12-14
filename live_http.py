@@ -938,10 +938,23 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, RequestHandlerClass, *, max_workers: int = 48):
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="guanshi-http")
+        self._worker = threading.local()
         super().__init__(server_address, RequestHandlerClass)
 
     def process_request(self, request, client_address):
-        self._executor.submit(self.process_request_thread, request, client_address)
+        accepted = time.perf_counter()
+
+        def run_connection():
+            self._worker.queue_ms = round((time.perf_counter() - accepted) * 1000)
+            self.process_request_thread(request, client_address)
+
+        self._executor.submit(run_connection)
+
+    def take_queue_ms(self) -> int:
+        # 同一连接上的后续请求不经过线程池排队，不能把空闲时间算进去。
+        elapsed = self._worker.queue_ms
+        self._worker.queue_ms = 0
+        return elapsed
 
     def server_close(self):
         try:
@@ -1045,25 +1058,31 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def as_json(self, status, data, *, extra_headers=None, app_started=None):
-            if app_started is not None:
+        def as_json(self, status, data, *, extra_headers=None, timings=None):
+            if timings is not None:
                 encode_started = time.perf_counter()
             raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
             hdrs = list(extra_headers) if extra_headers is not None else []
             if len(raw) >= GZIP_MIN_BYTES:
                 hdrs.append(("Vary", "Accept-Encoding"))
                 if _accepts_gzip(self.headers.get("Accept-Encoding")):
+                    # 日 K 和选股行有大量重复字段。只对四个首屏读取提高压缩率。
+                    level = 5 if timings is not None else 1
                     if hasattr(zlib, "ZLIB_RUNTIME_VERSION") and tuple(int(x) for x in os.sys.version_info[:2]) >= (3, 11):
-                        raw = zlib.compress(raw, level=1, wbits=31)
+                        raw = zlib.compress(raw, level=level, wbits=31)
                     else:
-                        c_obj = zlib.compressobj(1, zlib.DEFLATED, 31)
+                        c_obj = zlib.compressobj(level, zlib.DEFLATED, 31)
                         raw = c_obj.compress(raw) + c_obj.flush()
                     hdrs.append(("Content-Encoding", "gzip"))
-            if app_started is not None:
-                # 只发两段整数毫秒，不携带账号、证券、查询参数或数据源明细。
+            if timings is not None:
+                # 仅成功的工作台读取返回整数毫秒，不带身份、证券、查询参数或数据源。
+                queue_ms, db_started, auth_started, app_started = timings
+                db_ms = round((auth_started - db_started) * 1000)
+                auth_ms = round((app_started - auth_started) * 1000)
                 app_ms = round((encode_started - app_started) * 1000)
                 encode_ms = round((time.perf_counter() - encode_started) * 1000)
-                hdrs.append(("Server-Timing", f"app;dur={app_ms}, encode;dur={encode_ms}"))
+                hdrs.append(("Server-Timing", f"app;dur={app_ms}, encode;dur={encode_ms}, "
+                             f"queue;dur={queue_ms}, db;dur={db_ms}, auth;dur={auth_ms}"))
             self.reply(
                 status,
                 raw,
@@ -1283,6 +1302,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
             raise app.NotFound("没有这个接口")
 
         def handle_request(self):
+            queue_ms = self.server.take_queue_ms()
             url = urlsplit(self.path)
             req_host = self.headers.get("Host", "").strip().lower()
             allowed_map = self._allowed_map()
@@ -1389,7 +1409,10 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         if not isinstance(body, dict):
                             raise ValueError("提交内容应为 JSON 对象")
                 query = {k: v[-1] for k,v in parse_qs(url.query).items()}
+                timed = self.command == "GET" and url.path in _TIMED_READS
+                db_started = time.perf_counter() if timed else None
                 with closing(app.connect(path)) as db:
+                    auth_started = time.perf_counter() if timed else None
                     if url.path.startswith("/api/auth/"):
                         self._handle_auth_api(db, url.path, body)
                         return
@@ -1424,8 +1447,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         alert_test_limiter.record_failure(alert_bucket)
                         if str(path) != ":memory:":
                             run_detached_alert_test = True
-                    timed = self.command == "GET" and url.path in _TIMED_READS
-                    app_started = time.perf_counter() if timed else None
+                    timings = (queue_ms, db_started, auth_started, time.perf_counter()) if timed else None
                     if not run_detached_alert_test:
                         data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user, external=True)
                 if run_detached_alert_test:
@@ -1437,7 +1459,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 elif isinstance(data, bytes):
                     self.reply(200, data, "text/csv; charset=utf-8", download="guanshi-training.csv" if url.path == "/api/training" else "guanshi-prices.csv")
                 else:
-                    self.as_json(200, data, app_started=app_started)
+                    self.as_json(200, data, timings=timings)
             except (auth_service.RateLimitError, auth_service.QuotaExceededError) as exc:
                 if not body_consumed:
                     self.close_connection = True

@@ -200,13 +200,25 @@ node --test
 
 桌面和手机触控视口的注册、引导与隔离验收使用已有的 Playwright 和 Chrome。设置 `GUANSHI_AUDIT_PLAYWRIGHT` 为本机 Playwright 模块目录、`GUANSHI_AUDIT_CHROME` 为 Chrome 可执行文件，指定全新的证据目录后运行 `.venv/bin/python -IB scripts/check_ui.py --case onboarding --evidence-dir <新目录>`。将 `--case onboarding` 换为 `--case selection` 可核验键盘导航、不同屏宽、迟到响应、月度跳转、曲线和预算。使用 `--case tours` 核对新旧入口、触控和键盘教学以及聚光灯遮挡，使用 `--case ledger` 从候选跟单逐笔跳转到原单再返回。各场景分别指定证据目录。脚本只启动本地测试服务，使用临时数据库和模拟行情。
 
-切股与刷新回归使用同一套临时账户和模拟行情。下面的检查会故意延迟第一只股票的响应，再切到另一只，核对当前代码、K 线可见范围、旧表单隔离和后台刷新行为。
+切股与刷新回归使用同一套临时账户和模拟行情。下面的检查会故意延迟第一只股票的响应，再切到另一只，核对当前代码、K 线可见范围、键盘焦点、旧表单隔离和后台刷新行为。还会检查 120 行选股榜的分批加载、末行报价、手机卡片和对比篮。
 
 ```sh
 .venv/bin/python -IB scripts/check_ui.py --case latency --evidence-dir "$(mktemp -d)/latency"
 ```
 
-排查线上等待时，在浏览器网络面板查看 `/api/v2/bootstrap`、`stock`、`screener`、`review` 四个读取接口的 `Server-Timing` 响应头。`app` 记录鉴权后处理请求至准备编码的用时，包含等待行情源的时间。`encode` 记录 JSON 编码和可选压缩的用时，单位均为毫秒。浏览器收到完整响应后还要更新页面，复测时请分别记录缓存首绘和新数据到屏时间。
+### 切股时等得久，怎样看时间花在哪了？
+
+在发生等待的标签页打开「设置 → 最近请求耗时」，可查看浏览器保留的最多 6 条看盘、个股、选股、复盘请求。只显示有完整计时的成功响应，包含后台刷新。浏览器不支持计时或没有记录时不显示。诊断只读本页记录，不上传操作历史。
+
+网络面板中对应接口的 `Server-Timing` 均以毫秒计。`queue` 是新连接等待应用线程的时间，复用连接为 0。`db` 是获取数据库连接的时间，查询本身计入所在阶段。`auth` 包含会话与权限核对，`app` 包含业务计算及等候行情，`encode` 包含 JSON 编码与压缩。请求总耗时还包括网络、代理和未计时的环节。评估操作体感时，另记点击到目标内容绘制的时间，区分缓存先显示与后台更新。
+
+若服务端只用了几百毫秒，请求却耗时数秒，可在终端对同一公开健康接口做一次对照。第二条命令只在本次请求中为该域名跳过终端代理。两条命令均无需登录，也不会修改代理配置。浏览器和终端可能走不同线路。
+
+```sh
+host=stock.wangjinkun333.me
+curl -fsS --max-time 15 -o /dev/null -w '首字节 %{time_starttransfer} 秒，总计 %{time_total} 秒\n' "https://$host/api/livez"
+curl -fsS --max-time 15 --noproxy "$host" -o /dev/null -w '首字节 %{time_starttransfer} 秒，总计 %{time_total} 秒\n' "https://$host/api/livez"
+```
 
 个人账本和周月复盘另有两组双端检查。它们使用临时库，核对历史金额、凭证版本、教学结束后的焦点和账本数据。
 

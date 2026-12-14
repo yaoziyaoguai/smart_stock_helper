@@ -524,6 +524,8 @@ const SWR_FRESH_MS = 6000;
 const SWR_STALE_MS = 60000;
 const HOVER_PREFETCH_MS = 140;
 const MAX_PREFETCH_INFLIGHT = 2;
+const SCREENER_FIRST_BATCH = 20;
+const SCREENER_CHUNK_SIZE = 24;
 const swrCache = new Map();
 const inflightGets = new Map();
 const pkCompareMap = new Map();
@@ -538,6 +540,32 @@ let pendingWatchFocus = null;
 let watchRailReturn = null;
 let lastRenderedRoute = null;
 let lastWatchMountedCode = null;
+let screenerFrame = null;
+
+function cancelScreenerChunkRender() {
+  if (screenerFrame !== null) cancelAnimationFrame(screenerFrame);
+  screenerFrame = null;
+}
+
+function appendScreenerRows(tbody, seq, rows, start, renderRow) {
+  cancelScreenerChunkRender();
+  if (start >= rows.length) return;
+  const flush = () => {
+    screenerFrame = null;
+    if (seq !== navGeneration || !tbody.isConnected) return;
+    const end = Math.min(rows.length, start + SCREENER_CHUNK_SIZE);
+    let html = '';
+    for (; start < end; start++) html += renderRow(rows[start], start);
+    tbody.insertAdjacentHTML('beforeend', html);
+    if (start < rows.length) screenerFrame = requestAnimationFrame(flush);
+  };
+  screenerFrame = requestAnimationFrame(flush);
+}
+
+function sameWatchSnapshot(prev, next) {
+  return Boolean(prev && prev.boot === next.boot && prev.epoch === next.epoch && prev.userId === next.userId
+    && prev.deepLinkBannerHtml === next.deepLinkBannerHtml && prev.degradedBannerHtml === next.degradedBannerHtml);
+}
 
 function syncGlobalPriceAlertsBadge(alerts) {
   if (Array.isArray(alerts)) {
@@ -621,6 +649,7 @@ function invalidateDataCache() {
 
 function resetClientSessionState() {
   navGeneration += 1;
+  cancelScreenerChunkRender();
   reviewOrderOrigin = null;
   pendingWatchFocus = null;
   watchRailReturn = null;
@@ -648,6 +677,7 @@ function resetClientSessionState() {
   closeGuideModal();
   const screen = byId('screen');
   if (screen) {
+    screen._watchShell = null;
     screen.classList.remove('watch-switching');
     screen.replaceChildren();
   }
@@ -3727,6 +3757,7 @@ function consumePendingWatchFocus(screen, seq) {
 
 function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepLinkArchive = null) {
   let stockWs = initialStockWs;
+  const prevMountedCode = lastWatchMountedCode;
   screen.classList.remove('watch-switching');
   cachedBootstrap = boot;
   activeOrderDirty = false;
@@ -3771,32 +3802,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       ? `自选跟踪 · <span class="pill ${escapeHtml(watchEntry.radar_tone || 'neutral')}">${escapeHtml(watchEntry.radar_tag)}</span> · 关注带 <b>${fmtNum(lv.entry_low)}–${fmtNum(lv.entry_high)}</b>`
       : `关注支撑 <b>${fmtNum(lv.entry_low)}–${fmtNum(lv.entry_high)}</b> · 压力 <b class="up">${fmtNum(lv.resistance_price)}</b> · 止损 <b class="down">${fmtNum(lv.stop_loss_price)}</b>`);
 
-  screen.innerHTML = `
-    ${renderMarketStripHtml(boot.overview)}
-    <section class="v2-card ac-preview" id="watch-actions" aria-label="今日行动"><a href="#actions">今日行动 →</a></section>
-    ${deepLinkBannerHtml}
-    ${degradedBannerHtml}
-    <section class="v2-card onboard-strip" id="onboard-strip" aria-label="上手引导" aria-live="polite" hidden></section>
-
-    <div class="terminal-grid">
-      <!-- 左栏：自选 / 持仓 / 活跃热榜 -->
-      <aside class="v2-card rail-card" id="watch-rail-card" aria-label="快捷标的切换">
-        <div class="rail-tabs">
-          <button type="button" data-rail="watch" class="${railTab === 'watch' ? 'active' : ''}">自选 (${boot.watchlist.length})</button>
-          <button type="button" data-rail="pos" class="${railTab === 'pos' ? 'active' : ''}">持仓 (${boot.account.positions.length})</button>
-          <button type="button" data-rail="hot" class="${railTab === 'hot' ? 'active' : ''}">活跃榜</button>
-        </div>
-        <div class="rail-filter-bar" id="watch-rail-filters" ${railTab === 'watch' ? '' : 'hidden'}>
-          <button type="button" class="rail-filter-pill${watchRailFilter === 'all' ? ' active' : ''}" data-rail-filter="all">全部</button>
-          <button type="button" class="rail-filter-pill${watchRailFilter === 'signal' ? ' active' : ''}" data-rail-filter="signal" title="筛选触达低吸区、临近计划价、破止损位或提醒触发的自选股">重点信号</button>
-          <button type="button" class="rail-filter-pill${watchRailFilter === 'plan' ? ' active' : ''}" data-rail-filter="plan" title="已制定待核验明日计划的自选股">有计划</button>
-          <button type="button" class="rail-filter-pill${watchRailFilter === 'pos' ? ' active' : ''}" data-rail-filter="pos" title="已持仓的自选股">已持仓</button>
-        </div>
-        <ul class="rail-list" id="watch-rail-list"></ul>
-      </aside>
-
-      <!-- 中栏：个股盘口 + 交互式分时/蜡烛K线 + 基本面六宫格 -->
-      <section class="stage-stack" aria-label="个股图表与基本面">
+  const stageHtml = `
         <div class="v2-card stock-banner">
           <div class="stock-banner-top">
             <div class="stock-id-group">
@@ -3888,10 +3894,9 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
             <div class="fund-cell"><span>净利同比增速</span><strong class="${signClass(detail.net_profit_yoy)}">${fmtPct(detail.net_profit_yoy, 1)}</strong></div>
           </div>
         </div>
-      </section>
+  `;
 
-      <!-- 右栏：0-100 四维评分 + 快捷模拟下单 + Gemini AI 诊断 -->
-      <aside class="right-stack" aria-label="量化评估与交易决策">
+  const rightHtml = `
         <div class="v2-card side-card evaluation">
           <h2><span>多维量化评估</span><span class="board-tag">${escapeHtml(score.mode_label)}</span></h2>
           <div class="score-header">
@@ -4005,11 +4010,57 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
             <button type="submit" class="v2-btn sm primary">提问</button>
           </form>
         </div>
-      </aside>
-    </div>
   `;
 
-  bindSectorJumps(screen);
+  // 同账户、同批次 boot 快照下切股仅替换中栏与右栏，保留顶部大盘/板块条、行动条与左栏列表。
+  const snapshot = {boot, userId: currentUser?.id, epoch: cacheEpoch, deepLinkBannerHtml, degradedBannerHtml};
+  const existingStage = screen.querySelector('.stage-stack');
+  const existingRight = screen.querySelector('.right-stack');
+  const canReuseShell = Boolean(sameWatchSnapshot(screen._watchShell, snapshot)
+    && existingStage && existingRight && screen.querySelector('#watch-rail-list') && screen.querySelector('#watch-actions'));
+
+  cleanupActiveChart();
+  if (canReuseShell) {
+    existingStage.inert = false;
+    existingRight.inert = false;
+    existingStage.innerHTML = stageHtml;
+    existingRight.innerHTML = rightHtml;
+  } else {
+    screen.innerHTML = `
+      ${renderMarketStripHtml(boot.overview)}
+      <section class="v2-card ac-preview" id="watch-actions" aria-label="今日行动"><a href="#actions">今日行动 →</a></section>
+      ${deepLinkBannerHtml}
+      ${degradedBannerHtml}
+      <section class="v2-card onboard-strip" id="onboard-strip" aria-label="上手引导" aria-live="polite" hidden></section>
+
+      <div class="terminal-grid">
+        <!-- 左栏：自选 / 持仓 / 活跃热榜 -->
+        <aside class="v2-card rail-card" id="watch-rail-card" aria-label="快捷标的切换">
+          <div class="rail-tabs">
+            <button type="button" data-rail="watch" class="${railTab === 'watch' ? 'active' : ''}">自选 (${boot.watchlist.length})</button>
+            <button type="button" data-rail="pos" class="${railTab === 'pos' ? 'active' : ''}">持仓 (${boot.account.positions.length})</button>
+            <button type="button" data-rail="hot" class="${railTab === 'hot' ? 'active' : ''}">活跃榜</button>
+          </div>
+          <div class="rail-filter-bar" id="watch-rail-filters" ${railTab === 'watch' ? '' : 'hidden'}>
+            <button type="button" class="rail-filter-pill${watchRailFilter === 'all' ? ' active' : ''}" data-rail-filter="all">全部</button>
+            <button type="button" class="rail-filter-pill${watchRailFilter === 'signal' ? ' active' : ''}" data-rail-filter="signal" title="筛选触达低吸区、临近计划价、破止损位或提醒触发的自选股">重点信号</button>
+            <button type="button" class="rail-filter-pill${watchRailFilter === 'plan' ? ' active' : ''}" data-rail-filter="plan" title="已制定待核验明日计划的自选股">有计划</button>
+            <button type="button" class="rail-filter-pill${watchRailFilter === 'pos' ? ' active' : ''}" data-rail-filter="pos" title="已持仓的自选股">已持仓</button>
+          </div>
+          <ul class="rail-list" id="watch-rail-list"></ul>
+        </aside>
+
+        <!-- 中栏：个股盘口 + 交互式分时/蜡烛K线 + 基本面六宫格 -->
+        <section class="stage-stack" aria-label="个股图表与基本面">${stageHtml}</section>
+
+        <!-- 右栏：0-100 四维评分 + 快捷模拟下单 + Gemini AI 诊断 -->
+        <aside class="right-stack" aria-label="量化评估与交易决策">${rightHtml}</aside>
+      </div>
+    `;
+    bindSectorJumps(screen);
+  }
+  screen._watchShell = snapshot;
+
   const modeKey = `guanshi_watch_full:${currentUser?.id ?? 'local'}`;
   const switcher = byId('watch-layout');
   function setLayout(full) {
@@ -4032,11 +4083,62 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   byId('score-reading').ontoggle = ev => {
     if (ev.currentTarget.open) Onboarding.done('analysis');
   };
-  ActionCenter.home(byId('watch-actions'), seq, boot.overview.session);
+  const acHomeBox = byId('watch-actions');
+  const acHomeFresh = Boolean(readCache('actions:home:' + (currentUser?.id ?? 'local'))?.fresh);
+  if (!canReuseShell || !acHomeFresh || !acHomeBox?.querySelector('.daily-next')) {
+    ActionCenter.home(acHomeBox, seq, boot.overview.session);
+  }
   const getChartMarkers = ws => (ws && ws.events && Array.isArray(ws.events.chart_markers) ? ws.events.chart_markers : []);
-  mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, lv, currentSubInd, getChartMarkers(stockWs));
 
   // 左栏渲染与切换
+  const railContent = r => `
+          <div>
+            <div class="rail-item-name">${escapeHtml(r.name)}${r.example ? '<small class="start-seed">示例</small>' : ''}</div>
+            <div class="rail-item-meta"><span>${escapeHtml(r.code)}</span>${r.badge ? `<span class="pill ${escapeHtml(r.tone)}" style="padding:0 5px;font-size:10px">${escapeHtml(r.badge)}</span>` : ''}${r.radarTag ? `<span class="pill ${escapeHtml(r.radarTone)}" style="padding:0 5px;font-size:10px">${escapeHtml(r.radarTag)}</span>` : ''}</div>
+          </div>
+          <div class="rail-item-right">
+            <span class="rail-item-price ${signClass(r.pct)}">${fmtNum(r.price)}</span>
+            <span class="rail-item-pct ${signClass(r.pct)}">${fmtPct(r.pct)}</span>
+          </div>
+    `;
+  const renderRailItemHtml = r => `
+      <li>
+        <button type="button" class="rail-item${r.code === currentCode ? ' active' : ''}" data-pick-code="${escapeHtml(r.code)}" aria-current="${r.code === currentCode ? 'true' : 'false'}">
+          ${railContent(r)}
+        </button>
+      </li>
+    `;
+  const toWatchRailRow = w => ({
+    code: w.code,
+    name: w.name,
+    price: w.code === detail.code ? detail.price : w.price,
+    pct: w.code === detail.code ? detail.pct_change : w.pct_change,
+    badge: w.code === detail.code ? score.rating_label : w.rating_label,
+    tone: w.code === detail.code ? score.rating_tone : w.rating_tone,
+    radarTag: w.radar_tag || null,
+    example: w.is_example,
+    radarTone: w.radar_tone || 'neutral',
+  });
+  function syncRailActiveInPlace(list) {
+    if (list.dataset.railTab !== railTab || !list.querySelector('[data-pick-code]')) return false;
+    if (railTab === 'watch' && (list._railFilter !== watchRailFilter || list._watchlistRef !== boot.watchlist)) return false;
+    // 保留按钮和焦点。上一只恢复列表报价，新标的显示刚返回的详情。
+    for (const btn of list.querySelectorAll('[data-pick-code]')) {
+      const code = btn.dataset.pickCode;
+      const active = code === currentCode;
+      if (!active && code !== prevMountedCode && !btn.matches('.switching, .active')) continue;
+      btn.classList.toggle('active', active);
+      btn.classList.remove('switching');
+      btn.setAttribute('aria-current', String(active));
+      if (railTab === 'watch' && (active || code === prevMountedCode)) {
+        const row = boot.watchlist.find(w => w.code === code);
+        if (row) btn.innerHTML = railContent(toWatchRailRow(row));
+      }
+    }
+    list._lastHtml = null;
+    return true;
+  }
+
   async function paintRail() {
     const listEl = byId('watch-rail-list');
     const filterBarEl = byId('watch-rail-filters');
@@ -4052,17 +4154,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       } else if (watchRailFilter === 'pos') {
         wList = wList.filter(w => Boolean(w.in_position));
       }
-      rows = wList.map(w => ({
-        code: w.code,
-        name: w.name,
-        price: w.code === detail.code ? detail.price : w.price,
-        pct: w.code === detail.code ? detail.pct_change : w.pct_change,
-        badge: w.code === detail.code ? score.rating_label : w.rating_label,
-        tone: w.code === detail.code ? score.rating_tone : w.rating_tone,
-        radarTag: w.radar_tag || null,
-        example: w.is_example,
-        radarTone: w.radar_tone || 'neutral',
-      }));
+      rows = wList.map(toWatchRailRow);
     } else if (railTab === 'pos') {
       rows = boot.account.positions.map(p => ({
         code: p.code, name: p.name, price: p.price, pct: p.pct_change, badge: `浮盈 ${fmtPct(p.pnl_pct, 1)}`, tone: p.pnl >= 0 ? 'bull' : 'bear', radarTag: p.sellable_qty === 0 ? 'T+1锁' : null, radarTone: 'neutral',
@@ -4073,6 +4165,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
         if (hotHit) {
           cachedHotPool = hotHit.data.rows;
         } else {
+          listEl._lastHtml = null;
           listEl.innerHTML = '<li style="padding:14px;font-size:12px;color:var(--text-sub)">正在加载全A活跃榜…</li>';
           try {
             const sc = await fetchScreenerData('active', currentMode, 'all');
@@ -4081,8 +4174,9 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
             if (railTab !== 'hot') return;
           } catch (err) {
             logBackgroundWarning(err);
-            cachedHotPool = [];
             if (seq !== navGeneration || railTab !== 'hot') return;
+            listEl.innerHTML = '<li style="padding:14px">活跃榜读取失败，请重新点击活跃榜。</li>';
+            return;
           }
         }
       }
@@ -4116,23 +4210,13 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       } else {
         listEl.innerHTML = '<li style="padding:16px 12px;font-size:12.5px;color:var(--text-sub)">还没有自选股。<button type="button" class="v2-btn sm" data-start="search">搜一只股票</button></li>';
       }
+      listEl.dataset.railTab = railTab;
+      listEl._railFilter = watchRailFilter;
+      listEl._watchlistRef = boot.watchlist;
       listEl._lastHtml = '';
       return;
     }
-    const nextRailHtml = rows.map(r => `
-      <li>
-        <button type="button" class="rail-item${r.code === currentCode ? ' active' : ''}" data-pick-code="${escapeHtml(r.code)}">
-          <div>
-            <div class="rail-item-name">${escapeHtml(r.name)}${r.example ? '<small class="start-seed">示例</small>' : ''}</div>
-            <div class="rail-item-meta"><span>${escapeHtml(r.code)}</span>${r.badge ? `<span class="pill ${r.tone}" style="padding:0 5px;font-size:10px">${escapeHtml(r.badge)}</span>` : ''}${r.radarTag ? `<span class="pill ${r.radarTone}" style="padding:0 5px;font-size:10px">${escapeHtml(r.radarTag)}</span>` : ''}</div>
-          </div>
-          <div class="rail-item-right">
-            <span class="rail-item-price ${signClass(r.pct)}">${fmtNum(r.price)}</span>
-            <span class="rail-item-pct ${signClass(r.pct)}">${fmtPct(r.pct)}</span>
-          </div>
-        </button>
-      </li>
-    `).join('');
+    const nextRailHtml = rows.map(renderRailItemHtml).join('');
     if (listEl._lastHtml !== nextRailHtml) {
       const keepScrollTop = listEl.scrollTop;
       listEl.innerHTML = nextRailHtml;
@@ -4140,6 +4224,8 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       if (keepScrollTop > 0) listEl.scrollTop = keepScrollTop;
     }
     listEl.dataset.railTab = railTab;
+    listEl._railFilter = watchRailFilter;
+    listEl._watchlistRef = boot.watchlist;
     if (!listEl._delegatedPick) {
       listEl._delegatedPick = true;
       listEl.addEventListener('click', ev => {
@@ -4167,12 +4253,11 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       });
     }
   }
-  paintRail();
-  const mountedRailEl = byId('watch-rail-list');
-  if (mountedRailEl && prevRailScrollTop > 0) {
-    mountedRailEl.scrollTop = prevRailScrollTop;
+  const railListEl = byId('watch-rail-list');
+  const railReusedInPlace = canReuseShell && syncRailActiveInPlace(railListEl);
+  if (!railReusedInPlace) {
+    paintRail();
   }
-  consumePendingWatchFocus(screen, seq);
 
   // 若首屏左栏含未带日K评分的快速快照，经 singleflight 去重同步 160 日 K 线全指标评分并写回缓存
   if (Array.isArray(boot.watchlist) && boot.watchlist.some(w => !w.bar_scored)) {
@@ -4617,7 +4702,9 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
         : '';
       return `<div class="chat-msg assistant ai-body" style="white-space:normal">${traceHtml}${renderRichText(m.content)}${plansHtml}</div>`;
     }).join('');
-    threadEl.scrollTop = threadEl.scrollHeight;
+    if (threadHistory.length) {
+      threadEl.scrollTop = threadEl.scrollHeight;
+    }
   }
   paintChat();
 
@@ -4693,6 +4780,13 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       }
     }
   };
+
+  // 全部 DOM 写入完成后统一执行布局读取、首帧 K 线绘制与单次定位，避免读写交替引发布局抖动。
+  if (!canReuseShell && railListEl && prevRailScrollTop > 0) {
+    railListEl.scrollTop = prevRailScrollTop;
+  }
+  mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, lv, currentSubInd, getChartMarkers(stockWs));
+  consumePendingWatchFocus(screen, seq);
 }
 
 function bindSectorJumps(root) {
@@ -4753,6 +4847,8 @@ function countActiveScreenerFilters(f) {
 }
 
 function mountScreenerDom(screen, seq, data) {
+  cancelScreenerChunkRender();
+  screen._watchShell = null;
   screenerPool = data.pool || screenerPool;
   const activeSortBy = data.sort_by || screenerSortBy;
   const activeSortDir = data.sort_dir || screenerSortDir;
@@ -4797,15 +4893,24 @@ function mountScreenerDom(screen, seq, data) {
   for (const [k, v] of Array.from(pkCompareMap.entries())) {
     if (v && v._pkMode && v._pkMode !== activePkMode) pkCompareMap.delete(k);
   }
+  const rowMapByCode = new Map();
+  const syncRowsState = rows => {
+    rowMapByCode.clear();
+    for (const r of rows) {
+      rowMapByCode.set(r.code, r);
+      if (pkCompareMap.has(r.code)) {
+        pkCompareMap.set(r.code, {...r, _pkMode: activePkMode});
+      }
+    }
+  };
+  const initialRows = data.rows;
+  syncRowsState(initialRows);
   const renderRow = (r, idx, expanded = false) => {
     const d = r.dimensions;
     const lv = r.levels;
     const riskBadges = Array.isArray(r.event_risks) && r.event_risks.length
       ? r.event_risks.slice(0, 1).map(rk => `<span class="pill bear" style="margin-top:2px" title="${escapeHtml(r.event_risks.join('；'))}">⚠ ${escapeHtml(rk.slice(0, 14))}</span>`).join('')
       : '';
-    if (pkCompareMap.has(r.code)) {
-      pkCompareMap.set(r.code, {...r, _pkMode: activePkMode});
-    }
     const inPk = pkCompareMap.has(r.code);
     return `
       <tr class="gs-candidate${expanded ? ' expanded' : ''}">
@@ -4861,7 +4966,10 @@ function mountScreenerDom(screen, seq, data) {
       </tr>
     `;
   };
-  const rowsHtml = data.rows.map((row, i) => renderRow(row, i)).join('');
+  const firstBatchEnd = Math.min(initialRows.length, SCREENER_FIRST_BATCH);
+  const rowsHtml = firstBatchEnd > 0
+    ? initialRows.slice(0, firstBatchEnd).map((row, i) => renderRow(row, i)).join('')
+    : '';
 
   screen.innerHTML = `
     <section class="v2-card screener-head">
@@ -4978,7 +5086,6 @@ function mountScreenerDom(screen, seq, data) {
     </div>
   `;
 
-  const rowMapByCode = new Map((data.rows || []).map(r => [r.code, r]));
   const paintPkTray = () => {
     const tray = byId('sc-pk-tray');
     const chipsBox = byId('sc-pk-chips');
@@ -5256,24 +5363,39 @@ function mountScreenerDom(screen, seq, data) {
     };
   }
 
-  // 排名、统计和筛选条件稳定时复用已有行，保留手机端展开状态和对比选择。
+  appendScreenerRows(scTbody, seq, initialRows, firstBatchEnd, renderRow);
+
+  // 排名、统计和筛选条件稳定时复用已有行，保留手机端展开状态、对比选择并安全衔接未完成分帧。
   return fresh => {
-    if (!scTbody?.isConnected || scTbody.querySelector('[data-watch-toggle]:disabled')) return;
-    const rows = Array.from(scTbody.rows);
-    const sameOrder = data.rows.length === fresh.rows.length && rows.length === fresh.rows.length
-      && data.rows.every((r, i) => r.code === fresh.rows[i].code);
-    if (!sameOrder || screenerRenderSignature({...data,rows:[]}) !== screenerRenderSignature({...fresh,rows:[]})) {
+    if (seq !== navGeneration || !scTbody?.isConnected || scTbody.querySelector('[data-watch-toggle]:disabled')) return;
+    cancelScreenerChunkRender();
+    const prevRows = data.rows;
+    const nextRows = fresh.rows;
+    const domRows = Array.from(scTbody.rows);
+    const mountedCandidates = domRows.filter(tr => tr.classList.contains('gs-candidate'));
+    const sameOrder = prevRows.length === nextRows.length
+      && nextRows.length > 0
+      && mountedCandidates.length > 0
+      && mountedCandidates.length === domRows.length
+      && mountedCandidates.length <= nextRows.length
+      && prevRows.every((r, i) => r.code === nextRows[i].code);
+    if (
+      !sameOrder
+      || screenerRenderSignature({...data, rows: []}, currentUser) !== screenerRenderSignature({...fresh, rows: []}, currentUser)
+    ) {
       mountScreenerDom(screen, seq, fresh);
       return;
     }
-    fresh.rows.forEach((row, i) => {
-      rowMapByCode.set(row.code, row);
-      if (JSON.stringify(withoutFetchTime(row)) !== JSON.stringify(withoutFetchTime(data.rows[i]))) {
-        rows[i].outerHTML = renderRow(row, i, rows[i].classList.contains('expanded'));
+    syncRowsState(nextRows);
+    for (let i = 0; i < mountedCandidates.length; i++) {
+      const row = nextRows[i];
+      if (JSON.stringify(withoutFetchTime(row)) !== JSON.stringify(withoutFetchTime(prevRows[i]))) {
+        mountedCandidates[i].outerHTML = renderRow(row, i, mountedCandidates[i].classList.contains('expanded'));
       }
-    });
+    }
     data = fresh;
     paintPkTray();
+    appendScreenerRows(scTbody, seq, nextRows, mountedCandidates.length, renderRow);
   };
 }
 
@@ -8618,6 +8740,34 @@ function renderAlertSettingsCardHtml(alertCfg, alertLoadErr = null) {
   `;
 }
 
+function renderRequestTimings() {
+  // 仅读取此标签页已有的计时。路径只用于匹配，不展示网址、代码或账户内容。
+  const names = new Map([
+    ['/api/v2/bootstrap', '看盘'], ['/api/v2/stock', '个股'],
+    ['/api/v2/screener', '选股'], ['/api/v2/review', '复盘']
+  ]);
+  const records = [];
+  for (const e of performance.getEntriesByType('resource').reverse()) {
+    if (e.initiatorType !== 'fetch' || !e.serverTiming?.length) continue;
+    const url = new URL(e.name);
+    const label = names.get(url.pathname);
+    if (url.origin !== location.origin || !label) continue;
+    const t = Object.fromEntries(e.serverTiming.map(m => [m.name, m.duration]));
+    if (![t.queue,t.db,t.auth,t.app,t.encode].every(Number.isFinite)) continue;
+    const server = t.queue + t.db + t.auth + t.app + t.encode;
+    const line = label + ' · 请求 ' + Math.round(e.duration) + ' 毫秒 · 服务端已计时 ' + Math.round(server) + ' 毫秒';
+    const parts = '排队 ' + t.queue + ' / 数据库连接 ' + t.db + ' / 鉴权 ' + t.auth + ' / 业务 ' + t.app + ' / 编码 ' + t.encode;
+    records.push(`<li><strong>${escapeHtml(line)}</strong><br>${escapeHtml(parts)}</li>`);
+    if (records.length === 6) break;
+  }
+  if (!records.length) return '';
+  return `<details id="request-timings" class="v2-card side-card" style="grid-column:1 / -1">
+    <summary>最近请求耗时</summary>
+    <p class="muted">本页已记录的成功请求，最新在前。差额可能来自网络、代理或未计时的环节。单位为毫秒，不含页面绘制。</p>
+    <ol>${records.join('')}</ol>
+  </details>`;
+}
+
 function mountSettingsDom(screen, seq, llmData, adminData, alertData = null, alertLoadErr = null) {
   let latestAdmin = adminData;
   let latestAlert = alertData;
@@ -8784,6 +8934,7 @@ function mountSettingsDom(screen, seq, llmData, adminData, alertData = null, ale
             <p style="margin:10px 0 0;color:var(--text-sub);font-size:12.5px">${escapeHtml(state.privacy_note)}</p>
           </section>
           ${alertCardHtml}
+          ${renderRequestTimings()}
         </div>
       `;
       bindAlertHandlers(state);
@@ -8983,6 +9134,7 @@ function mountSettingsDom(screen, seq, llmData, adminData, alertData = null, ale
 
         ${alertCardHtml}
         ${adminHtml}
+        ${renderRequestTimings()}
       </div>
     `;
     bindAlertHandlers(state);
@@ -9504,6 +9656,7 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
 
 async function renderRoute(showSkeleton = true, navOpts = null) {
   const seq = ++navGeneration;
+  cancelScreenerChunkRender();
   const opts = navOpts || {};
   Guide.stop(false);
   closeModalEl(byId('import-choice'));
@@ -9541,6 +9694,7 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
 
   const screen = byId('screen');
   if (route !== 'watch') {
+    screen._watchShell = null;
     cleanupActiveChart();
     screen.classList.remove('watch-switching');
     pendingWatchFocus = null;
@@ -9570,6 +9724,7 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
 
   screen.setAttribute('aria-busy', 'true');
   if (showSkeleton) {
+    screen._watchShell = null;
     screen.classList.remove('watch-switching');
     const loadingText = route === 'actions'
       ? '正在读取行动记录…'
@@ -9589,6 +9744,12 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
     );
   }
 
+  // 只提示仍在等待的这次导航，不重试可能涉及账户核对的请求。
+  const slowHint = ['watch','screener','review'].includes(route) && !selection ? setTimeout(() => {
+    if (seq !== navGeneration || redirectingToAuth) return;
+    const status = screen.querySelector('#watch-switch-status, .v2-loading');
+    if (status) status.append(' 响应较慢，仍在等待。可切换页面，无需重复点击。');
+  }, 2500) : null;
   try {
     const sessionTask = ensureSession();
 
@@ -9688,6 +9849,7 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
     }
   } catch (err) {
     if (seq === navGeneration && !redirectingToAuth) {
+      screen._watchShell = null;
       screen.classList.remove('watch-switching');
       pendingWatchFocus = null;
       screen.innerHTML = `
@@ -9701,6 +9863,7 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
       if (rb) rb.onclick = () => renderRoute(true);
     }
   } finally {
+    clearTimeout(slowHint);
     if (seq === navGeneration && !redirectingToAuth) {
       screen.setAttribute('aria-busy', 'false');
       Guide.paint(route === 'periodic' && byId('sim-summary') ? 'simulation' : view);

@@ -56,7 +56,15 @@ async function run(browser) {
       return flow.fulfill({json:boot});
     }
     if (url.pathname === '/api/v2/screener') {
-      if (!ranking) ranking = await (await flow.fetch()).json();
+      if (!ranking) {
+        ranking = await (await flow.fetch()).json();
+        const original = ranking.rows.slice();
+        assert.ok(original.length > 0);
+        for (let i = original.length; i < 120; i++) {
+          ranking.rows.push({...original[i % original.length], code:'sh.'+(603000+i), name:'样本'+i});
+        }
+        ranking.total_count = ranking.matched_count = ranking.rows.length;
+      }
       return flow.fulfill({json:ranking});
     }
     return flow.continue();
@@ -84,6 +92,18 @@ async function run(browser) {
       assert.ok(sample.chartVisible >= 90, JSON.stringify(sample));
     }
   }
+  // 在首次加载和重新进榜时，记录实际首批数量，避免把一口气铺完 120 行当成分帧。
+  await page.addInitScript(() => {
+    window.batches = [];
+    const seen = new WeakSet();
+    new MutationObserver(() => {
+      const table = document.getElementById('screener-tbody');
+      if (table?.rows.length && !seen.has(table)) {
+        seen.add(table);
+        window.batches.push(table.rows.length);
+      }
+    }).observe(document, {childList:true,subtree:true});
+  });
   await page.goto(origin+'/live.html#screener');
   const row = find('.gs-candidate td:nth-child(2) a[href^="#watch?code="]').first();
   const first = new URLSearchParams((await row.getAttribute('href')).split('?')[1]).get('code');
@@ -103,6 +123,15 @@ async function run(browser) {
   const [slow,fast] = (await find('#watch-rail-list [data-pick-code]').evaluateAll(
     els=>els.map(e=>e.dataset.pickCode))).filter(c=>c!==first);
   assert.ok(slow && fast);
+  const releaseHot = hold('/api/v2/screener',null);
+  const hot = page.waitForRequest(req=>new URL(req.url()).searchParams.get('pool') === 'active');
+  await click(find('[data-rail="hot"]'));
+  await hot;
+  await click(find('[data-rail="watch"]'));
+  await pick(slow).waitFor();
+  releaseHot();
+  await frames();
+  await pick(slow).waitFor();
   if (mobile) await click(find('#mob-focus-rail-btn'));
   else {
     await click(find('#watch-layout'));
@@ -127,18 +156,32 @@ async function run(browser) {
   assert.deepEqual(pending.unsafe, []);
   assert.equal(pending.staleVisible, false);
   assert.ok(pending.text.includes(slow) || pending.text.includes(slow.slice(-6)));
+  await find('#watch-switch-status').filter({hasText:'响应较慢'}).waitFor();
+  assert.equal(requests.filter(([p,c])=>p==='/api/v2/stock' && c===slow).length,1);
   // 已排队的旧表单事件也必须失效。拦截器禁止任何真实订单请求。
   await page.evaluate(() => window.previousOrder.dispatchEvent(new Event('submit', {cancelable:true})));
   await frames();
   assert.deepEqual(errors,[]);
   // 让较慢的请求最后返回，不能覆盖第二次选择或跳回旧图表。
   const late = page.waitForResponse(r => new URL(r.url()).searchParams.get('code') === slow);
-  await click(pick(fast));
+  await pick(fast).evaluate(btn=>{
+    window.chosenButton = btn;
+    window.oldRail = btn.closest('#watch-rail-list');
+    window.oldActions = document.querySelector('#watch-actions');
+  });
+  if (mobile) await click(pick(fast));
+  else await pick(fast).press('Enter');
   await ready(fast);
   release();
   await (await late).finished();
   await frames();
   assert.equal(await find('.stock-code-sub').innerText(),fast);
+  assert.deepEqual(await page.evaluate(()=>({
+    reused:oldRail.isConnected && oldActions.isConnected && chosenButton.isConnected,
+    current:chosenButton.getAttribute('aria-current'),
+    busy:document.querySelectorAll('#watch-switch-status,.rail-item.switching,.right-stack[inert]').length
+  })),{reused:true,current:'true',busy:0});
+  if (!mobile) assert.ok(await page.evaluate(()=>document.activeElement === chosenButton));
   await geometry('fast-switch');
   if (mobile) await click(find('#mob-focus-rail-btn'));
   await click(pick(first));
@@ -152,7 +195,10 @@ async function run(browser) {
       const before = Date.now;
       Date.now = () => before() + 7000;
     });
-    if (changed) ranking.rows[0].name = '新报价<观察>';
+    if (changed) {
+      ranking.rows[0].name = '新报价<观察>';
+      ranking.rows.at(-1).name = '末行新报价';
+    }
     const resume = hold('/api/v2/screener',null);
     const fresh = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v2/screener');
     await nav('screener');
@@ -173,7 +219,28 @@ async function run(browser) {
     } else {
       assert.ok(await row.evaluate(el => window.cachedLink === el), '无变化不重建选股榜');
     }
+    await page.waitForFunction(() => document.querySelectorAll('tr.gs-candidate').length === 120);
+    const codes = await find('#screener-tbody [data-pk-toggle]').evaluateAll(
+      els => els.map(e=>e.dataset.pkToggle));
+    assert.deepEqual(codes,ranking.rows.map(r=>r.code));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+    if (changed) {
+      const end = find('tr.gs-candidate').last();
+      await end.scrollIntoViewIfNeeded();
+      await frames();
+      assert.equal(await end.locator('td:nth-child(2) a').innerText(),'末行新报价');
+      const toggle = end.locator('[data-pk-toggle]');
+      await click(toggle);
+      assert.match(await find('#sc-pk-chips').innerText(),/末行新报价/);
+      await click(toggle);
+      if (mobile) {
+        await click(end.locator('.gs-expand'));
+        assert.equal(await end.locator('.gs-expand').getAttribute('aria-expanded'),'true');
+      }
+    }
   }
+  const batches = await page.evaluate(()=>window.batches);
+  assert.ok(batches.length >= 3 && batches.every(n=>n>0 && n<120), JSON.stringify(batches));
   // 首次刷新有变化必须可见。第二次刷新前输入委托，迟到数据不能清空草稿或抢走焦点。
   for (const editing of [false, true]) {
     alternateName = editing ? '等待确认' : '报价已刷新';
@@ -204,6 +271,16 @@ async function run(browser) {
       });
     }
   }
+  // 本地诊断只显示粗粒度计时，不能泄漏证券、账户及查询参数。
+  await page.evaluate(()=>{ location.hash='settings'; });
+  const timings = find('#request-timings');
+  await click(timings.locator('summary'));
+  const items = await timings.locator('li').allInnerTexts();
+  assert.ok(items.length > 0 && items.length <= 6);
+  for (const item of items) {
+    assert.match(item,/^(看盘|个股|选股|复盘) · 请求 \d+ 毫秒 · 服务端已计时 \d+ 毫秒\s+排队 \d+ \/ 数据库连接 \d+ \/ 鉴权 \d+ \/ 业务 \d+ \/ 编码 \d+$/);
+  }
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
   assert.deepEqual(errors,[]);
 }
 

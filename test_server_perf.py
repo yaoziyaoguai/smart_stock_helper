@@ -406,10 +406,79 @@ class TestHttpTransportAndStaticCache(unittest.TestCase):
                     self.assertEqual(response.status, status)
                     timing = response.getheader("Server-Timing")
                     if timed:
-                        self.assertRegex(timing or "", r"^app;dur=\d+, encode;dur=\d+$")
+                        self.assertRegex(
+                            timing or "",
+                            r"^app;dur=\d+, encode;dur=\d+, queue;dur=\d+, db;dur=\d+, auth;dur=\d+$",
+                        )
                         self.assertEqual(response.getheader("Cache-Control"), "no-store")
                     else:
                         self.assertIsNone(timing)
+
+    def test_worker_queue_is_one_shot_and_connection_and_auth_are_timed_separately(self):
+        submit = ThreadPoolExecutor.submit
+        connect = guanshi.connect
+        resolve = live_http._SessionAuthCache.resolve_get
+
+        def delayed_submit(pool, fn, *args, **kwargs):
+            def delayed():
+                time.sleep(0.055)
+                return fn(*args, **kwargs)
+            return submit(pool, delayed)
+
+        def delayed_connect(*args, **kwargs):
+            time.sleep(0.045)
+            return connect(*args, **kwargs)
+
+        def delayed_resolve(cache, cookie):
+            time.sleep(0.035)
+            return resolve(cache, cookie)
+
+        def timings(conn):
+            conn.request("GET", "/api/v2/stock?code=sh.600519")
+            res = conn.getresponse()
+            res.read()
+            self.assertEqual(res.status, 200)
+            return {k: int(v) for k, v in re.findall(r"(\w+);dur=(\d+)", res.getheader("Server-Timing", ""))}
+
+        with closing(HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
+            with patch.object(ThreadPoolExecutor, "submit", delayed_submit), \
+                    patch.object(guanshi, "connect", delayed_connect), \
+                    patch.object(live_http._SessionAuthCache, "resolve_get", delayed_resolve):
+                first = timings(conn)
+            self.assertGreaterEqual(first["queue"], 50)
+            self.assertGreaterEqual(first["db"], 40)
+            self.assertGreaterEqual(first["auth"], 30)
+            sock = conn.sock
+            again = timings(conn)
+            self.assertIs(sock, conn.sock)
+            self.assertEqual(again["queue"], 0)
+
+    def test_cold_screener_reads_independent_sector_and_pool_together(self):
+        feed = market_feed.MarketFeed()
+        entered = threading.Event()
+        sectors = self.fake_feed.list_sectors()
+        items = self.fake_feed.pool_snapshot()
+
+        def sector_call(limit):
+            self.assertEqual(limit, 24)
+            entered.set()
+            return sectors
+
+        def pool_call(*args, **kwargs):
+            self.assertTrue(entered.wait(1), "板块请求在股票列表返回前尚未启动")
+            return items
+
+        with closing(guanshi.connect(self.db_path)) as db, \
+                patch.object(feed, "pool_snapshot", side_effect=pool_call), \
+                patch.object(feed, "list_sectors", side_effect=sector_call) as sector:
+            cold = workbench_v2.screen_pool(db, feed=feed)
+            self.assertEqual(cold["sectors"], sectors[:24])
+            self.assertEqual(cold["total_count"], len(items))
+            sector.assert_called_once()
+            feed._cache.get_or_load("sectors:list", lambda: sectors, fresh_ttl=30, stale_ttl=300)
+            with patch.object(workbench_v2._EXEC, "submit", side_effect=AssertionError("已有板块缓存不应排队")):
+                warm = workbench_v2.screen_pool(db, feed=feed)
+            self.assertEqual(cold, warm)
 
     def test_http11_keepalive_static_gzip_etag_304_and_json_gzip(self):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -456,7 +525,11 @@ class TestHttpTransportAndStaticCache(unittest.TestCase):
             self.assertEqual(hdrs3.get("content-encoding"), "gzip")
             self.assertIn("accept-encoding", hdrs3.get("vary", "").lower())
             self.assertEqual(conn.sock.fileno(), sock_fd)
-            boot = json.loads(gzip.decompress(body3))
+            raw_boot = gzip.decompress(body3)
+            # 同一份日 K 和盘口快照与原先的快速压缩逐字节对照，避免计入行情变化。
+            fast = gzip.compress(raw_boot, compresslevel=1, mtime=0)
+            self.assertLess(len(body3), len(fast))
+            boot = json.loads(raw_boot)
             self.assertIn("overview", boot)
             self.assertIn("watchlist", boot)
             self.assertIn("account", boot)
