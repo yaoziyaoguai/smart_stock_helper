@@ -2,7 +2,7 @@
   "schema": 1,
   "paths": {
     "PRODUCT.md": "产品决定、架构与当前验收记录",
-    "README.md": "个人版运行、数据边界与验证",
+    "README.md": "盘后使用图解、系统架构、本机运行、数据边界与验证",
     ".gitignore": "私有运行产物排除",
     "devco-repository.json": "本增量的文件职责",
     "requirements.txt": "真实行情客户端",
@@ -134,6 +134,9 @@
     ".github/workflows/ci-cd.yml": "GitHub Actions 校验（含 PostgreSQL 15 服务）、离线镜像构建与阿里云自动发布流水线",
     "docs/images/hero-banner.jpg": "README 顶部暗色主视觉横幅（Gemini 生成）",
     "docs/images/architecture-visual.jpg": "Gemini 生成的浏览器、Python、行情与双存储架构图",
+    "docs/images/guanshi-architecture.svg": "README 系统架构矢量图，展示服务、调度、四项业务与两种存储",
+    "docs/images/ui-tonight-mobile.png": "手机端今晚先看的含费预算与候选示例",
+    "docs/images/ui-backtest-ranges-mobile.png": "手机端同本金、同区间的两种回测范围对照",
     "docs/images/ui-score-guide-mobile.png": "手机看股教学的四维评分与参考点位",
     "docs/images/ui-history-guide-mobile.png": "手机个人账本按登记时间回看收益教学",
     "docs/images/ui-proof-guide-mobile.png": "手机周月复盘原始分红凭证与净现金教学",
