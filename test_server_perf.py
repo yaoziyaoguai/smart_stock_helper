@@ -386,6 +386,31 @@ class TestHttpTransportAndStaticCache(unittest.TestCase):
         self._feed_patcher.stop()
         self.tmp.cleanup()
 
+    def test_page_timings_are_anonymous_and_confined_to_successful_reads(self):
+        # 同一条长连接上的失败、会话和静态响应都不应继承上一条行情的计时。
+        with closing(HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
+            for path, status, timed in (
+                ("/api/v2/bootstrap?include_stock=1", 200, True),
+                ("/api/v2/stock?code=sh.600519", 200, True),
+                ("/api/v2/stock", 400, False),
+                ("/api/v2/screener", 200, True),
+                ("/api/auth/session", 200, False),
+                ("/api/v2/review", 200, True),
+                ("/api/livez", 200, False),
+                ("/live.js", 200, False),
+            ):
+                with self.subTest(path=path):
+                    conn.request("GET", path, headers={"Accept-Encoding": "gzip"})
+                    response = conn.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, status)
+                    timing = response.getheader("Server-Timing")
+                    if timed:
+                        self.assertRegex(timing or "", r"^app;dur=\d+, encode;dur=\d+$")
+                        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                    else:
+                        self.assertIsNone(timing)
+
     def test_http11_keepalive_static_gzip_etag_304_and_json_gzip(self):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:

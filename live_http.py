@@ -45,6 +45,7 @@ _RE_ORDER_CANCEL = re.compile(r"/api/orders/[0-9]+/cancel")
 ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 GZIP_MIN_BYTES = 512
+_TIMED_READS = frozenset({"/api/v2/bootstrap", "/api/v2/stock", "/api/v2/screener", "/api/v2/review"})
 
 _ASSET_CACHE_LOCK = threading.Lock()
 _ASSET_CACHE: dict[str, tuple[int, int, bytes, bytes, str]] = {}
@@ -1044,7 +1045,9 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def as_json(self, status, data, *, extra_headers=None):
+        def as_json(self, status, data, *, extra_headers=None, app_started=None):
+            if app_started is not None:
+                encode_started = time.perf_counter()
             raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
             hdrs = list(extra_headers) if extra_headers is not None else []
             if len(raw) >= GZIP_MIN_BYTES:
@@ -1056,6 +1059,11 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         c_obj = zlib.compressobj(1, zlib.DEFLATED, 31)
                         raw = c_obj.compress(raw) + c_obj.flush()
                     hdrs.append(("Content-Encoding", "gzip"))
+            if app_started is not None:
+                # 只发两段整数毫秒，不携带账号、证券、查询参数或数据源明细。
+                app_ms = round((encode_started - app_started) * 1000)
+                encode_ms = round((time.perf_counter() - encode_started) * 1000)
+                hdrs.append(("Server-Timing", f"app;dur={app_ms}, encode;dur={encode_ms}"))
             self.reply(
                 status,
                 raw,
@@ -1416,6 +1424,8 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         alert_test_limiter.record_failure(alert_bucket)
                         if str(path) != ":memory:":
                             run_detached_alert_test = True
+                    timed = self.command == "GET" and url.path in _TIMED_READS
+                    app_started = time.perf_counter() if timed else None
                     if not run_detached_alert_test:
                         data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user, external=True)
                 if run_detached_alert_test:
@@ -1427,7 +1437,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 elif isinstance(data, bytes):
                     self.reply(200, data, "text/csv; charset=utf-8", download="guanshi-training.csv" if url.path == "/api/training" else "guanshi-prices.csv")
                 else:
-                    self.as_json(200, data)
+                    self.as_json(200, data, app_started=app_started)
             except (auth_service.RateLimitError, auth_service.QuotaExceededError) as exc:
                 if not body_consumed:
                     self.close_connection = True

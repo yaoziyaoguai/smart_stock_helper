@@ -118,6 +118,7 @@
     "scripts/check_tours.cjs": "双端入口、聚光灯、教学无误写与跟单回原单回归",
     "scripts/tour_checks.cjs": "共用的聚光灯几何测量、目标命中、焦点和教学请求断言",
     "scripts/check_ui.py": "隔离双端验收服务和夹具",
+    "scripts/check_latency.cjs": "双端切股反馈、慢回包隔离、视口及后台刷新回归",
     "scripts/check_import.cjs": "桌面和手机持仓预览实点",
     "scripts/check_evidence.cjs": "双端事件、排雷、提醒、模拟及解读实点",
     "test_workbench_v2.py": "观市 2.0 行情容灾、四维双周期评分、7x24 模拟撮合与复盘路由回归测试",

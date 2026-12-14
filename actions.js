@@ -18,10 +18,10 @@ const ActionCenter = (() => {
     return seq === navGeneration && !redirectingToAuth;
   }
 
-  async function sameSession(seq) {
-    if (!visible(seq)) return false;
+  async function verifySession(current) {
+    if (!current()) return false;
     const session = await api('/api/auth/session');
-    if (!visible(seq)) return false;
+    if (!current()) return false;
     if (session.auth_required && !session.authenticated) {
       resetClientSessionState();
       redirectToAuth();
@@ -33,6 +33,10 @@ const ActionCenter = (() => {
       return false;
     }
     return true;
+  }
+
+  function sameSession(seq) {
+    return verifySession(() => visible(seq));
   }
 
   function href(id, day) {
@@ -118,13 +122,10 @@ const ActionCenter = (() => {
     return ['时段待确认','核对报价时间后再做判断','#actions','查看检查范围'];
   }
 
-  async function home(root, seq, session) {
-    try {
-      const data = await api('/api/v2/actions');
-      if (!root.isConnected || !await sameSession(seq)) return;
-      const items = data.items.filter(pending);
-      const [phase, label, url, operation] = direction(session);
-      root.innerHTML = `<div class="daily-next"><strong>${escapeHtml(phase)}</strong>
+  function renderHomeHtml(data, session) {
+    const items = data.items.filter(pending);
+    const [phase, label, url, operation] = direction(session);
+    return `<div class="daily-next"><strong>${escapeHtml(phase)}</strong>
         <span>${escapeHtml(label)}</span>
         <a href="${escapeHtml(url)}" class="v2-btn sm primary">${escapeHtml(operation)}</a></div>
         <div class="daily-links">
@@ -134,11 +135,57 @@ const ActionCenter = (() => {
         </div>
         ${items.length > 3 ? `<a href="#actions">另有 ${escapeHtml(items.length-3)} 条</a>` : ''}
         ${items.length ? `<div class="ac-preview-rows">${items.slice(0, 3).map(i => row(i)).join('')}</div>` : ''}`;
+  }
+
+  const homeKey = () => 'actions:home:' + (currentUser?.id ?? 'local');
+
+  let homeVersion = 0;
+
+  function clearCache() {
+    homeVersion += 1;
+    const key = homeKey();
+    swrCache.delete(key);
+    inflightGets.delete(key);
+  }
+
+  function fetchHomeVerified(key, current) {
+    const pending = inflightGets.get(key);
+    if (pending) return pending;
+    // 连续切股可以共用待办，只有返回后仍通过身份核验的数据才能进入缓存。
+    const request = api('/api/v2/actions').then(async data => {
+      if (!Array.isArray(data?.items)) throw new Error('行动清单格式异常');
+      if (!await verifySession(current) || !current()) return null;
+      writeCache(key, data);
+      return data;
+    }).finally(() => {
+      if (inflightGets.get(key) === request) inflightGets.delete(key);
+    });
+    inflightGets.set(key, request);
+    return request;
+  }
+
+  async function home(root, seq, session) {
+    const owner = currentUser?.id;
+    const epoch = cacheEpoch;
+    const key = homeKey();
+    const current = () => !redirectingToAuth && epoch === cacheEpoch && owner === currentUser?.id;
+    const mounted = () => current() && visible(seq) && root.isConnected;
+    if (!mounted()) return;
+    const version = homeVersion;
+    try {
+      const hit = readCache(key);
+      const data = hit?.fresh ? hit.data : await fetchHomeVerified(key, () => current() && version === homeVersion);
+      if (!mounted()) return;
+      // 返回前台时其他标签可能刚更新待办。只为仍在显示的区域重新读取。
+      if (version !== homeVersion) return home(root, seq, session);
+      if (!data) return;
+      root.innerHTML = renderHomeHtml(data, session);
       bindCopy(root);
     } catch (error) {
-      if (visible(seq) && root.isConnected) {
-        root.innerHTML = '<a href="#actions">今日待办 →</a><span class="ac-warn">读取失败，打开行动中心重试</span>';
+      if (mounted()) {
         logBackgroundWarning(error);
+        if (version !== homeVersion) return home(root, seq, session);
+        root.innerHTML = '<a href="#actions">今日待办 →</a><span class="ac-warn">读取失败，打开行动中心重试</span>';
       }
     }
   }
@@ -444,5 +491,5 @@ const ActionCenter = (() => {
     }
   }
 
-  return {home, open, sameSession, planRule, bindRules};
+  return {home, open, sameSession, planRule, bindRules, clearCache};
 })();

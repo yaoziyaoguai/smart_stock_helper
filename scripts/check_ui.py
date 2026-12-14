@@ -377,6 +377,12 @@ def run(view: str, home: Path, evidence: Path, case: str):
                 with closing(guanshi.connect(path)) as db:
                     for table in ('v2_orders', 'v2_quant_bots', 'v2_quant_orders', 'v2_conditional_orders'):
                         assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0, table
+            elif case == 'latency':
+                browse('check_latency.cjs')
+                with closing(guanshi.connect(path)) as db:
+                    for table in ('v2_orders', 'v2_conditional_orders', 'v2_trade_plans', 'v2_price_alerts'):
+                        assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0, table
+                    assert db.execute('SELECT cash FROM v2_account').fetchone()[0] == 1000000
             elif case == 'import':
                 browse('check_import.cjs')
             else:
@@ -391,7 +397,7 @@ def run(view: str, home: Path, evidence: Path, case: str):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence-dir', required=True, type=Path)
-    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'tours', 'ledger'), default='import')
+    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'tours', 'ledger', 'latency'), default='import')
     args = parser.parse_args()
     evidence = args.evidence_dir.resolve()
     evidence.mkdir(parents=True)

@@ -462,6 +462,7 @@ test('看盘主线沿用上海交易时段，空状态与巡检失败可区分',
   const data={items:[],health:{jobs:{}},windows:[],last_success_at:null,next_window:null};
   const center=runInNewContext(actions+'\nActionCenter',{
     api:async path=>path==='/api/auth/session'?{user:{id:1}}:data,
+    cacheEpoch:0,inflightGets:new Map(),readCache:()=>null,writeCache:()=>{},
     navGeneration:4,redirectingToAuth:false,currentUser:{id:1},
     escapeHtml:value=>String(value).replaceAll('<','&lt;'),logBackgroundWarning:err=>{throw err;}
   });
@@ -482,6 +483,76 @@ test('看盘主线沿用上海交易时段，空状态与巡检失败可区分',
   await center.home(root,4,{state:'trading'});
   assert.match(root.innerHTML,/<summary>部分检查未完成<\/summary>/);
   assert.doesNotMatch(root.innerHTML,/<b>异常/);
+});
+
+test('切股只复用核验过的待办，写失效、切号和失败都不回填', async()=>{
+  const data={items:[],health:{jobs:{}},windows:[]};
+  const calls=[],cache=new Map(),warnings=[];
+  const root=()=>({isConnected:true,innerHTML:'',querySelectorAll:()=>[]});
+  let owner=1,answer=data,resets=0,reloads=0;
+  const ctx={
+    api:async path=>{calls.push(path);return path==='/api/auth/session'?{user:{id:owner}}:answer;},
+    navGeneration:1,redirectingToAuth:false,currentUser:{id:1},cacheEpoch:1,inflightGets:new Map(),
+    swrCache:cache,readCache:k=>cache.get(k),writeCache:(key,value)=>cache.set(key,{fresh:true,data:value}),
+    resetClientSessionState:()=>{resets++;},location:{reload:()=>{reloads++;}},
+    escapeHtml:String,logBackgroundWarning:e=>warnings.push(e)
+  };
+  const center=runInNewContext(readFileSync(join(__dirname,'actions.js'),'utf8')+'\nActionCenter',ctx);
+  const mount=(node,state='trading')=>center.home(node,ctx.navGeneration,{state});
+  const first=root(), second=root(), third=root();
+  const p1=mount(first);
+  ctx.navGeneration++;
+  await Promise.all([p1,mount(second)]);
+  await mount(third,'closed');
+  assert.equal(first.innerHTML,'');
+  assert.match(second.innerHTML,/盘中/);
+  assert.match(third.innerHTML,/盘后/);
+  assert.deepEqual(calls,['/api/v2/actions','/api/auth/session']);
+  assert.equal(ctx.inflightGets.size,0);
+
+  cache.clear();
+  const delayed=Promise.withResolvers();
+  answer=delayed.promise;
+  const old=root(), waiting=mount(old);
+  ctx.cacheEpoch++;
+  ctx.inflightGets.clear();
+  delayed.resolve(data);
+  await waiting;
+  assert.equal(old.innerHTML,'');
+  assert.equal(cache.size,0);
+
+  // 切回标签时，同一账户在别处可能已更新待办。即使旧请求最后到，也只能显示新数据。
+  const hidden=Promise.withResolvers();
+  answer=hidden.promise;
+  const active=root(), pending=mount(active);
+  center.clearCache();
+  answer={...data, health:{jobs:{patrol:{status:'failed',reason:'最新检查异常'}}}};
+  const newer=root();
+  const latest=mount(newer);
+  hidden.resolve(data);
+  await Promise.all([pending,latest]);
+  assert.match(newer.innerHTML,/最新检查异常/);
+  assert.match(active.innerHTML,/最新检查异常/);
+  assert.equal(cache.get('actions:home:1').data,answer);
+  cache.clear();
+
+  for (const invalid of [null,Promise.reject(new Error('网络不可用'))]) {
+    answer=invalid;
+    const failed=root();
+    await mount(failed);
+    assert.match(failed.innerHTML,/读取失败/);
+    assert.equal(ctx.inflightGets.size,0);
+    assert.equal(cache.size,0);
+  }
+  assert.equal(warnings.length,2);
+  answer=data;
+  owner=2;
+  const changed=root();
+  await mount(changed);
+  assert.deepEqual([resets,reloads,cache.size,changed.innerHTML],[1,1,0,'']);
+  ctx.currentUser={id:2};
+  await mount(changed);
+  assert.match(changed.innerHTML,/盘中/);
 });
 
 test('四大主入口只决定高亮，不丢失历史日期、凭证和订单参数',()=>{
@@ -517,4 +588,451 @@ test('本机 v1 使用痕迹不能替代关闭选择，v2 明确偏好始终优�
     onboard.start({});
     assert.equal(onboard.tip('watch'),folded);
   }
+});
+
+test('触屏伪 hover 拦截、桌面悬停保留、在途 boot_bundle 去重与失败/异模式回退', async () => {
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const section = (start, end) => {
+    const s = liveSrc.indexOf(start);
+    const e = liveSrc.indexOf(end, s);
+    assert.ok(s >= 0 && e > s, `应定位代码段: ${start} -> ${end}`);
+    return liveSrc.slice(s, e);
+  };
+
+  const apiCalls = [];
+  let apiHandler = async () => ({});
+  const ctx = {
+    URLSearchParams,
+    Date,
+    Math,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    Error,
+    currentMode: 'swing',
+    currentPeriod: 'day',
+    redirectingToAuth: false,
+    cachedBootstrap: null,
+    syncGlobalPriceAlertsBadge: () => {},
+    logBackgroundWarning: () => {},
+    window: {__guanshiBoot: null},
+    api: async url => {
+      apiCalls.push(url);
+      return apiHandler(url);
+    },
+  };
+  runInNewContext([
+    section('function normalizeCodeClient', '// 客户端内存 SWR 缓存'),
+    section('// 客户端内存 SWR 缓存', 'function syncGlobalPriceAlertsBadge'),
+    section('const bootCacheKey', 'function invalidateDataCache'),
+    section('function fetchCached', 'function ensureSession'),
+    section('async function fetchWatchNetwork', 'async function fetchDeepLinkClosingArchive'),
+    ';this.__api = {shouldAllowHoverPrefetch, hasPendingEarlyBootForStock, bootBundleInflightKey, fetchWatchNetwork, fetchStockWorkspace, prefetchStock, swrCache, inflightGets, window};',
+  ].join('\n'), ctx);
+
+  const {
+    shouldAllowHoverPrefetch,
+    hasPendingEarlyBootForStock,
+    fetchWatchNetwork,
+    fetchStockWorkspace,
+    prefetchStock,
+    swrCache,
+    inflightGets,
+  } = ctx.__api;
+
+  // 1. 触屏/粗指针/无悬停/触摸冷却拦截；桌面精细鼠标保留
+  const desktopMM = q => ({media: q, matches: q === '(hover: hover) and (pointer: fine)'});
+  const mobileMM = q => ({media: q, matches: q === '(pointer: coarse)' || q === '(hover: none)'});
+  assert.equal(shouldAllowHoverPrefetch({pointerType: 'touch', matchMedia: desktopMM, now: 5000}), false);
+  assert.equal(shouldAllowHoverPrefetch({pointerType: 'pen', matchMedia: desktopMM, now: 5000}), false);
+  assert.equal(shouldAllowHoverPrefetch({pointerType: 'mouse', sourceCapabilities: {firesTouchEvents: true}, matchMedia: desktopMM, now: 5000}), false);
+  assert.equal(shouldAllowHoverPrefetch({pointerType: 'mouse', matchMedia: mobileMM, now: 5000}), false);
+  assert.equal(shouldAllowHoverPrefetch({pointerType: 'mouse', matchMedia: desktopMM, lastTouchAt: 4500, now: 5000}), false);
+  assert.equal(shouldAllowHoverPrefetch({pointerType: 'mouse', matchMedia: desktopMM, lastTouchAt: 3000, now: 5000}), true);
+  assert.equal(shouldAllowHoverPrefetch({pointerType: 'mouse', matchMedia: desktopMM, lastTouchAt: 0, now: 5000}), true);
+
+  // 2. 早启动 __guanshiBoot 在途去重匹配
+  const earlyBoot = {
+    url: '/api/v2/bootstrap?mode=swing&include_stock=1&period=day&code=600519',
+    response: Promise.resolve({}),
+  };
+  assert.equal(hasPendingEarlyBootForStock('sh.600519', 'day', 'swing', earlyBoot), true);
+  assert.equal(hasPendingEarlyBootForStock('sh.600519', 'week', 'swing', earlyBoot), false);
+  assert.equal(hasPendingEarlyBootForStock('sh.600519', 'day', 'trend', earlyBoot), false);
+  assert.equal(hasPendingEarlyBootForStock('sz.300750', 'day', 'swing', earlyBoot), false);
+  assert.equal(hasPendingEarlyBootForStock('sh.600519', 'day', 'swing', {...earlyBoot, response: null}), false);
+
+  // 3. 在途 boot_bundle 拦截同股同周期同模式的 prefetchStock 与 fetchStockWorkspace，不发重复 stock 请求
+  const bundleDef = Promise.withResolvers();
+  const sampleBoot = code => ({
+    overview: {trade_date: '2026-12-10', session: {state: 'trading', is_trading_hours: true}},
+    watchlist: [{code}],
+    account: {summary: {}, positions: []},
+    price_alerts: [],
+    llm: {},
+    stock: {detail: {code, price: 1500, quote_at: '2026-12-10 14:30:00'}, score: {levels: {}}, chart: {}},
+  });
+  apiHandler = url => {
+    if (url.startsWith('/api/v2/bootstrap?')) return bundleDef.promise;
+    const qp = new URLSearchParams(url.split('?')[1]);
+    return Promise.resolve({detail: {code: qp.get('code'), period: qp.get('period'), mode: qp.get('mode')}, score: {levels: {}}, chart: {}});
+  };
+
+  const watchTask = fetchWatchNetwork('600519', 'day', 'swing', true, true);
+  assert.equal(apiCalls.length, 1);
+  assert.match(apiCalls[0], /^\/api\/v2\/bootstrap\?.*include_stock=1/);
+
+  // 同一只股、同周期、同模式：prefetch 直接跳过，fetchStockWorkspace 复用在途 bundle
+  prefetchStock('sh.600519', 'day', 'swing');
+  const sharedStockTask = fetchStockWorkspace('sh.600519', 'day', 'swing');
+  assert.equal(apiCalls.length, 1);
+
+  // 不同周期 / 不同模式不误复用，直连 /api/v2/stock
+  const weekWs = await fetchStockWorkspace('sh.600519', 'week', 'swing');
+  const trendWs = await fetchStockWorkspace('sh.600519', 'day', 'trend');
+  assert.equal(weekWs.detail.period, 'week');
+  assert.equal(trendWs.detail.mode, 'trend');
+  assert.equal(apiCalls.length, 3);
+
+  bundleDef.resolve(sampleBoot('sh.600519'));
+  const [watchRes, sharedStockRes] = await Promise.all([watchTask, sharedStockTask]);
+  assert.equal(watchRes.stockWs.detail.code, 'sh.600519');
+  assert.equal(sharedStockRes.detail.price, 1500);
+  assert.equal(apiCalls.length, 3);
+  assert.equal(inflightGets.size, 0);
+
+  // 4. 在途 boot_bundle 失败时，等待该 bundle 的 fetchStockWorkspace 自动回退直连 /api/v2/stock
+  swrCache.clear();
+  apiCalls.length = 0;
+  const failBundle = Promise.withResolvers();
+  apiHandler = url => {
+    if (url.startsWith('/api/v2/bootstrap?')) return failBundle.promise;
+    return Promise.resolve({detail: {code: 'sz.300750', price: 222}, score: {levels: {}}, chart: {}});
+  };
+  const failWatchTask = fetchWatchNetwork('sz.300750', 'day', 'swing', true, true);
+  const fallbackStockTask = fetchStockWorkspace('sz.300750', 'day', 'swing');
+  failBundle.reject(new Error('bootstrap 临时抖动'));
+  await assert.rejects(failWatchTask, /临时抖动/);
+  const recovered = await fallbackStockTask;
+  assert.equal(recovered.detail.code, 'sz.300750');
+  assert.equal(recovered.detail.price, 222);
+  assert.equal(apiCalls.length, 2);
+  assert.match(apiCalls[1], /^\/api\/v2\/stock\?/);
+
+  // 摘要已过期时不能用撮合前的预取仓位拼接撮合后的账户。先取一次完整工作台。
+  swrCache.clear();
+  apiCalls.length = 0;
+  apiHandler = async () => sampleBoot('sh.601398');
+  prefetchStock('sh.601398', 'day', 'swing');
+  assert.equal(apiCalls.length, 0);
+  const joined = await fetchWatchNetwork('sh.601398', 'day', 'swing', true, true);
+  assert.equal(joined.stockWs.detail.code, 'sh.601398');
+  assert.equal(apiCalls.length, 1);
+  assert.match(apiCalls[0], /include_stock=1/);
+
+  // 已有工作台，桌面悬停正在取单股时，显式点击必须复用同一请求。
+  const hoverDef = Promise.withResolvers();
+  apiHandler = () => hoverDef.promise;
+  prefetchStock('sh.600519', 'day', 'swing');
+  assert.equal(apiCalls.length, 2);
+  const click = fetchStockWorkspace('600519','day','swing');
+  hoverDef.resolve(sampleBoot('sh.600519').stock);
+  assert.equal((await click).detail.code,'sh.600519');
+  assert.equal(apiCalls.length, 2);
+  assert.match(apiCalls[1], /^\/api\/v2\/stock\?/);
+
+  // 首次进入且在摘要返回前切换股票，旧的聚合响应不能把新账户和提醒覆盖掉。
+  swrCache.clear();
+  const delayed = Promise.withResolvers();
+  const latest = sampleBoot('sz.300750');
+  latest.account.summary.cash = 3800;
+  latest.price_alerts.push({status:'triggered'});
+  apiHandler = url => url.includes('sh.600519') ? delayed.promise : Promise.resolve(latest);
+  const previous = fetchWatchNetwork('600519','day','swing',true,true);
+  await fetchWatchNetwork('300750','day','swing',true,true);
+  delayed.resolve(sampleBoot('sh.600519'));
+  await previous;
+  const saved = swrCache.get('bootstrap:swing').data;
+  assert.equal(saved.account.summary.cash, 3800);
+  assert.equal(saved.price_alerts[0].status, 'triggered');
+  assert.equal(ctx.cachedBootstrap, saved);
+
+});
+
+test('SWR 渲染签名跳过无变化后台重绘，不漏 quote_at/身份/持仓/排雷时间并保护脏表单与焦点', () => {
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const pureStart = liveSrc.indexOf('function normalizeCodeClient');
+  const pureEnd = liveSrc.indexOf('// 客户端内存 SWR 缓存');
+  const bgStart = liveSrc.indexOf('function canBackgroundRefreshDom(');
+  const bgEnd = liveSrc.indexOf('function tryPaintRouteFromCache(', bgStart);
+  assert.ok(pureStart > 0 && pureEnd > pureStart && bgStart > 0 && bgEnd > bgStart);
+
+  const docState = {activeElement: null, body:{dataset:{view:'watch'}}};
+  const ctx = {
+    URLSearchParams,
+    navGeneration: 5,
+    cacheEpoch: 1,
+    redirectingToAuth: false,
+    activeOrderDirty: false,
+    aiRequestInFlight: 0,
+    hasOpenModal: () => false,
+    Guide: {active: () => false},
+    document: docState,
+    byId: () => null,
+  };
+  runInNewContext(
+    liveSrc.slice(pureStart, pureEnd) + '\n' + liveSrc.slice(bgStart, bgEnd)
+    + '\n;this.__api = {watchRenderSignature, screenerRenderSignature, reviewRenderSignature, canBackgroundRefreshDom};',
+    ctx,
+  );
+  const {watchRenderSignature, screenerRenderSignature, reviewRenderSignature, canBackgroundRefreshDom} = ctx.__api;
+
+  const baseBoot = {
+    overview: {trade_date: '2026-12-10', session: {state: 'closed', is_trading_hours: false, label: '已收盘', now: '2026-12-10 19:00:01'}},
+    watchlist: [{code: 'sh.600519', price: 1500}],
+    account: {summary: {available_cash: 100000}, positions: []},
+    price_alerts: [],
+    llm: {},
+  };
+  const baseStock = {
+    detail: {code: 'sh.600519', price: 1500, quote_at: '2026-12-10 15:00:00', fetched_at: '2026-12-10T19:00:01'},
+    score: {total_score: 78, levels: {}},
+    position: null,
+    chart: {period: 'day', bars: [{date: '2026-12-10', close: 1500}]},
+  };
+  const u1 = {id: 1, role: 'member', display_name: '甲'};
+
+  // 仅 fetched_at 与同阶段 session.now 秒数变化：签名一致，可跳过整页重绘
+  const sigA = watchRenderSignature(baseBoot, baseStock, u1);
+  const sigB = watchRenderSignature(
+    {...baseBoot, overview: {...baseBoot.overview, session: {...baseBoot.overview.session, now: '2026-12-10 19:00:18'}}},
+    {...baseStock, detail: {...baseStock.detail, fetched_at: '2026-12-10T19:00:18'}},
+    u1,
+  );
+  assert.equal(sigA, sigB);
+
+  // 跨 09:30（盘前/盘后分支切换）、quote_at、用户身份、持仓、提醒任一变化均改变签名
+  const sigPreOpen = watchRenderSignature(
+    {...baseBoot, overview: {...baseBoot.overview, session: {...baseBoot.overview.session, now: '2026-12-10 08:30:00'}}},
+    baseStock,
+    u1,
+  );
+  assert.notEqual(sigA, sigPreOpen);
+  assert.notEqual(sigA, watchRenderSignature(baseBoot, {...baseStock, detail: {...baseStock.detail, quote_at: '2026-12-10 15:00:03'}}, u1));
+  assert.notEqual(sigA, watchRenderSignature(baseBoot, baseStock, {id: 2, role: 'member', display_name: '乙'}));
+  assert.notEqual(sigA, watchRenderSignature(baseBoot, {...baseStock, position: {quantity: 100, pnl_pct: 1.2}}, u1));
+  assert.notEqual(sigA, watchRenderSignature({...baseBoot, price_alerts: [{id: 9, status: 'triggered'}]}, baseStock, u1));
+
+  // 选股：忽略非展示 fetched_at，但保留 risk_coverage.fetched_at 与行内行情/分数
+  const scBase = {
+    pool: 'hs300', total_count: 1, fetched_at: '2026-12-10T19:00:01',
+    risk_coverage: {status: 'verified', fetched_at: '2026-12-10 19:00:00', checked: [], unknown: {}, flags: {}, excluded: [], sources: {}},
+    rows: [{code: 'sh.600519', price: 1500, total_score: 80, fetched_at: '2026-12-10T19:00:01'}],
+  };
+  assert.equal(
+    screenerRenderSignature(scBase, u1),
+    screenerRenderSignature({...scBase, fetched_at: '2026-12-10T19:00:19', rows: [{...scBase.rows[0], fetched_at: '2026-12-10T19:00:19'}]}, u1),
+  );
+  assert.notEqual(
+    screenerRenderSignature(scBase, u1),
+    screenerRenderSignature({...scBase, risk_coverage: {...scBase.risk_coverage, fetched_at: '2026-12-10 19:05:00'}}, u1),
+  );
+  assert.notEqual(
+    screenerRenderSignature(scBase, u1),
+    screenerRenderSignature({...scBase, rows: [{...scBase.rows[0], price: 1501}]}, u1),
+  );
+
+  // 复盘：忽略顶层 fetched_at / session.now，保留 plans 与 checkup 变化
+  const revBase = {
+    trade_date: '2026-12-10', fetched_at: '2026-12-10T19:00:01',
+    overview: baseBoot.overview,
+    checkup: [{code: 'sh.600519', price: 1500, fetched_at: '2026-12-10T19:00:01'}],
+    plans: [{id: 1, outcome_status: 'pending'}],
+  };
+  assert.equal(
+    reviewRenderSignature(revBase, u1),
+    reviewRenderSignature({...revBase, fetched_at: '2026-12-10T19:00:25', checkup: [{...revBase.checkup[0], fetched_at: '2026-12-10T19:00:25'}]}, u1),
+  );
+  assert.notEqual(
+    reviewRenderSignature(revBase, u1),
+    reviewRenderSignature({...revBase, plans: [{id: 1, outcome_status: 'triggered'}]}, u1),
+  );
+
+  // 表单脏值与表单焦点保护
+  const makeScreen = (controls = [], switching = false) => ({
+    classList: {contains: cls => switching && cls === 'watch-switching'},
+    contains: el => Boolean(el && el._inScreen),
+    querySelectorAll: () => controls,
+  });
+  const cleanInput = {tagName: 'INPUT', type: 'text', value: '100', defaultValue: '100', disabled: false, _inScreen: true};
+  const dirtyInput = {tagName: 'INPUT', type: 'text', value: '200', defaultValue: '100', disabled: false, _inScreen: true};
+  const formButton = {tagName: 'BUTTON', _inScreen: true, closest: sel => (sel.includes('form') ? {} : null)};
+
+  assert.equal(canBackgroundRefreshDom(makeScreen([cleanInput]), 5, 0), false);
+  assert.equal(canBackgroundRefreshDom(makeScreen([cleanInput]), 5, 1), true);
+  assert.equal(canBackgroundRefreshDom(makeScreen([cleanInput], true), 5, 1), false);
+  assert.equal(canBackgroundRefreshDom(makeScreen([dirtyInput]), 5, 1), false);
+  docState.activeElement = cleanInput;
+  assert.equal(canBackgroundRefreshDom(makeScreen([cleanInput]), 5, 1), false);
+  docState.activeElement = formButton;
+  assert.equal(canBackgroundRefreshDom(makeScreen([cleanInput]), 5, 1), false);
+  docState.activeElement = null;
+  assert.equal(canBackgroundRefreshDom(makeScreen([cleanInput]), 4, 1), false);
+});
+
+test('手机切股即时反馈、旧股 inert 锁定、左栏可继续点击、一次定位与紧凑布局契约', () => {
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const wsCss = readFileSync(join(__dirname, 'workspace.css'), 'utf8');
+  const pureStart = liveSrc.indexOf('function normalizeCodeClient');
+  const pureEnd = liveSrc.indexOf('// 客户端内存 SWR 缓存');
+  const fnStart = liveSrc.indexOf('function isCompactWatchViewport(');
+  const fnEnd = liveSrc.indexOf('function mountWatchDom(', fnStart);
+  assert.ok(pureStart > 0 && pureEnd > pureStart && fnStart > 0 && fnEnd > fnStart);
+
+  function mkClassList() {
+    const s = new Set();
+    return {
+      add: c => s.add(c),
+      remove: c => s.delete(c),
+      contains: c => s.has(c),
+      toggle: (c, f) => (f ? s.add(c) : s.delete(c)),
+    };
+  }
+  function mkEl(id, extra = {}) {
+    const attrs = new Map();
+    return {
+      id,
+      inert: false,
+      disabled: false,
+      textContent: '',
+      dataset: {},
+      classList: mkClassList(),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: k => attrs.delete(k),
+      getAttribute: k => attrs.get(k) ?? null,
+      querySelectorAll: () => [],
+      contains: () => false,
+      ...extra,
+    };
+  }
+
+  let bannerScrolls = 0;
+  let bannerTop = 200;
+  let isMobile = true;
+  let guideRunning = false;
+  let blurred = false;
+
+  const statusStore = {el: null};
+  const orderInput = mkEl('qo-price', {blur: () => { blurred = true; }});
+  const toggleWatchBtn = mkEl('toggle-watch-btn');
+  const bannerTopEl = mkEl('banner-top', {querySelectorAll: () => [toggleWatchBtn]});
+  const chartCardEl = mkEl('chart-card', {querySelectorAll: () => [mkEl('period-day')]});
+  const rightStackEl = mkEl('right-stack', {
+    querySelectorAll: () => [orderInput, mkEl('qo-submit')],
+    contains: el => el === orderInput,
+  });
+  const mobOrderBtn = mkEl('mob-focus-order-btn');
+  const mobPlanBtn = mkEl('mob-focus-plan-btn');
+  const mobRailBtn = mkEl('mob-focus-rail-btn');
+  const railBtnA = mkEl('rail-a', {dataset: {pickCode: 'sh.600519'}});
+  const railBtnB = mkEl('rail-b', {dataset: {pickCode: 'sz.300750'}});
+  const railListEl = mkEl('watch-rail-list', {querySelectorAll: () => [railBtnA, railBtnB]});
+  const bannerEl = mkEl('stock-banner', {
+    prepend: el => { statusStore.el = el; },
+    scrollIntoView: () => { bannerScrolls++; },
+    getBoundingClientRect: () => ({top: bannerTop}),
+  });
+  const screenEl = mkEl('screen', {
+    querySelector: sel => (sel === '.stock-banner' ? bannerEl : null),
+    querySelectorAll: () => [bannerTopEl, chartCardEl, rightStackEl],
+  });
+
+  const elMap = {
+    'watch-rail-list': railListEl,
+    'mob-focus-order-btn': mobOrderBtn,
+    'mob-focus-plan-btn': mobPlanBtn,
+    'mob-focus-rail-btn': mobRailBtn,
+  };
+  const ctx = {
+    URLSearchParams,
+    pendingWatchFocus: null,
+    Guide: {active: () => guideRunning},
+    window: {
+      innerHeight: 844,
+      matchMedia: q => ({matches: isMobile && q.includes('768px')}),
+    },
+    document: {
+      activeElement: orderInput,
+      createElement: () => mkEl('watch-switch-status'),
+    },
+    byId: id => (id === 'watch-switch-status' ? statusStore.el : (elMap[id] || null)),
+  };
+  runInNewContext(
+    liveSrc.slice(pureStart, pureEnd) + '\n' + liveSrc.slice(fnStart, fnEnd)
+    + '\n;this.__api = {beginWatchSwitchFeedback, consumePendingWatchFocus, setPending: v => { pendingWatchFocus = v; }, getPending: () => pendingWatchFocus};',
+    ctx,
+  );
+  const {beginWatchSwitchFeedback, consumePendingWatchFocus, setPending, getPending} = ctx.__api;
+
+  // 1. 切股即时反馈：旧股区域置 inert + disabled + 失焦；左栏与返回自选保持可点击
+  beginWatchSwitchFeedback(screenEl, '300750', '宁德时代', 'rail');
+  assert.equal(screenEl.classList.contains('watch-switching'), true);
+  assert.equal(screenEl.getAttribute('aria-busy'), 'true');
+  assert.ok(statusStore.el && statusStore.el.textContent.includes('宁德时代 (sz.300750)'));
+  assert.equal(bannerTopEl.inert, true);
+  assert.equal(toggleWatchBtn.disabled, true);
+  assert.equal(chartCardEl.inert, true);
+  assert.equal(rightStackEl.inert, true);
+  assert.equal(orderInput.disabled, true);
+  assert.equal(mobOrderBtn.inert, true);
+  assert.equal(mobPlanBtn.inert, true);
+  assert.equal(blurred, true);
+  // 左侧自选栏与返回按钮未被锁定，可继续快切
+  assert.equal(railBtnA.disabled, false);
+  assert.equal(railBtnB.disabled, false);
+  assert.equal(railBtnB.classList.contains('switching'), true);
+  assert.equal(mobRailBtn.inert, false);
+  assert.equal(mobRailBtn.disabled, false);
+  assert.equal(bannerScrolls, 1);
+
+  // 2. 显式切股只定位一次，后续 SWR/补分不再抢滚动与焦点
+  setPending({seq: 9, code: 'sz.300750', source: 'rail'});
+  assert.equal(consumePendingWatchFocus(screenEl, 8), false); // 旧 seq 忽略
+  assert.equal(bannerScrolls, 1);
+  assert.equal(consumePendingWatchFocus(screenEl, 9), true);
+  assert.equal(bannerScrolls, 2);
+  assert.equal(getPending(), null);
+  assert.equal(consumePendingWatchFocus(screenEl, 9), false);
+  assert.equal(bannerScrolls, 2);
+
+  // 引导激活时不抢焦点；桌面端横幅已在视口内时不跳滚，滚出视口时才回位
+  guideRunning = true;
+  setPending({seq: 10, code: 'sz.300750', source: 'route'});
+  assert.equal(consumePendingWatchFocus(screenEl, 10), false);
+  assert.equal(bannerScrolls, 2);
+  guideRunning = false;
+  isMobile = false;
+  bannerTop = 200;
+  setPending({seq: 11, code: 'sz.300750', source: 'rail'});
+  assert.equal(consumePendingWatchFocus(screenEl, 11), false);
+  assert.equal(bannerScrolls, 2);
+  bannerTop = -420;
+  setPending({seq: 12, code: 'sz.300750', source: 'rail'});
+  assert.equal(consumePendingWatchFocus(screenEl, 12), true);
+  assert.equal(bannerScrolls, 3);
+
+  // 3. 手机紧凑排序（banner -> chart -> evaluation -> rail）与防双倍 scroll-margin 契约
+  assert.match(wsCss, /#screen\.watch-simple \.stage-stack>\.stock-banner \{order:0;\}/);
+  assert.match(wsCss, /#screen\.watch-simple \.stage-stack>\.chart-card \{order:1;\}/);
+  assert.match(wsCss, /#screen\.watch-simple \.right-stack>\.evaluation \{order:2;\}/);
+  assert.match(wsCss, /#screen\.watch-simple \.rail-card \{order:4;\}/);
+  assert.match(wsCss, /#screen\.watch-switching \[inert\]/);
+  assert.doesNotMatch(wsCss, /#watch-rail-card,\.stock-banner\s*\{scroll-margin-top:108px;\}/);
+  assert.match(liveSrc, /if \(!isActiveWatchView\(\)\) return;/);
+  assert.match(liveSrc, /ActionCenter\.clearCache/);
+  assert.match(liveSrc, /if \(nextSig !== prevSig\)/);
 });

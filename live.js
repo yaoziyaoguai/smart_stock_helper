@@ -430,6 +430,95 @@ function classifyEventRadarState(events) {
   };
 }
 
+function bootBundleInflightKey(code, period = 'day', mode = 'swing') {
+  const norm = normalizeCodeClient(code || '');
+  return `boot_bundle:${mode}:${period}:${norm}`;
+}
+
+function hasPendingEarlyBootForStock(code, period, mode, bootObj) {
+  if (!bootObj || !bootObj.response || typeof bootObj.url !== 'string') return false;
+  const prefix = '/api/v2/bootstrap?';
+  if (!bootObj.url.startsWith(prefix)) return false;
+  const q = new URLSearchParams(bootObj.url.slice(prefix.length));
+  if (q.get('include_stock') !== '1') return false;
+  if ((q.get('mode') || 'swing') !== mode) return false;
+  if ((q.get('period') || 'day') !== period) return false;
+  const bootCode = normalizeCodeClient(q.get('code') || '');
+  const targetCode = normalizeCodeClient(code || '');
+  return Boolean(bootCode && targetCode && bootCode === targetCode);
+}
+
+function shouldAllowHoverPrefetch({
+  pointerType = '',
+  sourceCapabilities = null,
+  matchMedia = null,
+  lastTouchAt = 0,
+  now = Date.now(),
+  touchCooldownMs = 1200,
+} = {}) {
+  if (pointerType && pointerType !== 'mouse') return false;
+  if (sourceCapabilities && sourceCapabilities.firesTouchEvents) return false;
+  if (lastTouchAt > 0 && now - lastTouchAt < touchCooldownMs) return false;
+  return !matchMedia || matchMedia('(hover: hover) and (pointer: fine)').matches;
+}
+
+// 只忽略不展示的采集时钟。报价时间、核验证据、账户、提醒以及跨盘前的状态都参与比较。
+function renderedOverview(overview) {
+  if (!overview?.session) return overview;
+  const {now, ...session} = overview.session;
+  return {...overview, session, beforeOpen: session.state === 'closed' && now?.slice(11,16) < '09:30'};
+}
+
+function withoutFetchTime({fetched_at, ...data}) {
+  return data;
+}
+
+function watchRenderSignature(boot, stockWs, user, routeCtx, archive) {
+  const core = boot && {...boot, overview: renderedOverview(boot.overview)};
+  const stock = {...stockWs, detail: withoutFetchTime(stockWs.detail)};
+  return JSON.stringify([user, core, stock, routeCtx?.requestedDate, archive]);
+}
+
+function screenerRenderSignature({rows, generated_at, fetched_at, ...rest}, user) {
+  return JSON.stringify([user, rest, rows.map(withoutFetchTime)]);
+}
+
+function reviewRenderSignature({checkup, overview, generated_at, fetched_at, ...rest}, user) {
+  return JSON.stringify([user, rest, renderedOverview(overview), checkup?.map(withoutFetchTime)]);
+}
+
+function isControlDirty(el) {
+  if (!el || el.disabled) return false;
+  const tag = el.tagName;
+  if (tag === 'INPUT') {
+    const t = (el.type || '').toLowerCase();
+    if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'reset') return false;
+    if (t === 'checkbox' || t === 'radio') return Boolean(el.checked) !== Boolean(el.defaultChecked);
+    return el.value !== el.defaultValue;
+  }
+  if (tag === 'TEXTAREA') return el.value !== el.defaultValue;
+  if (tag === 'SELECT') {
+    const opts = el.options;
+    if (!opts || !opts.length) return false;
+    let hasDefault = false;
+    for (let i = 0; i < opts.length; i++) {
+      if (opts[i].defaultSelected) {
+        hasDefault = true;
+        if (!opts[i].selected) return true;
+      }
+    }
+    return !hasDefault && el.selectedIndex > 0;
+  }
+  return false;
+}
+
+function hasDirtyScreenForm(screen) {
+  for (const el of screen.querySelectorAll('form input, form textarea, form select, #screener-filter-q, .ac-rule input')) {
+    if (isControlDirty(el)) return true;
+  }
+  return false;
+}
+
 // 客户端内存 SWR 缓存（6s 内新鲜直出，6s–60s 秒开直出并静默后台刷新，写操作立即失效）
 const SWR_FRESH_MS = 6000;
 const SWR_STALE_MS = 60000;
@@ -443,6 +532,12 @@ let cachedPriceAlerts = [];
 let showKlineLevels = true;
 let watchRailFilter = 'all';
 let cacheEpoch = 0;
+let bootRequestSeq = 0;
+const appliedBootSeq = new Map();
+let pendingWatchFocus = null;
+let watchRailReturn = null;
+let lastRenderedRoute = null;
+let lastWatchMountedCode = null;
 
 function syncGlobalPriceAlertsBadge(alerts) {
   if (Array.isArray(alerts)) {
@@ -518,13 +613,19 @@ function writeCache(key, data, ts = Date.now()) {
 function invalidateDataCache() {
   cacheEpoch += 1;
   swrCache.clear();
+  appliedBootSeq.clear();
   inflightGets.clear();
   cachedHotPool = null;
   cachedBootstrap = null;
 }
 
 function resetClientSessionState() {
+  navGeneration += 1;
   reviewOrderOrigin = null;
+  pendingWatchFocus = null;
+  watchRailReturn = null;
+  lastRenderedRoute = null;
+  lastWatchMountedCode = null;
   PeriodicReview.reset();
   Guide.stop(false);
   Onboarding.reset();
@@ -546,7 +647,10 @@ function resetClientSessionState() {
   closeActionModals();
   closeGuideModal();
   const screen = byId('screen');
-  if (screen) screen.replaceChildren();
+  if (screen) {
+    screen.classList.remove('watch-switching');
+    screen.replaceChildren();
+  }
   const badge = byId('user-badge');
   if (badge) {
     badge.textContent = '';
@@ -687,7 +791,10 @@ function fetchCached(key, url, onStore) {
   return req;
 }
 
-function storeBootstrapPayload(boot, requestedCode, period, mode, ts = Date.now()) {
+function storeBootstrapPayload(boot, requestedCode, period, mode, ts, requestSeq) {
+  // 不同股票的组合请求共享同一模式的账户摘要。先发后到的包不能覆盖已应用的新快照。
+  if (requestSeq < (appliedBootSeq.get(mode) || 0)) return;
+  appliedBootSeq.set(mode, requestSeq);
   const bootCore = {
     overview: boot.overview,
     watchlist: boot.watchlist,
@@ -695,8 +802,10 @@ function storeBootstrapPayload(boot, requestedCode, period, mode, ts = Date.now(
     price_alerts: Array.isArray(boot.price_alerts) ? boot.price_alerts : [],
     llm: boot.llm,
   };
-  cachedBootstrap = bootCore;
-  syncGlobalPriceAlertsBadge(bootCore.price_alerts);
+  if (mode === currentMode) {
+    cachedBootstrap = bootCore;
+    syncGlobalPriceAlertsBadge(bootCore.price_alerts);
+  }
   writeCache(bootCacheKey(mode), bootCore, ts);
   // 看盘摘要保留原始归档，交易页从 /account 读取按指数日线对齐的曲线。
   swrCache.delete('account');
@@ -718,21 +827,61 @@ function storeStockPayload(stockWs, requestedCode, period, mode, ts = Date.now()
   }
 }
 
-function fetchStockWorkspace(code, period, mode) {
-  const key = stockCacheKey(code, period, mode);
-  const url = '/api/v2/stock?' + new URLSearchParams({code, period, mode});
-  return fetchCached(key, url, (ws, ts) => storeStockPayload(ws, code, period, mode, ts));
+function fetchStockWorkspaceDirect(code, period, mode) {
+  const normCode = normalizeCodeClient(code);
+  const key = stockCacheKey(normCode, period, mode);
+  const url = '/api/v2/stock?' + new URLSearchParams({code: normCode, period, mode});
+  return fetchCached(key, url, (ws, ts) => storeStockPayload(ws, normCode, period, mode, ts));
 }
 
-function prefetchStock(code, period = currentPeriod, mode = currentMode) {
-  if (!code || redirectingToAuth) return;
-  const key = stockCacheKey(code, period, mode);
+function fetchStockWorkspace(code, period, mode) {
+  const normCode = normalizeCodeClient(code);
+  const key = stockCacheKey(normCode, period, mode);
+  const existingStock = inflightGets.get(key);
+  if (existingStock) return existingStock;
+  // 复用同股同周期同模式在途 bootstrap 聚合请求，失败或返回标的缺失时自动回退直连 /api/v2/stock
+  const bundleKey = bootBundleInflightKey(normCode, period, mode);
+  const bundleInflight = inflightGets.get(bundleKey);
+  if (bundleInflight) {
+    const epoch = cacheEpoch;
+    return bundleInflight.then(rawBoot => {
+      if (redirectingToAuth || epoch !== cacheEpoch) throw new Error('账户数据已更新，请重新查看行情');
+      const bundledStock = rawBoot && rawBoot.stock;
+      if (
+        bundledStock
+        && bundledStock.detail
+        && normalizeCodeClient(bundledStock.detail.code) === normCode
+      ) {
+        return bundledStock;
+      }
+      return fetchStockWorkspaceDirect(normCode, period, mode);
+    }, err => {
+      if (redirectingToAuth || epoch !== cacheEpoch) throw err;
+      return fetchStockWorkspaceDirect(normCode, period, mode);
+    });
+  }
+  return fetchStockWorkspaceDirect(normCode, period, mode);
+}
+
+function prefetchStock(code, period = currentPeriod, mode = currentMode, needsBoot = true) {
+  const normCode = normalizeCodeClient(code);
+  if (!normCode || redirectingToAuth) return;
+  // 没有看盘摘要时点击必须走组合请求，悬停不另取同股、更不提前触发账户处理。
+  if (needsBoot && !readCache(bootCacheKey(mode))) return;
+  const key = stockCacheKey(normCode, period, mode);
   const hit = readCache(key);
-  if ((hit && hit.fresh) || inflightGets.has(key)) return;
+  if (
+    (hit && hit.fresh)
+    || inflightGets.has(key)
+    || inflightGets.has(bootBundleInflightKey(normCode, period, mode))
+    || hasPendingEarlyBootForStock(normCode, period, mode, window.__guanshiBoot)
+  ) {
+    return;
+  }
   // 限制悬停预取并发数，避免快速划过选股表时占满 HTTP/1.1 连接池拖慢真实点击跳转
   if (prefetchInflightCount >= MAX_PREFETCH_INFLIGHT) return;
   prefetchInflightCount += 1;
-  fetchStockWorkspace(code, period, mode)
+  fetchStockWorkspace(normCode, period, mode)
     .catch(logBackgroundWarning)
     .finally(() => {
       prefetchInflightCount = Math.max(0, prefetchInflightCount - 1);
@@ -1761,10 +1910,11 @@ function initModeSwitch() {
   }
 }
 
-/* 90ms 防抖悬停预取：左栏自选/持仓/活跃榜、板块龙头及选股表格链接 */
+/* 140ms 防抖悬停预取：仅桌面精细鼠标生效，屏蔽触屏伪 hover 与路由切换残留计时器 */
 function initHoverPrefetch() {
   let hoverTimer = null;
   let hoverPendingKey = null;
+  let lastTouchAt = 0;
 
   function clearHover() {
     if (hoverTimer !== null) {
@@ -1774,43 +1924,80 @@ function initHoverPrefetch() {
     hoverPendingKey = null;
   }
 
+  function markTouch() {
+    lastTouchAt = Date.now();
+    clearHover();
+  }
+
   function resolveHoverSpec(target) {
     if (!(target instanceof Element)) return null;
     const el = target.closest('[data-pick-code], [data-jump-stock], [data-hover-code], a[href^="#watch?code="], a[href^="#trade?code="]');
     if (!el) return null;
-    if (el.dataset.pickCode) return {code: el.dataset.pickCode, period: currentPeriod};
-    if (el.dataset.jumpStock) return {code: el.dataset.jumpStock, period: currentPeriod};
-    if (el.dataset.hoverCode) return {code: el.dataset.hoverCode, period: currentPeriod};
+    if (el.dataset.pickCode) return {code: normalizeCodeClient(el.dataset.pickCode), period: currentPeriod};
+    if (el.dataset.jumpStock) return {code: normalizeCodeClient(el.dataset.jumpStock), period: currentPeriod};
+    if (el.dataset.hoverCode) return {code: normalizeCodeClient(el.dataset.hoverCode), period: currentPeriod};
     const href = el.getAttribute('href') || '';
     const qIdx = href.indexOf('?');
     if (qIdx < 0) return null;
     const qp = new URLSearchParams(href.slice(qIdx + 1));
-    const code = qp.get('code');
+    const code = normalizeCodeClient(qp.get('code') || '');
     if (!code) return null;
-    return {code, period: href.startsWith('#trade') ? 'day' : currentPeriod};
+    return {code, period: href.startsWith('#trade') ? 'day' : currentPeriod, trade: href.startsWith('#trade')};
   }
 
-  document.addEventListener('mouseover', ev => {
+  const hoverEvent = 'PointerEvent' in window ? 'pointerover' : 'mouseover';
+  document.addEventListener(hoverEvent, ev => {
     if (!sessionChecked || redirectingToAuth) return;
+    if (!shouldAllowHoverPrefetch({
+      pointerType: ev.pointerType || '',
+      sourceCapabilities: ev.sourceCapabilities || null,
+      matchMedia: window.matchMedia,
+      lastTouchAt,
+      now: Date.now(),
+    })) {
+      clearHover();
+      return;
+    }
     const spec = resolveHoverSpec(ev.target);
-    if (!spec) {
+    if (!spec || !spec.code) {
       clearHover();
       return;
     }
     const nextKey = `${spec.code}:${spec.period}:${currentMode}`;
     if (nextKey === hoverPendingKey) return;
     clearHover();
-    const hit = readCache(stockCacheKey(spec.code, spec.period, currentMode));
-    if (hit && hit.fresh) return;
+    const sKey = stockCacheKey(spec.code, spec.period, currentMode);
+    const hit = readCache(sKey);
+    if (
+      (hit && hit.fresh)
+      || inflightGets.has(sKey)
+      || inflightGets.has(bootBundleInflightKey(spec.code, spec.period, currentMode))
+    ) {
+      return;
+    }
     hoverPendingKey = nextKey;
     hoverTimer = setTimeout(() => {
       hoverTimer = null;
       hoverPendingKey = null;
-      prefetchStock(spec.code, spec.period, currentMode);
+      if (!shouldAllowHoverPrefetch({
+        pointerType: ev.pointerType || '',
+        matchMedia: window.matchMedia,
+        lastTouchAt,
+        now: Date.now(),
+      })) {
+        return;
+      }
+      prefetchStock(spec.code, spec.period, currentMode, !spec.trade);
     }, HOVER_PREFETCH_MS);
   });
 
-  document.addEventListener('pointerdown', clearHover, {passive: true});
+  document.addEventListener('touchstart', markTouch, {passive: true});
+  document.addEventListener('pointerdown', ev => {
+    if (ev.pointerType && ev.pointerType !== 'mouse') markTouch();
+    else clearHover();
+  }, {passive: true});
+  document.addEventListener('click', clearHover, {passive: true});
+  window.addEventListener('hashchange', clearHover);
 }
 
 /* 全局全A股票快搜 */
@@ -1842,14 +2029,21 @@ function initGlobalSearch() {
     closeBox();
     input.value = '';
     lastFetchedQ = '';
-    currentCode = item.code;
+    const normCode = normalizeCodeClient(item.code);
+    currentCode = normCode;
     Onboarding.done('pick');
     const {route} = parseRoute();
     if (route === 'watch') {
-      window.history.replaceState(null, '', `#watch?code=${encodeURIComponent(item.code)}`);
-      renderRoute(false);
+      watchRailReturn = null;
+      window.history.replaceState(null, '', `#watch?code=${encodeURIComponent(normCode)}`);
+      renderRoute(false, {
+        explicitStockSwitch: true,
+        source: 'search',
+        targetCode: normCode,
+        targetName: item.name || normCode,
+      });
     } else {
-      navigateTo('watch', {code: item.code});
+      navigateTo('watch', {code: normCode});
     }
   }
 
@@ -3083,16 +3277,19 @@ function renderMultiCurveSvg(dates, seriesList) {
 
 /* ==================== 页面 1：看盘（一屏三栏联动终端） ==================== */
 async function fetchWatchNetwork(requestedCode, period, mode, needBoot, needStock) {
+  const normReqCode = normalizeCodeClient(requestedCode || '');
+  const requestSeq = needBoot ? ++bootRequestSeq : 0;
   if (needBoot && needStock) {
+    // 首次打开仍由同一次组合请求先核对挂单与账户，再读取该股持仓。
     const q = new URLSearchParams({mode, include_stock: '1', period});
-    if (requestedCode) q.set('code', requestedCode);
+    if (normReqCode) q.set('code', normReqCode);
     const url = '/api/v2/bootstrap?' + q;
-    const inflightKey = `boot_bundle:${mode}:${period}:${requestedCode || ''}`;
+    const inflightKey = bootBundleInflightKey(normReqCode, period, mode);
     const rawBoot = await fetchCached(inflightKey, url, (b, ts) => {
-      storeBootstrapPayload(b, requestedCode, period, mode, ts);
+      storeBootstrapPayload(b, normReqCode, period, mode, ts, requestSeq);
     });
     const bootHit = readCache(bootCacheKey(mode));
-    const bootCore = bootHit ? bootHit.data : {
+    const bootCore = bootHit && bootHit.data.account === rawBoot.account ? bootHit.data : {
       overview: rawBoot.overview,
       watchlist: rawBoot.watchlist,
       account: rawBoot.account,
@@ -3102,19 +3299,19 @@ async function fetchWatchNetwork(requestedCode, period, mode, needBoot, needStoc
     if (rawBoot.stock) {
       return {boot: bootCore, stockWs: rawBoot.stock};
     }
-    const fallbackCode = requestedCode || (bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
-    const stockWs = await fetchStockWorkspace(fallbackCode, period, mode);
+    const fallbackCode = normReqCode || (bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
+    const stockWs = await fetchStockWorkspaceDirect(fallbackCode, period, mode);
     return {boot: bootCore, stockWs};
   }
 
   if (needBoot) {
     const url = '/api/v2/bootstrap?' + new URLSearchParams({mode});
     const rawBoot = await fetchCached(bootCacheKey(mode), url, (b, ts) => {
-      storeBootstrapPayload(b, null, period, mode, ts);
+      storeBootstrapPayload(b, null, period, mode, ts, requestSeq);
     });
     const bootHit = readCache(bootCacheKey(mode));
     const bootCore = bootHit ? bootHit.data : rawBoot;
-    const targetCode = requestedCode || (bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
+    const targetCode = normReqCode || (bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
     const stockHit = readCache(stockCacheKey(targetCode, period, mode));
     const stockWs = stockHit ? stockHit.data : await fetchStockWorkspace(targetCode, period, mode);
     return {boot: bootCore, stockWs};
@@ -3122,7 +3319,7 @@ async function fetchWatchNetwork(requestedCode, period, mode, needBoot, needStoc
 
   const bootHit = readCache(bootCacheKey(mode));
   const bootCore = bootHit ? bootHit.data : null;
-  const targetCode = requestedCode || (bootCore && bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
+  const targetCode = normReqCode || (bootCore && bootCore.watchlist.length ? bootCore.watchlist[0].code : 'sh.688256');
   const stockWs = await fetchStockWorkspace(targetCode, period, mode);
   return {boot: bootCore, stockWs};
 }
@@ -3465,11 +3662,77 @@ function renderDeepLinkNoticeHtml(routeCtx, detail, deepLinkArchive) {
   `;
 }
 
+function isCompactWatchViewport() {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    return Boolean(window.matchMedia('(max-width: 768px)')?.matches);
+  }
+  return typeof window.innerWidth === 'number' && window.innerWidth <= 768;
+}
+
+function beginWatchSwitchFeedback(screen, targetCode, targetName = '', source = 'rail') {
+  if (!screen) return;
+  const normTarget = normalizeCodeClient(targetCode || '');
+  screen.classList.add('watch-switching');
+  screen.setAttribute('aria-busy', 'true');
+
+  const railList = byId('watch-rail-list');
+  if (railList && normTarget) {
+    for (const btn of railList.querySelectorAll('[data-pick-code]')) {
+      const isTarget = normalizeCodeClient(btn.dataset.pickCode) === normTarget;
+      btn.classList.toggle('active', isTarget);
+      btn.classList.toggle('switching', isTarget);
+      btn.setAttribute('aria-current', isTarget ? 'true' : 'false');
+    }
+  }
+
+  const banner = screen.querySelector('.stock-banner');
+  if (!banner) return;
+  let statusEl = byId('watch-switch-status');
+  if (!statusEl) {
+    statusEl = document.createElement('div');
+    statusEl.id = 'watch-switch-status';
+    statusEl.className = 'watch-switch-status';
+    statusEl.setAttribute('role', 'status');
+    banner.prepend(statusEl);
+  }
+  const label = targetName && targetName !== normTarget ? `${targetName} (${normTarget})` : normTarget;
+  statusEl.textContent = `正在加载 ${label || '个股'} 的行情…`;
+
+  // 保留列表、返回按钮和原有布局，禁止上一只股票的报价与表单继续参与交互。
+  const active = document.activeElement;
+  const stale = screen.querySelectorAll('.stock-banner-top, .quote-metrics, .stage-stack > :not(.stock-banner), .right-stack');
+  for (const node of [...stale, byId('mob-focus-order-btn'), byId('mob-focus-plan-btn')]) {
+    if (!node) continue;
+    if (active && node.contains(active)) active.blur();
+    node.inert = true;
+    for (const ctrl of node.querySelectorAll('button, input, select, textarea')) ctrl.disabled = true;
+  }
+  if (source === 'rail' && isCompactWatchViewport()) {
+    banner.scrollIntoView({block: 'start', behavior: 'auto'});
+  }
+}
+
+function consumePendingWatchFocus(screen, seq) {
+  if (pendingWatchFocus?.seq !== seq) return false;
+  pendingWatchFocus = null;
+  if (Guide.active()) return false;
+  const banner = screen.querySelector('.stock-banner');
+  if (!banner) return false;
+  const {top} = banner.getBoundingClientRect();
+  if (!isCompactWatchViewport() && top >= 60 && top <= window.innerHeight * 0.45) return false;
+  banner.scrollIntoView({block: 'start', behavior: 'auto'});
+  return true;
+}
+
 function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepLinkArchive = null) {
   let stockWs = initialStockWs;
+  screen.classList.remove('watch-switching');
   cachedBootstrap = boot;
   activeOrderDirty = false;
   currentCode = stockWs.detail.code;
+  lastWatchMountedCode = stockWs.detail.code;
+  const isActiveWatchView = () => seq === navGeneration && !screen.classList.contains('watch-switching') && currentCode === stockWs.detail.code;
   if (boot && boot.llm) {
     cachedAiPaidEngine = isPaidAiState(boot.llm);
     if (boot.llm.ai_quota) {
@@ -3591,7 +3854,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
               <button type="button" data-period="week" class="${currentPeriod === 'week' ? 'active' : ''}">周K</button>
               <button type="button" data-period="month" class="${currentPeriod === 'month' ? 'active' : ''}">月K</button>
             </div>
-            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <div class="chart-options">
               <button type="button" class="v2-btn sm${showKlineLevels ? ' primary' : ''}" id="toggle-levels-btn" ${currentPeriod === 'day' ? '' : 'hidden'} title="在日K图上显示/隐藏量化压力位、支撑位与破位止损虚线">点位线</button>
               <div class="seg-group" id="subind-tabs" ${currentPeriod === 'intraday' ? 'hidden' : ''}>
                 <button type="button" data-sub="vol" class="${currentSubInd === 'vol' ? 'active' : ''}">成交量</button>
@@ -3871,8 +4134,10 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       </li>
     `).join('');
     if (listEl._lastHtml !== nextRailHtml) {
+      const keepScrollTop = listEl.scrollTop;
       listEl.innerHTML = nextRailHtml;
       listEl._lastHtml = nextRailHtml;
+      if (keepScrollTop > 0) listEl.scrollTop = keepScrollTop;
     }
     listEl.dataset.railTab = railTab;
     if (!listEl._delegatedPick) {
@@ -3880,10 +4145,25 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       listEl.addEventListener('click', ev => {
         const pickBtn = ev.target && ev.target.closest ? ev.target.closest('[data-pick-code]') : null;
         if (!pickBtn || !listEl.contains(pickBtn)) return;
-        currentCode = pickBtn.dataset.pickCode;
+        const nextCode = normalizeCodeClient(pickBtn.dataset.pickCode);
+        if (!nextCode) return;
+        const nameEl = pickBtn.querySelector('.rail-item-name');
+        const nextName = nameEl ? nameEl.textContent.replace(/示例$/, '').trim() : nextCode;
+        watchRailReturn = {
+          tab: railTab,
+          filter: watchRailFilter,
+          scrollTop: listEl.scrollTop || 0,
+          code: nextCode,
+        };
+        currentCode = nextCode;
         Onboarding.done('pick', currentCode);
         window.history.replaceState(null, '', `#watch?code=${encodeURIComponent(currentCode)}`);
-        renderRoute(false);
+        renderRoute(false, {
+          explicitStockSwitch: true,
+          source: 'rail',
+          targetCode: nextCode,
+          targetName: nextName,
+        });
       });
     }
   }
@@ -3892,6 +4172,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   if (mountedRailEl && prevRailScrollTop > 0) {
     mountedRailEl.scrollTop = prevRailScrollTop;
   }
+  consumePendingWatchFocus(screen, seq);
 
   // 若首屏左栏含未带日K评分的快速快照，经 singleflight 去重同步 160 日 K 线全指标评分并写回缓存
   if (Array.isArray(boot.watchlist) && boot.watchlist.some(w => !w.bar_scored)) {
@@ -3899,14 +4180,10 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     const syncEpoch = cacheEpoch;
     fetchCached('watchlist_bars:' + syncMode, '/api/v2/watchlist?' + new URLSearchParams({mode: syncMode}))
       .then(res => {
-        if (redirectingToAuth || !Array.isArray(res.items)) return;
-        if (syncEpoch === cacheEpoch) {
-          const bootHit = readCache(bootCacheKey(syncMode));
-          if (bootHit) writeCache(bootCacheKey(syncMode), {...bootHit.data, watchlist: res.items});
-        }
-        if (seq !== navGeneration || currentMode !== syncMode) return;
+        if (redirectingToAuth || syncEpoch !== cacheEpoch || !Array.isArray(res.items)) return;
+        // 补齐本次快照内的评分，不延长账户有效期，也不覆盖之后取得的快照。
         boot.watchlist = res.items;
-        paintRail();
+        if (seq === navGeneration && currentMode === syncMode && cachedBootstrap === boot) paintRail();
       })
       .catch(logBackgroundWarning);
   }
@@ -3937,6 +4214,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   // 图表周期与副图切换（支持 SWR 0ms 周期秒切）
   for (const pb of screen.querySelectorAll('#period-tabs button')) {
     pb.onclick = async () => {
+      if (!isActiveWatchView()) return;
       if (pb.dataset.period === currentPeriod) return;
       currentPeriod = pb.dataset.period;
       for (const x of screen.querySelectorAll('#period-tabs button')) x.classList.toggle('active', x === pb);
@@ -3953,10 +4231,15 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
         stockWs = hit.data;
         mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd, getChartMarkers(stockWs));
         if (!hit.fresh) {
+          const periodEpoch = cacheEpoch;
+          const prevStockSig = watchRenderSignature(null, stockWs, currentUser);
           fetchStockWorkspace(codeSnap, periodSnap, modeSnap).then(freshWs => {
-            if (seq === navGeneration && currentCode === codeSnap && currentPeriod === periodSnap && currentMode === modeSnap) {
+            if (isActiveWatchView() && periodEpoch === cacheEpoch && currentCode === codeSnap && currentPeriod === periodSnap && currentMode === modeSnap) {
+              const nextStockSig = watchRenderSignature(null, freshWs, currentUser);
               stockWs = freshWs;
-              mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd, getChartMarkers(stockWs));
+              if (nextStockSig !== prevStockSig) {
+                mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd, getChartMarkers(stockWs));
+              }
             }
           }).catch(logBackgroundWarning);
         }
@@ -3964,7 +4247,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       }
       try {
         const refreshed = await fetchStockWorkspace(codeSnap, periodSnap, modeSnap);
-        if (seq !== navGeneration || currentPeriod !== periodSnap) return;
+        if (seq !== navGeneration || currentPeriod !== periodSnap || currentCode !== codeSnap) return;
         stockWs = refreshed;
         mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd, getChartMarkers(stockWs));
       } catch (err) {
@@ -3975,6 +4258,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
 
   for (const sb of screen.querySelectorAll('#subind-tabs button')) {
     sb.onclick = () => {
+      if (!isActiveWatchView()) return;
       currentSubInd = sb.dataset.sub;
       for (const x of screen.querySelectorAll('#subind-tabs button')) x.classList.toggle('active', x === sb);
       mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd, getChartMarkers(stockWs));
@@ -3983,6 +4267,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
 
   for (const zb of screen.querySelectorAll('#zoom-btns button')) {
     zb.onclick = () => {
+      if (!isActiveWatchView()) return;
       klineZoomCount = Math.max(30, Math.min(160, klineZoomCount + Number(zb.dataset.zoom)));
       mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd, getChartMarkers(stockWs));
     };
@@ -3990,6 +4275,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
 
   // 自选增删
   byId('toggle-watch-btn').onclick = async () => {
+    if (!isActiveWatchView()) return;
     const btn = byId('toggle-watch-btn');
     btn.disabled = true;
     try {
@@ -4013,11 +4299,13 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
 
   // 历史信号回测弹窗（当前页就地打开，支持短线/中线切换与交易明细）
   byId('open-bt-btn').onclick = () => {
+    if (!isActiveWatchView()) return;
     openBacktestModal(detail, currentMode);
   };
 
   // 记明日计划弹窗（当前页就地打开，自动预填支撑/止损价）
   byId('open-palert-btn').onclick = () => {
+    if (!isActiveWatchView()) return;
     openPriceAlertModal(detail, score, boot.overview.session, stockWs.price_alerts, nextAlerts => {
       stockWs.price_alerts = nextAlerts;
       const activeCnt = Array.isArray(nextAlerts) ? nextAlerts.filter(a => a.status === 'active').length : 0;
@@ -4027,11 +4315,13 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   };
 
   byId('jump-plan-btn').onclick = () => {
+    if (!isActiveWatchView()) return;
     openQuickPlanModal(detail, score, stockWs.position, minLot);
   };
   const mobFocusOrderBtn = byId('mob-focus-order-btn');
   if (mobFocusOrderBtn) {
     mobFocusOrderBtn.onclick = () => {
+      if (!isActiveWatchView()) return;
       byId('quick-deal').open = true;
       const fEl = byId('quick-order-form');
       if (fEl) fEl.scrollIntoView({behavior: 'smooth', block: 'center'});
@@ -4039,13 +4329,51 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   }
   const mobFocusPlanBtn = byId('mob-focus-plan-btn');
   if (mobFocusPlanBtn) {
-    mobFocusPlanBtn.onclick = () => openQuickPlanModal(detail, score, stockWs.position, minLot);
+    mobFocusPlanBtn.onclick = () => {
+      if (!isActiveWatchView()) return;
+      openQuickPlanModal(detail, score, stockWs.position, minLot);
+    };
   }
   const mobFocusRailBtn = byId('mob-focus-rail-btn');
   if (mobFocusRailBtn) {
+    if (watchRailReturn) {
+      const retLabel = watchRailReturn.tab === 'pos'
+        ? '↩ 返回持仓'
+        : (watchRailReturn.tab === 'hot' ? '↩ 返回活跃榜' : '↩ 返回自选');
+      mobFocusRailBtn.textContent = retLabel;
+      mobFocusRailBtn.dataset.railReturn = '1';
+    }
     mobFocusRailBtn.onclick = () => {
+      pendingWatchFocus = null;
+      const saved = watchRailReturn;
+      if (saved) {
+        if (railTab !== saved.tab) {
+          railTab = saved.tab;
+          for (const x of screen.querySelectorAll('[data-rail]')) {
+            x.classList.toggle('active', x.dataset.rail === railTab);
+          }
+        }
+        if (railTab === 'watch' && watchRailFilter !== saved.filter) {
+          watchRailFilter = saved.filter;
+          for (const x of screen.querySelectorAll('[data-rail-filter]')) {
+            x.classList.toggle('active', x.dataset.railFilter === watchRailFilter);
+          }
+        }
+        paintRail().then(() => {
+          if (!mobFocusRailBtn.isConnected || saved !== watchRailReturn) return;
+          const rEl = byId('watch-rail-card');
+          const lEl = byId('watch-rail-list');
+          if (rEl) rEl.scrollIntoView({behavior: 'auto', block: 'start'});
+          if (lEl && typeof saved.scrollTop === 'number') lEl.scrollTop = saved.scrollTop;
+          const rowBtn = lEl && saved.code
+            ? Array.from(lEl.querySelectorAll('[data-pick-code]')).find(b => normalizeCodeClient(b.dataset.pickCode) === saved.code)
+            : null;
+          if (rowBtn && typeof rowBtn.focus === 'function') rowBtn.focus({preventScroll: true});
+        });
+        return;
+      }
       const rEl = byId('watch-rail-card');
-      if (rEl) rEl.scrollIntoView({behavior: 'smooth', block: 'start'});
+      if (rEl) rEl.scrollIntoView({behavior: 'auto', block: 'start'});
     };
   }
   if (routeCtx && routeCtx.autoOpenBacktest) {
@@ -4169,6 +4497,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
 
   qoForm.onsubmit = async ev => {
     ev.preventDefault();
+    if (!isActiveWatchView()) return;
     const sellable = stockWs.position ? Number(stockWs.position.sellable_qty || 0) : 0;
     const check = validateOrderTicketInput({
       code: detail.code,
@@ -4227,6 +4556,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   const aiBtn = byId('run-ai-stock-btn');
   const aiBox = byId('ai-stock-box');
   aiBtn.onclick = async () => {
+    if (!isActiveWatchView()) return;
     const modeSnap = currentMode;
     const periodSnap = currentPeriod;
     const codeSnap = detail.code;
@@ -4303,6 +4633,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
 
   aiAskForm.onsubmit = async ev => {
     ev.preventDefault();
+    if (!isActiveWatchView()) return;
     const form = ev.currentTarget;
     const inp = byId('ai-ask-input');
     const submitBtn = form.querySelector('button[type="submit"]');
@@ -4466,7 +4797,7 @@ function mountScreenerDom(screen, seq, data) {
   for (const [k, v] of Array.from(pkCompareMap.entries())) {
     if (v && v._pkMode && v._pkMode !== activePkMode) pkCompareMap.delete(k);
   }
-  const rowsHtml = data.rows.map((r, idx) => {
+  const renderRow = (r, idx, expanded = false) => {
     const d = r.dimensions;
     const lv = r.levels;
     const riskBadges = Array.isArray(r.event_risks) && r.event_risks.length
@@ -4477,7 +4808,7 @@ function mountScreenerDom(screen, seq, data) {
     }
     const inPk = pkCompareMap.has(r.code);
     return `
-      <tr class="gs-candidate">
+      <tr class="gs-candidate${expanded ? ' expanded' : ''}">
         <td><b>${idx + 1}</b></td>
         <td>
           <a href="#watch?code=${encodeURIComponent(r.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(r.name)}</a>
@@ -4518,7 +4849,7 @@ function mountScreenerDom(screen, seq, data) {
           <div style="font-size:11.5px"><span class="up">压 ${fmtNum(lv.resistance_price)}</span> · <span class="down">损 ${fmtNum(lv.stop_loss_price)}</span></div>
         </td>
         <td class="gs-reason"><span>${escapeHtml(r.highlight)}</span>
-          <button type="button" class="gs-expand" aria-expanded="false" aria-label="展开${escapeHtml(r.name)}的数据">更多数据</button>
+          <button type="button" class="gs-expand" aria-expanded="${expanded}" aria-label="${expanded ? '收起' : '展开'}${escapeHtml(r.name)}的数据">${expanded ? '收起数据' : '更多数据'}</button>
         </td>
         <td>
           <div style="display:flex;gap:5px;flex-wrap:wrap">
@@ -4529,7 +4860,8 @@ function mountScreenerDom(screen, seq, data) {
         </td>
       </tr>
     `;
-  }).join('');
+  };
+  const rowsHtml = data.rows.map((row, i) => renderRow(row, i)).join('');
 
   screen.innerHTML = `
     <section class="v2-card screener-head">
@@ -4923,6 +5255,26 @@ function mountScreenerDom(screen, seq, data) {
       paintPkTray();
     };
   }
+
+  // 排名、统计和筛选条件稳定时复用已有行，保留手机端展开状态和对比选择。
+  return fresh => {
+    if (!scTbody?.isConnected || scTbody.querySelector('[data-watch-toggle]:disabled')) return;
+    const rows = Array.from(scTbody.rows);
+    const sameOrder = data.rows.length === fresh.rows.length && rows.length === fresh.rows.length
+      && data.rows.every((r, i) => r.code === fresh.rows[i].code);
+    if (!sameOrder || screenerRenderSignature({...data,rows:[]}) !== screenerRenderSignature({...fresh,rows:[]})) {
+      mountScreenerDom(screen, seq, fresh);
+      return;
+    }
+    fresh.rows.forEach((row, i) => {
+      rowMapByCode.set(row.code, row);
+      if (JSON.stringify(withoutFetchTime(row)) !== JSON.stringify(withoutFetchTime(data.rows[i]))) {
+        rows[i].outerHTML = renderRow(row, i, rows[i].classList.contains('expanded'));
+      }
+    });
+    data = fresh;
+    paintPkTray();
+  };
 }
 
 /* ==================== 页面 3：每日复盘（盘后三步闭环） ==================== */
@@ -8959,21 +9311,25 @@ function mountSettingsDom(screen, seq, llmData, adminData, alertData = null, ale
 }
 
 /* 主路由调度（支持 SWR 0ms 秒开直出 + 冷启动会话与业务数据 1-RTT 并发加载） */
-function canBackgroundRefreshDom(screen, seq) {
-  if (seq !== navGeneration || redirectingToAuth) return false;
+function canBackgroundRefreshDom(screen, seq, refreshEpoch) {
+  if (seq !== navGeneration || refreshEpoch !== cacheEpoch || redirectingToAuth) return false;
   if (activeOrderDirty || aiRequestInFlight > 0 || hasOpenModal() || Guide.active()) return false;
+  if (screen.classList.contains('watch-switching')) return false;
   const active = document.activeElement;
   if (active && screen.contains(active)) {
     const tag = active.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return false;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable) return false;
+    if (active.closest && active.closest('form, .screener-filter-panel')) return false;
   }
   const resetBox = byId('reset-account-box');
   if (resetBox && !resetBox.hidden) return false;
+  if (['watch','screener','review'].includes(document.body?.dataset.view) && hasDirtyScreenForm(screen)) return false;
   return true;
 }
 
 function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
   if (!sessionChecked || redirectingToAuth) return false;
+  const refreshEpoch = cacheEpoch;
 
   if (route === 'watch') {
     if (routeCtx && (routeCtx.requestedDate || routeCtx.autoOpenBacktest)) return false;
@@ -8993,15 +9349,19 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
 
     if (!bootHit.fresh || !stockHit.fresh) {
       const codeSnap = stockHit.data.detail.code;
+      const prevSig = watchRenderSignature(bootHit.data, stockHit.data, currentUser, routeCtx, null);
       fetchWatchNetwork(codeSnap, periodSnap, modeSnap, !bootHit.fresh, !stockHit.fresh)
         .then(({boot, stockWs}) => {
           if (
-            canBackgroundRefreshDom(screen, seq)
+            canBackgroundRefreshDom(screen, seq, refreshEpoch)
             && currentMode === modeSnap
             && currentPeriod === periodSnap
             && currentCode === stockWs.detail.code
           ) {
-            mountWatchDom(screen, seq, boot, stockWs, routeCtx, null);
+            const nextSig = watchRenderSignature(boot, stockWs, currentUser, routeCtx, null);
+            if (nextSig !== prevSig) {
+              mountWatchDom(screen, seq, boot, stockWs, routeCtx, null);
+            }
           }
         })
         .catch(logBackgroundWarning);
@@ -9022,14 +9382,15 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
     const scHit = readCache(screenerCacheKey(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap, sortBySnap, sortDirSnap, fSnap));
     if (!scHit) return false;
 
-    mountScreenerDom(screen, seq, scHit.data);
+    const refreshRows = mountScreenerDom(screen, seq, scHit.data);
     screen.setAttribute('aria-busy', 'false');
 
     if (!scHit.fresh) {
+      const prevSig = screenerRenderSignature(scHit.data, currentUser);
       fetchScreenerData(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap, sortBySnap, sortDirSnap, fSnap)
         .then(fresh => {
           if (
-            canBackgroundRefreshDom(screen, seq)
+            canBackgroundRefreshDom(screen, seq, refreshEpoch)
             && screenerPool === poolSnap
             && currentMode === modeSnap
             && screenerRating === ratingSnap
@@ -9039,7 +9400,10 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
             && screenerSortDir === sortDirSnap
             && screenerFiltersSig(screenerFilters) === fSigSnap
           ) {
-            mountScreenerDom(screen, seq, fresh);
+            const nextSig = screenerRenderSignature(fresh, currentUser);
+            if (nextSig !== prevSig) {
+              refreshRows(fresh);
+            }
           }
         })
         .catch(logBackgroundWarning);
@@ -9059,12 +9423,16 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
 
     if (!revHit.fresh) {
       const restored = screen.querySelector('a[data-locate-order]:focus');
+      const prevSig = reviewRenderSignature(revHit.data, currentUser);
       fetchReviewData(modeSnap, dateSnap)
         .then(fresh => {
-          if (canBackgroundRefreshDom(screen, seq) && currentMode === modeSnap) {
-            // 刷新会替换整页节点，用户已移走焦点时不再把页面拉回原单。
-            if (restored && document.activeElement === restored) reviewOrderOrigin = orderOrigin;
-            mountReviewDom(screen, seq, fresh, params);
+          if (canBackgroundRefreshDom(screen, seq, refreshEpoch) && currentMode === modeSnap) {
+            const nextSig = reviewRenderSignature(fresh, currentUser);
+            if (nextSig !== prevSig) {
+              // 刷新会替换整页节点，用户已移走焦点时不再把页面拉回原单。
+              if (restored && document.activeElement === restored) reviewOrderOrigin = orderOrigin;
+              mountReviewDom(screen, seq, fresh, params);
+            }
           }
         })
         .catch(logBackgroundWarning);
@@ -9083,7 +9451,7 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
       if (!qHit.fresh) {
         fetchQuantOverview(true)
           .then(fresh => {
-            if (canBackgroundRefreshDom(screen, seq) && tradeTab === 'quant') {
+            if (canBackgroundRefreshDom(screen, seq, refreshEpoch) && tradeTab === 'quant') {
               mountQuantAutoDom(screen, seq, fresh, params);
             }
           })
@@ -9099,7 +9467,7 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
       if (!aHit.fresh) {
         fetchTradeAnalytics(true)
           .then(fresh => {
-            if (canBackgroundRefreshDom(screen, seq) && tradeTab === 'analytics') {
+            if (canBackgroundRefreshDom(screen, seq, refreshEpoch) && tradeTab === 'analytics') {
               mountTradeAnalyticsDom(screen, seq, fresh, params);
             }
           })
@@ -9122,7 +9490,7 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
     if (!accHit.fresh || !quoteHit.fresh) {
       fetchTradeData(params, modeSnap, !accHit.fresh, !quoteHit.fresh)
         .then(({acc, quoteInfo}) => {
-          if (canBackgroundRefreshDom(screen, seq) && currentMode === modeSnap && tradeTab === 'manual') {
+          if (canBackgroundRefreshDom(screen, seq, refreshEpoch) && currentMode === modeSnap && tradeTab === 'manual') {
             mountTradeDom(screen, seq, acc, quoteInfo, params);
           }
         })
@@ -9134,16 +9502,20 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
   return false;
 }
 
-async function renderRoute(showSkeleton = true) {
+async function renderRoute(showSkeleton = true, navOpts = null) {
   const seq = ++navGeneration;
+  const opts = navOpts || {};
   Guide.stop(false);
   closeModalEl(byId('import-choice'));
   closeActionModals();
   const routeCtx = parseRoute();
   const {route, params} = routeCtx;
+  const prevRoute = lastRenderedRoute;
+  lastRenderedRoute = route;
   if (reviewOrderOrigin && route !== 'review' && location.hash !== reviewOrderOrigin.hash) reviewOrderOrigin = null;
-  if (params.get('code')) {
-    currentCode = params.get('code');
+  const paramCode = params.get('code') ? normalizeCodeClient(params.get('code')) : '';
+  if (paramCode) {
+    currentCode = paramCode;
   }
   if (routeCtx.resolvedMode && routeCtx.resolvedMode !== currentMode) {
     currentMode = routeCtx.resolvedMode;
@@ -9167,11 +9539,26 @@ async function renderRoute(showSkeleton = true) {
     else link.removeAttribute('aria-current');
   }
 
+  const screen = byId('screen');
   if (route !== 'watch') {
     cleanupActiveChart();
+    screen.classList.remove('watch-switching');
+    pendingWatchFocus = null;
+    watchRailReturn = null;
+  } else {
+    const explicitFromUrl = Boolean(paramCode) && (
+      Boolean(opts.initialLoad)
+      || (Boolean(opts.fromHashChange) && (prevRoute !== 'watch' || paramCode !== lastWatchMountedCode))
+    );
+    if ((opts.explicitStockSwitch || explicitFromUrl) && !routeCtx.requestedDate && !routeCtx.autoOpenBacktest) {
+      const switchSource = opts.source || 'route';
+      if (switchSource !== 'rail') watchRailReturn = null;
+      pendingWatchFocus = {seq};
+    } else {
+      pendingWatchFocus = null;
+    }
   }
 
-  const screen = byId('screen');
   const selection = route === 'screener' && params.get('view') === 'selection';
   document.body.dataset.view = selection ? 'selection' : route;
   byId('workspace-tools').replaceChildren();
@@ -9183,7 +9570,23 @@ async function renderRoute(showSkeleton = true) {
 
   screen.setAttribute('aria-busy', 'true');
   if (showSkeleton) {
-    screen.innerHTML = `<div class="v2-loading" role="status">${route === 'actions' ? '正在读取行动记录…' : '正在同步实时行情与个人数据…'}</div>`;
+    screen.classList.remove('watch-switching');
+    const loadingText = route === 'actions'
+      ? '正在读取行动记录…'
+      : (route === 'watch' && paramCode
+        ? `正在切换并加载 ${escapeHtml(paramCode)} 行情与 K 线…`
+        : '正在同步实时行情与个人数据…');
+    screen.innerHTML = `<div class="v2-loading" role="status">${loadingText}</div>`;
+    if (route === 'watch' && pendingWatchFocus && pendingWatchFocus.seq === seq && isCompactWatchViewport() && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, 0);
+    }
+  } else if (route === 'watch' && screen.querySelector('.stock-banner')) {
+    beginWatchSwitchFeedback(
+      screen,
+      opts.targetCode || paramCode || currentCode,
+      opts.targetName || '',
+      opts.source || 'rail',
+    );
   }
 
   try {
@@ -9209,16 +9612,21 @@ async function renderRoute(showSkeleton = true) {
       if (!authed || seq !== navGeneration) return;
       mountWatchDom(screen, seq, bundle.boot, bundle.stockWs, routeCtx, bundle.deepLinkArchive);
       if (bundle.bootStale || bundle.stockStale) {
+        const refreshEpoch = cacheEpoch;
         const codeSnap = bundle.stockWs.detail.code;
+        const prevSig = watchRenderSignature(bundle.boot, bundle.stockWs, currentUser, routeCtx, bundle.deepLinkArchive);
         fetchWatchNetwork(codeSnap, periodSnap, modeSnap, bundle.bootStale, bundle.stockStale)
           .then(({boot, stockWs}) => {
             if (
-              canBackgroundRefreshDom(screen, seq)
+              canBackgroundRefreshDom(screen, seq, refreshEpoch)
               && currentMode === modeSnap
               && currentPeriod === periodSnap
               && currentCode === stockWs.detail.code
             ) {
-              mountWatchDom(screen, seq, boot, stockWs, routeCtx, bundle.deepLinkArchive);
+              const nextSig = watchRenderSignature(boot, stockWs, currentUser, routeCtx, bundle.deepLinkArchive);
+              if (nextSig !== prevSig) {
+                mountWatchDom(screen, seq, boot, stockWs, routeCtx, bundle.deepLinkArchive);
+              }
             }
           })
           .catch(logBackgroundWarning);
@@ -9280,6 +9688,8 @@ async function renderRoute(showSkeleton = true) {
     }
   } catch (err) {
     if (seq === navGeneration && !redirectingToAuth) {
+      screen.classList.remove('watch-switching');
+      pendingWatchFocus = null;
       screen.innerHTML = `
         <section class="v2-card side-card" style="max-width:560px;margin:32px auto;text-align:center">
           <h2>行情或服务暂时未能响应</h2>
@@ -9338,6 +9748,7 @@ window.addEventListener('pageshow', ev => {
 let lastSessionRecheckAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || redirectingToAuth || !sessionChecked || location.protocol === 'file:') return;
+  ActionCenter.clearCache();
   const now = Date.now();
   if (now - lastSessionRecheckAt < 5000) return;
   lastSessionRecheckAt = now;
@@ -9369,6 +9780,6 @@ document.querySelector('.skip')?.addEventListener('click', ev => {
 
 window.addEventListener('hashchange', () => {
   closeGuideModal();
-  renderRoute(true);
+  renderRoute(true, {fromHashChange: true});
 });
-renderRoute(true);
+renderRoute(true, {initialLoad: true});

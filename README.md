@@ -200,6 +200,14 @@ node --test
 
 桌面和手机触控视口的注册、引导与隔离验收使用已有的 Playwright 和 Chrome。设置 `GUANSHI_AUDIT_PLAYWRIGHT` 为本机 Playwright 模块目录、`GUANSHI_AUDIT_CHROME` 为 Chrome 可执行文件，指定全新的证据目录后运行 `.venv/bin/python -IB scripts/check_ui.py --case onboarding --evidence-dir <新目录>`。将 `--case onboarding` 换为 `--case selection` 可核验键盘导航、不同屏宽、迟到响应、月度跳转、曲线和预算。使用 `--case tours` 核对新旧入口、触控和键盘教学以及聚光灯遮挡，使用 `--case ledger` 从候选跟单逐笔跳转到原单再返回。各场景分别指定证据目录。脚本只启动本地测试服务，使用临时数据库和模拟行情。
 
+切股与刷新回归使用同一套临时账户和模拟行情。下面的检查会故意延迟第一只股票的响应，再切到另一只，核对当前代码、K 线可见范围、旧表单隔离和后台刷新行为。
+
+```sh
+.venv/bin/python -IB scripts/check_ui.py --case latency --evidence-dir "$(mktemp -d)/latency"
+```
+
+排查线上等待时，在浏览器网络面板查看 `/api/v2/bootstrap`、`stock`、`screener`、`review` 四个读取接口的 `Server-Timing` 响应头。`app` 记录鉴权后处理请求至准备编码的用时，包含等待行情源的时间。`encode` 记录 JSON 编码和可选压缩的用时，单位均为毫秒。浏览器收到完整响应后还要更新页面，复测时请分别记录缓存首绘和新数据到屏时间。
+
 个人账本和周月复盘另有两组双端检查。它们使用临时库，核对历史金额、凭证版本、教学结束后的焦点和账本数据。
 
 ```sh

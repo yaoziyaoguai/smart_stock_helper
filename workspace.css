@@ -1,3 +1,4 @@
+.chart-options {display:flex;gap:6px;align-items:center;flex-wrap:wrap;}
 /* 共用导航、移动端单手操作与候选卡。沿用涨跌语义色。 */
 :root, html[data-theme="light"] {
   --bg:#f3f5f9; --surface-2:#f6f8fc; --surface-hover:#edf2fc;
@@ -129,7 +130,20 @@ html:has(#quick-dialog[open]) {overflow:hidden;}
   #quick-dialog small,#quick-dialog footer {display:none;}
   .gs-quote-tools {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%;gap:6px;}
   .gs-quote-tools .v2-btn,.mobile-focus-actions .v2-btn {padding-inline:3px;font-size:12px;min-height:38px;}
-  .stock-banner {padding:14px;}
+  .stock-banner {padding:10px 12px;}
+  .stock-banner .stock-id-group h1 {font-size:19px;gap:5px;}
+  .stock-banner .quote-hero {margin-top:4px;gap:8px;}
+  .stock-banner .quote-price {font-size:24px;}
+  .stock-banner .pa-observation {font-size:11.5px;}
+  .mobile-stock-focus-bar {margin-top:6px;padding:6px 8px;gap:5px;}
+  .chart-card {padding:10px 10px 8px;}
+  .chart-toolbar {gap:6px;margin-bottom:6px;}
+  .chart-options {display:contents;}
+  .chart-toolbar #period-tabs {order:-2;}
+  .chart-toolbar #zoom-btns {order:-1;}
+  .chart-toolbar .seg-group button {padding-inline:8px;}
+  .chart-hud {gap:4px 8px;margin-bottom:4px;font-size:11px;}
+  .kline-wrap {height:clamp(215px,25.5dvh,252px);}
   .v2-body .ac-preview {padding:10px 12px;gap:6px 12px;}
   .v2-body .ac-preview a {min-height:26px;}
   .screener-head {padding:12px;gap:10px;}
@@ -302,6 +316,16 @@ html[data-theme="dark"] {--series-benchmark:#eab36b;--series-base:#bd9ae8;}
 .v2-body .ac-preview-rows {flex-basis:100%;}
 .v2-body .ac-preview .daily-next a.primary {padding:7px 12px;color:#fff;text-decoration:none;}
 .layout-toggle {font-size:12px;color:var(--text-sub);margin-left:auto;}
+.watch-switch-status {
+  display:flex;align-items:center;gap:6px;margin:0 0 8px;padding:6px 10px;border-radius:8px;
+  background:var(--brand-soft);color:var(--brand-c);font-size:12px;font-weight:650;
+}
+#screen.watch-switching [inert],
+#screen.watch-switching .mobile-stock-focus-bar > div:first-child {
+  visibility:hidden;pointer-events:none;
+}
+.rail-item.switching {outline:1.5px solid var(--brand-c);background:var(--brand-soft);}
+#watch-rail-card,.stock-banner {scroll-margin-top:8px;}
 .quick-deal>summary,.event-summary>summary,.review-evidence>summary,.analysis-proof>summary,.pd-advanced>summary {
   cursor:pointer; color:var(--brand-c); font-size:13px; font-weight:600; line-height:1.65;
 }
@@ -378,8 +402,8 @@ html[data-theme="dark"] {--series-benchmark:#eab36b;--series-base:#bd9ae8;}
   #screen.watch-simple .stage-stack,#screen.watch-simple .right-stack {display:contents;}
   #screen.watch-simple .terminal-grid :is(.stage-stack,.right-stack)>* {order:3;width:100%;min-width:0;}
   #screen.watch-simple .stage-stack>.stock-banner {order:0;}
-  #screen.watch-simple .right-stack>.evaluation {order:1;}
-  #screen.watch-simple .stage-stack>.chart-card {order:2;}
+  #screen.watch-simple .stage-stack>.chart-card {order:1;}
+  #screen.watch-simple .right-stack>.evaluation {order:2;}
   #screen.watch-simple .rail-card {order:4;}
   /* 触控端让证券、风险点位与操作在同一张卡上，聚光灯无需把代码滚到屏幕外。 */
   :is(#checkup-section,.account-positions,.account-conditions) :is(table,tbody,td) {
