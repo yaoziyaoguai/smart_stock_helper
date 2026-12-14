@@ -2756,11 +2756,11 @@ class MarketFeed:
             def _fetch_unlocks() -> list[dict]:
                 flt = quote(
                     f'(SECUCODE="{secucode}")(FREE_DATE>=\'{lift_start}\')(FREE_DATE<=\'{lift_end}\')',
-                    safe="()='><",
+                    safe="()='",
                 )
                 url = (
                     "https://datacenter-web.eastmoney.com/api/data/v1/get?"
-                    f"reportName=RPT_LIFT_STAGE&filter={flt}&pageSize=20&sortColumns=FREE_DATE&sortTypes=1"
+                    f"reportName=RPT_LIFT_STAGE&columns=ALL&filter={flt}&pageSize=20&sortColumns=FREE_DATE&sortTypes=1"
                 )
                 unlocks: list[dict] = []
                 for r in _rows(url):
@@ -2846,47 +2846,95 @@ class MarketFeed:
         )
         return _clone_stock_events(res)
 
-    def _lift_pages(self, codes: list[str], start: str, end: str) -> list[dict]:
-        in_list = ",".join(f'"{_to_em_secucode(c)}"' for c in codes)
-        flt = quote(f"(SECUCODE in ({in_list}))(FREE_DATE>='{start}')(FREE_DATE<='{end}')", safe="()='><")
-        rows = []
+    def _lift_pages(self, codes: list[str] | None, start: str, end: str) -> list[dict]:
+        full_window = codes is None
+        if not full_window and not codes:
+            return []
+        date_flt = f"(FREE_DATE>='{start}')(FREE_DATE<='{end}')"
+        if full_window:
+            flt = quote(date_flt, safe="()='")
+            sort_q = "sortColumns=FREE_DATE,SECURITY_CODE&sortTypes=1,1"
+            max_pages = 10
+        else:
+            in_list = ",".join(f'"{_to_em_secucode(c)}"' for c in codes)
+            flt = quote(f"(SECUCODE in ({in_list})){date_flt}", safe="()='")
+            sort_q = "sortColumns=FREE_DATE&sortTypes=1"
+            max_pages = 5
+        rows: list[dict] = []
         pages = count = None
-        for page in range(1, 6):
+        prev_order: tuple[str, str] | None = None
+        seen_keys: set[tuple[str, str, str]] = set()
+        for page in range(1, max_pages + 1):
             url = (
                 "https://datacenter-web.eastmoney.com/api/data/v1/get?"
-                f"reportName=RPT_LIFT_STAGE&filter={flt}&pageSize=200&pageNumber={page}&sortColumns=FREE_DATE&sortTypes=1"
+                f"reportName=RPT_LIFT_STAGE&columns=ALL&filter={flt}&pageSize=200&pageNumber={page}&{sort_q}"
             )
             try:
                 payload = self._get_json(url, timeout=5.5)
             except MarketDataError as exc:
                 raise MarketDataError(f"解禁查询第 {page} 页请求失败") from exc
-            if payload.get("success") is not True:
+            if not isinstance(payload, dict) or payload.get("success") is not True:
                 raise MarketDataError(f"解禁查询第 {page} 页业务未成功")
             result = payload.get("result")
             if not isinstance(result, dict) or not isinstance(result.get("data"), list):
                 raise MarketDataError(f"解禁查询第 {page} 页缺少结果列表")
             batch = result["data"]
-            if len(batch) > 200 or result.get("pageNumber", page) != page:
+            page_num = result.get("pageNumber", page)
+            if len(batch) > 200 or type(page_num) is not int or page_num != page:
                 raise MarketDataError("解禁查询页码或页长错误")
             for key, previous in (("pages", pages), ("count", count)):
                 if key not in result:
+                    if full_window:
+                        raise MarketDataError("解禁整窗查询缺少分页总数")
                     continue
                 value = result[key]
-                if type(value) is not int or value < 0 or (previous is not None and value != previous):
+                min_val = 1 if full_window else 0
+                if type(value) is not int or value < min_val or (previous is not None and value != previous):
                     raise MarketDataError("解禁查询分页信息错误")
             pages = result.get("pages", pages)
             count = result.get("count", count)
-            if pages is not None and (pages > 5 or (pages == 0 and batch)):
+            if pages is not None and (pages > max_pages or (pages == 0 and batch)):
                 raise MarketDataError("解禁查询页数越界")
+            if full_window:
+                # 整窗查询须同时验证页数、每页条数、窗内日期、代码、排序与去重，收齐前绝不写入缓存。
+                if pages != (count + 199) // 200:
+                    raise MarketDataError("解禁整窗查询页数与总数不符")
+                expected_len = 200 if page < pages else count - (pages - 1) * 200
+                if not batch or len(batch) != expected_len:
+                    raise MarketDataError("解禁整窗查询每页数量与总数不符")
+                for row in batch:
+                    if not isinstance(row, dict):
+                        raise MarketDataError("解禁记录格式错误")
+                    sym = _from_em_secucode(row.get("SECUCODE"))
+                    if sym is None:
+                        raise MarketDataError("解禁记录缺少有效证券代码")
+                    sec_code = sym.split(".")[1]
+                    raw_code = row.get("SECURITY_CODE")
+                    if raw_code is not None and (not isinstance(raw_code, str) or raw_code.strip() != sec_code):
+                        raise MarketDataError("解禁记录证券代码不一致")
+                    fdate = _valid_iso_date(row.get("FREE_DATE"))
+                    if fdate is None or not (start <= fdate <= end):
+                        raise MarketDataError("解禁记录日期无效或超出查询窗口")
+                    order_key = (fdate, sec_code)
+                    if prev_order is not None and order_key < prev_order:
+                        raise MarketDataError("解禁查询排序不稳定")
+                    prev_order = order_key
+                    share_type = str(row.get("FREE_SHARES_TYPE") or row.get("SHARES_TYPE") or "").strip()
+                    row_key = (sym, fdate, share_type)
+                    if row_key in seen_keys:
+                        raise MarketDataError("解禁查询存在重复记录")
+                    seen_keys.add(row_key)
             rows.extend(batch)
             last = page >= pages if pages is not None else len(batch) < 200
             if last:
                 if count is not None and len(rows) != count:
                     raise MarketDataError("解禁查询返回数量与总数不符")
+                if full_window and not rows:
+                    raise MarketDataError("解禁整窗查询结果为空")
                 return rows
             if not batch:
                 raise MarketDataError("解禁查询中途缺页")
-        raise MarketDataError("解禁查询超过五页，覆盖不完整")
+        raise MarketDataError("解禁查询页数过多，覆盖不完整" if full_window else "解禁查询超过五页，覆盖不完整")
 
     def batch_event_risks(self, codes: list[str]) -> dict:
         """解禁覆盖决定可核验名单，公告仅补充当前有证据的风险。"""
@@ -2935,10 +2983,13 @@ class MarketFeed:
             else:
                 pending.append(sym)
 
-        for offset in range(0, len(pending), 75):
-            chunk = pending[offset:offset + 75]
+        # 超过两个分组时直接核对整窗，避免长查询或某个无匹配分组被上游拒绝。
+        full_window = len(stocks) > 150
+        batch_size = len(stocks) if full_window else 75
+        for offset in range(0, len(pending), batch_size):
+            chunk = pending[offset:offset + batch_size]
             try:
-                rows = self._lift_pages(chunk, start, end)
+                rows = self._lift_pages(None if full_window else chunk, start, end)
             except MarketDataError as exc:
                 unknown.update(dict.fromkeys(chunk, str(exc)))
                 continue

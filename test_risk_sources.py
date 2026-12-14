@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 import json
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 import market_feed as mf
 
@@ -37,6 +38,54 @@ class RiskSourceTests(unittest.TestCase):
         if item is None:
             raise mf.MarketDataError('test outage')
         return json.dumps(item).encode()
+
+    def test_lift_query_escapes_comparisons_and_requests_columns(self):
+        self.replies = [result(lift(A))]
+        self.feed.batch_event_risks([A])
+        url, = self.calls
+        self.assertNotRegex(url, r"[<> ]")
+        query = parse_qs(urlsplit(url).query)
+        self.assertEqual(query["columns"], ["ALL"])
+        self.assertIn("FREE_DATE>='2026-12-09'", query["filter"][0])
+        self.assertIn("FREE_DATE<='2027-01-23'", query["filter"][0])
+        self.replies = [dict(success=False, code=9201, message="返回数据为空", result=None)]
+        self.assertEqual(self.new_feed().batch_event_risks([A])["checked"], [])
+
+    def test_complete_window_for_large_pool_is_matched_by_code_and_reuses_cache(self):
+        codes = [f"sh.{600000 + i}" for i in range(300)]
+        rows = [lift(codes[i], ratio=0.031 if i == 0 else 0.01) for i in range(200)]
+        self.replies = [result(*rows, pages=2, count=202),
+                        result(lift(codes[203], ratio=0.04), lift(A, ratio=0.1), pages=2, count=202)]
+        report = self.feed.batch_event_risks(codes)
+        self.assertEqual(report["checked"], codes)
+        self.assertEqual(set(report["flags"]), {codes[0], codes[203]})
+        self.assertEqual(self.feed.batch_event_risks(codes)["sources"]["unlocks"]["cached"], codes)
+        self.assertEqual(len(self.calls), 2)
+        for index, url in enumerate(self.calls, 1):
+            self.assertNotRegex(url, r"[<> ]")
+            query = parse_qs(urlsplit(url).query)
+            self.assertEqual(query["pageNumber"], [str(index)])
+            self.assertEqual(query["columns"], ["ALL"])
+            self.assertEqual(query["sortColumns"], ["FREE_DATE,SECURITY_CODE"])
+            self.assertNotIn("SECUCODE", query["filter"][0])
+
+    def test_inconsistent_window_cannot_certify_absent_codes_or_populate_cache(self):
+        codes = [f"sh.{600000 + i}" for i in range(300)]
+        page1 = result(*(lift(c) for c in codes[:200]), pages=2, count=201)
+        for replies in ([result(lift(A))], [result(pages=0, count=0)],
+                        [result(lift(A, day=46), pages=1, count=1)], [result(lift(A), pages=1, count=2)],
+                        [page1, None], [page1, result(lift(codes[199]), pages=2, count=201)],
+                        [result(lift(A), lift(B), pages=1, count=2)],
+                        [dict(success=False, code=9201, result=None)]):
+            with self.subTest(page_count=len(replies)):
+                self.replies = list(replies)
+                feed = self.new_feed()
+                report = feed.batch_event_risks(codes)
+                self.assertFalse(report["checked"])
+                self.assertEqual(len(report["unknown"]), 300)
+                self.replies = [result(lift(A), pages=1, count=1)]
+                self.assertEqual(feed.batch_event_risks(codes)["checked"], codes)
+                self.assertFalse(self.replies)
 
     def test_partial_second_chunk_retry_and_cold_restart(self):
         codes = [f'sh.{600000 + i}' for i in range(77)]
@@ -140,6 +189,11 @@ class RiskSourceTests(unittest.TestCase):
         self.assertIn('解禁', report['flags'][A][0])
         self.assertEqual(report['sources']['unlocks']['cached'], [A])
         self.assertNotIn('600519.SH', self.calls[-1])
+        requests = [url for url in self.calls if 'RPT_LIFT_STAGE' in url]
+        self.assertEqual(len(requests), 2)
+        for url in requests:
+            self.assertNotRegex(url, r"[<> ]")
+            self.assertEqual(parse_qs(urlsplit(url).query)["columns"], ["ALL"])
         self.assertEqual(len(self.calls), 5)
 
     def test_legacy_and_expired_entries_require_revalidation(self):
