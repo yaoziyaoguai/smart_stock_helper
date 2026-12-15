@@ -48,6 +48,7 @@ import live_research
 import llm_provider
 import market_feed
 import quant_v2
+import screener
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -4728,6 +4729,7 @@ def get_account_overview(
     *,
     feed: market_feed.MarketFeed | None = None,
     overview_meta: dict | None = None,
+    fetch_overview: bool = True,
     prefetched_quotes: dict[str, dict] | None = None,
     prefetched_bench_bars: list[dict] | None = None,
     include_history: bool = True,
@@ -4772,7 +4774,7 @@ def get_account_overview(
         }
     )
     need_quotes = prefetched_quotes is None and bool(needed_quote_codes)
-    need_overview = overview_meta is None
+    need_overview = fetch_overview and overview_meta is None
     need_bench_upfront = prefetched_bench_bars is None and not known_bench_days
     need_corp_actions = bool(reconcile_and_match and corp_codes_list)
 
@@ -5773,14 +5775,7 @@ def reset_account(db, *, initial_cash: float = DEFAULT_INITIAL_CASH, feed: marke
 
 
 _SCORED_POOL_LOCK = threading.Lock()
-_SCORED_POOL_CACHE: dict[
-    tuple[weakref.ReferenceType, str, str],
-    tuple[object, list[dict], list[tuple[dict, str]], dict[str, int], dict[str, dict], list[str]],
-] = {}
-_SCREENER_QUERY_CACHE: dict[
-    tuple,
-    tuple[object, object, int, int, dict[str, int], list[str], list[dict]],
-] = {}
+_SCORED_POOL_CACHE: dict[tuple, tuple] = {}
 _POOL_OPTIONS: tuple[dict[str, str], ...] = tuple(
     {"id": k, "label": v["label"]} for k, v in market_feed.POOL_DEFS.items()
 )
@@ -5805,28 +5800,6 @@ _GET_SNAP_SIG = operator.itemgetter(
     "is_st",
     "tradable",
 )
-
-
-SCREENER_SORT_FIELDS = frozenset({
-    "total_score",
-    "price",
-    "pct_change",
-    "chg_5d",
-    "chg_60d",
-    "roe",
-    "pe_dynamic",
-    "turnover_rate",
-    "volume_ratio",
-    "total_mv_yi",
-})
-SCREENER_SORT_DIRS = frozenset({"desc", "asc"})
-
-
-def _screener_sort_key(row: dict, sort_by: str, sort_dir: str) -> tuple:
-    raw = row.get(sort_by)
-    valid = raw is not None and math.isfinite(raw)
-    primary = 0.0 if not valid else (-float(raw) if sort_dir == "desc" else float(raw))
-    return (0 if valid else 1, primary, -float(row["total_score"]), row["code"])
 
 
 def _pool_snapshot_token(feed: market_feed.MarketFeed, raw_items: list[dict]) -> object:
@@ -5896,6 +5869,8 @@ def screen_pool(
     exclude_bse: bool = False,
     exclude_event_risk: bool = False,
     enrich_bars: bool = False,
+    scan_owner: tuple | None = None,
+    _closing_snapshot: list[dict] | None = None,
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
     """运行 0-100 多维量化选股雷达，支持行业板块 BKxxxx 穿透、多因子组合过滤、解禁减持排雷与 160 日 K 线评分对齐。"""
@@ -5903,10 +5878,7 @@ def screen_pool(
     ensure_v2_schema(db, feed=feed)
     if mode not in quant_v2.MODES:
         raise ValueError("评分模式须为 swing 或 trend")
-    if sort_by not in SCREENER_SORT_FIELDS:
-        raise ValueError(f"不支持的排序字段：{sort_by}")
-    if sort_dir not in SCREENER_SORT_DIRS:
-        raise ValueError("排序方向须为 desc 或 asc")
+    screener.validate_view(rating_filter, sort_by, sort_dir)
     if isinstance(limit, bool) or isinstance(offset, bool):
         raise ValueError("分页参数须为整数")
     for f_name, f_val in (
@@ -5947,7 +5919,8 @@ def screen_pool(
         and feed._cache.inspect(f"pool:{norm_pool}")[0] == "miss"
     )
     sector_job = _EXEC.submit(feed.list_sectors, 24) if parallel_sectors else None
-    raw_items = feed.pool_snapshot(norm_pool, watch_codes=watch_codes)
+    raw_items = (_closing_snapshot if _closing_snapshot is not None
+                 else feed.pool_snapshot(norm_pool, watch_codes=watch_codes))
 
     def read_sectors():
         if sector_job is not None:
@@ -5957,202 +5930,56 @@ def screen_pool(
     can_cache = norm_pool != "watchlist" and len(raw_items) > 0
     risk = dict(status='disabled', checked=[], unknown={}, excluded=[], flags={}, cached_announcements=[],
                 sources={}, rule='未启用排雷', version=None, fetched_at=None)
-    feed_key = weakref.ref(feed)
-    cache_key = (feed_key, norm_pool, mode)
-    cached_scored: list[dict] | None = None
-    search_pairs: list[tuple[dict, str]] | None = None
-    counts: dict[str, int] | None = None
-    raw_by_code: dict[str, dict] | None = None
-    industries_in_pool: list[str] | None = None
-    snap_token: object = None
-    extra_q_sig: object = None
-    q_cache_key = (
-        feed_key,
-        norm_pool,
-        mode,
-        rating_filter,
-        q_norm,
-        ind_norm,
-        float(min_score) if min_score is not None else None,
-        float(min_roe) if min_roe is not None else None,
-        float(max_pe) if max_pe is not None else None,
-        float(min_mv) if min_mv is not None else None,
-        float(max_mv) if max_mv is not None else None,
-        float(min_turnover) if min_turnover is not None else None,
-        float(max_turnover) if max_turnover is not None else None,
-        float(min_vol_ratio) if min_vol_ratio is not None else None,
-        bool(above_ma20),
-        bool(exclude_st),
-        bool(exclude_bse),
-        bool(exclude_event_risk),
-        bool(enrich_bars),
-        sort_by,
-        sort_dir,
-        safe_offset,
-        safe_limit,
-    )
-    if can_cache:
-        snap_token = _pool_snapshot_token(feed, raw_items)
-        if is_real_feed:
-            extra_q_sig = int(time.monotonic() // 6.0) if (enrich_bars or above_ma20 or exclude_event_risk) else 0
-        else:
-            rf_map = getattr(feed, "risk_flags_by_code", None)
-            ev_map = getattr(feed, "events_by_code", None)
-            ev_sig = (
-                json.dumps(ev_map, sort_keys=True, ensure_ascii=False, default=str)
-                if isinstance(ev_map, dict) and ev_map
-                else ""
-            )
-            extra_q_sig = (
-                getattr(feed, "trade_date", None),
-                _feed_method_sig(feed, "stock_chart"),
-                _feed_method_sig(feed, "batch_event_risks"),
-                tuple(sorted((k, tuple(v)) for k, v in rf_map.items())) if isinstance(rf_map, dict) and rf_map else (),
-                ev_sig,
-            )
-        q_hit_matched = None
-        with _SCORED_POOL_LOCK:
-            # 股价快照不变并不代表事件来源仍然有效，只复用评分，核验由来源按各自时效缓存。
-            q_hit = None if exclude_event_risk else _SCREENER_QUERY_CACHE.get(q_cache_key)
-            if q_hit is not None and (q_hit[0] is snap_token if is_real_feed else q_hit[0] == snap_token) and q_hit[1] == extra_q_sig:
-                q_hit_matched = q_hit
-            else:
-                hit = _SCORED_POOL_CACHE.get(cache_key)
-                if hit is not None and (hit[0] is snap_token if is_real_feed else hit[0] == snap_token):
-                    cached_scored = hit[1]
-                    search_pairs = hit[2]
-                    counts = dict(hit[3])
-                    raw_by_code = hit[4]
-                    industries_in_pool = hit[5]
-
-        # 释放全局锁后再调用 list_sectors（可能触发网络 I/O）及组装响应，防止慢请求阻塞全站选股。
-        if q_hit_matched is not None:
-            _, _, total_cnt_c, matched_cnt_c, counts_c, inds_c, tmpl_rows = q_hit_matched
-            sectors_list_c = read_sectors()
-            pool_opts_c = [dict(p) for p in _POOL_OPTIONS]
-            if bcode is not None:
-                sec_hit_c = next((sec for sec in sectors_list_c if sec.get("board_code") == bcode), None)
-                sec_name_c = str(sec_hit_c.get("name") or "") if sec_hit_c is not None else (
-                    str(raw_items[0]["industry"]) if raw_items and raw_items[0].get("industry") not in (None, "", "—") else None
-                )
-                lbl_c = market_feed.pool_display_label(norm_pool, sec_name_c)
-                pool_opts_c.insert(0, {"id": norm_pool, "label": lbl_c})
-            else:
-                lbl_c = market_feed.POOL_DEFS[norm_pool]["label"]
-            rows_c = [
-                {
-                    **r,
-                    "dimensions": dict(r["dimensions"]),
-                    "levels": dict(r["levels"]),
-                    "event_risks": list(r["event_risks"]),
-                    "in_watchlist": r["code"] in watch_set,
-                }
-                for r in tmpl_rows
-            ]
-            return {
-                "pool": norm_pool,
-                "board_code": bcode,
-                "pool_label": lbl_c,
-                "pools": pool_opts_c,
-                "sectors": sectors_list_c[:24],
-                "industries": list(inds_c),
-                "mode": mode,
-                "mode_label": "短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
-                "sort_by": sort_by,
-                "sort_dir": sort_dir,
-                "total_count": total_cnt_c,
-                "matched_count": matched_cnt_c,
-                "risk_coverage": risk,
-                "limit": safe_limit,
-                "offset": safe_offset,
-                "has_more": (safe_offset + len(rows_c)) < matched_cnt_c,
-                "counts": dict(counts_c),
-                "rows": rows_c,
-            }
-
-    if cached_scored is None or search_pairs is None or counts is None or raw_by_code is None or industries_in_pool is None:
-        # 精算必须使用打分当时的快照，后续更新行情对象不能改写缓存内的原始输入。
-        built_raw_map = {str(it["code"]): dict(it) for it in raw_items if it.get("code")}
-        built_inds = sorted(
-            {str(it.get("industry")) for it in raw_items if it.get("industry") not in (None, "", "—")}
-        )[:48]
-        base_scored = quant_v2.score_pool_batch(raw_items, mode=mode)
-        base_scored.sort(
-            key=lambda x: (-x["total_score"], -(x["pct_change"] if x["pct_change"] is not None else 0.0), x["code"])
-        )
-        computed_counts = {"strong_bull": 0, "pullback_watch": 0, "neutral": 0, "avoid": 0}
-        built_pairs: list[tuple[dict, str]] = []
-        append_pair = built_pairs.append
-        for s in base_scored:
-            computed_counts[s["rating"]] += 1
-            append_pair((s, f"{s['code']} {s['name']} {s['industry']}".lower()))
+    key = (weakref.ref(feed), norm_pool, mode)
+    token = _pool_snapshot_token(feed, raw_items) if can_cache else None
+    with _SCORED_POOL_LOCK:
+        hit = _SCORED_POOL_CACHE.get(key) if can_cache else None
+    if hit is not None and (hit[0] is token if is_real_feed else hit[0] == token):
+        _, search_pairs, raw_by_code, industries_in_pool = hit
+    else:
+        # 同一批的分数、财务和代码必须来自同一份行情；缓存不包含自选状态、风险结论和筛选偏好。
+        raw_by_code = {it["code"]: dict(it) for it in raw_items if it.get("code")}
+        industries_in_pool = sorted({it["industry"] for it in raw_items if it.get("industry") not in (None, "", "—")})[:48]
+        scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode)
+        scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] or 0.0), x["code"]))
+        search_pairs = [(r, f"{r['code']} {r['name']} {r['industry']}".lower()) for r in scored]
         if can_cache:
             with _SCORED_POOL_LOCK:
-                if len(_SCORED_POOL_CACHE) >= 64 and cache_key not in _SCORED_POOL_CACHE:
+                if len(_SCORED_POOL_CACHE) >= 64 and key not in _SCORED_POOL_CACHE:
                     _SCORED_POOL_CACHE.clear()
-                _SCORED_POOL_CACHE[cache_key] = (snap_token, base_scored, built_pairs, computed_counts, built_raw_map, built_inds)
-        cached_scored = base_scored
-        search_pairs = built_pairs
-        counts = dict(computed_counts)
-        raw_by_code = built_raw_map
-        industries_in_pool = built_inds
+                _SCORED_POOL_CACHE[key] = (token, search_pairs, raw_by_code, industries_in_pool)
 
-    if rating_filter == "all" and not q_norm:
-        filtered = list(cached_scored)
-    elif not q_norm:
-        filtered = [s for s in cached_scored if s["rating"] == rating_filter]
-    elif rating_filter == "all":
-        filtered = [s for s, hay in search_pairs if q_norm in hay]
-    else:
-        filtered = [s for s, hay in search_pairs if s["rating"] == rating_filter and q_norm in hay]
-
-    has_metric_filters = any(
-        x is not None
-        for x in (min_score, min_roe, max_pe, min_mv, max_mv, min_turnover, max_turnover, min_vol_ratio)
-    ) or bool(ind_norm or exclude_st or exclude_bse)
-
-    if has_metric_filters:
-        step_out: list[dict] = []
-        for s in filtered:
-            raw_it = raw_by_code.get(s["code"], s)
-            if exclude_st and (raw_it.get("is_st") or "ST" in str(s["name"]).upper() or "退" in str(s["name"])):
+    bounds = [('roe', min_roe, None), ('pe_dynamic', None, max_pe), ('total_mv_yi', min_mv, max_mv),
+              ('turnover_rate', min_turnover, max_turnover), ('volume_ratio', min_vol_ratio, None)]
+    bounds = [(field, lo, hi) for field, lo, hi in bounds if lo is not None or hi is not None]
+    missing_metrics = 0
+    filtered = []
+    for row, hay in search_pairs:
+        if q_norm and q_norm not in hay:
+            continue
+        if ind_norm:
+            if row.get('industry') in (None, '', '—'):
+                missing_metrics += 1
                 continue
-            if exclude_bse and str(s["code"]).startswith("bj."):
+            if ind_norm not in row['industry'].lower():
                 continue
-            if ind_norm and ind_norm not in str(s.get("industry", "")).lower():
-                continue
-            if min_score is not None and float(s["total_score"]) < float(min_score):
-                continue
-            if min_roe is not None:
-                roe_v = s.get("roe")
-                if roe_v is None or float(roe_v) < float(min_roe):
-                    continue
-            if max_pe is not None:
-                pe_v = s.get("pe_dynamic")
-                if pe_v is None or float(pe_v) <= 0.0 or float(pe_v) > float(max_pe):
-                    continue
-            if min_mv is not None:
-                mv_v = s.get("total_mv_yi")
-                if mv_v is None or float(mv_v) < float(min_mv):
-                    continue
-            if max_mv is not None:
-                mv_v = s.get("total_mv_yi")
-                if mv_v is None or float(mv_v) > float(max_mv):
-                    continue
-            if min_turnover is not None:
-                tr_v = s.get("turnover_rate")
-                if tr_v is None or float(tr_v) < float(min_turnover):
-                    continue
-            if max_turnover is not None:
-                tr_v = s.get("turnover_rate")
-                if tr_v is None or float(tr_v) > float(max_turnover):
-                    continue
-            if min_vol_ratio is not None:
-                vr_v = s.get("volume_ratio")
-                if vr_v is None or float(vr_v) < float(min_vol_ratio):
-                    continue
-            step_out.append(s)
-        filtered = step_out
+        if exclude_st and (raw_by_code[row['code']].get('is_st') or 'ST' in row['name'].upper() or '退' in row['name']):
+            continue
+        if exclude_bse and row['code'].startswith('bj.'):
+            continue
+        missing = False
+        for field, lo, hi in bounds:
+            value = row.get(field)
+            if value is None:
+                missing = True
+            elif ((field == 'pe_dynamic' and value <= 0) or (lo is not None and value < lo)
+                  or (hi is not None and value > hi)):
+                break
+        else:
+            if missing:
+                missing_metrics += 1
+            else:
+                filtered.append(row)
 
     event_risk_map: dict[str, list[str]] = {}
     if exclude_event_risk:
@@ -6162,129 +5989,18 @@ def screen_pool(
         filtered = [s for s in filtered if s['code'] in covered and s['code'] not in risk['unknown']
                     and not event_risk_map.get(s['code'])]
 
-    bar_scored_codes: set[str] = set()
-    ma20_map: dict[str, bool] = {}
-
-    def _upgrade_with_bars(candidates: list[dict], bars_map_in: dict[str, list[dict]]) -> tuple[list[dict], int]:
-        out: list[dict] = []
-        dropped = 0
-        for s in candidates:
-            code = s["code"]
-            bars = bars_map_in.get(code)
-            if bars:
-                last_b = bars[-1]
-                cl_v = last_b.get("close")
-                ma20_v = last_b.get("ma20")
-                is_above = bool(cl_v is not None and ma20_v is not None and float(cl_v) >= float(ma20_v))
-                ma20_map[code] = is_above
-                if above_ma20 and not is_above:
-                    dropped += 1
-                    continue
-                raw_it = raw_by_code.get(code, s)
-                rescored = quant_v2.score_stock_with_bars(raw_it, bars, mode=mode)
-                hl_list = rescored.get("highlights") or []
-                rk_list = rescored.get("risks") or []
-                merged = {
-                    **s,
-                    **rescored,
-                    "highlight": str(hl_list[0]) if hl_list else s["highlight"],
-                    "risk": str(rk_list[0]) if rk_list else s["risk"],
-                }
-                if rating_filter != "all" and merged["rating"] != rating_filter:
-                    dropped += 1
-                    continue
-                if min_score is not None and float(merged["total_score"]) < float(min_score):
-                    dropped += 1
-                    continue
-                bar_scored_codes.add(code)
-                out.append(merged)
-            else:
-                # 严禁用 5 日涨跌伪造站上 MA20；未拿到 K 线无法证实站上 MA20 时直接剔除。
-                if above_ma20:
-                    dropped += 1
-                    continue
-                out.append(s)
-        return out, dropped
-
-    if (above_ma20 or enrich_bars) and filtered:
-        if (sort_by, sort_dir) != ("total_score", "desc"):
-            filtered.sort(key=lambda row: _screener_sort_key(row, sort_by, sort_dir))
-        if above_ma20:
-            probe_cap = min(len(filtered), min(240, max(60, safe_offset + safe_limit)))
-            probe_codes = [s["code"] for s in filtered[:probe_cap]]
-            bars_map = _parallel_day_charts(
-                probe_codes,
-                feed=feed,
-                allow_fetch=True,
-                max_fetch=max(1, len(probe_codes)),
-            )
-            upgraded, _ = _upgrade_with_bars(filtered[:probe_cap], bars_map)
-            upgraded.sort(key=lambda row: _screener_sort_key(row, sort_by, sort_dir))
-            matched_count = len(upgraded)
-            sliced = upgraded[safe_offset : safe_offset + safe_limit]
-        elif (safe_offset + safe_limit) <= 120:
-            probe_cap = min(len(filtered), min(120, max(60, safe_offset + safe_limit)))
-            probe_codes = [s["code"] for s in filtered[:probe_cap]]
-            bars_map = _parallel_day_charts(
-                probe_codes,
-                feed=feed,
-                allow_fetch=True,
-                max_fetch=max(1, len(probe_codes)),
-            )
-            upgraded_head, _ = _upgrade_with_bars(filtered[:probe_cap], bars_map)
-            upgraded_head.sort(key=lambda row: _screener_sort_key(row, sort_by, sort_dir))
-            combined = upgraded_head + filtered[probe_cap:]
-            matched_count = len(combined)
-            sliced = combined[safe_offset : safe_offset + safe_limit]
-        else:
-            # 深分页窗口内优先增强并仅在已探测窗口内重排，杜绝未增强粗分尾部行反向挤出当前页已增强行。
-            extra_buf = 20 if (rating_filter != "all" or min_score is not None) else 0
-            probe_win_len = min(120, min(safe_limit, 120) + extra_buf)
-            probe_slice = filtered[safe_offset : safe_offset + probe_win_len]
-            probe_codes = [s["code"] for s in probe_slice]
-            bars_map = (
-                _parallel_day_charts(
-                    probe_codes,
-                    feed=feed,
-                    allow_fetch=True,
-                    max_fetch=max(1, len(probe_codes)),
-                )
-                if probe_codes
-                else {}
-            )
-            upgraded_win, dropped_win = _upgrade_with_bars(probe_slice, bars_map)
-            upgraded_win.sort(key=lambda row: _screener_sort_key(row, sort_by, sort_dir))
-            unprobed_page_tail = filtered[safe_offset + probe_win_len : safe_offset + safe_limit + dropped_win]
-            sliced = (upgraded_win + unprobed_page_tail)[:safe_limit]
-            matched_count = max(safe_offset + len(sliced), len(filtered) - dropped_win)
-    else:
-        if (sort_by, sort_dir) != ("total_score", "desc"):
-            filtered.sort(key=lambda row: _screener_sort_key(row, sort_by, sort_dir))
-        matched_count = len(filtered)
-        sliced = filtered[safe_offset : safe_offset + safe_limit]
-
-    if not exclude_event_risk and sliced:
-        # 仅在命中本地缓存时零延迟附带已缓存在内存中的风险标签（不主动阻塞分页请求）
-        funda_cache = getattr(feed, "_funda_cache", None)
-        if funda_cache is not None:
-            for s in sliced:
-                c = s["code"]
-                st_e, ev_c = funda_cache.inspect(f"events:{c}")
-                if st_e in ("fresh", "stale") and isinstance(ev_c, dict) and ev_c.get("risk_flags"):
-                    event_risk_map[c] = list(ev_c["risk_flags"])
-
-    rows = [
-        {
-            **s,
-            "dimensions": dict(s["dimensions"]),
-            "levels": dict(s["levels"]),
-            "in_watchlist": s["code"] in watch_set,
-            "bar_scored": s["code"] in bar_scored_codes,
-            "above_ma20": ma20_map.get(s["code"]),
-            "event_risks": event_risk_map.get(s["code"], []),
-        }
-        for s in sliced
-    ]
+    if _closing_snapshot is not None:
+        # 收盘归档沿用原有的前排深评范围，不跟随交互榜翻页，也不扩大策略的候选集合。
+        filtered = filtered[:max(60, safe_limit)]
+    if not exclude_event_risk:
+        cache = getattr(feed, "_funda_cache", None)
+        if cache is not None:
+            for row in filtered:
+                state, evidence = cache.inspect(f"events:{row['code']}")
+                if state in ('fresh', 'stale') and isinstance(evidence, dict) and evidence.get('risk_flags'):
+                    event_risk_map[row['code']] = list(evidence['risk_flags'])
+    rows = [dict(r, bar_scored=False, above_ma20=None, event_risks=event_risk_map.get(r['code'], []))
+            for r in filtered]
 
     sector_name_resolved: str | None = None
     sectors_list = read_sectors()
@@ -6302,49 +6018,44 @@ def screen_pool(
     else:
         lbl = market_feed.POOL_DEFS[norm_pool]["label"]
 
-    if can_cache and not exclude_event_risk:
-        tmpl_for_cache = [
-            {
-                **r,
-                "dimensions": dict(r["dimensions"]),
-                "levels": dict(r["levels"]),
-                "event_risks": list(r["event_risks"]),
-            }
-            for r in rows
-        ]
-        with _SCORED_POOL_LOCK:
-            if len(_SCREENER_QUERY_CACHE) >= 128 and q_cache_key not in _SCREENER_QUERY_CACHE:
-                _SCREENER_QUERY_CACHE.clear()
-            _SCREENER_QUERY_CACHE[q_cache_key] = (
-                snap_token,
-                extra_q_sig,
-                len(cached_scored),
-                matched_count,
-                dict(counts),
-                list(industries_in_pool),
-                tmpl_for_cache,
-            )
+    info = dict(pool=norm_pool, board_code=bcode, pool_label=lbl, pools=pool_options,
+                sectors=sectors_list[:24], industries=list(industries_in_pool), mode=mode,
+                mode_label="短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
+                total_count=len(search_pairs), risk_coverage=risk,
+                expected_count=getattr(raw_items, 'expected', None), sample_pool=getattr(raw_items, 'sample', False))
+    scan = screener.Scan(info, rows, raw_by_code, deep=enrich_bars, above=above_ma20,
+                         min_score=min_score, missing=missing_metrics)
+    scan_id = None
+    if scan_owner is not None:
+        scan_id = screener.remember(scan, scan_owner)
+    else:
+        scan.run(lambda codes: _parallel_day_charts(codes, feed=feed), closing=_closing_snapshot is not None)
+    return scan.page(rating=rating_filter, sort=sort_by, direction=sort_dir, limit=safe_limit,
+                     offset=safe_offset, watch=watch_set, token=scan_id)
 
-    return {
-        "pool": norm_pool,
-        "board_code": bcode,
-        "pool_label": lbl,
-        "pools": pool_options,
-        "sectors": sectors_list[:24],
-        "industries": list(industries_in_pool),
-        "mode": mode,
-        "mode_label": "短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
-        "sort_by": sort_by,
-        "sort_dir": sort_dir,
-        "total_count": len(cached_scored),
-        "matched_count": matched_count,
-        "risk_coverage": risk,
-        "limit": safe_limit,
-        "offset": safe_offset,
-        "has_more": (safe_offset + len(rows)) < matched_count,
-        "counts": counts,
-        "rows": rows,
-    }
+
+def resume_screen(scan, cursor, view, feed):
+    return scan.resume(lambda codes: _parallel_day_charts(codes, feed=feed), cursor, view)
+
+
+def _stock_inputs(code, detail_future, day_future, target_future, *, allow_partial):
+    # 仅展示入口可以返回局部故障。诊断、回测计算等内部调用不能用缺失行情继续推断。
+    detail = {"code": code}
+    failed = "quote"
+    try:
+        detail = detail_future.result()
+        failed = "day"
+        day = day_future.result()
+        if not day.get("bars"):
+            raise market_feed.MarketDataError("缺少日 K 数据")
+        failed = "period"
+        target = target_future.result() if target_future else day
+    except market_feed.MarketDataError:
+        if not allow_partial:
+            raise
+        return detail, None, None, {"detail": detail, "unavailable": failed, "chart": None,
+                                    "score": None, "backtest": None}
+    return detail, day, target, None
 
 
 def inspect_stock_workspace(
@@ -6355,6 +6066,7 @@ def inspect_stock_workspace(
     mode: str = "swing",
     include_backtest: bool = False,
     include_events: bool = True,
+    allow_partial: bool = False,
     feed: market_feed.MarketFeed | None = None,
     prefetched: tuple[dict, dict, dict] | None = None,
     prefetched_bench: list[dict] | None = None,
@@ -6385,9 +6097,9 @@ def inspect_stock_workspace(
             f_bench = _EXEC.submit(feed.benchmark_bars, 160)
 
     if prefetched is None:
-        detail = f_detail.result()
-        day_chart = f_day.result()
-        chart = day_chart if f_chart is None else f_chart.result()
+        detail, day_chart, chart, partial = _stock_inputs(canon, f_detail, f_day, f_chart, allow_partial=allow_partial)
+        if partial:
+            return partial
 
     if prefetched_events is not None:
         events_data = prefetched_events
@@ -6590,7 +6302,10 @@ def bootstrap_workspace(
             f_target_chart = _EXEC.submit(feed.stock_chart, canon_stock, period, 160)
         f_events = _EXEC.submit(feed.stock_events, canon_stock)
 
-    overview = f_overview.result()
+    try:
+        overview = f_overview.result()
+    except market_feed.MarketDataError:
+        overview = None
     prefetched_quotes: dict[str, dict] = {}
     if f_quotes is not None:
         try:
@@ -6605,33 +6320,35 @@ def bootstrap_workspace(
         except market_feed.MarketDataError:
             bench_bars = []
 
+    stock_ws = None
     resolved_stock_io = None
-    if canon_stock is not None and f_detail is not None and f_day_chart is not None:
-        detail = f_detail.result()
-        day_chart = f_day_chart.result()
-        target_chart = day_chart if f_target_chart is None else f_target_chart.result()
-        ev_data = None
-        if f_events is not None:
+    if canon_stock is not None:
+        detail, day_chart, target_chart, stock_ws = _stock_inputs(
+            canon_stock, f_detail, f_day_chart, f_target_chart, allow_partial=True)
+        if detail.get("price") is not None:
+            prefetched_quotes.setdefault(canon_stock, detail)
+        if stock_ws is None:
             try:
                 ev_data = f_events.result()
             except (market_feed.MarketDataError, ValueError):
                 ev_data = market_feed.failed_stock_events(canon_stock, detail["trade_date"])
-        if detail.get("price") is not None:
-            prefetched_quotes.setdefault(canon_stock, detail)
-        resolved_stock_io = (detail, day_chart, target_chart, ev_data)
+            resolved_stock_io = (detail, day_chart, target_chart, ev_data)
 
     # 先执行账户除权校准与挂单/条件单撮合，再统一评估到价提醒并构建自选与单股视图。
     acc = get_account_overview(
         db,
         feed=feed,
         overview_meta=overview,
+        fetch_overview=False,
+        persist_equity=overview is not None,
+        persist_marks=overview is not None,
+        reconcile_and_match=overview is not None,
         prefetched_quotes=prefetched_quotes,
         prefetched_bench_bars=bench_bars[-60:] if (bench_bars is not None and len(bench_bars) > 60) else bench_bars,
     )
-    if prefetched_quotes:
+    if prefetched_quotes and overview is not None:
         evaluate_price_alerts(db, prefetched_quotes, feed=feed, corp_reconciled=True)
 
-    stock_ws = None
     prefetched_charts: dict[str, dict] | None = None
     prefetched_scores: dict[str, dict] | None = None
     if canon_stock is not None and resolved_stock_io is not None:
@@ -6648,6 +6365,7 @@ def bootstrap_workspace(
             prefetched_bench=bench_bars,
             prefetched_events=ev_data,
             _corp_reconciled=True,
+            persist_marks=overview is not None,
             _skip_alert_eval=True,
         )
         prefetched_charts = {canon_stock: day_chart}
@@ -6664,7 +6382,9 @@ def bootstrap_workspace(
         allow_chart_fetch=False,
     )
     result = {
-        "overview": overview,
+        "overview": overview if overview is not None else {
+            "unavailable": True, "session": market_feed.session_info(feed._now()), "trade_date": None,
+        },
         "watchlist": watch,
         "account": acc,
         "price_alerts": list_price_alerts(db, limit=40, feed=feed),
@@ -8057,12 +7777,17 @@ def freeze_closing_candidates(
             or (it.get("trade_date") and str(it["trade_date"]) != eff_date)
         )
     ]
-    if pool_missing_quotes:
+    expected_size = getattr(raw_pool_items, 'expected', None)
+    cov_err = None
+    if expected_size is not None and len(raw_pool_items) != expected_size:
+        cov_err = f"股票池仅取得 {len(raw_pool_items)}/{expected_size} 只，不能保存完整收盘名单"
+    elif pool_missing_quotes:
         valid_pool_cnt = max(0, len(raw_pool_items) - len(pool_missing_quotes))
         cov_err = (
             f"{eff_date} {norm_pool} 股票池报价不完整：共 {len(raw_pool_items)} 只，"
             f"仅 {valid_pool_cnt} 只取得当日有效报价（缺失/滞后 {len(pool_missing_quotes)} 只：{', '.join(pool_missing_quotes[:5])}），拒绝部分封存。"
         )
+    if cov_err:
         _record_candidate_run_state(
             db,
             snapshot_date=eff_date,
@@ -8083,6 +7808,7 @@ def freeze_closing_candidates(
         pool=pool,
         mode=mode,
         limit=max(safe_top * 3, 24),
+        _closing_snapshot=raw_pool_items,
         exclude_st=True,
         exclude_event_risk=True,
         enrich_bars=True,

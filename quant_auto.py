@@ -187,8 +187,11 @@ _PANEL_LOCK = threading.Lock()
 _PANEL_CACHE: dict[str, tuple[float, object]] = {}
 _PANEL_INFLIGHT: dict[str, _PanelFlight] = {}
 _PANEL_CACHE_MAX = 16
+_CACHE_EPOCH = 0
 _SHOWCASE_LOCK = threading.Lock()
-_SHOWCASE_CACHE: dict[str, tuple[float, list[dict]]] = {}
+# 按 scope -> {strategy_id: (expire_at, card)} 仅缓存完整成功的策略体检卡，严禁缓存残缺或失败卡。
+_SHOWCASE_CACHE: dict[str, dict[str, tuple[float, dict]]] = {}
+_SHOWCASE_INFLIGHT: dict[tuple[str, int], _PanelFlight] = {}
 _SHOWCASE_CACHE_MAX = 16
 _QUANT_EXEC = ThreadPoolExecutor(max_workers=12, thread_name_prefix="guanshi-quant")
 
@@ -402,9 +405,10 @@ class _MarketPanel:
 
 
 def invalidate_quant_caches() -> None:
-    with _PANEL_LOCK:
+    global _CACHE_EPOCH
+    with _PANEL_LOCK, _SHOWCASE_LOCK:
+        _CACHE_EPOCH += 1
         _PANEL_CACHE.clear()
-    with _SHOWCASE_LOCK:
         _SHOWCASE_CACHE.clear()
     with _BACKTEST_LOCK:
         _BACKTEST_CACHE.clear()
@@ -1271,33 +1275,88 @@ def _build_panel_from_charts(
     )
 
 
+def _live_panel(cache_key, build):
+    """相同面板的请求共享进行中的任务。失效后发起的请求不能继承旧任务的结果。"""
+    with _PANEL_LOCK:
+        cached = _PANEL_CACHE.get(cache_key)
+        if cached and time.monotonic() < cached[0]:
+            return cached[1]
+        key = f"{_CACHE_EPOCH}:{cache_key}"
+        epoch = _CACHE_EPOCH
+        flight = _PANEL_INFLIGHT.get(key)
+        leader = flight is None
+        if leader:
+            flight = _PanelFlight()
+            _PANEL_INFLIGHT[key] = flight
+
+    if not leader:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.value
+
+    futures = []
+    try:
+        panel = build(futures)
+        with _PANEL_LOCK:
+            if epoch == _CACHE_EPOCH:
+                _cache_put(_PANEL_CACHE, cache_key, panel, 300.0, _PANEL_CACHE_MAX)
+            flight.value = panel
+        return panel
+    except BaseException as exc:
+        flight.error = exc
+        for task in futures:
+            task.cancel()
+        raise
+    finally:
+        with _PANEL_LOCK:
+            _PANEL_INFLIGHT.pop(key, None)
+            flight.event.set()
+
+
 def _load_etf_panel(feed: market_feed.MarketFeed, *, limit: int = 640) -> _MarketPanel:
     cache_key = f"etf_panel:{id(feed)}:{limit}"
-    now_m = time.monotonic()
-    with _PANEL_LOCK:
-        hit = _PANEL_CACHE.get(cache_key)
-        if hit is not None and now_m < hit[0]:
-            return hit[1]
 
-    codes = [c for c, _, _ in CORE_ETFS]
-    quotes = feed.batch_quotes(codes)
+    def build(futs):
+        codes = [c for c, _, _ in CORE_ETFS]
+        try:
+            quotes = feed.batch_quotes(codes)
+        except market_feed.MarketDataError:
+            quotes = {}
 
-    def _fetch_one(code: str) -> tuple[str, tuple[str, list[dict], dict]]:
-        ch = feed.stock_chart(code, period="day", limit=limit)
-        q = quotes.get(code, {})
-        name = str(q.get("name") or CORE_ETF_NAMES[code])
-        return code, (name, ch["bars"], {"is_st": False})
+        def _fetch_one(code: str) -> tuple[str, tuple[str, list[dict], dict] | None, str | None]:
+            try:
+                ch = feed.stock_chart(code, period="day", limit=limit)
+            except market_feed.MarketDataError as exc:
+                return code, None, str(exc) or "日K行情暂不可用"
+            bars = ch.get("bars") if isinstance(ch, dict) else None
+            if not isinstance(bars, list) or not bars:
+                return code, None, "缺少有效历史日K"
+            q = quotes.get(code, {}) if isinstance(quotes, dict) else {}
+            name = str(q.get("name") or CORE_ETF_NAMES[code])
+            return code, (name, bars, {"is_st": False}), None
 
-    charts: dict[str, tuple[str, list[dict], dict]] = {}
-    futs = [_QUANT_EXEC.submit(_fetch_one, c) for c in codes]
-    for fut in futs:
-        code, item = fut.result()
-        charts[code] = item
+        charts: dict[str, tuple[str, list[dict], dict]] = {}
+        missing: list[str] = []
+        errors: list[str] = []
+        futs.extend(_QUANT_EXEC.submit(_fetch_one, c) for c in codes)
+        for fut in futs:
+            code, item, err = fut.result()
+            if item is None:
+                missing.append(code)
+                if err:
+                    errors.append(f"{code}: {err}")
+            else:
+                charts[code] = item
 
-    panel = _build_panel_from_charts(charts, bench_code=BENCHMARK_CODE, data_source="live_etf")
-    with _PANEL_LOCK:
-        _cache_put(_PANEL_CACHE, cache_key, panel, 300.0, _PANEL_CACHE_MAX)
-    return panel
+        # 严禁缩减核心 ETF 池或缓存残缺面板，任意 1 只缺日K即整体拒绝。
+        if missing or len(charts) != len(CORE_ETFS):
+            detail = errors[0] if errors else "历史日K缺失"
+            raise market_feed.MarketDataError(f"核心 ETF 历史日K未齐备（缺失 {', '.join(missing)}）：{detail}")
+
+        return _build_panel_from_charts(charts, bench_code=BENCHMARK_CODE, data_source="live_etf")
+
+    return _live_panel(cache_key, build)
 
 
 def _load_live_stock_panel(
@@ -1311,56 +1370,60 @@ def _load_live_stock_panel(
     """当未挂载 research.bars 或用户选择了中证500/创业板时，按流动性和持仓并行拉取实时池日线面板。"""
     extra_sorted = tuple(sorted(set(extra_codes or ())))
     cache_key = f"live_pool:{id(feed)}:{pool}:{max_stocks}:{limit}:{extra_sorted}"
-    now_m = time.monotonic()
-    with _PANEL_LOCK:
-        hit = _PANEL_CACHE.get(cache_key)
-        if hit is not None and now_m < hit[0]:
-            return hit[1]
 
-    pool_items = feed.pool_snapshot(pool)
-    clean_items = [
-        it for it in pool_items
-        if it.get("code") and it.get("price") and not it.get("is_st") and float(it.get("price") or 0) > 0
-    ]
-    clean_items.sort(key=lambda x: float(x.get("amount_yuan") or 0.0), reverse=True)
-    selected: dict[str, dict] = {}
-    for it in clean_items[:max_stocks]:
-        selected[str(it["code"])] = it
-    for code in extra_sorted:
-        if code not in selected:
-            found = next((x for x in pool_items if x.get("code") == code), None)
-            if found is not None:
-                selected[code] = found
-            else:
-                q = feed.batch_quotes([code]).get(code)
-                if q is not None:
-                    selected[code] = q
+    def build(futs):
+        pool_items = feed.pool_snapshot(pool)
+        expected = getattr(pool_items, "expected", None)
+        if expected is not None and len(pool_items) != expected:
+            raise market_feed.MarketDataError(f"股票池 {pool} 报价仅有 {len(pool_items)}/{expected} 只，暂停排名")
+        clean_items = [
+            it for it in pool_items
+            if it.get("code") and it.get("price") and not it.get("is_st") and float(it.get("price") or 0) > 0
+        ]
+        clean_items.sort(key=lambda x: float(x.get("amount_yuan") or 0.0), reverse=True)
+        selected: dict[str, dict] = {}
+        for it in clean_items[:max_stocks]:
+            selected[str(it["code"])] = it
+        for code in extra_sorted:
+            if code not in selected:
+                found = next((x for x in pool_items if x.get("code") == code), None)
+                if found is not None:
+                    selected[code] = found
+                else:
+                    q = feed.batch_quotes([code]).get(code)
+                    if q is not None:
+                        selected[code] = q
 
-    codes_to_fetch = list(selected.keys())
-    if BENCHMARK_CODE not in selected:
-        codes_to_fetch.append(BENCHMARK_CODE)
+        codes_to_fetch = list(selected.keys())
+        if BENCHMARK_CODE not in selected:
+            codes_to_fetch.append(BENCHMARK_CODE)
 
-    def _fetch_chart(code: str) -> tuple[str, list[dict] | None]:
-        try:
-            ch = feed.stock_chart(code, period="day", limit=limit)
-            return code, ch["bars"]
-        except market_feed.MarketDataError:
-            return code, None
+        def _fetch_chart(code: str) -> tuple[str, list[dict] | None]:
+            try:
+                ch = feed.stock_chart(code, period="day", limit=limit)
+                bars = ch.get("bars") if isinstance(ch, dict) else None
+                return code, bars if isinstance(bars, list) and bars else None
+            except market_feed.MarketDataError:
+                return code, None
 
-    charts: dict[str, tuple[str, list[dict], dict]] = {}
-    futs = [_QUANT_EXEC.submit(_fetch_chart, c) for c in codes_to_fetch]
-    for fut in futs:
-        code, bars = fut.result()
-        if not bars:
-            continue
-        meta = selected.get(code, {})
-        name = str(meta.get("name") or CORE_ETF_NAMES.get(code, code))
-        charts[code] = (name, bars, meta)
+        charts: dict[str, tuple[str, list[dict], dict]] = {}
+        futs.extend(_QUANT_EXEC.submit(_fetch_chart, c) for c in codes_to_fetch)
+        for fut in futs:
+            code, bars = fut.result()
+            if not bars:
+                continue
+            meta = selected.get(code, {})
+            name = str(meta.get("name") or CORE_ETF_NAMES.get(code, code))
+            charts[code] = (name, bars, meta)
 
-    panel = _build_panel_from_charts(charts, bench_code=BENCHMARK_CODE, data_source=f"live_pool:{pool}")
-    with _PANEL_LOCK:
-        _cache_put(_PANEL_CACHE, cache_key, panel, 300.0, _PANEL_CACHE_MAX)
-    return panel
+        # 缺历史不能当作持仓跌出排名，也不能在缩小后的股票池上继续计算信号。
+        missing = set(codes_to_fetch).union(extra_sorted).difference(charts)
+        if missing or not any(c != BENCHMARK_CODE for c in charts):
+            raise market_feed.MarketDataError(f"股票池 {pool} 历史日K未齐备，暂停排名和回测")
+
+        return _build_panel_from_charts(charts, bench_code=BENCHMARK_CODE, data_source=f"live_pool:{pool}")
+
+    return _live_panel(cache_key, build)
 
 
 def _resolve_panel(db, strategy_id: str, pool: str, *, feed: market_feed.MarketFeed, extra_codes: list[str] | None = None) -> _MarketPanel:
@@ -1973,7 +2036,7 @@ def run_portfolio_backtest(
     if eff_n_days - start_t < 15:
         if explicit_pit_mode:
             raise ValueError(f"历史有效周名单交易日不足，无法完成 {universe_mode} 组合回测")
-        raise ValueError("历史交易日不足，无法完成组合回测")
+        raise _ShortHistory("历史交易日不足，无法完成组合回测")
 
     end_day_key = panel.dates[eff_n_days - 1] if eff_n_days > 0 else ""
     bt_cache_key = (
@@ -2547,63 +2610,168 @@ def run_portfolio_backtest(
     return bt_result
 
 
-def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict]:
-    """返回 7 套内置策略的标准历史体检成绩单（30分钟进程内缓存，自动感知研究库挂载与版本变更）。"""
+def _showcase_card_ready(spec: dict, bt: dict) -> dict:
+    return {
+        "id": spec["id"],
+        "name": spec["name"],
+        "category": spec["category"],
+        "category_tone": spec["category_tone"],
+        "asset_class": spec["asset_class"],
+        "default_pool": spec["default_pool"],
+        "default_pool_label": POOL_LABELS[spec["default_pool"]],
+        "tagline": spec["tagline"],
+        "rules_summary": spec["rules_summary"],
+        "default_params": dict(spec["default_params"]),
+        "status": "ready",
+        "available": True,
+        "unavailable_reason": None,
+        "metrics": {
+            "period_start": bt["period_start"],
+            "period_end": bt["period_end"],
+            "trading_days": bt["trading_days"],
+            "data_source": bt["data_source"],
+            "universe_mode": bt["universe_mode"],
+            "universe_label": bt["universe_label"],
+            "has_survivorship_bias": bt["has_survivorship_bias"],
+            "covered_symbol_count": bt["covered_symbol_count"],
+            "total_return_pct": bt["total_return_pct"],
+            "annual_return_pct": bt["annual_return_pct"],
+            "benchmark_return_pct": bt["benchmark_return_pct"],
+            "excess_return_pct": bt["excess_return_pct"],
+            "max_drawdown_pct": bt["max_drawdown_pct"],
+            "sharpe_ratio": bt["sharpe_ratio"],
+            "win_rate_pct": bt["win_rate_pct"],
+            "trade_count": bt["trade_count"],
+            "regime": bt["regime"],
+            "regime_note": bt["regime_note"],
+        },
+        "current_signals": bt["current_signals"],
+    }
+
+
+def _showcase_card_unavailable(spec: dict, reason: str) -> dict:
+    return {
+        "id": spec["id"],
+        "name": spec["name"],
+        "category": spec["category"],
+        "category_tone": spec["category_tone"],
+        "asset_class": spec["asset_class"],
+        "default_pool": spec["default_pool"],
+        "default_pool_label": POOL_LABELS[spec["default_pool"]],
+        "tagline": spec["tagline"],
+        "rules_summary": spec["rules_summary"],
+        "default_params": dict(spec["default_params"]),
+        "status": "unavailable",
+        "available": False,
+        "unavailable_reason": reason or "历史行情暂不可用",
+        "metrics": None,
+        "current_signals": None,
+    }
+
+
+def _clone_showcase_card(card: dict) -> dict:
+    return {
+        **card,
+        "default_params": dict(card["default_params"]),
+        "metrics": dict(card["metrics"]) if isinstance(card.get("metrics"), dict) else None,
+        "current_signals": (
+            [dict(s) for s in card["current_signals"]]
+            if isinstance(card.get("current_signals"), list)
+            else None
+        ),
+    }
+
+
+def _showcase_cache_store_locked(scope: str, cards: dict[str, dict], ttl: float = 1800.0) -> None:
+    if not cards:
+        return
+    now_m = time.monotonic()
+    for sc in list(_SHOWCASE_CACHE):
+        bucket = _SHOWCASE_CACHE[sc]
+        for sid in [k for k, (exp, _) in bucket.items() if now_m >= exp]:
+            bucket.pop(sid, None)
+        if not bucket:
+            _SHOWCASE_CACHE.pop(sc, None)
+    while len(_SHOWCASE_CACHE) >= _SHOWCASE_CACHE_MAX and scope not in _SHOWCASE_CACHE:
+        oldest_sc = min(
+            _SHOWCASE_CACHE.items(),
+            key=lambda item: max((exp for exp, _ in item[1].values()), default=0.0),
+        )[0]
+        _SHOWCASE_CACHE.pop(oldest_sc, None)
+    bucket = _SHOWCASE_CACHE.setdefault(scope, {})
+    exp = now_m + ttl
+    for sid, card in cards.items():
+        bucket[sid] = (exp, _clone_showcase_card(card))
+
+
+def _showcase_scope(db, feed: market_feed.MarketFeed) -> str:
     probed = _probe_research_store(db)
     if probed is not None:
-        scope = f"res:{probed[1]}:{id(feed)}"
-    elif db_backend.is_postgres_conn(db):
-        scope = f"pg_live:{db.dsn}:{id(feed)}"
-    else:
-        scope = f"mem_live:{id(feed)}"
-    now_m = time.monotonic()
-    with _SHOWCASE_LOCK:
-        hit = _SHOWCASE_CACHE.get(scope)
-        if hit is not None and now_m < hit[0]:
-            return hit[1]
+        return f"res:{probed[1]}:{id(feed)}"
+    if db_backend.is_postgres_conn(db):
+        return f"pg_live:{db.dsn}:{id(feed)}"
+    return f"mem_live:{id(feed)}"
 
-    # 预热公共研究面板与 ETF 面板后顺序回算，确保单线程内存友好且 < 1s 完成全部 7 套回测。
-    cards: list[dict] = []
-    for spec in STRATEGY_SPECS:
-        bt = run_portfolio_backtest(db, spec["id"], pool=spec["default_pool"], feed=feed)
-        cards.append(
-            {
-                "id": spec["id"],
-                "name": spec["name"],
-                "category": spec["category"],
-                "category_tone": spec["category_tone"],
-                "asset_class": spec["asset_class"],
-                "default_pool": spec["default_pool"],
-                "default_pool_label": POOL_LABELS[spec["default_pool"]],
-                "tagline": spec["tagline"],
-                "rules_summary": spec["rules_summary"],
-                "default_params": dict(spec["default_params"]),
-                "metrics": {
-                    "period_start": bt["period_start"],
-                    "period_end": bt["period_end"],
-                    "trading_days": bt["trading_days"],
-                    "data_source": bt["data_source"],
-                    "universe_mode": bt["universe_mode"],
-                    "universe_label": bt["universe_label"],
-                    "has_survivorship_bias": bt["has_survivorship_bias"],
-                    "covered_symbol_count": bt["covered_symbol_count"],
-                    "total_return_pct": bt["total_return_pct"],
-                    "annual_return_pct": bt["annual_return_pct"],
-                    "benchmark_return_pct": bt["benchmark_return_pct"],
-                    "excess_return_pct": bt["excess_return_pct"],
-                    "max_drawdown_pct": bt["max_drawdown_pct"],
-                    "sharpe_ratio": bt["sharpe_ratio"],
-                    "win_rate_pct": bt["win_rate_pct"],
-                    "trade_count": bt["trade_count"],
-                    "regime": bt["regime"],
-                    "regime_note": bt["regime_note"],
-                },
-                "current_signals": bt["current_signals"],
-            }
-        )
+
+class _ShortHistory(ValueError):
+    """可单独展示在策略卡上的数据不足。"""
+
+
+def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict]:
+    """相同面板的并发总览共用一次计算，只缓存成功卡，手动重试仅补缺失项。"""
+    scope = _showcase_scope(db, feed)
     with _SHOWCASE_LOCK:
-        _cache_put(_SHOWCASE_CACHE, scope, cards, 1800.0, _SHOWCASE_CACHE_MAX)
-    return cards
+        key = (scope, _CACHE_EPOCH)
+        now = time.monotonic()
+        ready = {sid: card for sid, (expiry, card) in _SHOWCASE_CACHE.get(scope, {}).items() if expiry > now}
+        if len(ready) == len(STRATEGY_SPECS):
+            return [_clone_showcase_card(ready[spec["id"]]) for spec in STRATEGY_SPECS]
+        flight = _SHOWCASE_INFLIGHT.get(key)
+        leader = flight is None
+        if leader:
+            flight = _PanelFlight()
+            _SHOWCASE_INFLIGHT[key] = flight
+
+    if not leader:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        return [_clone_showcase_card(card) for card in flight.value]
+
+    cards = []
+    computed = {}
+    failures = {}
+    try:
+        for spec in STRATEGY_SPECS:
+            sid = spec["id"]
+            source = spec["asset_class"], spec["default_pool"]
+            if sid in ready:
+                card = ready[sid]
+            elif source in failures:
+                card = _showcase_card_unavailable(spec, failures[source])
+            else:
+                try:
+                    result = run_portfolio_backtest(db, sid, pool=spec["default_pool"], feed=feed)
+                except market_feed.MarketDataError as exc:
+                    failures[source] = str(exc) or "上游历史行情暂不可用"
+                    card = _showcase_card_unavailable(spec, failures[source])
+                except _ShortHistory as exc:
+                    card = _showcase_card_unavailable(spec, str(exc))
+                else:
+                    card = computed[sid] = _showcase_card_ready(spec, result)
+            cards.append(card)
+        with _SHOWCASE_LOCK:
+            if key[1] == _CACHE_EPOCH:
+                _showcase_cache_store_locked(scope, computed)
+            flight.value = cards
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        with _SHOWCASE_LOCK:
+            _SHOWCASE_INFLIGHT.pop(key, None)
+            flight.event.set()
+    return [_clone_showcase_card(card) for card in cards]
 
 
 def _trading_sessions_between(dates: list[str], start_day: str, end_day: str) -> int:
@@ -3096,14 +3264,80 @@ def _closing_day(db, feed) -> str | None:
     return None
 
 
-def _format_bot_row(row, quotes, *, index_closes, closing_day, pos_rows, nav_rows, order_rows, signals) -> dict:
+def _extract_live_bot_quote(code, quotes, *, earliest, today):
+    """拒绝早于持仓或已确认净值的报价，也不拿无日期的价格计算当前权重。"""
+    q = quotes.get(code)
+    if not isinstance(q, dict) or q.get("out_of_order"):
+        return None, None
+    price, day = q.get("price"), q.get("trade_date")
+    if type(price) not in (int, float) or not math.isfinite(price) or price <= 0:
+        return None, None
+    if not isinstance(day, str) or not _valid_stamp(day) or not earliest <= day <= today:
+        return None, None
+    return float(price), day
+
+
+def _confirmed_bot_valuation(
+    *,
+    initial_cash: float,
+    cash_r: float,
+    pos_rows: list,
+    nav_rows: list,
+    order_rows: list,
+) -> dict | None:
+    """若最近一条正式收盘净值与当前持仓/现金一致（此后无新成交或持仓变动），返回带日期的已确认估值。"""
+    if not nav_rows:
+        return None
+    last_nav = nav_rows[-1]
+    nav_day = str(last_nav["day"])
+    nav_cash = round(float(last_nav["cash"]), 2)
+    nav_mv = round(float(last_nav["market_value"]), 2)
+    nav_eq = round(float(last_nav["equity"]), 2)
+    nav_pos_cnt = int(last_nav["position_count"])
+    if not (math.isfinite(nav_cash) and math.isfinite(nav_mv) and math.isfinite(nav_eq) and nav_eq >= 0.0):
+        return None
+    # 严禁将旧仓位或旧现金余额对应的历史收盘净值冒充当前持仓估值。
+    if nav_cash != cash_r or round(nav_cash + nav_mv, 2) != nav_eq:
+        return None
+    if nav_pos_cnt != len(pos_rows):
+        return None
+    if any(str(pr["last_buy_date"]) > nav_day or str(pr["opened_date"]) > nav_day for pr in pos_rows):
+        return None
+    if any(str(o["status"]) == "filled" and str(o["trade_date"]) > nav_day for o in order_rows):
+        return None
+    return {
+        "date": nav_day,
+        "equity": nav_eq,
+        "cash": nav_cash,
+        "market_value": nav_mv,
+        "total_pnl": round(nav_eq - initial_cash, 2),
+        "return_pct": round(float(last_nav["return_pct"]), 2),
+        "position_ratio_pct": round(nav_mv / nav_eq * 100.0, 1) if nav_eq > 0.0 else 0.0,
+    }
+
+
+def _format_bot_row(
+    row,
+    quotes,
+    *,
+    index_closes,
+    closing_day,
+    pos_rows,
+    nav_rows,
+    order_rows,
+    signals,
+    today,
+    quotes_error: str | None = None,
+) -> dict:
     bot_id = int(row["id"])
     strategy_id = str(row["strategy_id"])
     spec = STRATEGY_BY_ID.get(strategy_id, {"name": strategy_id, "category": "量化", "category_tone": "neutral"})
     initial_cash = float(row["initial_cash"])
     cash = float(row["cash"])
+    cash_r = round(cash, 2)
 
     positions: list[dict] = []
+    missing_quote_codes: list[str] = []
     mv = 0.0
     for pr in pos_rows:
         code = str(pr["code"])
@@ -3111,32 +3345,97 @@ def _format_bot_row(row, quotes, *, index_closes, closing_day, pos_rows, nav_row
         digits = 3 if is_etf else 2
         qty = int(pr["quantity"])
         avg_cost = float(pr["avg_cost"])
-        px, _, _, _ = _bot_quote_price(code, quotes, avg_cost)
-        val = px * qty
-        mv += val
-        pnl = (px - avg_cost) * qty
-        pnl_pct = (px / avg_cost - 1.0) * 100.0 if avg_cost > 0.0 else 0.0
-        positions.append(
-            {
-                "code": code,
-                "name": str(pr["name"]),
-                "quantity": qty,
-                "avg_cost": round(avg_cost, digits),
-                "price": round(px, digits),
-                "market_value": round(val, 2),
-                "pnl": round(pnl, 2),
-                "pnl_pct": round(pnl_pct, 2),
-                "opened_date": str(pr["opened_date"]),
-                "stop_price": round(float(pr["stop_price"]), digits) if pr["stop_price"] is not None else None,
-                "entry_reason": str(pr["entry_reason"]),
-            }
-        )
+        earliest = max(str(pr["opened_date"]), str(pr["last_buy_date"]), str(nav_rows[-1]["day"]) if nav_rows else "")
+        px, price_date = _extract_live_bot_quote(code, quotes, earliest=earliest, today=today)
+        if px is not None:
+            val = px * qty
+            mv += val
+            pnl = (px - avg_cost) * qty
+            pnl_pct = (px / avg_cost - 1.0) * 100.0 if avg_cost > 0.0 else 0.0
+            positions.append(
+                {
+                    "code": code,
+                    "name": str(pr["name"]),
+                    "quantity": qty,
+                    "avg_cost": round(avg_cost, digits),
+                    "price": round(px, digits),
+                    "price_date": price_date,
+                    "valuation_status": "live",
+                    "market_value": round(val, 2),
+                    "pnl": round(pnl, 2),
+                    "pnl_pct": round(pnl_pct, 2),
+                    "opened_date": str(pr["opened_date"]),
+                    "stop_price": round(float(pr["stop_price"]), digits) if pr["stop_price"] is not None else None,
+                    "entry_reason": str(pr["entry_reason"]),
+                }
+            )
+        else:
+            # 缺实时报价时绝不用 avg_cost 伪造 0 盈亏。
+            missing_quote_codes.append(code)
+            positions.append(
+                {
+                    "code": code,
+                    "name": str(pr["name"]),
+                    "quantity": qty,
+                    "avg_cost": round(avg_cost, digits),
+                    "price": None,
+                    "price_date": None,
+                    "valuation_status": "unavailable",
+                    "market_value": None,
+                    "pnl": None,
+                    "pnl_pct": None,
+                    "weight_pct": None,
+                    "opened_date": str(pr["opened_date"]),
+                    "stop_price": round(float(pr["stop_price"]), digits) if pr["stop_price"] is not None else None,
+                    "entry_reason": str(pr["entry_reason"]),
+                }
+            )
 
-    cash_r = round(cash, 2)
-    mv_r = round(mv, 2)
-    equity = round(cash_r + mv_r, 2)
-    for p in positions:
-        p["weight_pct"] = round(p["market_value"] / equity * 100.0, 1) if equity > 0.0 else 0.0
+    confirmed_valuation = _confirmed_bot_valuation(
+        initial_cash=initial_cash,
+        cash_r=cash_r,
+        pos_rows=pos_rows,
+        nav_rows=nav_rows,
+        order_rows=order_rows,
+    )
+    if not missing_quote_codes:
+        mv_r: float | None = round(mv, 2)
+        equity: float | None = round(cash_r + mv_r, 2)
+        total_pnl: float | None = round(equity - initial_cash, 2)
+        total_ret: float | None = round((equity / initial_cash - 1.0) * 100.0, 2) if initial_cash > 0.0 else 0.0
+        pos_ratio_pct: float | None = round(mv_r / equity * 100.0, 1) if equity > 0.0 else 0.0
+        for p in positions:
+            p["weight_pct"] = round(p["market_value"] / equity * 100.0, 1) if equity > 0.0 else 0.0
+        valuation_status = "live"
+        valuation_degraded = False
+        valuation_date: str | None = None
+        valuation_note = ""
+    else:
+        # 只要舱内任一持仓缺价，实时总资产与分股实时权重均不可算，置 None 防空值变 0 或残缺汇总误导。
+        for p in positions:
+            p["weight_pct"] = None
+        mv_r = None
+        equity = None
+        total_pnl = None
+        total_ret = None
+        pos_ratio_pct = None
+        valuation_degraded = True
+        miss_txt = "、".join(missing_quote_codes[:4]) + (" 等" if len(missing_quote_codes) > 4 else "")
+        err_tail = f"（{quotes_error}）" if quotes_error else ""
+        if confirmed_valuation is not None:
+            valuation_status = "stale_confirmed"
+            valuation_date = confirmed_valuation["date"]
+            valuation_note = (
+                f"实时报价暂缺（{miss_txt}）{err_tail}；当前展示 {valuation_date} 收盘已确认估值，"
+                "未用成本价估算，依赖实时报价的操作已禁用。"
+            )
+        else:
+            valuation_status = "unavailable"
+            valuation_date = None
+            valuation_note = (
+                f"实时报价暂缺（{miss_txt}）{err_tail}，且尚无对应当前持仓的收盘确认估值；"
+                "未用成本价估算，依赖实时报价的操作已禁用。"
+            )
 
     index_returns = _index_returns([str(nr["day"]) for nr in nav_rows], index_closes)
     nav_curve = [
@@ -3149,7 +3448,6 @@ def _format_bot_row(row, quotes, *, index_closes, closing_day, pos_rows, nav_row
         for nr, idx_return in zip(nav_rows, index_returns, strict=True)
     ]
 
-    total_ret = (equity / initial_cash - 1.0) * 100.0 if initial_cash > 0.0 else 0.0
     bench_ret = index_returns[-1] if index_returns else None
     closed = int(row["closed_trades"])
     wins = int(row["win_trades"])
@@ -3174,12 +3472,18 @@ def _format_bot_row(row, quotes, *, index_closes, closing_day, pos_rows, nav_row
         "cash": cash_r,
         "market_value": mv_r,
         "equity": equity,
-        "total_pnl": round(equity - initial_cash, 2),
-        "total_return_pct": round(total_ret, 2),
+        "total_pnl": total_pnl,
+        "total_return_pct": total_ret,
+        "valuation_status": valuation_status,
+        "valuation_degraded": valuation_degraded,
+        "valuation_date": valuation_date,
+        "valuation_note": valuation_note,
+        "missing_quote_codes": missing_quote_codes,
+        "confirmed_valuation": confirmed_valuation,
         "benchmark_code": SIMULATION_INDEX,
         "benchmark_return_pct": bench_ret,
         "excess_return_pct": round(nav_curve[-1]["return_pct"] - bench_ret, 2) if bench_ret is not None else None,
-        "position_ratio_pct": round(mv_r / equity * 100.0, 1) if equity > 0.0 else 0.0,
+        "position_ratio_pct": pos_ratio_pct,
         "position_count": len(positions),
         "max_drawdown_pct": round(float(row["max_drawdown_pct"]), 2),
         "total_trades": int(row["total_trades"]),
@@ -3240,7 +3544,8 @@ def _read_bots(db, feed, index_closes, bot_id: int | None = None) -> list[dict]:
                                 ORDER BY bot_id, opened_date DESC, code""", ids):
             positions[r['bot_id']].append(r)
         current = {r['id'] for r in rows if r['execution_version'] == 'open-v2'}
-        for r in db.execute(f"""SELECT bot_id, day, equity, return_pct, regime_note FROM v2_quant_nav
+        for r in db.execute(f"""SELECT bot_id, day, equity, cash, market_value, return_pct, position_count, regime_note
+                                FROM v2_quant_nav
                                 WHERE bot_id IN ({selected}) ORDER BY bot_id, day""", ids):
             if r['bot_id'] in current and r['regime_note'] == '目标日开盘模拟':
                 continue
@@ -3260,10 +3565,20 @@ def _read_bots(db, feed, index_closes, bot_id: int | None = None) -> list[dict]:
         closing_day = _closing_day(db, feed)
 
     codes = list(dict.fromkeys(r['code'] for group in positions.values() for r in group))
-    quotes = feed.batch_quotes(codes) if codes else {}
-    return [_format_bot_row(r, quotes, index_closes=index_closes, closing_day=closing_day,
+    quotes_error: str | None = None
+    if codes:
+        try:
+            quotes = feed.batch_quotes(codes)
+        except market_feed.MarketDataError as exc:
+            quotes = {}
+            quotes_error = str(exc) or "实时行情暂不可用"
+    else:
+        quotes = {}
+    today = _now_iso(feed)[:10]
+    return [_format_bot_row(r, quotes, index_closes=index_closes, closing_day=closing_day, today=today,
                             pos_rows=positions[r['id']], nav_rows=nav[r['id']],
-                            order_rows=orders[r['id']], signals=signals[r['id']]) for r in rows]
+                            order_rows=orders[r['id']], signals=signals[r['id']],
+                            quotes_error=quotes_error) for r in rows]
 
 
 def get_bot_detail(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -> dict:
@@ -3299,6 +3614,7 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
         manual_max_dd = max(manual_max_dd, (1 - ms['marked_nav'] / m_peak) * 100)
 
     # 统一竞技榜（手动账户 + 全部自动策略舱 + 沪深300基准）
+    manual_degraded = bool(ms.get("valuation_degraded"))
     arena_rows = [
         {
             "key": "manual",
@@ -3311,6 +3627,12 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
             "max_drawdown_pct": round(manual_max_dd, 2),
             "position_ratio_pct": ms["position_ratio_pct"],
             "position_count": ms["position_count"],
+            "valuation_status": "stale" if manual_degraded else "live",
+            "valuation_degraded": manual_degraded,
+            "valuation_date": None,
+            "valuation_note": ms.get("valuation_note") or "",
+            "missing_quote_codes": list(ms.get("stale_position_codes") or []),
+            "confirmed_valuation": None,
         }
     ]
     for b in bots:
@@ -3327,6 +3649,12 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
                 "max_drawdown_pct": b["max_drawdown_pct"],
                 "position_ratio_pct": b["position_ratio_pct"],
                 "position_count": b["position_count"],
+                "valuation_status": b["valuation_status"],
+                "valuation_degraded": b["valuation_degraded"],
+                "valuation_date": b["valuation_date"],
+                "valuation_note": b["valuation_note"],
+                "missing_quote_codes": list(b["missing_quote_codes"]),
+                "confirmed_valuation": b["confirmed_valuation"],
             }
         )
     # 只在共同有净值的首尾日期之间比较。中间保留断点，首日建仓费仍体现在账户累计收益中。
@@ -3356,7 +3684,13 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
         )
         if i < len(palette):
             series_list.append({"key": row["key"], "label": row["name"], "color": palette[i], "values": values})
-    arena_rows.sort(key=lambda row: (row["period_return_pct"] is not None, row["period_return_pct"]), reverse=True)
+    arena_rows.sort(
+        key=lambda row: (
+            row["period_return_pct"] is not None,
+            row["period_return_pct"] if row["period_return_pct"] is not None else float("-inf"),
+        ),
+        reverse=True,
+    )
     series_list.append({"key": "benchmark", "label": "沪深300指数（000300）", "color": "#8b98b0",
                         "dashed": True, "values": index_returns})
 
@@ -3395,24 +3729,23 @@ def copy_signal_to_manual(db, payload: dict, *, feed: market_feed.MarketFeed | N
         if qty <= 0:
             raise ValueError("委托数量须大于 0")
     else:
+        if side == "buy":
+            # 仅省略参数时使用原有默认值。缺失估值产生的显式空权重不能触发委托。
+            raw_w = payload.get("weight_pct", 18.0)
+            if isinstance(raw_w, bool):
+                raise ValueError("目标仓位权重须为有效数字")
+            try:
+                weight_pct = float(raw_w)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("目标仓位权重须为有效数字") from exc
+            if not math.isfinite(weight_pct) or weight_pct <= 0.0:
+                raise ValueError("目标仓位权重须为大于 0 的有限数字")
         acc = workbench_v2.get_account_overview(db, feed=feed)
         detail = feed.stock_detail(canon)
         px = float(detail["price"] or 0.0)
         if px <= 0.0:
             raise ValueError(f"{detail['name']} 当前暂无有效报价")
         if side == "buy":
-            raw_w = payload.get("weight_pct")
-            if raw_w is None or raw_w == "":
-                weight_pct = 18.0
-            else:
-                if isinstance(raw_w, bool):
-                    raise ValueError("目标仓位权重须为有效数字")
-                try:
-                    weight_pct = float(raw_w)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("目标仓位权重须为有效数字") from exc
-                if not math.isfinite(weight_pct):
-                    raise ValueError("目标仓位权重须为有限数字")
             weight = max(0.05, min(0.5, weight_pct / 100.0))
             budget = min(acc["summary"]["available_cash"] * 0.95, acc["summary"]["total_assets"] * weight)
             qty = _round_buy_qty(canon, budget, px)

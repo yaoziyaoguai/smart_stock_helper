@@ -40,7 +40,7 @@
         });
         dataUrl = '/api/v2/bootstrap?' + q;
       } else if (route === 'screener' && params.get('view') !== 'selection') {
-        const scQ = new URLSearchParams({pool: params.get('pool') || 'hs300', mode: bootMode, rating: 'all'});
+        const scQ = new URLSearchParams({pool: params.get('pool') || 'hs300', mode: bootMode, rating: 'all', interactive: '1'});
         dataUrl = '/api/v2/screener?' + scQ;
       } else if (route === 'review') {
         const revQ = new URLSearchParams({mode: bootMode});

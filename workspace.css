@@ -497,3 +497,40 @@ html[data-theme="dark"] {--series-benchmark:#eab36b;--series-base:#bd9ae8;}
 .qbt-pair b,.qbt-pair span:first-child {text-align:left;}
 .qbt-pair span:nth-child(-n+4) {color:var(--text-sub);font-size:12px;}
 @media(max-width:490px) {.qbt-pair {padding:8px;font-size:12px;gap:6px 4px;overflow-wrap:anywhere;}}
+
+/* 选股范围和结果始终靠近分类，进度与表格分页独立。 */
+.radar-scope,.radar-chips,.radar-progress,.radar-warning,.radar-results {
+  display:flex;align-items:center;flex-wrap:wrap;gap:8px;color:var(--text-sub);font-size:13px
+}
+.radar-scope {margin:14px 0 10px}
+.radar-scope b,.radar-results b {color:var(--text)}
+.radar-scope span + span {border-left:1px solid var(--border-strong);padding-left:10px}
+.radar-scope #sc-refresh {margin-left:auto}
+.radar-chips {margin:0 0 12px;gap:6px}
+.radar-chips button {max-width:100%;overflow-wrap:anywhere;border:1px solid transparent;border-radius:8px;background:var(--brand-soft);color:var(--brand-c);padding:6px 10px;font:inherit;cursor:pointer}
+.radar-chips button:hover,.radar-chips button:focus-visible {border-color:var(--brand-c)}
+.radar-chips button span {font-size:15px;margin-left:4px}
+.radar-progress,.radar-warning {padding:10px 12px;border-radius:10px;margin-bottom:12px;line-height:1.6}
+.radar-progress {color:var(--brand-c);background:var(--brand-soft)}
+.radar-progress progress {flex:1;min-width:80px;height:9px;accent-color:var(--brand-c)}
+.radar-warning {background:var(--surface-2);border-left:3px solid #d59a32;color:var(--text)}
+.radar-results {justify-content:space-between;margin:0 0 12px}
+.radar-results b {font-size:16px}
+.radar-results small {font-size:13px;margin-left:12px}
+.gs-candidates td.radar-empty {padding:24px 8px;text-align:center;color:var(--text-sub);white-space:normal}
+.radar-empty button {margin:8px}
+.rating-cards button:disabled {opacity:.6;cursor:default}
+@media (max-width:680px) {
+  .radar-scope {display:grid;grid-template-columns:1fr 1fr;gap:6px}
+  .radar-scope #sc-refresh {margin-left:0}
+  .radar-scope button,.radar-progress button,.radar-chips button,.radar-results button {min-height:36px}
+  .radar-progress span {flex-basis:100%}
+  .radar-results {margin:12px 2px 4px}
+  .radar-results small {display:block;margin:4px 0 0;font-size:12px}
+}
+.partial-watch {padding:20px;margin-top:12px}
+.partial-watch .stock-banner {display:flex;gap:12px;align-items:baseline;flex-wrap:wrap;margin-bottom:12px}
+.partial-watch :is(h2,h3,p) {margin:8px 0}
+.partial-watch :is(small,p) {color:var(--text-sub);font-weight:400}
+.partial-watch .partial-list {display:flex;flex-wrap:wrap;gap:8px}
+.partial-watch .partial-list a {min-height:42px;gap:6px}

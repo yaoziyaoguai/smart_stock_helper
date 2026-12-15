@@ -479,7 +479,7 @@ function watchRenderSignature(boot, stockWs, user, routeCtx, archive) {
   return JSON.stringify([user, core, stock, routeCtx?.requestedDate, archive]);
 }
 
-function screenerRenderSignature({rows, generated_at, fetched_at, ...rest}, user) {
+function screenerRenderSignature({rows, generated_at, fetched_at, scan_id, ...rest}, user) {
   return JSON.stringify([user, rest, rows.map(withoutFetchTime)]);
 }
 
@@ -655,6 +655,9 @@ function invalidateDataCache() {
 
 function resetClientSessionState() {
   Tonight.clear();
+  clearTimeout(screenerSearchTimer);
+  resetScreener();
+  screenerPool = 'hs300';
   navGeneration += 1;
   cancelScreenerChunkRender();
   reviewOrderOrigin = null;
@@ -849,6 +852,10 @@ function storeBootstrapPayload(boot, requestedCode, period, mode, ts, requestSeq
   swrCache.delete('account');
   if (boot.stock) {
     const canonCode = boot.stock.detail.code;
+    if (boot.stock.unavailable) {
+      swrCache.delete(stockCacheKey(canonCode, period, mode));
+      return bootCore;
+    }
     writeCache(stockCacheKey(canonCode, period, mode), boot.stock, ts);
     if (requestedCode && requestedCode !== canonCode) {
       writeCache(stockCacheKey(requestedCode, period, mode), boot.stock, ts);
@@ -859,6 +866,10 @@ function storeBootstrapPayload(boot, requestedCode, period, mode, ts, requestSeq
 
 function storeStockPayload(stockWs, requestedCode, period, mode, ts = Date.now()) {
   const canonCode = stockWs.detail.code;
+  if (stockWs.unavailable) {
+    swrCache.delete(stockCacheKey(canonCode, period, mode));
+    return;
+  }
   writeCache(stockCacheKey(canonCode, period, mode), stockWs, ts);
   if (requestedCode && requestedCode !== canonCode) {
     writeCache(stockCacheKey(requestedCode, period, mode), stockWs, ts);
@@ -1688,6 +1699,7 @@ function openBacktestModal(detail, initialMode) {
         backtest: '1',
       }));
       if (reqId !== btModalReqSeq || modal.hidden) return;
+      if (wsBt.unavailable) throw new Error('行情资料不全，暂时无法回测');
       const bt = wsBt.backtest;
       if (!bt || !bt.ready) {
         bodyEl.innerHTML = `<p style="margin:0;color:var(--text-sub);font-size:13px">${escapeHtml(bt ? bt.message : '暂无技术信号回测数据')}</p>`;
@@ -2210,6 +2222,7 @@ function initGlobalSearch() {
 
 /* 顶部市场全景条组件 */
 function renderMarketStripHtml(overview) {
+  if (overview.unavailable) return '<div class="radar-warning" role="status">大盘行情暂时不可用，市场温度与行业排名暂停显示。</div>';
   const indices = overview.indices || [];
   const b = overview.breadth || {};
   const sess = overview.session || {is_trading_hours: false, label: ''};
@@ -3765,6 +3778,34 @@ function consumePendingWatchFocus(screen, seq) {
   return true;
 }
 
+function mountPartialWatch(screen, seq, boot, stock) {
+  const detail = stock.detail;
+  const unavailable = {day:'日 K 暂时无法获取', period:'当前周期图表暂时无法获取', quote:'个股报价暂时无法获取'};
+  screen._watchShell = null;
+  screen.classList.remove('watch-switching');
+  cleanupActiveChart();
+  const list = new Map([...boot.watchlist, ...boot.account.positions].map(r=>[r.code,r]));
+  const name = detail.name || list.get(detail.code)?.name || '';
+  const price = Number.isFinite(detail.price) ? fmtNum(detail.price,priceDigitsForCode(detail.code)) : '—';
+  screen.innerHTML = `${renderMarketStripHtml(boot.overview)}
+    <section class="v2-card ac-preview" id="watch-actions"><a href="#actions">今日行动 →</a></section>
+    <section class="v2-card partial-watch">
+      <div class="stock-banner"><h2>${escapeHtml(name)} <small>${escapeHtml(detail.code)}</small></h2>
+        <strong>${escapeHtml(price)}</strong><small>${escapeHtml(detail.quote_at || detail.trade_date || '时间未核实')}</small></div>
+      <div role="status"><b>${escapeHtml(unavailable[stock.unavailable])}</b>
+        <p>评分、点位和回测暂不可用。可以查看其他股票，或稍后再试。</p></div>
+      <div class="radar-scope"><button type="button" id="retry-stock" class="v2-btn primary">重新获取</button>
+        ${currentPeriod!=='day' ? '<button id="back-day" class="v2-btn">回到日 K</button>' : ''}
+        <a href="#trade" class="v2-btn">查看模拟账本</a><a href="#screener" class="v2-btn">选股雷达</a></div>
+      <h3>自选与持仓</h3>
+      <div class="partial-list" id="watch-rail-list">${[...list.values()].map(r=>`<a class="v2-btn" data-pick-code="${escapeHtml(r.code)}" href="#watch?code=${encodeURIComponent(r.code)}">${escapeHtml(r.name || r.code)} <small>${escapeHtml(r.code)}</small></a>`).join('') || '暂无自选和持仓'}</div>
+    </section>`;
+  ActionCenter.home(byId('watch-actions'), seq, boot.overview.session);
+  byId('retry-stock').onclick=()=>renderRoute(false);
+  if (byId('back-day')) byId('back-day').onclick=()=>{currentPeriod='day';renderRoute(true)};
+  consumePendingWatchFocus(screen,seq);
+}
+
 function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepLinkArchive = null) {
   let stockWs = initialStockWs;
   const prevMountedCode = lastWatchMountedCode;
@@ -3780,6 +3821,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     }
   }
 
+  if (stockWs.unavailable) return mountPartialWatch(screen,seq,boot,stockWs);
   const detail = stockWs.detail;
   const score = stockWs.score;
   const lv = score.levels;
@@ -4178,7 +4220,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
           listEl._lastHtml = null;
           listEl.innerHTML = '<li style="padding:14px;font-size:12px;color:var(--text-sub)">正在加载全A活跃榜…</li>';
           try {
-            const sc = await fetchScreenerData('active', currentMode, 'all');
+            const sc = await api('/api/v2/screener?' + new URLSearchParams({pool:'active', mode:currentMode, rating:'all'}));
             if (seq !== navGeneration) return;
             cachedHotPool = sc.rows;
             if (railTab !== 'hot') return;
@@ -4330,6 +4372,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
           const prevStockSig = watchRenderSignature(null, stockWs, currentUser);
           fetchStockWorkspace(codeSnap, periodSnap, modeSnap).then(freshWs => {
             if (isActiveWatchView() && periodEpoch === cacheEpoch && currentCode === codeSnap && currentPeriod === periodSnap && currentMode === modeSnap) {
+              if (freshWs.unavailable) return mountWatchDom(screen,seq,boot,freshWs,routeCtx,deepLinkArchive);
               const nextStockSig = watchRenderSignature(null, freshWs, currentUser);
               stockWs = freshWs;
               if (nextStockSig !== prevStockSig) {
@@ -4343,6 +4386,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       try {
         const refreshed = await fetchStockWorkspace(codeSnap, periodSnap, modeSnap);
         if (seq !== navGeneration || currentPeriod !== periodSnap || currentCode !== codeSnap) return;
+        if (refreshed.unavailable) return mountWatchDom(screen,seq,boot,refreshed,routeCtx,deepLinkArchive);
         stockWs = refreshed;
         mountStockChart(byId('kline-stage'), byId('chart-hud'), stockWs.chart, stockWs.score.levels, currentSubInd, getChartMarkers(stockWs));
       } catch (err) {
@@ -4810,19 +4854,201 @@ function bindSectorJumps(root) {
   for (const sbtn of root.querySelectorAll('[data-jump-sector]')) {
     sbtn.onclick = () => {
       const poolKey = 'sector:' + sbtn.dataset.jumpSector;
-      screenerPool = poolKey;
-      screenerLimit = 120;
-      screenerFilters.industry = '';
+      selectPool(poolKey);
       navigateTo('screener', {pool: poolKey});
     };
   }
 }
 
 /* ==================== 页面 2：选股 · 预测（板块穿透 + 多因子组合筛选 + 0-100 多维量化雷达） ==================== */
+let screenerSearchTimer = null;
+let screenerReturn = null;
+let pausedScreenerId = null;
+
+function selectPool(pool) {
+  if (pool === screenerPool) return;
+  const board = id => id.startsWith('sector:') || id === 'watchlist';
+  if (board(pool) || board(screenerPool)) {
+    screenerRating = 'all';
+    screenerQuery = '';
+  }
+  screenerFilters = {...screenerFilters, industry:''};
+  screenerPool = pool;
+  screenerLimit = 120;
+  screenerReturn = null;
+}
+
+function resetScreener() {
+  pausedScreenerId = null;
+  screenerQuery = '';
+  screenerRating = 'all';
+  screenerFilters = defaultScreenerFilters();
+  screenerSortBy = 'total_score';
+  screenerSortDir = 'desc';
+  screenerFilterOpen = false;
+  screenerLimit = 120;
+  screenerReturn = null;
+  restoreScreenerFocus = false;
+}
+
+function screenerChips(tabs) {
+  const labels = {
+    industry:'行业 ', min_score:'评分 ≥ ', min_roe:'ROE ≥ ', max_pe:'0 < PE ≤ ',
+    min_mv:'市值下限 ', max_mv:'市值上限 ', min_turnover:'换手 ≥ ', max_turnover:'换手 ≤ ',
+    min_vol_ratio:'量比 ≥ ', above_ma20:'站上 MA20', exclude_st:'剔除 ST',
+    exclude_bse:'剔除北交所', exclude_event_risk:'排除解禁风险', enrich_bars:'K 线深评',
+  };
+  const chips = [];
+  if (screenerQuery) chips.push(['q', '搜索 '+screenerQuery]);
+  if (screenerRating !== 'all') chips.push(['rating',tabs.find(t=>t.id===screenerRating).label]);
+  for (const [key,label] of Object.entries(labels)) {
+    const val = screenerFilters[key];
+    if (val === '' || val === false || val == null) continue;
+    const unit = key.endsWith('_mv') ? ' 亿' : key.endsWith('_roe') || key.endsWith('_turnover') ? '%' : '';
+    chips.push([key,label+(val === true ? '' : val)+unit]);
+  }
+  return chips.map(([key,label])=>`<button type="button" data-remove-filter="${escapeHtml(key)}" aria-label="移除${escapeHtml(label)}">${escapeHtml(label)} <span aria-hidden="true">×</span></button>`).join('');
+}
+
+function scanParams(token) {
+  return new URLSearchParams({scan_id:token, rating:screenerRating, limit:screenerLimit,
+    sort_by:screenerSortBy, sort_dir:screenerSortDir});
+}
+
+async function fetchScanPage(token) {
+  const query=scanParams(token);
+  const page=await api('/api/v2/screener?'+query);
+  if (page.scan_expired) return page;
+  const requested=Number(query.get('limit'));
+  while (page.has_more && page.rows.length < requested) {
+    query.set('offset',String(page.rows.length));
+    query.set('limit',String(requested-page.rows.length));
+    const more=await api('/api/v2/screener?'+query);
+    if (more.scan_expired) return more;
+    if (!more.rows.length) throw new Error('名单已变化，请刷新后再试');
+    page.rows.push(...more.rows);
+    page.has_more=more.has_more;
+  }
+  return page;
+}
+
+function radarSummary(data, tabs) {
+  const scan = data.scan;
+  const details = [];
+  if (data.expected_count != null && data.expected_count !== data.total_count) {
+    details.push(`数据仅覆盖 ${data.total_count} / ${data.expected_count} 只`);
+  }
+  if (scan.missing_metrics) details.push(`${scan.missing_metrics} 只缺筛选指标`);
+  if (scan.unavailable) details.push(`${scan.unavailable} 只缺日 K`);
+  if (scan.insufficient) details.push(`${scan.insufficient} 只均线资料不足`);
+  const unknownRisk = Object.keys(data.risk_coverage.unknown).length;
+  if (unknownRisk) details.push(`${unknownRisk} 只风险未核实`);
+  const active = tabs.find(t=>t.id===screenerRating).label;
+  const chips = screenerChips(tabs);
+  const incomplete = details.length > 0;
+  const waiting = scan.pending;
+  const unavailable = scan.unavailable + scan.insufficient;
+  const unknown = !waiting && !data.filtered_count && (unavailable || scan.missing_metrics || unknownRisk ||
+    (data.expected_count != null && data.expected_count > data.total_count));
+  let empty = '没有股票符合当前条件';
+  if (data.filtered_count && screenerRating !== 'all') empty = `${data.filtered_count} 只中没有「${active}」`;
+  else if (waiting) empty = '先看快评，核查完成后再显示最终名单';
+  else if (incomplete) empty = '暂无已确认符合的股票，部分资料未核实';
+  const coverage = `<div class="radar-scope">
+    <span>${escapeHtml(data.pool_label)} · ${escapeHtml(data.total_count)} 只${data.sample_pool?'样本':''}</span>
+    <span>${unknown ? '资料不足，结果待核实' :
+      `${waiting ? '快评预览' : scan.size ? '已核实符合' : '符合筛选'} <b>${escapeHtml(data.filtered_count)}</b> 只`}</span>
+    <button type="button" class="v2-btn sm" id="sc-refresh">刷新名单</button>
+    <button type="button" class="v2-btn sm" id="scf-reset">全部重置</button>
+  </div>
+  ${chips ? `<div class="radar-chips" aria-label="生效中的条件">${chips}</div>` : ''}
+  ${waiting ? `<div class="radar-progress">
+    <span role="status" id="scan-progress"></span><progress id="scan-meter" max="${escapeHtml(scan.size)}" value="${escapeHtml(scan.checked)}"></progress>
+    <button type="button" class="v2-btn sm" id="scan-toggle">暂停</button>
+    <button type="button" class="v2-btn sm" data-stop-scan>取消深评</button></div>` : ''}
+  ${details.length ? `<div class="radar-warning" role="status">${escapeHtml(details.join('，'))}。
+    ${unavailable && !waiting ? `<button type="button" class="v2-btn sm" data-stop-scan>${screenerFilters.above_ma20?'取消均线条件，查看初筛':'看快评榜'}</button>` : ''}</div>` : ''}`;
+  return {coverage, empty, active, unknown};
+}
+
+function driveScan(screen, seq, data) {
+  const toggle=byId('scan-toggle'), meter=byId('scan-meter'), label=byId('scan-progress');
+  let progress = data.scan;
+  let running = false, pendingRequest = false;
+  let completed = null;
+  const current = () => seq === navGeneration && toggle.isConnected;
+  const paint = message => {
+    meter.value=progress.checked;
+    label.textContent=`${message} · ${progress.checked} / ${progress.size} 只 · 下方快评仅供预览`;
+    toggle.textContent=running ? '暂停' : '继续核查';
+  };
+  async function advance() {
+    if (completed) return mountScreenerDom(screen,seq,completed);
+    pausedScreenerId=null;
+    running=true;
+    paint('核查日 K');
+    if (pendingRequest) return;
+    pendingRequest=true;
+    try {
+      while (current() && running) {
+        const qs=scanParams(data.scan_id);
+        qs.set('advance',String(progress.checked));
+        const next=await api('/api/v2/screener?'+qs);
+        if (!current()) return;
+        if (next.scan_expired) {
+          running=false;
+          paint('本次名单已过期，需从头核查');
+          toggle.textContent='重新获取';
+          toggle.onclick=()=>byId('sc-refresh').click();
+          return;
+        }
+        progress=next.scan;
+        if (!progress.pending) {
+          const key=screenerCacheKey(screenerPool,currentMode,screenerRating,screenerQuery,screenerLimit,screenerSortBy,screenerSortDir,screenerFilters);
+          writeCache(key,next);
+          if (hasDirtyScreenForm(screen)) {
+            completed=next;
+            running=false;
+            paint('核查完成，筛选修改尚未应用');
+            toggle.textContent='放弃修改并看结果';
+            return;
+          }
+          mountScreenerDom(screen,seq,next);
+          return;
+        }
+        if (progress.paused) {
+          running=false;
+          paint('日 K 暂不可用，已暂停');
+        } else paint(running?'核查日 K':'已暂停');
+      }
+    } catch (err) {
+      if (current()) {
+        running=false;
+        paint(displayError(err));
+      }
+    } finally {
+      pendingRequest=false;
+    }
+  }
+  toggle.onclick=()=>{
+    if (!running) return advance();
+    pausedScreenerId=data.scan_id;
+    running=false;
+    paint('已暂停');
+  };
+  if (progress.paused) paint('日 K 暂不可用，已暂停');
+  else if (pausedScreenerId===data.scan_id) paint('已暂停');
+  else if (progress.size > 300 && !progress.checked) {
+    paint('范围较大，可先缩小条件');
+    toggle.textContent='开始核查';
+  }
+  else advance();
+}
+
 function fetchScreenerData(pool, mode, rating, q = '', limit = 120, sortBy = 'total_score', sortDir = 'desc', filters = null) {
   const f = filters || {};
   const key = screenerCacheKey(pool, mode, rating, q, limit, sortBy, sortDir, f);
-  const qs = new URLSearchParams({pool, mode, rating});
+  const qs = new URLSearchParams({pool, mode, rating, interactive:'1'});
   if (q) qs.set('q', q);
   if (limit !== 120) qs.set('limit', String(limit));
   if (sortBy !== 'total_score' || sortDir !== 'desc') {
@@ -4839,7 +5065,7 @@ function fetchScreenerData(pool, mode, rating, q = '', limit = 120, sortBy = 'to
     if (f[boolKey]) qs.set(boolKey, '1');
   }
   const url = '/api/v2/screener?' + qs;
-  return f.exclude_event_risk ? api(url) : fetchCached(key, url);
+  return f.exclude_event_risk || f.enrich_bars || f.above_ma20 ? api(url) : fetchCached(key, url);
 }
 
 function countActiveScreenerFilters(f) {
@@ -4871,13 +5097,14 @@ function mountScreenerDom(screen, seq, data) {
   };
   const c = data.counts;
   const ratingTabs = [
-    {id: 'all', label: '池内总数', count: data.total_count},
+    {id: 'all', label: '全部', count: data.filtered_count},
     {id: 'strong_bull', label: '强势看多', count: c.strong_bull},
     {id: 'pullback_watch', label: '回踩关注', count: c.pullback_watch},
     {id: 'neutral', label: '中性观望', count: c.neutral},
     {id: 'avoid', label: '破位回避', count: c.avoid},
   ];
 
+  const summary = radarSummary(data, ratingTabs);
   const sectors = Array.isArray(data.sectors) ? data.sectors.slice(0, 12) : [];
   const sectorBarHtml = sectors.length
     ? `
@@ -4994,8 +5221,9 @@ function mountScreenerDom(screen, seq, data) {
         <div class="gs-pool-tools">
           <input type="search" id="screener-filter-q" value="${escapeHtml(screenerQuery)}" placeholder="池内搜索代码 / 简称 / 行业…" aria-label="池内筛选" style="min-height:32px;padding:4px 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);font-size:12.5px;min-width:190px">
           ${Guide.term('score')}
-          <button type="button" class="v2-btn sm${screenerFilters.enrich_bars ? ' primary' : ''}" id="sc-quick-bars" title="补充近 160 日走势，重新计算评分">
-            ${screenerFilters.enrich_bars ? '已开 K线深评' : '开启 K线深评'}
+          <button type="button" class="v2-btn sm${screenerFilters.enrich_bars ? ' primary' : ''}" id="sc-quick-bars"
+            ${screenerFilters.above_ma20 ? 'disabled title="移除均线条件后可单独切换深评"' : 'title="补充近 160 日走势，重新计算评分"'}>
+            ${screenerFilters.above_ma20 ? '均线筛选含深评' : screenerFilters.enrich_bars ? '已开 K线深评' : '开启 K线深评'}
           </button>
           <button type="button" class="v2-btn sm${isAdvOpen || activeFilterCnt > 0 ? ' primary' : ''}" id="sc-toggle-adv">
             多因子筛选${activeFilterCnt > 0 ? ` (${activeFilterCnt})` : ''}
@@ -5012,7 +5240,7 @@ function mountScreenerDom(screen, seq, data) {
           <button type="button" class="copilot-quick-btn" data-sc-preset="quality">高ROE低估值 (ROE≥12 · PE≤30)</button>
           <button type="button" class="copilot-quick-btn" data-sc-preset="breakout">放量站上MA20 (量比≥1.2 · MA20+)</button>
           <button type="button" class="copilot-quick-btn" data-sc-preset="safe">剔除 ST 和 45 日内大额解禁</button>
-          <button type="button" class="copilot-quick-btn" data-sc-preset="bars">前 40 名 K线深评</button>
+          <button type="button" class="copilot-quick-btn" data-sc-preset="bars" ${screenerFilters.above_ma20 ? 'hidden' : ''}>切换 K 线深评</button>
         </div>
         <div class="screener-filter-grid">
           <label class="v2-field"><span>细分行业</span><select id="scf-ind">${indOpts}</select></label>
@@ -5041,26 +5269,31 @@ function mountScreenerDom(screen, seq, data) {
             <label><input type="checkbox" id="scf-bars" ${screenerFilters.enrich_bars ? 'checked' : ''} style="width:auto;min-height:auto"> 用近 160 日走势做 K线深评</label>
           </div>
           <div style="display:flex;gap:6px">
-            <button type="button" class="v2-btn sm" id="scf-reset">重置条件</button>
             <button type="submit" class="v2-btn sm primary">执行多因子筛选</button>
           </div>
         </div>
       </form>
 
+      ${summary.coverage}
       ${renderRiskCoverage(data.risk_coverage)}
       <div class="rating-cards">
         ${ratingTabs.map(rt => `
-          <button type="button" aria-pressed="${screenerRating === rt.id}" class="rating-filter-btn${screenerRating === rt.id ? ' active' : ''}" data-rating="${rt.id}">
+          <button type="button" aria-pressed="${screenerRating === rt.id}" class="rating-filter-btn${screenerRating === rt.id ? ' active' : ''}" data-rating="${escapeHtml(rt.id)}" ${rt.count === 0 && rt.id !== "all" && rt.id !== screenerRating ? "disabled" : ""}>
             <span>${escapeHtml(rt.label)}</span>
-            <strong>${rt.count}</strong>
+            <strong>${summary.unknown ? '—' : escapeHtml(rt.count)}</strong>
           </button>
         `).join('')}
       </div>
     </section>
 
     <section class="v2-card gs-candidates">
+      <div class="radar-results" aria-live="polite">
+        <div>${summary.unknown ? '<b>筛选结果待核实</b>' : `<b>${data.scan.pending ? '快评预览' : escapeHtml(summary.active)} · ${escapeHtml(data.matched_count)} 只</b>
+        <small>已显示 ${escapeHtml(data.rows.length)} 只${data.has_more ? '，还有 '+escapeHtml(data.matched_count-data.rows.length)+' 只' : ''}</small>`}</div>
+        ${data.has_more ? `<button type="button" class="v2-btn sm primary" id="screener-show-all">展开全部 ${escapeHtml(data.matched_count)} 只</button>` : ''}
+      </div>
       <div class="gs-mobile-sort">
-        <b>候选 · ${data.matched_count ?? data.total_count} 只</b>
+        <b>排序</b>
         <select aria-label="候选排序"></select>
         <button class="v2-btn sm" type="button" aria-label="切换排序方向">${activeSortDir === 'asc' ? '升序 ↑' : '降序 ↓'}</button>
       </div>
@@ -5082,13 +5315,10 @@ function mountScreenerDom(screen, seq, data) {
             </tr>
           </thead>
           <tbody id="screener-tbody">
-            ${rowsHtml || `<tr><td colspan="11" style="padding:32px;text-align:center;color:var(--text-sub)">${['partial', 'unavailable'].includes(data.risk_coverage.status) ? '排雷资料不完整，当前无可展示标的。请稍后重试。' : '当前多因子筛选条件下暂无匹配标的'}</td></tr>`}
+            ${rowsHtml || `<tr><td colspan="11" class="radar-empty">${escapeHtml(summary.empty)}
+            <button type="button" class="v2-btn sm" id="sc-empty-action">${screenerRating !== 'all' ? '看全部分类' : '调整筛选'}</button></td></tr>`}
           </tbody>
         </table>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--border);font-size:12.5px;color:var(--text-sub)">
-        <span>当前池：<b>${escapeHtml(data.pool_label || screenerPool)}</b> · 显示 <b>${data.rows.length}</b> / 命中 <b>${data.matched_count ?? data.total_count}</b> 只（池总量 ${data.total_count} 只）</span>
-        ${data.has_more ? `<button type="button" class="v2-btn sm primary" id="screener-show-all">展开全部 ${data.matched_count ?? data.total_count} 只标的</button>` : ''}
       </div>
     </section>
     <div class="pk-tray" id="sc-pk-tray" ${pkCompareMap.size ? '' : 'hidden'}>
@@ -5133,9 +5363,7 @@ function mountScreenerDom(screen, seq, data) {
   paintPkTray();
 
   const switchPool = nextPool => {
-    screenerPool = nextPool;
-    screenerLimit = 120;
-    screenerFilters.industry = '';
+    selectPool(nextPool);
     window.history.replaceState(null, '', `#screener?pool=${encodeURIComponent(nextPool)}`);
     renderRoute(true);
   };
@@ -5169,12 +5397,14 @@ function mountScreenerDom(screen, seq, data) {
   for (const prBtn of screen.querySelectorAll('[data-sc-preset]')) {
     prBtn.onclick = () => {
       const p = prBtn.dataset.scPreset;
+      if (p !== 'bars') screenerRating = 'all';
+      const {exclude_event_risk,exclude_bse} = screenerFilters;
       if (p === 'quality') {
-        screenerFilters = {...defaultScreenerFilters(), min_roe: '12', max_pe: '30', exclude_st: true};
+        screenerFilters = {...defaultScreenerFilters(), min_roe: '12', max_pe: '30', exclude_st: true, exclude_bse, exclude_event_risk};
       } else if (p === 'breakout') {
-        screenerFilters = {...defaultScreenerFilters(), min_vol_ratio: '1.2', above_ma20: true, exclude_st: true};
+        screenerFilters = {...defaultScreenerFilters(), min_vol_ratio: '1.2', above_ma20: true, exclude_st: true, exclude_bse, exclude_event_risk};
       } else if (p === 'safe') {
-        screenerFilters = {...defaultScreenerFilters(), exclude_st: true, exclude_event_risk: true};
+        screenerFilters = {...defaultScreenerFilters(), exclude_st: true, exclude_bse, exclude_event_risk: true};
       } else if (p === 'bars') {
         screenerFilters = {...screenerFilters, enrich_bars: !screenerFilters.enrich_bars};
       }
@@ -5185,6 +5415,15 @@ function mountScreenerDom(screen, seq, data) {
     };
   }
 
+  const ma20 = byId('scf-ma20'), bars = byId('scf-bars');
+  let separateBars = screenerFilters.enrich_bars;
+  const syncDeepOption = () => {
+    bars.disabled = ma20.checked;
+    bars.checked = ma20.checked || separateBars;
+  };
+  bars.onchange = () => { separateBars = bars.checked; };
+  ma20.onchange = syncDeepOption;
+  syncDeepOption();
   byId('sc-adv-form').onsubmit = ev => {
     ev.preventDefault();
     screenerFilters = {
@@ -5200,25 +5439,53 @@ function mountScreenerDom(screen, seq, data) {
       exclude_st: Boolean(byId('scf-st').checked),
       exclude_bse: Boolean(byId('scf-bse').checked),
       exclude_event_risk: Boolean(byId('scf-risk').checked),
-      enrich_bars: Boolean(byId('scf-bars').checked),
+      enrich_bars: separateBars,
     };
     screenerLimit = 120;
     renderRoute(true);
   };
 
-  byId('scf-reset').onclick = () => {
-    screenerFilters = defaultScreenerFilters();
-    screenerFilterOpen = false;
-    screenerLimit = 120;
-    renderRoute(true);
+  const showPage = () => renderRoute(false, {scanId:data.scan_id});
+  const apply = () => {
+    screenerLimit=120;
+    renderRoute(true,{newScan:true});
   };
+  byId('sc-refresh').onclick=apply;
+  byId('scf-reset').onclick=()=>{ resetScreener(); apply(); };
+  for (const b of screen.querySelectorAll('[data-stop-scan]')) b.onclick=()=>{
+    screenerFilters.above_ma20=false;
+    screenerFilters.enrich_bars=false;
+    apply();
+  };
+  for (const b of screen.querySelectorAll('[data-remove-filter]')) b.onclick=()=>{
+    const key=b.dataset.removeFilter;
+    if (key==='rating') return byId('screen').querySelector('[data-rating=all]').click();
+    if (key==='q') screenerQuery='';
+    else screenerFilters[key]=defaultScreenerFilters()[key];
+    apply();
+  };
+  const emptyBtn=byId('sc-empty-action');
+  if (emptyBtn) emptyBtn.onclick=()=>{
+    if (screenerRating!=='all') return screen.querySelector('[data-rating=all]').click();
+    if (byId('sc-adv-form').hidden) byId('sc-toggle-adv').click();
+    byId('sc-adv-form').scrollIntoView({block:'center'});
+  };
+  if (data.scan.pending) driveScan(screen,seq,data);
+  screen.querySelector('.gs-candidates').addEventListener('click',ev=>{
+    const row=ev.target.closest('tr.gs-candidate');
+    if (row && ev.target.closest('a[href^="#watch"]')) {
+      screenerReturn={code:row.querySelector('[data-pk-toggle]').dataset.pkToggle, top:row.getBoundingClientRect().top,
+        expanded:row.classList.contains('expanded'), token:data.scan_id, pool:screenerPool, mode:currentMode,
+      };
+    }
+  });
 
   for (const rb of screen.querySelectorAll('[data-rating]')) {
     rb.onclick = () => {
       Guide.advanceFilter(2);
       screenerRating = rb.dataset.rating;
       screenerLimit = 120;
-      renderRoute(true);
+      showPage();
     };
   }
   const sqInput = byId('screener-filter-q');
@@ -5229,10 +5496,9 @@ function mountScreenerDom(screen, seq, data) {
       const len = sqInput.value.length;
       if (sqInput.setSelectionRange) sqInput.setSelectionRange(len, len);
     }
-    let sqTimer = null;
     sqInput.addEventListener('input', () => {
-      clearTimeout(sqTimer);
-      sqTimer = setTimeout(() => {
+      clearTimeout(screenerSearchTimer);
+      screenerSearchTimer = setTimeout(() => {
         screenerQuery = sqInput.value.trim();
         screenerLimit = screenerQuery ? 500 : 120;
         restoreScreenerFocus = true;
@@ -5242,7 +5508,7 @@ function mountScreenerDom(screen, seq, data) {
     sqInput.addEventListener('keydown', ev => {
       if (ev.key === 'Enter') {
         ev.preventDefault();
-        clearTimeout(sqTimer);
+        clearTimeout(screenerSearchTimer);
         screenerQuery = sqInput.value.trim();
         screenerLimit = screenerQuery ? 500 : 120;
         restoreScreenerFocus = true;
@@ -5253,8 +5519,8 @@ function mountScreenerDom(screen, seq, data) {
   const showAllBtn = byId('screener-show-all');
   if (showAllBtn) {
     showAllBtn.onclick = () => {
-      screenerLimit = 500;
-      renderRoute(false);
+      screenerLimit = data.matched_count;
+      showPage();
     };
   }
   for (const sb of screen.querySelectorAll('[data-sort-key]')) {
@@ -5266,21 +5532,7 @@ function mountScreenerDom(screen, seq, data) {
         screenerSortBy = nextKey;
         screenerSortDir = 'desc';
       }
-      if (!data.has_more) {
-        const sortedData = {
-          ...data,
-          sort_by: screenerSortBy,
-          sort_dir: screenerSortDir,
-          rows: sortScreenerRows(data.rows, screenerSortBy, screenerSortDir),
-        };
-        writeCache(
-          screenerCacheKey(screenerPool, currentMode, screenerRating, screenerQuery, screenerLimit, screenerSortBy, screenerSortDir, screenerFilters),
-          sortedData,
-        );
-        mountScreenerDom(screen, seq, sortedData);
-      } else {
-        renderRoute(false);
-      }
+      showPage();
     };
   }
   const sortSelect = screen.querySelector('.gs-mobile-sort select');
@@ -5379,6 +5631,21 @@ function mountScreenerDom(screen, seq, data) {
   }
 
   appendScreenerRows(scTbody, seq, initialRows, firstBatchEnd, renderRow);
+  if (screenerReturn && lastRenderedRoute==='screener') {
+    const saved=screenerReturn;
+    screenerReturn=null;
+    const restore=()=>{
+      if (!scTbody.isConnected || seq!==navGeneration) return;
+      // 行刚插入时，下方可能还没有足够的滚动空间。等分帧补榜完成再定位。
+      if (screenerFrame!==null) return requestAnimationFrame(restore);
+      const row=scTbody.querySelector('[data-pk-toggle="'+CSS.escape(saved.code)+'"]')?.closest('tr');
+      if (!row) return;
+      if (saved.expanded) row.querySelector('.gs-expand')?.click();
+      row.querySelector('a')?.focus({preventScroll:true});
+      window.scrollBy(0,row.getBoundingClientRect().top-saved.top);
+    };
+    requestAnimationFrame(restore);
+  }
 
   // 排名、统计和筛选条件稳定时复用已有行，保留手机端展开状态、对比选择并安全衔接未完成分帧。
   return fresh => {
@@ -6482,9 +6749,15 @@ function bindTradeModeBar(screen) {
 }
 
 async function fetchQuantOverview(force = false) {
-  if (!force) {
+  if (force) {
+    swrCache.delete('quant_overview');
+  } else {
     const hit = readCache('quant_overview');
-    if (hit && hit.fresh) return hit.data;
+    const degraded = Boolean(
+      hit?.data?.strategies?.some(s => s && (s.status === 'unavailable' || s.available === false))
+      || hit?.data?.bots?.some(b => b && b.valuation_degraded)
+    );
+    if (hit && hit.fresh && !degraded) return hit.data;
   }
   return fetchCached('quant_overview', '/api/v2/quant/overview');
 }
@@ -6928,6 +7201,87 @@ function renderBotSignals(bot) {
       </article>`).join('') || '暂无信号'}</div>`;
 }
 
+function isFiniteQuantNum(v) {
+  return v !== null && v !== undefined && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v));
+}
+
+function fmtQuantPct(v) {
+  return isFiniteQuantNum(v) ? fmtPct(Number(v)) : '—';
+}
+
+function fmtQuantNegPct(v) {
+  return isFiniteQuantNum(v) ? fmtPct(-Number(v)) : '—';
+}
+
+function fmtQuantRatio(v, digits = 1) {
+  return isFiniteQuantNum(v) ? `${fmtNum(Number(v), digits)}%` : '—';
+}
+
+function fmtQuantSignedNum(v) {
+  if (!isFiniteQuantNum(v)) return '—';
+  const n = Number(v);
+  return `${n > 0 ? '+' : ''}${fmtNum(n)}`;
+}
+
+function quantValuationView(item, ratioDigits = 1) {
+  const degraded = Boolean(item && item.valuation_degraded);
+  const cv = item && item.confirmed_valuation && typeof item.confirmed_valuation === 'object'
+    ? item.confirmed_valuation
+    : null;
+  const posCount = item && isFiniteQuantNum(item.position_count) ? Number(item.position_count) : 0;
+  if (!degraded && isFiniteQuantNum(item?.equity)) {
+    return {
+      degraded: false,
+      equityHtml: fmtMoney(item.equity),
+      returnLabel: '最新估值收益',
+      returnTone: signClass(item.total_return_pct),
+      returnHtml: fmtQuantPct(item.total_return_pct),
+      ratioHtml: fmtQuantRatio(item.position_ratio_pct, ratioDigits),
+      badgeHtml: '',
+      arenaEquityHtml: fmtMoney(item.equity),
+      arenaRatioHtml: `${fmtQuantRatio(item.position_ratio_pct, 1)} (${posCount}只)`,
+    };
+  }
+  if (degraded && cv) {
+    const day = escapeHtml(cv.date);
+    return {
+      degraded: true,
+      equityHtml: `${fmtMoney(cv.equity)}<small class="flat" style="display:block;font-size:11px;font-weight:500">${day} 收盘确认</small>`,
+      returnLabel: `已确认收益 (${day})`,
+      returnTone: signClass(cv.return_pct),
+      returnHtml: `${fmtQuantPct(cv.return_pct)}<small class="flat" style="display:block;font-size:11px;font-weight:500">实时报价暂缺</small>`,
+      ratioHtml: `${fmtQuantRatio(cv.position_ratio_pct, ratioDigits)}`,
+      badgeHtml: `<span class="pill watch">${day} 已确认估值</span>`,
+      arenaEquityHtml: `${fmtMoney(cv.equity)}<div class="flat" style="font-size:11px">${day} 收盘确认</div>`,
+      arenaRatioHtml: `${fmtQuantRatio(cv.position_ratio_pct, 1)} <small class="flat">(${day}确认 · ${posCount}只)</small>`,
+    };
+  }
+  if (degraded && item?.kind === 'manual' && isFiniteQuantNum(item?.equity)) {
+    return {
+      degraded: true,
+      equityHtml: `${fmtMoney(item.equity)}<small class="flat" style="display:block;font-size:11px;font-weight:500">含历史估值</small>`,
+      returnLabel: '最新估值收益',
+      returnTone: signClass(item.total_return_pct),
+      returnHtml: fmtQuantPct(item.total_return_pct),
+      ratioHtml: fmtQuantRatio(item.position_ratio_pct, ratioDigits),
+      badgeHtml: '<span class="pill watch">含历史估值</span>',
+      arenaEquityHtml: `${fmtMoney(item.equity)}<div class="flat" style="font-size:11px">含历史估值</div>`,
+      arenaRatioHtml: `${fmtQuantRatio(item.position_ratio_pct, 1)} (${posCount}只)`,
+    };
+  }
+  return {
+    degraded: true,
+    equityHtml: '<span class="flat">估值暂缺</span>',
+    returnLabel: '最新估值收益',
+    returnTone: 'flat',
+    returnHtml: '<span class="flat">估值暂缺</span>',
+    ratioHtml: '—',
+    badgeHtml: '<span class="pill watch">实时估值暂缺</span>',
+    arenaEquityHtml: '<span class="flat">估值暂缺</span>',
+    arenaRatioHtml: `— (${posCount}只)`,
+  };
+}
+
 function openQuantBotModal(bot, onChanged) {
   const modal = byId('quant-bot-modal');
   const titleEl = byId('quant-bot-title');
@@ -6935,33 +7289,60 @@ function openQuantBotModal(bot, onChanged) {
   if (!modal || !titleEl || !bodyEl) return;
 
   const legacy = bot.execution_version === 'legacy-v1';
+  const valView = quantValuationView(bot, 1);
   const lastNav = bot.nav_curve.at(-1);
   const navLabel = lastNav && !legacy
     ? `${escapeHtml(lastNav.date)} 收盘净值 ${fmtMoney(lastNav.equity)}`
     : '启动以来的净值';
   titleEl.textContent = `${bot.name}（${bot.pool_label}）`;
-  const posRows = bot.positions.map(p => `
-    <tr>
-      <td><a href="#watch?code=${encodeURIComponent(p.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(p.name)}</a> <small class="flat">${escapeHtml(p.code)}</small></td>
-      <td data-label="持仓股数">${p.quantity}</td>
-      <td data-label="成本 / 现价">${fmtNum(p.avg_cost, priceDigitsForCode(p.code))} / <b>${fmtNum(p.price, priceDigitsForCode(p.code))}</b></td>
-      <td class="${signClass(p.pnl)}" data-label="浮动盈亏"><b>${p.pnl > 0 ? '+' : ''}${fmtNum(p.pnl)}</b> (${fmtPct(p.pnl_pct)})</td>
-      <td data-label="仓位">${fmtNum(p.weight_pct, 1)}%</td>
-      <td class="down" data-label="止损参考">${p.stop_price === null ? '—' : fmtNum(p.stop_price, priceDigitsForCode(p.code))}</td>
-      <td class="trade-extra">${tradeDisclosure('position-' + p.code, '建仓理由', escapeHtml(p.entry_reason))}</td>
-      <td><button type="button" class="v2-btn sm" data-bot-copy="${escapeHtml(p.code)}" data-bot-w="${p.weight_pct}">抄单</button></td>
-    </tr>
-  `).join('');
+  const posRows = bot.positions.map(p => {
+    const digits = priceDigitsForCode(p.code);
+    const hasLivePx = p.valuation_status !== 'unavailable' && isFiniteQuantNum(p.price);
+    const canCopy = !bot.valuation_degraded && hasLivePx && isFiniteQuantNum(p.weight_pct) && Number(p.weight_pct) > 0;
+    const priceCell = hasLivePx
+      ? `${fmtNum(p.avg_cost, digits)} / <b>${fmtNum(p.price, digits)}</b>${bot.valuation_degraded ? ' <small class="flat">实时</small>' : ''}`
+      : `${fmtNum(p.avg_cost, digits)} / <span class="pill watch">报价暂缺</span>`;
+    const pnlCell = hasLivePx
+      ? `<td class="${signClass(p.pnl)}" data-label="浮动盈亏"><b>${fmtQuantSignedNum(p.pnl)}</b> (${fmtQuantPct(p.pnl_pct)})</td>`
+      : '<td class="flat" data-label="浮动盈亏">报价暂缺</td>';
+    const copyAttrs = canCopy
+      ? `data-bot-copy="${escapeHtml(p.code)}" data-bot-w="${escapeHtml(p.weight_pct)}"`
+      : `data-bot-copy="${escapeHtml(p.code)}" data-bot-w="" disabled title="当前缺少完整实时估值与仓位权重，暂不可抄单"`;
+    return `
+      <tr data-pos-status="${escapeHtml(p.valuation_status || (hasLivePx ? 'live' : 'unavailable'))}">
+        <td><a href="#watch?code=${encodeURIComponent(p.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(p.name)}</a> <small class="flat">${escapeHtml(p.code)}</small></td>
+        <td data-label="持仓股数">${p.quantity}</td>
+        <td data-label="成本 / 现价">${priceCell}</td>
+        ${pnlCell}
+        <td data-label="仓位">${fmtQuantRatio(p.weight_pct, 1)}</td>
+        <td class="down" data-label="止损参考">${p.stop_price === null || p.stop_price === undefined ? '—' : fmtNum(p.stop_price, digits)}</td>
+        <td class="trade-extra">${tradeDisclosure('position-' + p.code, '建仓理由', escapeHtml(p.entry_reason))}</td>
+        <td><button type="button" class="v2-btn sm" ${copyAttrs}>抄单</button></td>
+      </tr>
+    `;
+  }).join('');
 
   const ordRows = bot.orders.map(renderBotOrder).join('');
+  const degradedBanner = bot.valuation_degraded
+    ? `<div class="q-regime-note" role="status" data-bot-valuation-alert="1" style="margin-bottom:10px;border-left:3px solid var(--watch-c, #d97706)">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span><b>估值提示：</b>${escapeHtml(bot.valuation_note || '当前实时报价缺失，未用成本价估算，依赖实时报价的操作已禁用。')}</span>
+          <button type="button" class="v2-btn sm" id="qbm-retry-quote">重试获取估值</button>
+        </div>
+      </div>`
+    : '';
+  const rebalDisabledAttr = bot.valuation_degraded
+    ? ' disabled title="当前缺少实时报价，请先重试获取估值后再同步"'
+    : '';
 
   bodyEl.innerHTML = `
     <div class="q-kpi-4" style="margin-bottom:10px">
-      <div class="q-kpi-cell"><span>策略总资产</span><strong>${fmtMoney(bot.equity)}</strong></div>
-      <div class="q-kpi-cell"><span>最新估值收益</span><strong class="${signClass(bot.total_return_pct)}">${fmtPct(bot.total_return_pct)}</strong></div>
-      <div class="q-kpi-cell"><span>最大回撤</span><strong class="${signClass(-bot.max_drawdown_pct)}">${fmtPct(-bot.max_drawdown_pct)}</strong></div>
-      <div class="q-kpi-cell"><span>仓位 / 持仓</span><strong>${fmtNum(bot.position_ratio_pct, 1)}% · ${bot.position_count}只</strong></div>
+      <div class="q-kpi-cell"><span>策略总资产</span><strong>${valView.equityHtml}</strong></div>
+      <div class="q-kpi-cell"><span>${escapeHtml(valView.returnLabel)}</span><strong class="${valView.returnTone}">${valView.returnHtml}</strong></div>
+      <div class="q-kpi-cell"><span>最大回撤</span><strong class="${signClass(isFiniteQuantNum(bot.max_drawdown_pct) ? -Number(bot.max_drawdown_pct) : null)}">${fmtQuantNegPct(bot.max_drawdown_pct)}</strong></div>
+      <div class="q-kpi-cell"><span>仓位 / 持仓</span><strong>${valView.ratioHtml} · ${bot.position_count}只</strong></div>
     </div>
+    ${degradedBanner}
     <div class="q-regime-note" style="margin-bottom:10px">
       <b>${escapeHtml(botExecutionLabel(bot))}</b> · 可用现金 ${fmtMoney(bot.cash)}
       <div>${escapeHtml(bot.strategy_name)} · 启动日 ${escapeHtml(bot.started_date)} · 最近同步 ${escapeHtml(bot.last_synced_at)}</div>
@@ -6969,7 +7350,7 @@ function openQuantBotModal(bot, onChanged) {
       ${escapeHtml(bot.regime_note)}
     </div>
     ${renderBotSignals(bot)}
-    <div class="bt-section-h">${navLabel} · 较沪深300指数（000300）超额 <span class="${signClass(bot.excess_return_pct)}">${bot.excess_return_pct === null ? '—' : fmtExcess(bot.excess_return_pct) + ' 个百分点'}</span></div>
+    <div class="bt-section-h">${navLabel} · 较沪深300指数（000300）超额 <span class="${signClass(bot.excess_return_pct)}">${bot.excess_return_pct === null || bot.excess_return_pct === undefined ? '—' : fmtExcess(bot.excess_return_pct) + ' 个百分点'}</span></div>
     ${renderAccountCurve(bot.nav_curve, 'return_pct', bot.name)}
     <div class="bt-section-h">当前自动持仓（${bot.position_count} 只，可用现金 ${fmtMoney(bot.cash)}）</div>
     <div class="v2-table-wrap">
@@ -6988,7 +7369,7 @@ function openQuantBotModal(bot, onChanged) {
     <div class="v2-modal-foot" style="margin-top:12px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         ${legacy ? '<button type="button" class="v2-btn sm primary" data-bot-action="restart" id="qbm-restart">另建独立新版舱</button>' : `
-          ${bot.status === 'active' ? '<button type="button" class="v2-btn sm primary" data-bot-action="rebalance" id="qbm-rebal">同步并检查调仓信号</button>' : ''}
+          ${bot.status === 'active' ? `<button type="button" class="v2-btn sm primary" data-bot-action="rebalance" id="qbm-rebal"${rebalDisabledAttr}>同步并检查调仓信号</button>` : ''}
           <button type="button" class="v2-btn sm" data-bot-action="${bot.status === 'active' ? 'pause' : 'resume'}" id="qbm-toggle">${bot.status === 'active' ? '暂停自动运行' : '恢复自动运行'}</button>
           ${bot.pending_signals.length ? `<button type="button" class="v2-btn sm" data-bot-action="cancel_signals" id="qbm-cancel">撤销 ${bot.pending_signals.length} 条待执行信号</button>` : ''}
         `}
@@ -7004,14 +7385,41 @@ function openQuantBotModal(bot, onChanged) {
     if (botManualDirty && onChanged) onChanged();
   });
 
+  const retryQuoteBtn = byId('qbm-retry-quote');
+  if (retryQuoteBtn) {
+    retryQuoteBtn.onclick = async () => {
+      retryQuoteBtn.disabled = true;
+      retryQuoteBtn.textContent = '正在重试…';
+      try {
+        const refreshed = await api('/api/v2/quant/bots?' + new URLSearchParams({id: String(bot.id)}));
+        if (retryQuoteBtn.isConnected && !modal.hidden) {
+          openQuantBotModal(refreshed, onChanged);
+          showToast(refreshed.valuation_degraded ? '实时报价仍未恢复，请稍后重试' : '已恢复实时估值');
+        }
+        if (onChanged) onChanged();
+      } catch (err) {
+        showToast(displayError(err));
+        if (retryQuoteBtn.isConnected) {
+          retryQuoteBtn.disabled = false;
+          retryQuoteBtn.textContent = '重试获取估值';
+        }
+      }
+    };
+  }
+
   for (const cb of bodyEl.querySelectorAll('[data-bot-copy]')) {
     cb.onclick = async () => {
+      const weight = Number(cb.dataset.botW);
+      if (cb.disabled || bot.valuation_degraded || !Number.isFinite(weight) || weight <= 0) {
+        showToast('当前缺少完整实时估值与仓位权重，暂不可抄单');
+        return;
+      }
       cb.disabled = true;
       try {
         const res = await api('/api/v2/quant/copy-order', 'POST', {
           code: cb.dataset.botCopy,
           side: 'buy',
-          weight_pct: parseFloat(cb.dataset.botW || '18'),
+          weight_pct: weight,
           strategy_name: bot.name,
         });
         invalidateDataCache();
@@ -7030,6 +7438,7 @@ function openQuantBotModal(bot, onChanged) {
     resume: '已恢复自动运行', cancel_signals: '已撤销本舱待执行信号'};
   for (const button of actions) {
     button.onclick = async () => {
+      if (button.disabled) return;
       const action = button.dataset.botAction;
       for (const el of actions) el.disabled = true;
       try {
@@ -7041,7 +7450,9 @@ function openQuantBotModal(bot, onChanged) {
         if (onChanged) onChanged();
       } catch (err) {
         showToast(displayError(err));
-        for (const el of actions) el.disabled = false;
+        for (const el of actions) {
+          el.disabled = el.id === 'qbm-rebal' && Boolean(bot.valuation_degraded);
+        }
       }
     };
   }
@@ -7050,7 +7461,9 @@ function openQuantBotModal(bot, onChanged) {
 
 function mountQuantAutoDom(screen, seq, quantData, params) {
   const bots = quantData.bots;
-  const activeCount = bots.filter(b => b.execution_version === 'open-v2' && b.status === 'active').length;
+  const activeBots = bots.filter(b => b.execution_version === 'open-v2' && b.status === 'active');
+  const activeCount = activeBots.length;
+  const hasDegradedBot = activeBots.some(b => b.valuation_degraded);
   cachedActiveBotCount = activeCount;
   const strategies = quantData.strategies || [];
   const arena = quantData.arena;
@@ -7066,58 +7479,111 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       .catch(logBackgroundWarning);
   };
 
-  const leaderRows = arena.leaderboard.map((row, idx) => `
-    <tr>
-      <td><b>${row.period_return_pct === null ? '—' : '#' + (idx + 1)}</b></td>
-      <td>
-        <b>${escapeHtml(row.name)}</b>
-        ${row.kind === 'manual' ? '<span class="board-tag" style="margin-left:4px">手操</span>' : `<span class="board-tag" style="margin-left:4px">#${row.bot_id} · ${bots.find(b => b.id === row.bot_id).execution_version === 'legacy-v1' ? '旧版' : '开盘模拟'} · ${escapeHtml(row.category)}</span>`}
-      </td>
-      <td data-label="最新总资产">${fmtMoney(row.equity)}</td>
-      <td class="${signClass(row.period_return_pct)}" data-label="区间收益"><b>${fmtPct(row.period_return_pct)}</b></td>
-      <td class="${signClass(row.excess_return_pct)}" data-label="超额（百分点）">${fmtExcess(row.excess_return_pct)}</td>
-      <td class="${signClass(-row.max_drawdown_pct)}" data-label="历史最大回撤">${fmtPct(-row.max_drawdown_pct)}</td>
-      <td data-label="仓位">${fmtNum(row.position_ratio_pct, 1)}% (${row.position_count}只)</td>
-    </tr>
-  `).join('');
+  const leaderRows = arena.leaderboard.map((row, idx) => {
+    const matchedBot = row.kind === 'bot' ? bots.find(b => b.id === row.bot_id) : null;
+    const valView = quantValuationView(row, 1);
+    const excessVal = row.excess_return_pct === undefined ? null : row.excess_return_pct;
+    return `
+      <tr data-arena-key="${escapeHtml(row.key)}" data-valuation-status="${escapeHtml(row.valuation_status || 'live')}">
+        <td><b>${row.period_return_pct === null || row.period_return_pct === undefined ? '—' : '#' + (idx + 1)}</b></td>
+        <td>
+          <b>${escapeHtml(row.name)}</b>
+          ${row.kind === 'manual' ? '<span class="board-tag" style="margin-left:4px">手操</span>' : `<span class="board-tag" style="margin-left:4px">#${row.bot_id} · ${matchedBot && matchedBot.execution_version === 'legacy-v1' ? '旧版' : '开盘模拟'} · ${escapeHtml(row.category)}</span>`}
+        </td>
+        <td data-label="最新总资产">${valView.arenaEquityHtml}</td>
+        <td class="${signClass(row.period_return_pct)}" data-label="区间收益"><b>${fmtQuantPct(row.period_return_pct)}</b></td>
+        <td class="${signClass(excessVal)}" data-label="超额（百分点）">${fmtExcess(excessVal)}</td>
+        <td class="${signClass(isFiniteQuantNum(row.max_drawdown_pct) ? -Number(row.max_drawdown_pct) : null)}" data-label="历史最大回撤">${fmtQuantNegPct(row.max_drawdown_pct)}</td>
+        <td data-label="仓位">${valView.arenaRatioHtml}</td>
+      </tr>
+    `;
+  }).join('');
 
   const botsHtml = bots.length
-    ? bots.map(b => `
-      <div class="q-card" data-qbot-id="${b.id}">
-        <div class="q-card-head">
-          <div class="q-card-title">
-            <span>${escapeHtml(b.name)}</span>
-            ${b.execution_version === 'open-v2' ? `<span class="pill ${b.status === 'active' ? 'bull' : 'neutral'}">${b.status === 'active' ? '自动运行中' : '已暂停'}</span>` : ''}
-            <span class="board-tag">${escapeHtml(b.pool_label)}</span>
+    ? bots.map(b => {
+      const valView = quantValuationView(b, 0);
+      const syncDisabledAttr = b.valuation_degraded
+        ? ' disabled title="当前缺少实时报价，请先重试获取估值后再同步"'
+        : '';
+      return `
+        <div class="q-card" data-qbot-id="${b.id}" data-valuation-status="${escapeHtml(b.valuation_status || 'live')}">
+          <div class="q-card-head">
+            <div class="q-card-title">
+              <span>${escapeHtml(b.name)}</span>
+              ${b.execution_version === 'open-v2' ? `<span class="pill ${b.status === 'active' ? 'bull' : 'neutral'}">${b.status === 'active' ? '自动运行中' : '已暂停'}</span>` : ''}
+              <span class="board-tag">${escapeHtml(b.pool_label)}</span>
+              ${valView.badgeHtml}
+            </div>
+            <span style="font-size:11.5px;color:var(--text-sub)">最近同步 ${escapeHtml((b.last_synced_at || '').slice(5, 16))}</span>
           </div>
-          <span style="font-size:11.5px;color:var(--text-sub)">最近同步 ${escapeHtml((b.last_synced_at || '').slice(5, 16))}</span>
+          <div class="q-kpi-4">
+            <div class="q-kpi-cell"><span>策略总资产</span><strong>${valView.equityHtml}</strong></div>
+            <div class="q-kpi-cell"><span>${escapeHtml(valView.returnLabel)}</span><strong class="${valView.returnTone}">${valView.returnHtml}</strong></div>
+            <div class="q-kpi-cell"><span>最大回撤</span><strong class="${signClass(isFiniteQuantNum(b.max_drawdown_pct) ? -Number(b.max_drawdown_pct) : null)}">${fmtQuantNegPct(b.max_drawdown_pct)}</strong></div>
+            <div class="q-kpi-cell"><span>持仓 / 仓位</span><strong>${b.position_count}只 · ${valView.ratioHtml}</strong></div>
+          </div>
+          <div class="q-regime-note">
+            <b>${escapeHtml(botExecutionLabel(b))}</b>
+            ${b.valuation_degraded ? `<div data-bot-valuation-note="1">${escapeHtml(b.valuation_note || '当前实时报价暂缺，未用成本价估算。')}</div>` : ''}
+            <div>${escapeHtml(b.regime_note)}</div>
+          </div>
+          <div class="q-card-foot">
+            <button type="button" class="v2-btn sm primary" data-qbot-detail="${b.id}">${b.execution_version === 'legacy-v1' ? '持仓与日志' : '信号与成交'}</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${b.valuation_degraded ? `<button type="button" class="v2-btn sm" data-qbot-retry="${b.id}">重试估值</button>` : ''}
+              ${b.execution_version === 'open-v2' ? `
+                ${b.status === 'active' ? `<button type="button" class="v2-btn sm" data-qbot-sync="${b.id}"${syncDisabledAttr}>立即同步</button>` : ''}
+                <button type="button" class="v2-btn sm" data-qbot-toggle="${b.id}" data-next-act="${b.status === 'active' ? 'pause' : 'resume'}">${b.status === 'active' ? '暂停' : '恢复'}</button>
+                <button type="button" class="v2-btn sm" data-qbot-del="${b.id}" title="保留历史记录并撤销待执行信号">归档</button>
+              ` : ''}
+            </div>
+          </div>
         </div>
-        <div class="q-kpi-4">
-          <div class="q-kpi-cell"><span>策略总资产</span><strong>${fmtMoney(b.equity)}</strong></div>
-          <div class="q-kpi-cell"><span>最新估值收益</span><strong class="${signClass(b.total_return_pct)}">${fmtPct(b.total_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>最大回撤</span><strong class="${signClass(-b.max_drawdown_pct)}">${fmtPct(-b.max_drawdown_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>持仓 / 仓位</span><strong>${b.position_count}只 · ${fmtNum(b.position_ratio_pct, 0)}%</strong></div>
-        </div>
-        <div class="q-regime-note"><b>${escapeHtml(botExecutionLabel(b))}</b><div>${escapeHtml(b.regime_note)}</div></div>
-        <div class="q-card-foot">
-          <button type="button" class="v2-btn sm primary" data-qbot-detail="${b.id}">${b.execution_version === 'legacy-v1' ? '持仓与日志' : '信号与成交'}</button>
-          ${b.execution_version === 'open-v2' ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
-            ${b.status === 'active' ? `<button type="button" class="v2-btn sm" data-qbot-sync="${b.id}">立即同步</button>` : ''}
-            <button type="button" class="v2-btn sm" data-qbot-toggle="${b.id}" data-next-act="${b.status === 'active' ? 'pause' : 'resume'}">${b.status === 'active' ? '暂停' : '恢复'}</button>
-            <button type="button" class="v2-btn sm" data-qbot-del="${b.id}" title="保留历史记录并撤销待执行信号">归档</button>
-          </div>` : ''}
-        </div>
-      </div>
-    `).join('')
+      `;
+    }).join('')
     : '<div class="q-card" style="grid-column:1 / -1;text-align:center;padding:24px;color:var(--text-sub)">还没有策略舱。先看下方的策略规则和历史回撤，启动后才会建立独立模拟账户。<button type="button" class="v2-btn sm" data-start="timing">查看成交示例</button></div>';
 
   const stratCardsHtml = strategies.map(st => {
+    const isUnavailable = st.status === 'unavailable' || st.available === false || !st.metrics;
+    if (isUnavailable) {
+      return `
+        <div class="q-card" data-qstrat-id="${escapeHtml(st.id)}" data-qstrat-status="unavailable">
+          <div class="q-card-head">
+            <div class="q-card-title">
+              <span>${escapeHtml(st.name)}</span>
+              <span class="pill ${escapeHtml(st.category_tone)}">${escapeHtml(st.category)}</span>
+              <span class="board-tag">${escapeHtml(st.default_pool_label)}</span>
+              <span class="pill watch">体检暂不可用</span>
+            </div>
+          </div>
+          <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
+          <div class="q-kpi-4">
+            <div class="q-kpi-cell"><span>历史年化</span><strong class="flat">—</strong></div>
+            <div class="q-kpi-cell"><span>较 510300 ETF 超额</span><strong class="flat">—</strong></div>
+            <div class="q-kpi-cell"><span>最大回撤</span><strong class="flat">—</strong></div>
+            <div class="q-kpi-cell"><span>夏普比率</span><strong class="flat">—</strong></div>
+          </div>
+          <div class="q-signal-row" data-qstrat-unavailable-note="1">
+            <span class="pill watch">暂不可用</span>
+            <span style="font-size:12px;color:var(--text-sub)">${escapeHtml(st.unavailable_reason || '历史行情未齐备，未展示残缺结果')}</span>
+          </div>
+          <div class="q-card-foot">
+            <span style="font-size:11px;color:var(--text-sub)">历史数据未齐备 · 不缩减标的池、不伪造空仓</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="v2-btn sm primary" data-qstrat-retry="${escapeHtml(st.id)}">重试体检</button>
+              <button type="button" class="v2-btn sm" data-qstrat-bt="${escapeHtml(st.id)}" disabled title="当前策略历史行情未齐备，请先重试体检">回测调参</button>
+              <button type="button" class="v2-btn sm" data-qstrat-start="${escapeHtml(st.id)}" disabled title="当前策略历史行情未齐备，请先重试体检">按本金试跑</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
     const m = st.metrics;
     const chips = (st.current_signals || []).slice(0, 3).map(sig =>
       `<a class="q-signal-chip" href="#watch?code=${encodeURIComponent(sig.code)}">${escapeHtml(sig.name)} <span>${fmtNum(sig.target_weight_pct, 0)}%</span></a>`
     ).join('');
     return `
-      <div class="q-card">
+      <div class="q-card" data-qstrat-id="${escapeHtml(st.id)}" data-qstrat-status="ready">
         <div class="q-card-head">
           <div class="q-card-title">
             <span>${escapeHtml(st.name)}</span>
@@ -7127,9 +7593,9 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         </div>
         <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
         <div class="q-kpi-4">
-          <div class="q-kpi-cell"><span>历史年化</span><strong class="${signClass(m.annual_return_pct)}">${fmtPct(m.annual_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>较 510300 ETF 超额</span><strong class="${signClass(m.excess_return_pct)}">${fmtPct(m.excess_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(m.max_drawdown_pct)}%</strong></div>
+          <div class="q-kpi-cell"><span>历史年化</span><strong class="${signClass(m.annual_return_pct)}">${fmtQuantPct(m.annual_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>较 510300 ETF 超额</span><strong class="${signClass(m.excess_return_pct)}">${fmtQuantPct(m.excess_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>最大回撤</span><strong class="${isFiniteQuantNum(m.max_drawdown_pct) ? 'down' : 'flat'}">${isFiniteQuantNum(m.max_drawdown_pct) ? '-' + fmtNum(m.max_drawdown_pct) + '%' : '—'}</strong></div>
           <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(m.sharpe_ratio, 2)}</strong></div>
         </div>
         <div class="q-signal-row">
@@ -7151,7 +7617,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     ${renderTradeModeBarHtml(
       'quant',
       `<span class="session-tag" style="margin:0"><i class="session-dot${quantData.session.is_trading_hours ? ' live' : ''}"></i><span>盘后自动推进 · T日收盘信号 T+1开盘撮合</span></span>`
-        + (activeCount > 0 ? '<button type="button" class="v2-btn sm" id="q-sync-all-btn">同步全部运行策略</button>' : ''),
+        + (activeCount > 0 ? `<button type="button" class="v2-btn sm" id="q-sync-all-btn"${hasDegradedBot ? ' disabled title="部分策略舱缺少实时报价，可单独同步其他策略舱"' : ''}>同步全部运行策略</button>` : ''),
       activeCount
     )}
 
@@ -7197,6 +7663,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   const syncAllBtn = byId('q-sync-all-btn');
   if (syncAllBtn) {
     syncAllBtn.onclick = async () => {
+      if (syncAllBtn.disabled) return;
       syncAllBtn.disabled = true;
       syncAllBtn.textContent = '正在同步…';
       try {
@@ -7220,8 +7687,30 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     };
   }
 
+  for (const b of screen.querySelectorAll('[data-qbot-retry]')) {
+    b.onclick = async () => {
+      const targetId = Number(b.dataset.qbotRetry);
+      b.disabled = true;
+      b.textContent = '重试中…';
+      try {
+        const fresh = await fetchQuantOverview(true);
+        if (seq !== navGeneration || redirectingToAuth || tradeTab !== 'quant') return;
+        const nextBot = (fresh.bots || []).find(x => x.id === targetId);
+        mountQuantAutoDom(screen, seq, fresh, params);
+        showToast(nextBot && nextBot.valuation_degraded ? '实时报价仍未恢复，请稍后重试' : '已恢复策略舱实时估值');
+      } catch (err) {
+        showToast(displayError(err));
+        if (b.isConnected) {
+          b.disabled = false;
+          b.textContent = '重试估值';
+        }
+      }
+    };
+  }
+
   for (const b of screen.querySelectorAll('[data-qbot-sync]')) {
     b.onclick = async () => {
+      if (b.disabled) return;
       b.disabled = true;
       try {
         const updated = await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotSync), action: 'sync'});
@@ -7265,10 +7754,36 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     };
   }
 
+  for (const b of screen.querySelectorAll('[data-qstrat-retry]')) {
+    b.onclick = async () => {
+      const targetId = b.dataset.qstratRetry;
+      b.disabled = true;
+      b.textContent = '重试中…';
+      try {
+        const fresh = await fetchQuantOverview(true);
+        if (seq !== navGeneration || redirectingToAuth || tradeTab !== 'quant') return;
+        const nextSt = (fresh.strategies || []).find(x => x.id === targetId);
+        mountQuantAutoDom(screen, seq, fresh, params);
+        showToast(
+          nextSt && nextSt.available !== false && nextSt.status !== 'unavailable'
+            ? `已恢复「${nextSt.name}」历史体检`
+            : (nextSt?.unavailable_reason || '历史行情仍未齐备，请稍后重试')
+        );
+      } catch (err) {
+        showToast(displayError(err));
+        if (b.isConnected) {
+          b.disabled = false;
+          b.textContent = '重试体检';
+        }
+      }
+    };
+  }
+
   for (const b of screen.querySelectorAll('[data-qstrat-bt]')) {
     b.onclick = () => {
+      if (b.disabled) return;
       const st = strategies.find(x => x.id === b.dataset.qstratBt);
-      if (!st) return;
+      if (!st || st.status === 'unavailable' || st.available === false) return;
       // 教学代点或触屏点击时，弹窗应记住策略入口，不能记住即将移除的教学按钮。
       b.focus({preventScroll:true});
       openQuantBacktestModal(st, quantData.pools || [], refreshQuantInPlace);
@@ -7277,8 +7792,9 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
 
   for (const b of screen.querySelectorAll('[data-qstrat-start]')) {
     b.onclick = () => {
+      if (b.disabled) return;
       const st = strategies.find(x => x.id === b.dataset.qstratStart);
-      if (!st) return;
+      if (!st || st.status === 'unavailable' || st.available === false) return;
       b.focus({preventScroll:true});
       openQuantBacktestModal(st, quantData.pools || [], refreshQuantInPlace, true);
     };
@@ -7287,7 +7803,8 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
 
 async function fetchOptionalStock(code, mode) {
   try {
-    return await fetchStockWorkspace(code, 'day', mode);
+    const ws = await fetchStockWorkspace(code, 'day', mode);
+    return ws.unavailable === 'quote' ? null : ws;
   } catch (err) {
     if (redirectingToAuth) throw err;
     logBackgroundWarning(err);
@@ -8382,6 +8899,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
     try {
       const ws = await fetchStockWorkspace(cleaned, 'day', currentMode);
       if (mySeq !== quoteReqSeq || seq !== navGeneration || !ttCode.isConnected) return false;
+      if (ws.unavailable === 'quote') throw new Error('未取得个股报价，请稍后再试');
       activeQuote = ws.detail;
       currentCode = activeQuote.code;
       ttCode.value = activeQuote.code;
@@ -9639,7 +10157,7 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
     const refreshRows = mountScreenerDom(screen, seq, scHit.data);
     screen.setAttribute('aria-busy', 'false');
 
-    if (!scHit.fresh) {
+    if (!scHit.fresh && !fSnap.enrich_bars && !fSnap.above_ma20) {
       const prevSig = screenerRenderSignature(scHit.data, currentUser);
       fetchScreenerData(poolSnap, modeSnap, ratingSnap, qSnap, limitSnap, sortBySnap, sortDirSnap, fSnap)
         .then(fresh => {
@@ -9702,7 +10220,7 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
       if (!qHit) return false;
       mountQuantAutoDom(screen, seq, qHit.data, params);
       screen.setAttribute('aria-busy', 'false');
-      if (!qHit.fresh) {
+      if (!qHit.fresh || qHit.data.strategies.some(s=>!s.available) || qHit.data.bots.some(b=>b.valuation_degraded)) {
         fetchQuantOverview(true)
           .then(fresh => {
             if (canBackgroundRefreshDom(screen, seq, refreshEpoch) && tradeTab === 'quant') {
@@ -9758,6 +10276,7 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
 
 async function renderRoute(showSkeleton = true, navOpts = null) {
   const seq = ++navGeneration;
+  clearTimeout(screenerSearchTimer);
   cancelScreenerChunkRender();
   const opts = navOpts || {};
   Guide.stop(false);
@@ -9778,11 +10297,7 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
   }
   if (route === 'screener' && params.get('pool')) {
     const nextPool = params.get('pool');
-    if (nextPool !== screenerPool) {
-      screenerFilters.industry = '';
-      screenerLimit = 120;
-    }
-    screenerPool = nextPool;
+    selectPool(nextPool);
   }
   const view = Guide.identify(route,params);
   document.title = `${ROUTES[route]} · 观市`;
@@ -9821,7 +10336,11 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
   const toolsReady = sessionChecked && ['watch','screener','review'].includes(view);
   if (toolsReady) Guide.paint(view);
   else byId('workspace-tools').replaceChildren();
-  if (!selection && tryPaintRouteFromCache(route, params, screen, seq, routeCtx)) {
+  if (route !== 'watch' && route !== 'screener') screenerReturn=null;
+  const restoreScan = route==='screener' && !selection && prevRoute==='watch' &&
+    screenerReturn?.pool===screenerPool && screenerReturn.mode===currentMode;
+  const scanId=opts.scanId || (restoreScan ? screenerReturn.token : null);
+  if (!selection && !scanId && !opts.newScan && tryPaintRouteFromCache(route, params, screen, seq, routeCtx)) {
     if (!toolsReady) Guide.paint(view);
     Guide.ready();
     return;
@@ -9898,11 +10417,15 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
           .catch(logBackgroundWarning);
       }
     } else if (route === 'screener') {
-      const [authed, data] = await Promise.all([
-        sessionTask,
-        fetchScreenerData(screenerPool, currentMode, screenerRating, screenerQuery, screenerLimit, screenerSortBy, screenerSortDir, screenerFilters),
-      ]);
+      const newList = () => fetchScreenerData(screenerPool, currentMode, screenerRating, screenerQuery,
+        screenerLimit, screenerSortBy, screenerSortDir, screenerFilters);
+      const [authed, page] = await Promise.all([sessionTask, scanId ? fetchScanPage(scanId) : newList()]);
       if (!authed || seq !== navGeneration) return;
+      // 只重建一次，旧名单的偏移量和已核查进度不能套用到新行情。
+      const data = page.scan_expired ? await newList() : page;
+      if (seq !== navGeneration) return;
+      if (page.scan_expired) showToast('原名单已过期，已按原条件重新获取行情');
+      if (!data.scan.pending) writeCache(screenerCacheKey(screenerPool,currentMode,screenerRating,screenerQuery,screenerLimit,screenerSortBy,screenerSortDir,screenerFilters),data);
       mountScreenerDom(screen, seq, data);
     } else if (route === 'review') {
       const reqRevDate = (params.get('date') || '').trim();
@@ -9965,7 +10488,14 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
         </section>
       `;
       const rb = byId('retry-route-btn');
-      if (rb) rb.onclick = () => renderRoute(true);
+      if (rb) rb.onclick = () => renderRoute(true,{newScan:true});
+      if (route === 'screener' && !selection) {
+        const home=document.createElement('button');
+        home.className='v2-btn';
+        home.textContent='返回沪深 300';
+        home.onclick=()=>{selectPool('hs300');navigateTo('screener',{pool:'hs300'})};
+        rb.after(home);
+      }
     }
   } finally {
     clearTimeout(slowHint);

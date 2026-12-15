@@ -1179,6 +1179,550 @@ class QuantAutoTests(unittest.TestCase):
                         )
                         self.assertEqual(bt_ok["universe_mode"], "pit_active36")
 
+    def test_etf_single_chart_failure_isolates_only_etf_card_no_pool_shrink_merges_concurrent_and_recovers(self):
+        """单只 ETF 日K失败（风险/避险/基准）：严禁缩池或缓存残缺、局部隔离不 503、并发重叠合并、手动重试立即可恢复。"""
+        from collections import Counter
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import patch as _patch
+
+        class _ObservedEvent:
+            def __init__(self, on_wait) -> None:
+                self._ev = threading.Event()
+                self._on_wait = on_wait
+
+            def wait(self, timeout=None):
+                self._on_wait()
+                return self._ev.wait(timeout)
+
+            def set(self) -> None:
+                self._ev.set()
+
+            def is_set(self) -> bool:
+                return self._ev.is_set()
+
+        def _make_tracked_flight(expected_followers: int):
+            wait_lock = threading.Lock()
+            waiters = [0]
+            all_followers_waiting = threading.Event()
+
+            class _TrackedPanelFlight(quant_auto._PanelFlight):
+                def __init__(self) -> None:
+                    super().__init__()
+
+                    def _on_wait() -> None:
+                        with wait_lock:
+                            waiters[0] += 1
+                            if waiters[0] >= expected_followers:
+                                all_followers_waiting.set()
+
+                    self.event = _ObservedEvent(_on_wait)
+
+            return _TrackedPanelFlight, waiters, all_followers_waiting
+
+        # 先建立一个运行中的股票策略舱并推进建仓收盘，确保 ETF 异常时已有策略舱始终不受影响。
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "low_vol_value", "initial_cash": 500_000.0}, feed=self.feed)
+        next_feed = QuantFakeFeed(extra_day=True)
+        bot = quant_auto.sync_bot(self.db, bot["id"], feed=next_feed)
+        self.assertGreater(bot["position_count"], 0)
+        full_etf_bt = quant_auto.run_portfolio_backtest(self.db, "etf_rotation", feed=next_feed)
+
+        # 0) 510300 是共享基准：无研究库且实时股票面板尚未就绪时，510300 缺日K应使实时股票与 ETF 均诚实不可用，不造假 0% 基准也不 503，修复后手动重试立即恢复。
+        quant_auto.invalidate_quant_caches()
+        orig_chart_base = next_feed.stock_chart
+
+        def _fail_bench_once(code: str, period: str = "day", limit: int = 160):
+            if market_feed.normalize_symbol(code) == quant_auto.BENCHMARK_CODE:
+                raise market_feed.MarketDataError("sh.510300 共享基准日K超时")
+            return orig_chart_base(code, period=period, limit=limit)
+
+        with _patch.object(next_feed, "stock_chart", side_effect=_fail_bench_once):
+            before_bench_changes = self.db.total_changes
+            ov_bench = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+            self.assertEqual(self.db.total_changes, before_bench_changes)
+            self.assertEqual(len(ov_bench["strategies"]), 7)
+            for st in ov_bench["strategies"]:
+                self.assertEqual(st["status"], "unavailable")
+                self.assertFalse(st["available"])
+                self.assertIsNone(st["metrics"])
+                self.assertIsNone(st["current_signals"])
+            self.assertEqual(len(ov_bench["bots"]), 1)
+            self.assertEqual(ov_bench["bots"][0]["valuation_status"], "live")
+            self.assertIsNotNone(ov_bench["bots"][0]["equity"])
+            with quant_auto._PANEL_LOCK:
+                self.assertEqual(len(quant_auto._PANEL_CACHE), 0)
+            with quant_auto._SHOWCASE_LOCK:
+                self.assertEqual(len(quant_auto._SHOWCASE_CACHE), 0)
+
+        ov_bench_rec = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+        self.assertTrue(all(s["status"] == "ready" and s["available"] for s in ov_bench_rec["strategies"]))
+
+        # 1) 逐一验证单只核心 ETF 失败（商品 518880 / 避险国债 511010 / 共享基准 510300 在股票面板已就绪下单独隔离 ETF）。
+        for fail_code in ("sh.518880", "sh.511010", "sh.510300"):
+            with self.subTest(fail_code=fail_code):
+                quant_auto.invalidate_quant_caches()
+                if fail_code == quant_auto.BENCHMARK_CODE:
+                    # 用已准备成功的实时股票面板单独验证共享基准 510300 失败对 ETF 的局部隔离。
+                    quant_auto._load_live_stock_panel(next_feed, "hs300")
+
+                orig_chart = next_feed.stock_chart
+                calls: Counter[str] = Counter()
+                fail_enabled = True
+
+                def _flaky_chart(code: str, period: str = "day", limit: int = 160):
+                    canon = market_feed.normalize_symbol(code)
+                    calls[canon] += 1
+                    if fail_enabled and canon == fail_code:
+                        raise market_feed.MarketDataError(f"{canon} 日K超时")
+                    return orig_chart(code, period=period, limit=limit)
+
+                with _patch.object(next_feed, "stock_chart", side_effect=_flaky_chart):
+                    # 1a) 直接加载 ETF 面板或回测必须严格报错，绝不缩减 6 只 ETF 池或写入 _PANEL_CACHE。
+                    with self.assertRaisesRegex(market_feed.MarketDataError, fail_code):
+                        quant_auto._load_etf_panel(next_feed)
+                    with self.assertRaisesRegex(market_feed.MarketDataError, fail_code):
+                        quant_auto.run_portfolio_backtest(self.db, "etf_rotation", feed=next_feed)
+                    with quant_auto._PANEL_LOCK:
+                        self.assertFalse(any(k.startswith("etf_panel:") for k in quant_auto._PANEL_CACHE))
+
+                    # 1b) 总览接口仅隔离 ETF 策略卡，不 503、不写库、不伪造空仓（current_signals=None）；6 套股票策略与已有策略舱均正常。
+                    before_changes = self.db.total_changes
+                    ov = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+                    self.assertEqual(self.db.total_changes, before_changes)
+                    self.assertEqual(len(ov["strategies"]), 7)
+                    by_id = {s["id"]: s for s in ov["strategies"]}
+                    etf_card = by_id["etf_rotation"]
+                    self.assertEqual(etf_card["status"], "unavailable")
+                    self.assertFalse(etf_card["available"])
+                    self.assertIsNone(etf_card["metrics"])
+                    self.assertIsNone(etf_card["current_signals"])
+                    self.assertIn(fail_code, etf_card["unavailable_reason"])
+
+                    for sid, st in by_id.items():
+                        if sid == "etf_rotation":
+                            continue
+                        self.assertEqual(st["status"], "ready")
+                        self.assertTrue(st["available"])
+                        self.assertIsNotNone(st["metrics"])
+                    self.assertEqual(len(ov["bots"]), 1)
+                    self.assertEqual(ov["bots"][0]["valuation_status"], "live")
+                    self.assertIsNotNone(ov["bots"][0]["equity"])
+
+                    # 确认失败的 ETF 卡未写入 _SHOWCASE_CACHE，6 套成功股票策略正常写入缓存。
+                    with quant_auto._SHOWCASE_LOCK:
+                        cached_sids = {sid for bucket in quant_auto._SHOWCASE_CACHE.values() for sid in bucket}
+                    self.assertNotIn("etf_rotation", cached_sids)
+                    self.assertEqual(len(cached_sids), 6)
+
+                    # 1c) 4 线程真正并发重叠（等到 3 个 follower 全部进入 flight.event.wait 再 release，不用 sleep），合并为 1 次上游失败请求。
+                    calls.clear()
+                    entered = threading.Event()
+                    release = threading.Event()
+                    TrackedFlight, waiters, all_followers_waiting = _make_tracked_flight(expected_followers=3)
+
+                    def _slow_fail_chart(code: str, period: str = "day", limit: int = 160):
+                        canon = market_feed.normalize_symbol(code)
+                        calls[canon] += 1
+                        if canon == fail_code:
+                            entered.set()
+                            release.wait(timeout=5.0)
+                            raise market_feed.MarketDataError(f"{canon} 并发超时")
+                        return orig_chart(code, period=period, limit=limit)
+
+                    with _patch.object(quant_auto, "_PanelFlight", TrackedFlight), _patch.object(
+                        next_feed, "stock_chart", side_effect=_slow_fail_chart
+                    ):
+                        barrier = threading.Barrier(4)
+
+                        def _worker():
+                            with guanshi.connect(self.db_path) as wdb:
+                                barrier.wait(timeout=5.0)
+                                return quant_auto.get_quant_overview(wdb, feed=next_feed)
+
+                        with ThreadPoolExecutor(max_workers=4) as pool_exec:
+                            futs = [pool_exec.submit(_worker) for _ in range(4)]
+                            try:
+                                self.assertTrue(entered.wait(timeout=5.0))
+                                self.assertTrue(all_followers_waiting.wait(timeout=5.0))
+                            finally:
+                                release.set()
+                            results = [f.result() for f in futs]
+
+                    self.assertEqual(waiters[0], 3)
+                    self.assertEqual(calls[fail_code], 1)
+                    for res in results:
+                        ec = next(s for s in res["strategies"] if s["id"] == "etf_rotation")
+                        self.assertEqual(ec["status"], "unavailable")
+                        self.assertIsNone(ec["current_signals"])
+
+                # 1d) 上游恢复后，手动重试 GET /api/v2/quant/overview 立即恢复为 6 只完整 ETF 池结果，且已缓存的 6 套股票策略不重算。
+                fail_enabled = False
+                bt_calls: Counter[str] = Counter()
+                real_bt = quant_auto.run_portfolio_backtest
+
+                def _counting_bt(db, strategy_id, *args, **kwargs):
+                    bt_calls[strategy_id] += 1
+                    return real_bt(db, strategy_id, *args, **kwargs)
+
+                with _patch.object(quant_auto, "run_portfolio_backtest", side_effect=_counting_bt):
+                    recovered = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+                self.assertEqual(dict(bt_calls), {"etf_rotation": 1})
+                rec_etf = next(s for s in recovered["strategies"] if s["id"] == "etf_rotation")
+                self.assertEqual(rec_etf["status"], "ready")
+                self.assertTrue(rec_etf["available"])
+                self.assertEqual(rec_etf["metrics"]["covered_symbol_count"], 6)
+                self.assertEqual(rec_etf["metrics"]["total_return_pct"], full_etf_bt["total_return_pct"])
+                self.assertEqual(rec_etf["current_signals"], full_etf_bt["current_signals"])
+
+        # 2) 直接并发调用 _load_etf_panel 时，_PANEL_INFLIGHT 同样将 4 线程真正重叠的失败合并为 1 次上游尝试。
+        quant_auto.invalidate_quant_caches()
+        panel_calls: Counter[str] = Counter()
+        panel_entered = threading.Event()
+        panel_release = threading.Event()
+        TrackedPanelFlight, panel_waiters, panel_all_waiting = _make_tracked_flight(expected_followers=3)
+
+        def _slow_panel_fail(code: str, period: str = "day", limit: int = 160):
+            canon = market_feed.normalize_symbol(code)
+            panel_calls[canon] += 1
+            if canon == "sh.518880":
+                panel_entered.set()
+                panel_release.wait(timeout=5.0)
+                raise market_feed.MarketDataError("sh.518880 面板并发超时")
+            return orig_chart_base(code, period=period, limit=limit)
+
+        with _patch.object(quant_auto, "_PanelFlight", TrackedPanelFlight), _patch.object(
+            next_feed, "stock_chart", side_effect=_slow_panel_fail
+        ):
+            panel_barrier = threading.Barrier(4)
+
+            def _panel_worker():
+                panel_barrier.wait(timeout=5.0)
+                try:
+                    quant_auto._load_etf_panel(next_feed)
+                except market_feed.MarketDataError as exc:
+                    return str(exc)
+                return None
+
+            with ThreadPoolExecutor(max_workers=4) as pool_exec:
+                futs = [pool_exec.submit(_panel_worker) for _ in range(4)]
+                try:
+                    self.assertTrue(panel_entered.wait(timeout=5.0))
+                    self.assertTrue(panel_all_waiting.wait(timeout=5.0))
+                finally:
+                    panel_release.set()
+                errs = [f.result() for f in futs]
+
+        self.assertEqual(panel_waiters[0], 3)
+        self.assertEqual(panel_calls["sh.518880"], 1)
+        self.assertTrue(all(isinstance(e, str) and "sh.518880" in e for e in errs))
+
+        # 3) 挂载本地研究库时，即使上游 510300 基准 ETF 日K失败，6 套股票策略仍由研究库正常产出 ready，仅 etf_rotation 不可用。
+        import sqlite3
+        import research_history
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            app_p = td_path / "app.sqlite3"
+            res_p = td_path / "research.sqlite3"
+            days_80 = _weekdays("2026-06-01", 80)
+            with sqlite3.connect(res_p) as rdb:
+                research_history._setup(rdb)
+                rdb.execute("INSERT INTO span(start, end, warmup_start) VALUES (?, ?, ?)", (days_80[0], days_80[-1], days_80[0]))
+                rdb.execute("INSERT INTO build_state(id, pid, status, error, revision) VALUES (1, 0, 'ready', '', 'rev_etf_iso')")
+                prev_d = None
+                wk_seen: set[str] = set()
+                for d_str in days_80:
+                    iy, iw, _ = date.fromisoformat(d_str).isocalendar()
+                    wk = f"{iy}-W{iw:02d}"
+                    rdb.execute("INSERT INTO calendar(date, previous, week) VALUES (?, ?, ?)", (d_str, prev_d, wk))
+                    prev_d = d_str
+                    if wk not in wk_seen:
+                        wk_seen.add(wk)
+                        rdb.execute("INSERT INTO weeks(week, anchor, stamp) VALUES (?, ?, ?)", (wk, d_str, d_str))
+                        for sym, nm in (("sh.600036", "招商银行"), ("sh.600900", "长江电力"), ("sh.600519", "贵州茅台")):
+                            rdb.execute("INSERT INTO members(stamp, code, name) VALUES (?, ?, ?)", (d_str, sym, nm))
+                for b in _synth_bars(days_80, start_price=4.0, drift=0.0008, amp=0.004, phase=0.1):
+                    rdb.execute(
+                        research_history.INSERT_BAR,
+                        (b["date"], "sh.510300", b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["amount"], b["volume"], 1.0, 12.0, 1.4, 1, 0),
+                    )
+                for sym, nm, sp, dr, ph in (
+                    ("sh.600036", "招商银行", 35.0, 0.0014, 0.2),
+                    ("sh.600900", "长江电力", 26.0, 0.0012, 0.8),
+                    ("sh.600519", "贵州茅台", 1450.0, 0.0015, 1.4),
+                ):
+                    rdb.execute("INSERT INTO symbols(code, done) VALUES (?, 1)", (sym,))
+                    rdb.execute("INSERT INTO securities(code, name, ipo_date, out_date, security_type, status) VALUES (?, ?, '2018-01-01', '', '1', '1')", (sym, nm))
+                    for b in _synth_bars(days_80, start_price=sp, drift=dr, amp=0.006, phase=ph):
+                        rdb.execute(
+                            research_history.INSERT_BAR,
+                            (b["date"], sym, b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["amount"], b["volume"], 1.8, 12.0, 1.8, 1, 0),
+                        )
+                rdb.commit()
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_p) as res_app_db:
+                workbench_v2.ensure_v2_schema(res_app_db, feed=next_feed)
+                orig_chart = next_feed.stock_chart
+
+                def _fail_510300(code: str, period: str = "day", limit: int = 160):
+                    if market_feed.normalize_symbol(code) == "sh.510300":
+                        raise market_feed.MarketDataError("510300 上游超时")
+                    return orig_chart(code, period=period, limit=limit)
+
+                with _patch.object(next_feed, "stock_chart", side_effect=_fail_510300):
+                    ov_res = live_http.dispatch(res_app_db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+                by_id_res = {s["id"]: s for s in ov_res["strategies"]}
+                self.assertEqual(by_id_res["etf_rotation"]["status"], "unavailable")
+                for sid, st in by_id_res.items():
+                    if sid != "etf_rotation":
+                        self.assertEqual(st["status"], "ready")
+                        self.assertEqual(st["metrics"]["data_source"], "research_sqlite")
+
+    def test_stock_pool_failure_merges_same_source_in_showcase_without_blocking_etf_or_bots(self):
+        """无研究库时实时股票池异常：同轮 6 套同源股票策略合并为 1 次上游尝试，ETF 策略与现有策略舱仍可用，修复后立即恢复。"""
+        from collections import Counter
+        from unittest.mock import patch as _patch
+
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation", "initial_cash": 300_000.0}, feed=self.feed)
+        quant_auto.invalidate_quant_caches()
+
+        pool_calls = 0
+
+        def _failing_pool(pool: str = "hs300", *, watch_codes=None):
+            nonlocal pool_calls
+            pool_calls += 1
+            raise market_feed.MarketDataError("实时股票池源繁忙")
+
+        with _patch.object(self.feed, "pool_snapshot", side_effect=_failing_pool):
+            ov = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=self.feed)
+
+        self.assertEqual(pool_calls, 1)
+        by_id = {s["id"]: s for s in ov["strategies"]}
+        self.assertEqual(by_id["etf_rotation"]["status"], "ready")
+        self.assertTrue(by_id["etf_rotation"]["available"])
+        for sid, st in by_id.items():
+            if sid == "etf_rotation":
+                continue
+            self.assertEqual(st["status"], "unavailable")
+            self.assertFalse(st["available"])
+            self.assertIsNone(st["metrics"])
+            self.assertIsNone(st["current_signals"])
+        self.assertEqual(len(ov["bots"]), 1)
+        self.assertEqual(ov["bots"][0]["id"], bot["id"])
+
+        # 上游恢复后手动重试 GET /api/v2/quant/overview 立即恢复：ETF 命中缓存不重算，6 套股票策略全部恢复。
+        bt_calls: Counter[str] = Counter()
+        real_bt = quant_auto.run_portfolio_backtest
+
+        def _counting_bt(db, strategy_id, *args, **kwargs):
+            bt_calls[strategy_id] += 1
+            return real_bt(db, strategy_id, *args, **kwargs)
+
+        with _patch.object(quant_auto, "run_portfolio_backtest", side_effect=_counting_bt):
+            recovered = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=self.feed)
+        self.assertEqual(bt_calls["etf_rotation"], 0)
+        self.assertEqual(len(bt_calls), 6)
+        self.assertTrue(all(s["status"] == "ready" and s["available"] for s in recovered["strategies"]))
+
+    def test_bot_missing_quotes_all_failed_and_partial_no_cost_fallback_and_arena_consistency(self):
+        """_read_bots 报价全失败或个别丢失：绝不用成本价伪造 0 盈亏（+200 保留在带日期已确认估值或标缺失），明细/汇总/排名一致且不污染账本。"""
+        from unittest.mock import patch as _patch
+
+        # 准备 3 个策略舱：
+        # 1) bot_confirmed：2 只持仓，且在收盘日 D1 写入带明确 +200 盈亏的正式 v2_quant_nav；
+        # 2) bot_unconfirmed：刚开盘建仓、尚无对应当前持仓的收盘确认 nav（前日 nav 是空仓）；
+        # 3) bot_empty：空仓策略舱（不应因行情失败降级）。
+        bot_confirmed = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation", "initial_cash": 100_000.0}, feed=self.feed)
+        bot_unconfirmed = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation", "initial_cash": 100_000.0}, feed=self.feed)
+        bot_empty = quant_auto.create_bot(self.db, {"strategy_id": "low_vol_value", "initial_cash": 100_000.0}, feed=self.feed)
+
+        next_feed = QuantFakeFeed(extra_day=True)
+        day_open = next_feed.trade_date
+        # 仅推进 bot_confirmed 至收盘结算，得到 2 只持仓 + 匹配当前持仓的正式收盘 nav。
+        bot_confirmed = quant_auto.sync_bot(self.db, bot_confirmed["id"], feed=next_feed)
+        self.assertGreaterEqual(bot_confirmed["position_count"], 2)
+
+        # 显式把 bot_confirmed 的收盘确认净值对齐到精确 +200.00 盈利，模拟「正常 +200、缺价绝不回落成 0」。
+        confirmed_cash = bot_confirmed["cash"]
+        confirmed_eq = 100_200.0
+        confirmed_mv = round(confirmed_eq - confirmed_cash, 2)
+        with guanshi.transaction(self.db):
+            self.db.execute(
+                """UPDATE v2_quant_nav SET equity=?, cash=?, market_value=?, return_pct=?, position_count=?
+                   WHERE bot_id=? AND day=?""",
+                (confirmed_eq, confirmed_cash, confirmed_mv, 0.2, bot_confirmed["position_count"], bot_confirmed["id"], day_open),
+            )
+
+        # 推进 bot_unconfirmed 仅到开盘成交（10:00，尚未收盘结算，因此最新 nav 仍为前日空仓记录）。
+        morning_feed = QuantFakeFeed(extra_day=True)
+        morning_feed.now_dt = morning_feed.now_dt.replace(hour=10, minute=0)
+        bot_unconfirmed = quant_auto.sync_bot(self.db, bot_unconfirmed["id"], feed=morning_feed)
+        self.assertGreater(bot_unconfirmed["position_count"], 0)
+        self.assertNotEqual(bot_unconfirmed["last_run_date"], day_open)
+
+        def _ledger_snapshot():
+            return [
+                list(map(tuple, self.db.execute(f"SELECT * FROM {tbl} ORDER BY 1, 2")))
+                for tbl in ("v2_quant_nav", "v2_quant_orders", "v2_quant_positions", "v2_quant_bots")
+            ]
+
+        before_ledger = _ledger_snapshot()
+
+        # --- 场景 A：batch_quotes 整体抛 MarketDataError（报价全失败）---
+        with _patch.object(next_feed, "batch_quotes", side_effect=market_feed.MarketDataError("实时盘口超时")):
+            ov_all_fail = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+            detail_conf = quant_auto.get_bot_detail(self.db, bot_confirmed["id"], feed=next_feed)
+
+        self.assertEqual(before_ledger, _ledger_snapshot())
+        bots_a = {b["id"]: b for b in ov_all_fail["bots"]}
+        arena_a = {r["bot_id"]: r for r in ov_all_fail["arena"]["leaderboard"] if r["kind"] == "bot"}
+
+        # bot_confirmed：实时字段全 None，带日期已确认估值保留 +200.00，明细绝不用 avg_cost 伪造 0 盈亏，汇总与竞技榜一致。
+        bc = bots_a[bot_confirmed["id"]]
+        self.assertEqual(bc["valuation_status"], "stale_confirmed")
+        self.assertTrue(bc["valuation_degraded"])
+        self.assertEqual(bc["valuation_date"], day_open)
+        self.assertIsNone(bc["equity"])
+        self.assertIsNone(bc["market_value"])
+        self.assertIsNone(bc["total_pnl"])
+        self.assertIsNone(bc["total_return_pct"])
+        self.assertIsNone(bc["position_ratio_pct"])
+        self.assertEqual(bc["confirmed_valuation"]["date"], day_open)
+        self.assertEqual(bc["confirmed_valuation"]["equity"], 100_200.0)
+        self.assertEqual(bc["confirmed_valuation"]["total_pnl"], 200.0)
+        self.assertEqual(bc["confirmed_valuation"]["return_pct"], 0.2)
+        self.assertEqual(sorted(bc["missing_quote_codes"]), sorted(p["code"] for p in bc["positions"]))
+        for p in bc["positions"]:
+            self.assertEqual(p["valuation_status"], "unavailable")
+            self.assertIsNone(p["price"])
+            self.assertIsNone(p["market_value"])
+            self.assertIsNone(p["pnl"])
+            self.assertIsNone(p["pnl_pct"])
+            self.assertIsNone(p["weight_pct"])
+        self.assertEqual(detail_conf["confirmed_valuation"], bc["confirmed_valuation"])
+        self.assertIsNone(detail_conf["equity"])
+
+        # 竞技榜与舱汇总严格一致。
+        ac = arena_a[bot_confirmed["id"]]
+        self.assertIsNone(ac["equity"])
+        self.assertIsNone(ac["total_return_pct"])
+        self.assertIsNone(ac["position_ratio_pct"])
+        self.assertEqual(ac["valuation_status"], "stale_confirmed")
+        self.assertEqual(ac["valuation_date"], day_open)
+        self.assertEqual(ac["confirmed_valuation"], bc["confirmed_valuation"])
+
+        # bot_unconfirmed：前日空仓 nav 不得冒充当前已建仓估值，必须明确 unavailable 且 confirmed_valuation=None。
+        bu = bots_a[bot_unconfirmed["id"]]
+        self.assertEqual(bu["valuation_status"], "unavailable")
+        self.assertTrue(bu["valuation_degraded"])
+        self.assertIsNone(bu["valuation_date"])
+        self.assertIsNone(bu["confirmed_valuation"])
+        self.assertIsNone(bu["equity"])
+        self.assertIsNone(bu["total_pnl"])
+        self.assertIsNone(bu["position_ratio_pct"])
+        au = arena_a[bot_unconfirmed["id"]]
+        self.assertEqual(au["valuation_status"], "unavailable")
+        self.assertIsNone(au["confirmed_valuation"])
+        self.assertIsNone(au["equity"])
+
+        # bot_empty：空仓无需报价，保持 live 且总资产准确等于现金。
+        be = bots_a[bot_empty["id"]]
+        self.assertEqual(be["valuation_status"], "live")
+        self.assertFalse(be["valuation_degraded"])
+        self.assertEqual(be["equity"], 100_000.0)
+        self.assertEqual(be["position_ratio_pct"], 0.0)
+
+        # --- 场景 B：个别持仓报价丢失/零价/乱序（保留第 1 只实时报价，破坏第 2 只）---
+        live_code = bot_confirmed["positions"][0]["code"]
+        drop_code = bot_confirmed["positions"][1]["code"]
+        orig_bq = next_feed.batch_quotes
+
+        for bad_kind in ("missing", "zero_price", "out_of_order", "before_buy", "no_day"):
+            with self.subTest(partial_bad_kind=bad_kind):
+                def _partial_bq(codes, _kind=bad_kind):
+                    full = {k: dict(v) for k, v in orig_bq(codes).items()}
+                    if _kind == "missing":
+                        full.pop(drop_code, None)
+                    elif _kind == "zero_price":
+                        if drop_code in full:
+                            full[drop_code]["price"] = 0.0
+                    elif _kind == "out_of_order":
+                        if drop_code in full:
+                            full[drop_code]["out_of_order"] = True
+                    elif _kind in ("before_buy", "no_day") and drop_code in full:
+                        full[drop_code]["trade_date"] = self.feed.trade_date if _kind == "before_buy" else None
+                    return full
+
+                with _patch.object(next_feed, "batch_quotes", side_effect=_partial_bq):
+                    ov_partial = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+
+                bc_part = next(b for b in ov_partial["bots"] if b["id"] == bot_confirmed["id"])
+                ac_part = next(r for r in ov_partial["arena"]["leaderboard"] if r.get("bot_id") == bot_confirmed["id"])
+                self.assertEqual(bc_part["missing_quote_codes"], [drop_code])
+                self.assertTrue(bc_part["valuation_degraded"])
+                self.assertIsNone(bc_part["equity"])
+                self.assertIsNone(bc_part["market_value"])
+                self.assertIsNone(bc_part["position_ratio_pct"])
+                self.assertEqual(ac_part["missing_quote_codes"], [drop_code])
+                self.assertIsNone(ac_part["equity"])
+                pos_by_code = {p["code"]: p for p in bc_part["positions"]}
+                # 有价持仓保留实时价格与浮盈，但因整舱总资产未知，权重必须为 None（不得变 0 或虚高为 100%）。
+                self.assertEqual(pos_by_code[live_code]["valuation_status"], "live")
+                self.assertIsNotNone(pos_by_code[live_code]["price"])
+                self.assertIsNotNone(pos_by_code[live_code]["pnl"])
+                self.assertIsNone(pos_by_code[live_code]["weight_pct"])
+                # 缺价/异常持仓所有估值字段为 None。
+                self.assertEqual(pos_by_code[drop_code]["valuation_status"], "unavailable")
+                self.assertIsNone(pos_by_code[drop_code]["price"])
+                self.assertIsNone(pos_by_code[drop_code]["pnl"])
+                self.assertIsNone(pos_by_code[drop_code]["weight_pct"])
+
+        for weight in (0, None, ''):
+            with self.subTest(weight=weight), self.assertRaises(ValueError):
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": live_code, "side": "buy", "weight_pct": weight}, feed=next_feed
+                )
+        self.assertEqual(self.db.execute('SELECT count(*) FROM v2_orders').fetchone()[0], 0)
+
+        # --- 场景 C：报价恢复后立即回到正常 live 状态，且历史账本始终零篡改 ---
+        ov_recovered = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+        bc_ok = next(b for b in ov_recovered["bots"] if b["id"] == bot_confirmed["id"])
+        self.assertEqual(bc_ok["valuation_status"], "live")
+        self.assertFalse(bc_ok["valuation_degraded"])
+        self.assertIsNotNone(bc_ok["equity"])
+        self.assertTrue(all(p["valuation_status"] == "live" and p["weight_pct"] is not None for p in bc_ok["positions"]))
+        self.assertEqual(before_ledger, _ledger_snapshot())
+
+    def test_confirmed_valuation_requires_exact_reconciliation(self):
+        nav = dict(day='2026-11-17', cash=100.01, market_value=900.0, equity=1000.01,
+                   return_pct=0, position_count=1)
+        positions = [dict(opened_date=nav['day'], last_buy_date=nav['day'])]
+
+        def valuation(cash=100.01, **changes):
+            return quant_auto._confirmed_bot_valuation(initial_cash=1000, cash_r=cash, pos_rows=positions,
+                                                      nav_rows=[dict(nav, **changes)], order_rows=[])
+
+        self.assertEqual(valuation()['equity'], 1000.01)
+        self.assertIsNone(valuation(100.02))
+        self.assertIsNone(valuation(equity=1000.02))
+        self.assertIsNone(valuation(position_count=0))
+
+    def test_live_pool_never_drops_a_missing_holding_or_caches_shrunken_pool(self):
+        from unittest.mock import patch
+        code = self.feed.pool_rows[0]["code"]
+        original = self.feed.stock_chart
+
+        def outage(symbol, *args, **kwargs):
+            if symbol == code:
+                raise market_feed.MarketDataError("暂时缺日线")
+            return original(symbol, *args, **kwargs)
+
+        with patch.object(self.feed, "stock_chart", side_effect=outage):
+            for held in ([], [code]):
+                with self.subTest(held=held), self.assertRaises(market_feed.MarketDataError):
+                    quant_auto._load_live_stock_panel(self.feed, "zz500", extra_codes=held)
+        self.assertIn(code, quant_auto._load_live_stock_panel(self.feed, "zz500").series)
+
 
 if __name__ == "__main__":
     unittest.main()

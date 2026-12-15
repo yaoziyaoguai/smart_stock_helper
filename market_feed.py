@@ -52,9 +52,18 @@ CORE_INDICES = (
     ("sh.000688", "1.000688", "sh000688", "科创50"),
 )
 
+class PoolSnapshot(list):
+    """覆盖范围随同一份行情传递，避免并发切池读到另一个请求的状态。"""
+
+    def __init__(self, rows, *, expected=None, sample=False):
+        super().__init__(rows)
+        self.expected = expected
+        self.sample = sample
+
+
 POOL_DEFS = {
     "hs300": {"label": "沪深 300", "fs": "b:BK0500+f:!50", "pages": 3},
-    "zz500": {"label": "中证 500", "fs": "b:BK0701+f:!50", "pages": 3},
+    "zz500": {"label": "中证 500", "fs": "b:BK0701+f:!50", "pages": 5},
     "cyb": {"label": "创业板", "fs": "m:0+t:80+f:!50", "pages": 2},
     "kccy": {"label": "科创创业活跃", "fs": "m:0+t:80+f:!50,m:1+t:23+f:!50", "pages": 2},
     "active": {"label": "全 A 领涨活跃", "fs": "m:0+t:6+f:!50,m:0+t:80+f:!50,m:1+t:2+f:!50,m:1+t:23+f:!50", "pages": 2},
@@ -89,7 +98,6 @@ _QQ_SECTOR_PROXIES = (
 )
 
 _QQ_SECTOR_NAME_MAP: dict[str, str] = {bcode: sname for bcode, sname, *_ in _QQ_SECTOR_PROXIES}
-_QQ_SECTOR_LEADER_MAP: dict[str, str] = {bcode: lcanon for bcode, _, _, lcanon, *_ in _QQ_SECTOR_PROXIES}
 
 
 def normalize_pool_key(pool: str) -> tuple[str, str | None]:
@@ -3071,9 +3079,9 @@ class MarketFeed:
                     _extend_unique(_KCCY_FALLBACK_CODES)
                 else:
                     _extend_unique(_KCCY_FALLBACK_CODES[:40])
-        elif norm_pool == "active" or bcode is not None:
-            if bcode is not None and bcode in _QQ_SECTOR_LEADER_MAP:
-                _extend_unique([_QQ_SECTOR_LEADER_MAP[bcode]])
+        elif bcode is not None:
+            raise MarketDataError("暂时无法核实该板块成分，请稍后重试或切换股票池")
+        elif norm_pool == "active":
             fut_688 = _IO_EXECUTOR.submit(self._get_csindex_codes, "000688")
             try:
                 _extend_unique(self._get_csindex_codes("000300"))
@@ -3105,27 +3113,11 @@ class MarketFeed:
         if not items:
             raise MarketDataError(f"无法获取股票池 {pool} 的实时行情")
 
-        if bcode is not None:
-            self._enrich_items_meta(items, fetch_funda=self._enable_datacenter_funda)
-            sec_hint = self._sector_name_map.get(bcode, "")
-            leader_c = _QQ_SECTOR_LEADER_MAP.get(bcode)
-            if sec_hint:
-                key2 = sec_hint[:2]
-                matched = [
-                    it for it in items
-                    if it["code"] == leader_c or (key2 and key2 in str(it.get("industry", "")))
-                ]
-                if matched:
-                    return matched
-            return items[:60]
-
         if norm_pool == "active":
-            items.sort(
-                key=lambda x: float(x["amount_yuan"]) if x.get("amount_yuan") is not None else 0.0,
-                reverse=True,
-            )
-            return items[:150]
-        return items
+            items.sort(key=lambda x: float(x["amount_yuan"] or 0), reverse=True)
+            items = items[:150]
+        expected = {"hs300": 300, "zz500": 500}.get(norm_pool)
+        return PoolSnapshot(items, expected=expected, sample=expected is None)
 
     def pool_snapshot(self, pool: str = "hs300", *, watch_codes: list[str] | None = None) -> list[dict]:
         """拉取指定选股池或行业板块 BKxxxx 截面行情与财务指标（每页 100 条并发分页，东财熔断时自动切中证+腾讯容灾）。"""
@@ -3135,7 +3127,7 @@ class MarketFeed:
             if not codes:
                 return []
             quotes = self.batch_quotes(codes)
-            return [quotes[c] for c in codes if c in quotes]
+            return PoolSnapshot([quotes[c] for c in codes if c in quotes], expected=len(codes))
 
         def _load_pool() -> list[dict]:
             if self._is_em_in_cooldown():
@@ -3150,30 +3142,29 @@ class MarketFeed:
                 pages = int(spec["pages"])
             fields = "f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115"
 
-            def _fetch_page(pn: int) -> list[dict]:
+            page_size = 100
+            def _fetch_page(pn: int) -> tuple[list[dict], int | None]:
                 url = (
                     "https://push2.eastmoney.com/api/qt/clist/get?"
-                    f"pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f6&fs={fs}&fields={fields}"
+                    f"pn={pn}&pz={page_size}&po=1&np=1&fltt=2&invt=2&fid=f6&fs={fs}&fields={fields}"
                 )
                 d = self._get_em_json(url, timeout=6.5)
-                return _list_node(_dict_node(d, "data"), "diff")
+                node = _dict_node(d, "data")
+                total = _num(node.get("total"))
+                return _list_node(node, "diff"), int(total) if total and total > 0 else None
 
-            raw_rows: list[dict] = []
             try:
-                if pages <= 1:
-                    raw_rows = _fetch_page(1)
-                else:
-                    tail_futs = [_IO_EXECUTOR.submit(_fetch_page, pn) for pn in range(2, pages + 1)]
-                    try:
-                        raw_rows.extend(_fetch_page(1))
-                        for fut in tail_futs:
-                            raw_rows.extend(fut.result())
-                    except MarketDataError:
-                        for fut in tail_futs:
-                            fut.cancel()
-                        raise
+                tail = [_IO_EXECUTOR.submit(_fetch_page, pn) for pn in range(2, pages + 1)]
+                batches = [_fetch_page(1), *(f.result() for f in tail)]
             except MarketDataError:
+                for f in tail:
+                    f.cancel()
                 return self._load_pool_tencent(norm_pool)
+            raw_rows = [row for rows, _ in batches for row in rows]
+            expected = {"hs300": 300, "zz500": 500}.get(norm_pool)
+            declared = max((n for _, n in batches if n), default=None)
+            if expected and declared:
+                expected = max(expected, declared)
 
             parsed: list[dict] = []
             seen: set[str] = set()
@@ -3235,7 +3226,20 @@ class MarketFeed:
                 )
             if not parsed:
                 return self._load_pool_tencent(norm_pool)
-            return parsed
+            if expected and len(parsed) != expected:
+                # 主源翻页期间的换位会产生重复或漏股。只整批换源，不拼接不同时点的两份行情。
+                try:
+                    backup = self._load_pool_tencent(norm_pool)
+                except MarketDataError:
+                    return PoolSnapshot(parsed, expected=expected)
+                if len(backup) > len(parsed):
+                    return backup
+            # 活跃榜和板块有取样上限。全市场规模不等于本次应该取得的样本数。
+            if expected is None:
+                capacity = pages * page_size
+                return PoolSnapshot(parsed, expected=min(declared, capacity) if declared else None,
+                                    sample=declared is None or declared > capacity)
+            return PoolSnapshot(parsed, expected=expected)
 
         def _load_pool_enriched() -> list[dict]:
             pool_rows = _load_pool()
@@ -3243,7 +3247,7 @@ class MarketFeed:
             return pool_rows
 
         res = self._cache.get_or_load(f"pool:{norm_pool}", _load_pool_enriched, fresh_ttl=12.0, stale_ttl=90.0)
-        return list(res)
+        return PoolSnapshot(res, expected=res.expected, sample=res.sample) if isinstance(res, PoolSnapshot) else list(res)
 
 
 _ART_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{2,80}$")

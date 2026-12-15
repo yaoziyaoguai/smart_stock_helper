@@ -35,6 +35,7 @@ import local_planner
 import market_feed
 import quant_auto
 import scheduler_health
+import screener
 import workbench_v2
 
 SYMBOL = re.compile(r"(?:sh|sz)\.[0-9]{6}")
@@ -294,6 +295,57 @@ def _is_trusted_proxy_peer(peer: str, *, allow_private_bridge: bool) -> bool:
     return ip_obj.is_loopback or ip_obj.is_private
 
 
+def _market_gaps(path, data):
+    """只记录服务环节，不写入持仓、筛选词、名单标识或上游返回的原文。"""
+    gaps = []
+    if path in ("/api/v2/bootstrap", "/api/v2/stock"):
+        if data.get("overview", {}).get("unavailable"):
+            gaps.append("overview")
+        stock = data if path == "/api/v2/stock" else data.get("stock")
+        if stock and stock.get("unavailable") in ("quote", "day", "period"):
+            gaps.append("stock_" + stock["unavailable"])
+    elif path == "/api/v2/screener":
+        scan = data.get("scan", {})
+        if scan.get("paused") or (not scan.get("pending") and scan.get("unavailable")):
+            gaps.append("scan_day")
+        if data.get("expected_count") and data["expected_count"] != data.get("total_count") and not data.get("sample_pool"):
+            gaps.append("pool_incomplete")
+    elif path == "/api/v2/quant/overview":
+        for asset in ("etf", "stock"):
+            if any(s["asset_class"] == asset and not s["available"] for s in data["strategies"]):
+                gaps.append(asset + "_history")
+        if any(b["valuation_degraded"] for b in data["bots"]):
+            gaps.append("bot_quote")
+    return gaps
+
+
+def _screen_owner(db, user):
+    if db_backend.is_postgres_conn(db):
+        scope = (hash(db.dsn), db.current_schema)
+    else:
+        path = db.execute('PRAGMA database_list').fetchone()[2]
+        scope = path or id(db)
+    return scope, user["id"] if user else None
+
+
+def _screen_request(db, query, user):
+    token = query["scan_id"]
+    scan = screener.recall(token, _screen_owner(db, user))
+    rating = query.get("rating", "all")
+    sort = query.get("sort_by", "total_score")
+    direction = query.get("sort_dir", "desc")
+    screener.validate_view(rating, sort, direction)
+    try:
+        cursor = int(query["advance"]) if "advance" in query else None
+        limit = max(1, min(500, int(query.get("limit", "120"))))
+        offset = max(0, int(query.get("offset", "0")))
+    except ValueError as exc:
+        raise ValueError("选股分页和核验位置须为整数") from exc
+    watch = {r["code"] for r in db.execute("SELECT code FROM v2_watchlist")}
+    return scan, cursor, dict(rating=rating, sort=sort, direction=direction, offset=offset,
+                              limit=limit, watch=watch, token=token)
+
+
 def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=None, external=False):
     if path == "/api/v2/patrol/health" and method == "GET":
         return scheduler_health.read(db)
@@ -361,7 +413,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         mode = query.get("mode", "swing")
         inc_bt = query.get("backtest") == "1"
         return workbench_v2.inspect_stock_workspace(
-            db, code, period=period, mode=mode, include_backtest=inc_bt, user=user, feed=feed
+            db, code, period=period, mode=mode, include_backtest=inc_bt, user=user, feed=feed, allow_partial=True
         )
     if path == "/api/v2/stock/events" and method == "GET":
         code = market_feed.normalize_symbol(string_field(query, "code"))
@@ -375,6 +427,8 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
     if path == "/api/v2/watchlist" and method == "DELETE":
         return workbench_v2.remove_watchlist(db, string_field(query, "code"), feed=feed)
     if path == "/api/v2/screener" and method == "GET":
+        if "scan_id" in query:
+            return workbench_v2.resume_screen(*_screen_request(db, query, user), feed)
         raw_limit = query.get("limit", "120")
         raw_offset = query.get("offset", "0")
         try:
@@ -387,6 +441,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             pool=query.get("pool", "hs300"),
             mode=query.get("mode", "swing"),
             rating_filter=query.get("rating", "all"),
+            scan_owner=_screen_owner(db, user) if query.get("interactive") == "1" else None,
             q=query.get("q", ""),
             limit=limit_val,
             offset=offset_val,
@@ -982,6 +1037,13 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
         disable_nagle_algorithm = True
         timeout = 15
 
+        def log_request(self, code="-", size="-"):
+            if getattr(self, "path", "").startswith("/api/"):
+                self.log_message('"%s %s %s" %s %s', self.command, self.path.partition("?")[0],
+                                 self.request_version, code, size)
+            else:
+                super().log_request(code, size)
+
         def _allowed_map(self) -> dict[str, set[str]]:
             srv_port = self.server.server_port
             cached_map = host_origin_cache.get(srv_port)
@@ -1453,8 +1515,14 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         if str(path) != ":memory:":
                             run_detached_alert_test = True
                     timings = (queue_ms, db_started, auth_started, time.perf_counter()) if timed else None
-                    if not run_detached_alert_test:
+                    scan_request = None
+                    if self.command == "GET" and url.path == "/api/v2/screener" and "scan_id" in query:
+                        # 先在当前账户中核对所有者，释放连接后再执行慢行情请求。
+                        scan_request = _screen_request(db, query, session_user)
+                    elif not run_detached_alert_test:
                         data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user, external=True)
+                if scan_request is not None:
+                    data = workbench_v2.resume_screen(*scan_request, market_feed.default_feed())
                 if run_detached_alert_test:
                     data = workbench_v2.send_test_alert_detached(
                         path, body, schema_name=alert_detached_schema
@@ -1464,6 +1532,10 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 elif isinstance(data, bytes):
                     self.reply(200, data, "text/csv; charset=utf-8", download="guanshi-training.csv" if url.path == "/api/training" else "guanshi-prices.csv")
                 else:
+                    if isinstance(data, dict):
+                        gaps = _market_gaps(url.path, data)
+                        if gaps:
+                            log.warning("market_partial path=%s missing=%s", url.path, ",".join(gaps))
                     self.as_json(200, data, timings=timings)
             except (auth_service.RateLimitError, auth_service.QuotaExceededError) as exc:
                 if not body_consumed:
@@ -1502,11 +1574,16 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
             except (local_planner.LocalModelError, llm_provider.ProviderError, market_feed.MarketDataError, db_backend.TenantWorkspaceError) as exc:
                 if not body_consumed:
                     self.close_connection = True
+                if isinstance(exc, market_feed.MarketDataError):
+                    log.warning("market_unavailable path=%s", url.path)
                 if isinstance(exc, llm_provider.ProviderError) and session_user is not None and session_user["role"] != "admin":
                     log.warning("外部 AI 服务错误 (%s): %s", url.path, exc)
                     self.as_json(503, {"error": exc.public_message})
                 else:
                     self.as_json(503, {"error": str(exc)})
+            except screener.ScanExpired:
+                # 交互榜可恢复状态。过期与不属于当前账号的标识返回相同响应。
+                self.as_json(200, {"scan_expired": True})
             except ValueError as exc:
                 if not body_consumed:
                     self.close_connection = True

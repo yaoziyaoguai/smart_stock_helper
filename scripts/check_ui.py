@@ -268,6 +268,30 @@ def check_quant(db, feed, browse, target: Path):
                 assert row[field] == api[field], (row['id'], field)
         cost = sum(round(r['amount'] * 100) + round(r['fee'] * 100) for r in rows)
         assert round(bot['cash'] * 100) == 10_000_000 - cost
+    # 同时缺一只核心 ETF 的日线与一只持仓的报价。下一次请求恢复，用真实接口验证可重试。
+    quant_auto.invalidate_quant_caches()
+    chart = tomorrow.stock_chart
+    quotes = tomorrow.batch_quotes
+    fetched = False
+
+    def fail_chart_once(code, *args, **kwargs):
+        nonlocal fetched
+        if code == 'sh.510880' and not fetched:
+            fetched = True
+            raise market_feed.MarketDataError('模拟单只 ETF 日线故障')
+        return chart(code, *args, **kwargs)
+
+    def partial(codes):
+        batch = quotes(codes)
+        batch.pop('sh.518880', None)
+        return batch
+
+    with patch.object(market_feed, 'default_feed', return_value=tomorrow), \
+         patch.object(tomorrow, 'stock_chart', fail_chart_once), patch.object(tomorrow, 'batch_quotes', partial):
+        browse('check_radar.cjs', 'outage')
+    assert old_records() == before
+    assert db.execute('SELECT COUNT(*) FROM v2_orders').fetchone()[0] == 0
+    assert db.execute('SELECT cash FROM v2_account').fetchone()[0] == 1000000
     evidence = dict(halted=halted, legacy_rows=7, legacy_unchanged=True, orders=fills,
                     signals=[dict(s) for s in db.execute('SELECT * FROM v2_quant_signals ORDER BY id')])
     target.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -392,6 +416,8 @@ def run(view: str, home: Path, evidence: Path, case: str):
                 with closing(guanshi.connect(path)) as db:
                     for table in ('v2_orders', 'v2_quant_bots', 'v2_quant_orders', 'v2_conditional_orders'):
                         assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0, table
+            elif case == 'radar':
+                check_radar(feed, browse)
             elif case == 'latency':
                 browse('check_latency.cjs')
                 with closing(guanshi.connect(path)) as db:
@@ -409,10 +435,39 @@ def run(view: str, home: Path, evidence: Path, case: str):
             stop()
 
 
+
+def check_radar(feed, browse):
+    import market_feed
+    import quant_v2
+    from test_workbench_v2 import _make_bars
+
+    base = feed.pool_snapshot()
+    sample = feed.quotes['sh.600519']
+    pool = [dict(sample, code=f'sh.{601000+i}', name=f'测试{i:03d}', volume_ratio=2) for i in range(500)]
+    missing = [dict(sample, code=f'sh.{603000+i}', name=f'缺日线{i}', volume_ratio=2) for i in range(6)]
+    feed.quotes.update({r['code']: r for r in pool + missing})
+    snapshot = feed.pool_snapshot
+    chart = feed.stock_chart
+    below, above = [quant_v2.enrich_bars(_make_bars(drift=d)) for d in (-0.3, 0.3)]
+
+    def read_pool(key, **params):
+        return {'hs300': base, 'zz500': pool, 'cyb': missing}.get(key) or snapshot(key, **params)
+
+    def read_chart(code, *a, **kw):
+        if code.startswith('sh.603'):
+            raise market_feed.MarketDataError('模拟日线服务不可用')
+        if code.startswith('sh.601'):
+            return {'bars': below if code < 'sh.601120' else above}
+        return chart(code, *a, **kw)
+
+    with patch.object(feed, 'pool_snapshot', read_pool), patch.object(feed, 'stock_chart', read_chart):
+        browse('check_radar.cjs')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence-dir', required=True, type=Path)
-    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'opportunities', 'tours', 'ledger', 'latency'), default='import')
+    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'opportunities', 'tours', 'ledger', 'latency', 'radar'), default='import')
     args = parser.parse_args()
     evidence = args.evidence_dir.resolve()
     evidence.mkdir(parents=True)
