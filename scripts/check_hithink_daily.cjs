@@ -89,6 +89,7 @@ async function run() {
     await setOpen(freshness, true);
     const dates = await find(freshness).innerText();
     assert.match(dates, /2026-12-08 收盘资料/);
+    assert.match(dates, /本期样本 30 只/);
     assert.match(dates, /沿用 30 只，最早核对于 2026-12-07/);
     assert.match(dates, /8 \/ 60 次/);
     await snapshot(freshness, 'freshness');

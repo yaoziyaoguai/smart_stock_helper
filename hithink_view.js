@@ -1065,7 +1065,7 @@ const HithinkView = (() => {
     peerSection.setAttribute('data-ht-section', 'peers');
     if (peers.length > 1) {
       peerSection.open = peers.length <= 3;
-      peerSection.appendChild(el(doc, 'summary', '', `${indLabel} · 同行估值比较（样本内 ${peers.length} 只）`));
+      peerSection.appendChild(el(doc, 'summary', '', `${indLabel} · 同行估值（本期 ${peers.length} 只，含本股）`));
       appendTable(
         doc,
         peerSection,
@@ -1095,7 +1095,7 @@ const HithinkView = (() => {
           };
         }),
       );
-      peerSection.appendChild(el(doc, 'p', 'ht-sub-hint', '只比较同批次数据。负市盈率表示亏损。'));
+      peerSection.appendChild(el(doc, 'p', 'ht-sub-hint', '本表列出本次报告中的同行业股票。只比较同批次数据，负市盈率表示亏损。'));
     } else {
       peerSection.appendChild(
         el(doc, 'summary', '', row.industry ? `${indLabel} · 报告内暂无其他同行样本` : '行业未知 · 无法匹配同行估值'),

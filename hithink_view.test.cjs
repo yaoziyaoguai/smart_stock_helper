@@ -26,6 +26,7 @@ function createFakeDocument() {
       this.parentNode = null;
       this.children = [];
       this.attrs = new Map();
+      this.dataset = {};
       this.style = {};
       this.className = '';
       this.classList = new FakeClassList(this);
@@ -703,5 +704,42 @@ test('手动文件损坏不会吞掉在途结果，空缓存保留原文件，�
   await empty;
   HithinkView.invalidateCache();
   assert.equal(HithinkView.getFileName(),'我的离线报告.html');
+  HithinkView.clear();
+});
+
+test('二筛只比较固定样本里的其他公司，同行表列出整份报告且含本股', () => {
+  const source = readFileSync(join(__dirname, 'hithink_research.js'), 'utf8');
+  const research = runInNewContext(source + '\nHithinkResearch');
+  const doc = createFakeDocument();
+  function verdict(peers, peer_pe) {
+    const item = {code:'sh.600519', status:'pass', reasons:[], peers, peer_pe};
+    const box = doc.createElement('div');
+    research.watch(box, {quality:[item], report:{rows:[]}, sectors:[]}, item.code);
+    return box.querySelector('.hr-verdict').textContent;
+  }
+  for (const count of [0, 1]) {
+    assert.ok(verdict(count).includes('固定样本内可比同行 ' + count + ' 只（不含本股），不足 2 只未比较溢价'));
+  }
+  for (const missing of [null, undefined]) {
+    assert.doesNotMatch(verdict(missing), /可比同行|null|undefined|NaN/);
+  }
+  assert.match(verdict(2, 25.4), /固定样本内 2 只可比同行（不含本股）的市盈率中位数 25\.40/);
+  assert.match(verdict(null, 25.4), /固定样本可比同行中位数 25\.40/);
+  assert.doesNotMatch(verdict(null, 25.4), /null|undefined/);
+
+  HithinkView.clear();
+  const watchHost = doc.createElement('div');
+  doc.body.appendChild(watchHost);
+  const html3 = wrapReportHtml(makePayload([
+    makeSampleRow('600519.SH', '贵州茅台', {industry: {code: '881173.TI', name: '白酒'}}),
+    makeSampleRow('000858.SZ', '五粮液', {industry: {code: '881173.TI', name: '白酒'}}),
+    makeSampleRow('000568.SZ', '泸州老窖', {industry: {code: '881173.TI', name: '白酒'}}),
+  ], '2026-12-16 15:00:00'));
+  HithinkView.loadHtmlText(html3, 'manual-baijiu.html', 'u1');
+  HithinkView.mountWatch(watchHost, {code: 'sh.600519', name: '贵州茅台', referenceDate: '2026-12-16', isHistorical: false, ownerId: 'u1'});
+  const peerSec = watchHost.querySelector('[data-ht-section="peers"]');
+  assert.equal(peerSec.querySelector('summary').textContent, '白酒 · 同行估值（本期 3 只，含本股）');
+  assert.match(peerSec.textContent, /本表列出本次报告中的同行业股票/);
+  assert.match(peerSec.textContent, /贵州茅台（当前）/);
   HithinkView.clear();
 });

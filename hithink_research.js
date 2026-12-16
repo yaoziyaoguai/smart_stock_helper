@@ -35,8 +35,14 @@ const HithinkResearch = (() => {
     if (Number.isFinite(item.gap)) parts.push(`应收增速减营收增速 ${num(item.gap)} 个百分点`);
     if (item.receivable_share) parts.push('应收占年营收 '+item.receivable_share.map(p=>p>0 && p<0.01 ? '不足 0.01%' : num(p)+'%').join(' → '));
     if (Number.isFinite(item.pe)) parts.push(`滚动市盈率 ${num(item.pe)}`);
-    if (item.peer_pe != null) parts.push(`${item.peers} 只样本同行中位数 ${num(item.peer_pe)}`);
-    else if (item.peers != null) parts.push('可比同行不足 2 只，未比较溢价');
+    const peerCount = Number.isInteger(item.peers) && item.peers >= 0 ? item.peers : null;
+    if (Number.isFinite(item.peer_pe)) {
+      parts.push(peerCount !== null
+        ? `固定样本内 ${peerCount} 只可比同行（不含本股）的市盈率中位数 ${num(item.peer_pe)}`
+        : `固定样本可比同行中位数 ${num(item.peer_pe)}`);
+    } else if (peerCount !== null) {
+      parts.push(`固定样本内可比同行 ${peerCount} 只（不含本股），不足 2 只未比较溢价`);
+    }
     return parts.join(' · ');
   }
   function stock(parent, item) {
@@ -167,7 +173,7 @@ const HithinkResearch = (() => {
     const pending = data.automatic && h?.retry_at;
     const alert = state?.status === 'failed' || state?.status === 'older' || h?.gaps?.length;
     const panel = section(parent, 'freshness', `${date} 收盘资料`, [
-      status, pending && `${pending.slice(11,16)} 重试`,
+      status, `本期样本 ${data.quality.length} 只`, pending && `${pending.slice(11,16)} 重试`,
       h?.gaps?.length && `漏采 ${h.gaps.length} 天`
     ].filter(Boolean).join(' · '));
     panel.dataset.hrState = state?.status || 'waiting';
@@ -187,7 +193,7 @@ const HithinkResearch = (() => {
       }
       line('今日采集请求',`${h.calls} / ${h.limit} 次${h.failures ? `，失败 ${h.failures} 次` : ''}`);
       if (h.gaps?.length) line('近期漏采',h.gaps.join('、')+'，缺失日不补造');
-      node(panel,'p','次数按观市盘后任务统计。重新读取只查数据库，不会再调用同花顺。','hr-note');
+      node(panel,'p','一次请求可以查多只股票。上限按天计算，重新查看只读数据库，不消耗次数。','hr-note');
     }
     if (data.shared) node(panel,'p','公共池只采集公开股票资料，不查询个人关注公告。持仓试算仅自己可见。','hr-note');
   }
