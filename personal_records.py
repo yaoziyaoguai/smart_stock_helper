@@ -560,6 +560,12 @@ def _derive(account, cutoff, values, pending, rules):
             continue
         links.append(dict(row, retired_at=None))
     latest_reports = {r["event_id"]: r for r in reports}
+    # 过期通知只读，补记的凭证核对限于实际登记账户，不依赖原卡仍有待办。
+    pending_ids = {e["id"] for e in pending}
+    for eid, report in latest_reports.items():
+        if (eid not in pending_ids and report["status"] in ("reported", "partial")
+                and eid in rules and rules[eid]["kind"] == "price"):
+            pending.append(dict(rules[eid], late=True, reason="已补记，核对实际交割凭证"))
     links, invalid = _validated(active, latest_reports, rules, links)
     for row in links:
         trade = active[row["entry_key"]]
@@ -863,6 +869,19 @@ def _confirm(db, account, body, stamp):
     return dict(ok=True, imported=len(rows), digest=preview["digest"])
 
 
+def receipt_account(db, owner, event_id, stamp):
+    if not db_backend.has_table(db, "personal_reports", current_schema_only=True):
+        return None
+    row = db.execute(
+        """SELECT r.account_id FROM personal_reports r JOIN personal_accounts a ON a.id=r.account_id
+           WHERE a.owner=? AND r.event_id=? AND r.recorded_at<=? AND r.status<>'revoked'
+           AND NOT EXISTS (SELECT 1 FROM personal_reports n WHERE n.account_id=r.account_id
+               AND n.event_id=r.event_id AND n.version>r.version AND n.recorded_at<=?)
+           ORDER BY r.recorded_at DESC LIMIT 1""", (owner, event_id, stamp, stamp)
+    ).fetchone()
+    return row[0] if row else None
+
+
 def _report(db, account, body, stamp):
     aid = account["id"]
     event_id = body.get("event_id")
@@ -884,9 +903,20 @@ def _report(db, account, body, stamp):
         "SELECT * FROM personal_reports WHERE account_id=? AND event_id=? ORDER BY version DESC LIMIT 1",
         (aid, event_id),
     ).fetchone()
-    if current is None:
+    if current is None or (current["status"] == "revoked" and status != "revoked"):
         events = _pending(db, account["owner"], stamp)
-        if not any(e["id"] == event_id and e["code"] in (code, None) for e in events) or status == "revoked":
+        pending = any(e["id"] == event_id and e["code"] in (code, None) for e in events)
+        # 正常待对账行动可在多个独立账户分别登记。仅过期通知的独立补记需锁定归属。
+        if not pending and (body.get("late_receipt") is True or current is not None):
+            if db_backend.is_postgres_conn(db):
+                db.execute("SELECT id FROM v2_action_events WHERE owner=? AND id=? FOR UPDATE",
+                           (account["owner"], event_id)).fetchone()
+            source = action_center.read(db, {"id": event_id}, stamp, owner=account["owner"])["items"][0]
+            pending = (source.get("receipt_only") and source["kind"] == "price" and source["code"] == code
+                       and (source.get("decision") or {}).get("action") != "skip")
+            if pending and source.get("receipt_account") not in (None, aid):
+                raise ValueError("该行动已登记在另一个个人账户，请在原账户核对")
+        if not pending or status == "revoked":
             raise ValueError("没有可关联的待对账行动")
     version = 0 if current is None else current["version"]
     if type(body.get("version")) is not int or version != body["version"]:

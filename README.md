@@ -49,7 +49,9 @@
   <img src="docs/images/ui-backtest-ranges-mobile.png" width="282" alt="同本金同区间回测对照。全池与成交额前 36 加持仓分别显示累计收益、最大回撤与成交笔数，下方可逐日看曲线">
 </p>
 
-**筛选上限只影响名单。** 试跑会沿用刚填的本金，单票仓位按策略参数另设。手动模拟跟单按手动账户总资产、目标权重和可用现金计算，金额可能超过试跑本金。取消跟单确认不会创建委托。
+**从候选到模拟委托，先看三笔钱。** 用 2 万元、单只上限 25% 筛选时，每只最多按 5,000 元判断是否买得起。试跑沿用本金，分配比例看策略参数。跟单使用手动模拟账户的资产和可用余额，金额可能超过试跑本金。策略舱和信号列表都会先展示股数、预计费用和资金占用。取消不会创建委托，超过 60 秒请重新试算。
+
+**回看成绩时先选日期。** 展开候选成绩单能逐只核对当时预算、是否到期、是否实际跟单。未到期的候选保留在名单里。比较收益时看相同起止日，盘中估算与已结算结果分开列示。
 
 <details>
 <summary>名单空了、显示「待核实」或没有回测对照，怎么判断原因？</summary>
@@ -120,6 +122,73 @@ python3.12 -m venv .venv
 **`--no-schedule` 只关闭后台调度**，包括日报归档、行情预热、提醒巡检、收盘留档和自动策略同步。浏览页面和手动操作仍可能查询行情、触发模拟撮合或发送已配置的通知。
 
 日常使用时，停止上面的试用进程，再用 `.venv/bin/python guanshi.py serve --after 20:30` 启动并保持运行。`--after` 只调整日报采集起点。若在试用独立账本，继续在 `serve` 前指定相同的 `--db`。
+
+### 可选 · 同花顺同行与财报核对
+
+想比较两家公司时，可以单独生成一份本地 HTML。默认取白酒、银行、半导体各两家公司，也可换成自己的 1 至 10 只 A 股。样本按输入顺序显示，和选股排名、持仓及交易指令无关。
+
+```sh
+.venv/bin/python guanshi.py hithink-check --report "$HOME/guanshi-study.html"
+```
+
+运行时按提示隐藏输入 [同花顺 API Key](https://fuyao.aicubes.cn/admin/)，也可读取本机 `HITHINK_FINANCE_API_KEY`。不要把 Key 写进命令、项目文件或聊天。第二次导出请换一个新文件名。只看终端核对结果可省略 `--report`，指定股票时加 `--codes 600519,000858`。
+
+用浏览器打开生成的文件。按行业筛选后，点击同行名称切换，核对估值、三年合并报表、各表披露日期及每只股票最近返回的两条公告。报告离线可读，只有主动打开公告链接才访问外部页面。报告包含样本代码与数据，请保存在个人设备上。
+
+**在工作台核对**。展开「选股雷达 → 今晚先看」，先按本金筛选，再选「加载离线报告」。已有文件可直接选，点「报告从哪来？」可查看当前候选的生成命令。名单会随筛选更新，未找到的股票单列。点股票进入「盯盘 · 看股」，在「财报核对」里对照行业、估值、现金流和公告。报告只留在当前标签页内存，刷新、移除或退出后清空。历史记录不展示当下报告。
+
+<details>
+<summary>固定 30 只公开样本，验证行情质量</summary>
+
+交易日上海时间 15:05 后手动运行第一行。连续使用同一目录，第二行可离线查看最近十个交易日的进展。
+
+```sh
+.venv/bin/python guanshi.py hithink-observe --directory "$HOME/guanshi-study/ths30"
+.venv/bin/python guanshi.py hithink-observe --directory "$HOME/guanshi-study/ths30" --status
+```
+
+本机目录保存独立的观测库和按日、按版本命名的 HTML。报告对照同花顺未复权日线与观市已有行情，也可在工作台加载。30 只为固定样本，不按持仓或热点选取，不含逐股公告。若需核对其他股票或公告，请使用上面的 `hithink-check`。同日确需重试时加 `--retry`，旧版保留，统计只取最新一版。
+
+</details>
+
+**希望下班打开就能看**，在个人电脑上选用下面的自动模式。例子中的两个代码可以换成自己想查公告的股票，删除 `--hithink-follow` 和代码就只查固定样本与行业指数。密钥按启动时的隐藏提示输入。
+
+```sh
+.venv/bin/python guanshi.py serve --hithink-dir "$HOME/guanshi-study/ths30" --hithink-auto --hithink-follow 600519,000858
+```
+
+保持程序运行。上海时间 17:15 后检查当日是否开市，按日更新。20:30 后有真实收盘记录时，另存一份前瞻策略对照。电脑休眠错过当晚不会补造前瞻。进「选股雷达 → 今晚先看」，按下面三步使用。
+
+1. **财报与估值二筛**默认只列当前候选。「本机样本」另含候选以外的股票。点股名查看原始报表、个股与行业涨跌差、最近公告。金融企业和资料缺失单列。
+2. **持仓集中度试算与关注公告**按手动模拟盘计算。勾选候选，看看买一手后的同行合计、买费和剩余现金。勾选不会下单。只有手动指定的股票才查公告，首次记录从下一次开始比较。
+3. **行业强弱**只比较样本涉及的同花顺行业指数。5 日和 20 日缺观测就留空。打开「二筛有用吗？」看原榜和筛后各期的真实前瞻模拟，比较含费用的净差。
+
+**只想偶尔更新**，交易日 15:05 后运行第一条命令。第二条启动工作台，仅从本机读取同花顺资料。启动现有账本时，继续在 `serve` 前使用原来的 `--db` 参数。
+
+```sh
+.venv/bin/python guanshi.py hithink-update --directory "$HOME/guanshi-study/ths30" --follow 600519,000858
+.venv/bin/python guanshi.py serve --hithink-dir "$HOME/guanshi-study/ths30" --no-schedule
+```
+
+本机目录仅供回环地址和 SQLite 使用。网页只读已有报告。点击「重新读取」不会调用同花顺。自动更新默认关闭。
+
+#### 多人登录时怎样共用一份资料
+
+同一股票的公开资料只采集一份。每个人登录后，用自己的自选和模拟盘做核对。没有接入真实券商账户。查询一只股票的盘中现价仍走观市原有行情源，盘后报告只做辅助核对。展开「选股雷达 → 今晚先看 → 收盘资料」可以看见行业、年报上次的核对日期，以及今天采集任务已用的请求次数。顶栏铃铛里也能检查更新状态。
+
+PostgreSQL 版默认关闭。已有服务配置 `DATABASE_URL`、登录与 HTTPS 来源后，以下两种方式任选一种。开启后默认仅管理员可读。只有确认数据授权范围允许后，才通过 `--hithink-readers` 或 `GUANSHI_HITHINK_READERS` 指定额外的观市用户编号，用英文逗号分隔。开通普通观市账号不会自动获得这项权限。
+
+```sh
+# 只读已存数据，无需同花顺密钥
+.venv/bin/python guanshi.py --db postgres serve --hithink-shared
+
+# 另行启用盘后任务，密钥通过服务器环境或终端隐藏输入提供
+.venv/bin/python guanshi.py --db postgres serve --hithink-shared --hithink-auto --hithink-coverage 60 --hithink-limit 60
+```
+
+现有容器可以在部署环境里设置 `GUANSHI_HITHINK_MODE=shared-read` 或 `shared-auto`，默认值为 `off`。自动模式另配 `HITHINK_FINANCE_API_KEY`，可选 `GUANSHI_HITHINK_COVERAGE` 和 `GUANSHI_HITHINK_LIMIT`。仅配置密钥不会启用采集。不要把密钥放进仓库、启动参数或截图。
+
+默认只观察固定 30 只。可选覆盖上限 60、100、300 只，按前一交易日已核对的公开成分逐批补充。没有合格名单就只查固定样本。60 次是观市每天给盘后任务设的默认上限。数据商实际额度以账号为准，详见[请求明细、分批扩容与失败恢复](docs/hithink-data-plan.md)。
 
 <details>
 <summary>准备历史研究库，查看调度状态</summary>
@@ -322,6 +391,8 @@ node --test
 
 ```sh
 .venv/bin/python -IB scripts/check_ui.py --case latency --evidence-dir "$(mktemp -d)/latency"
+.venv/bin/python -IB scripts/check_ui.py --case hithink --evidence-dir "$(mktemp -d)/hithink"
+.venv/bin/python -IB scripts/check_ui.py --case daily --evidence-dir "$(mktemp -d)/daily"
 .venv/bin/python -IB scripts/check_ui.py --case radar --evidence-dir "$(mktemp -d)/radar"
 .venv/bin/python -IB scripts/check_ui.py --case quant --evidence-dir "$(mktemp -d)/quant"
 ```

@@ -757,6 +757,162 @@ class WorkbenchV2Tests(unittest.TestCase):
 
 
 class GuanshiV21CapabilitiesTests(unittest.TestCase):
+    def _experience_workspace(self, day=3):
+        from contextlib import closing
+        import db_backend
+        db = self.enterContext(closing(db_backend.connect_sqlite(":memory:")))
+        now = datetime(2026, 12, day, 11, 35, tzinfo=SHANGHAI)
+        feed = FakeMarketFeed(now, now.date().isoformat())
+        workbench_v2.ensure_v2_schema(db, feed=feed)
+        return db, feed
+
+    def test_watch_near_without_evidence_and_missing_price(self):
+        db, feed = self._experience_workspace()
+        code = "sh.688256"
+        db.execute("UPDATE v2_watchlist SET added_price=600 WHERE code=?", (code,))
+        workbench_v2.save_trade_plan(db, dict(code=code, direction="buy_dip", trigger_price=600,
+                                     stop_price=550, quantity=200, target_date="2026-12-04"), feed=feed)
+        def watch():
+            return next(r for r in workbench_v2.get_watchlist(db, feed=feed) if r["code"] == code)
+        for price in (640, 600.50, 600, 640):
+            self._sc_set_quote(feed, datetime(2026, 12, 4, 10, 10, tzinfo=SHANGHAI), price)
+            feed.quotes[code]["low"] = price
+            row = watch()
+            self.assertEqual(row["plan_badge"]["near"], price != 640)
+            self.assertEqual(row["plan_badge"]["triggered_today"], price == 600)
+            if price != 640:
+                self.assertEqual(row["radar_tag"], "接近计划价" if price == 600.50 else "已达计划价")
+        with patch.object(feed, "batch_quotes", return_value={}):
+            row = watch()
+            for field in ("price", "pct_change", "since_added_pct", "radar_tag"):
+                self.assertIsNone(row[field])
+            self.assertIsNone(row["plan_badge"]["gap_pct"])
+            check = workbench_v2.get_daily_review(db, feed=feed)["checkup"]
+            self.assertEqual(len(check), db.execute("SELECT COUNT(*) FROM v2_watchlist").fetchone()[0])
+            self.assertTrue(all(r["unavailable"] for r in check))
+        self.assertEqual(watch()["price"], 640)
+
+    def test_review_lunch_previous_snapshot_not_todays_close(self):
+        db, feed = self._experience_workspace(16)
+        self._sc_insert_snap(db, "2026-12-15", 599)
+        for day, n, exact in [(None,1,False), ("2026-12-16",0,False), ("2026-12-15",1,True)]:
+            data = workbench_v2.get_daily_review(db, feed=feed, date_str=day)
+            cc = data["closing_candidates"]
+            self.assertEqual(len(cc["items"]), n)
+            self.assertEqual(cc["exact_date_found"], exact)
+            if n:
+                self.assertEqual(cc["snapshot_date"], "2026-12-15")
+            if not exact:
+                self.assertTrue(data["before_close"])
+                self.assertFalse(data["can_save_close"])
+
+    def test_scorecard_rows_reconcile_all_and_settled_denominators(self):
+        db, feed = self._experience_workspace(21)
+        days = [f"2026-12-{d:02}" for d in (1,2,3,4,7,8,9,10,11,14,15,16,17,18,21)]
+        self._sc_set_bars(feed,[dict(date=d, open=600, high=601, low=599, close=600, volume=5000) for d in days])
+        for d in days[:8]:
+            self._sc_insert_snap(db, d, 600)
+        db.execute("UPDATE v2_candidate_snapshots SET affordable_flag=0 WHERE snapshot_date=?", (days[0],))
+        for cutoff, settled in [(days[4],0), (days[5],1), (days[-1],8)]:
+            with self.subTest(cutoff=cutoff):
+                sc = workbench_v2.get_candidate_maturity_scorecard(db, cutoff_date=cutoff,feed=feed)
+                h = sc["horizons"][0]
+                rows = sc["snapshot_checks"]
+                self.assertEqual(len(rows),sc["total_snapshots"])
+                self.assertEqual(sum(r["affordable"] for r in rows), sc["affordable_count"])
+                self.assertEqual(sum(r["followed"] for r in rows), sc["execution_split"]["followed_count"])
+                self.assertEqual(h["settled_count"],settled)
+                self.assertEqual(sum(r["5"].startswith("已结算") for r in rows),settled)
+                self.assertEqual(h["settled_count"]+h["unmatured_count"]+h["missing_quote_count"]+
+                                 h["calendar_unconfirmed_count"], len(rows))
+                self.assertEqual(h["affordable_matured_ratio_pct"], None if settled==0 else round((settled-1)*100/settled,1))
+        self.assertEqual((sc["affordable_count"],sc["total_snapshots"]), (7,8))
+
+    def test_review_preserves_union_across_batch_boundary(self):
+        import copy
+        db, feed = self._experience_workspace()
+        sample = feed.stock_chart("sh.688256")
+        def chart(code, *args, **kwargs):
+            return dict(copy.deepcopy(sample), code=code)
+        feed.stock_chart = chart
+        db.execute("DELETE FROM v2_watchlist")
+        codes = set()
+        for i in range(27):
+            code = f"sh.{601100+i}"
+            codes.add(code)
+            feed.quotes[code] = dict(feed.quotes["sh.688256"], code=code, name=code)
+            db.execute("INSERT INTO v2_watchlist(code,name,note,added_price,added_at,sort_order) VALUES(?,?,'',599,?,?)",
+                       (code, code, "2026-10-01 15:00:00", i+1))
+            if len(codes) in (5,25,26,27):
+                for day in (None, sample["bars"][-2]["date"]):
+                    check = workbench_v2.get_daily_review(db, feed=feed, date_str=day)["checkup"]
+                    self.assertEqual({row["code"] for row in check}, codes)
+                    self.assertEqual(len(check), len(codes))
+                    self.assertTrue(all(r["total_score"] is not None for r in check))
+
+    def test_partial_sale_mixed_styles_preserves_order_profit_fees_and_shares(self):
+        db, feed = self._experience_workspace()
+        code = "sh.688256"
+        for day, side, price, qty, note in [(3,"buy",599,200,"回踩低吸"), (4,"buy",600,400,"突破追入"),
+                                             (7,"sell",620,400,"部分卖出")]:
+            self._sc_set_quote(feed, datetime(2026,12,day,10,10,tzinfo=SHANGHAI), price)
+            order = workbench_v2.submit_order(db, dict(code=code, side=side, quantity=qty, order_type="limit",
+                                              limit_price=price, note=note), feed=feed)["order"]
+            self.assertEqual(order["status"], "filled")
+        for _ in range(2):
+            a = workbench_v2.get_trading_analytics(db, feed=feed)["attribution"]
+            self.assertEqual((a["closed_trades"], a["total_realized_pnl"], a["total_fees"]), (1,7882.49,282.03))
+            row, = a["recent_closed"]
+            self.assertEqual((row["order_id"],row["pnl"],row["style"],row["partial"],row["hold_days"]),
+                             (order["id"],order["realized_pnl"],"混合来源",True,3.5))
+            self.assertEqual([(x["style"],x["quantity"]) for x in row["sources"]], [("回踩低吸",200),("突破追入",200)])
+        self.assertEqual(db.execute("SELECT quantity FROM v2_positions WHERE code=?", (code,)).fetchone()[0],200)
+
+    def test_mixed_cost_basis_even_if_sell_only_consumes_first_lot(self):
+        db, feed = self._experience_workspace()
+        for day, side, price, note in [(3,"buy",450,"回踩低吸"),(4,"buy",550,"突破追入"),(7,"sell",475,"减仓")]:
+            self._sc_set_quote(feed, datetime(2026,12,day,10,10,tzinfo=SHANGHAI),price)
+            workbench_v2.submit_order(db, dict(code="sh.688256",side=side,quantity=200,note=note),feed=feed)
+        row, = workbench_v2.get_trading_analytics(db, feed=feed)["attribution"]["recent_closed"]
+        self.assertLess(row["pnl"], 0)
+        self.assertEqual(row["style"], "混合来源")
+        self.assertEqual(len(row["cost_styles"]), 2)
+        self.assertEqual([s["quantity"] for s in row["sources"]], [200])
+
+    def test_plan_stop_partial_protection_and_unknown_exposure(self):
+        db, feed = self._experience_workspace()
+        code = "sh.688256"
+        self._sc_set_quote(feed, datetime(2026,12,3,10,10,tzinfo=SHANGHAI), 450)
+        feed.quotes[code]["industry"] = "—"
+        workbench_v2.save_trade_plan(db, dict(code=code, direction="buy_dip", trigger_price=440,
+                                     stop_price=390, quantity=200, target_date="2026-12-04"), feed=feed)
+        def analytics():
+            return workbench_v2.get_trading_analytics(db, feed=feed)
+        self.assertIsNone(analytics()["discipline"]["stop_loss_coverage_pct"])
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=1000), feed=feed)
+        data = analytics()
+        risk = data["portfolio_risk"]
+        self.assertEqual(risk["industry_exposure"][0]["industry"], "行业待确认")
+        self.assertNotIn("行业集中", str(risk["risk_warnings"]))
+        d = data["discipline"]
+        self.assertEqual((d["plan_stop_completion_pct"],d["stop_loss_coverage_pct"],d["executed_plans"]), (100,0,0))
+        workbench_v2.create_conditional_order(db, dict(code=code, quantity=200, cond_type="stop_loss",
+                                              trigger_price=350),feed=feed)
+        d = analytics()["discipline"]
+        self.assertEqual(d["protection"][0]["protected_qty"], 200)
+        self.assertEqual(d["stop_loss_coverage_pct"], 0)
+        cond_id = db.execute("SELECT id FROM v2_conditional_orders").fetchone()[0]
+        workbench_v2.cancel_conditional_order(db, cond_id, feed=feed)
+        self.assertEqual(analytics()["discipline"]["protection"][0]["protected_qty"], 0)
+        self._sc_set_quote(feed, datetime(2026,12,4,10,10,tzinfo=SHANGHAI), 450)
+        workbench_v2.create_conditional_order(db, dict(code=code, quantity=1000, cond_type="stop_loss",
+                                              trigger_price=350),feed=feed)
+        self.assertEqual(analytics()["discipline"]["fully_protected"], 1)
+        workbench_v2.submit_order(db, dict(code=code, side="sell", quantity=1000,
+                                  order_type="limit", limit_price=470),feed=feed)
+        guard = analytics()["discipline"]["protection"][0]
+        self.assertEqual((guard["configured_qty"], guard["protected_qty"], guard["sellable_qty"]), (1000,0,0))
+
     def test_v21_bracket_oco_trailing_stop_breakout_and_plan_conversion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "v21_cond.sqlite3"
@@ -1138,7 +1294,7 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 self.assertEqual(ana["attribution"]["win_rate_pct"], 100.0)
                 self.assertGreaterEqual(len(ana["portfolio_risk"]["industry_exposure"]), 2)
                 self.assertEqual(len(ana["portfolio_risk"]["correlation"]["matrix"]), 2)
-                self.assertTrue(any("裸奔持仓提醒" in w for w in ana["portfolio_risk"]["risk_warnings"]))
+                self.assertTrue(any("未设保护条件" in w for w in ana["portfolio_risk"]["risk_warnings"]))
 
     def test_v21_tool_calling_ai_copilot_and_local_fallback(self) -> None:
         from unittest.mock import patch

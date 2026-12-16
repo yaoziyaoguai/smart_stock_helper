@@ -204,6 +204,27 @@ class _KeepAliveHandler(BaseHTTPRequestHandler):
 
 
 class FeedPerfTests(unittest.TestCase):
+    def test_breadth_requires_complete_same_day_markets_and_preserves_zero(self):
+        feed = market_feed.MarketFeed()
+        sh = dict(f12="000001", f104=0, f105=400, f106=0, f124=1764831600, f3=1.02)
+        sz = dict(sh, f12="399001", f104=270, f105=0)
+        for rows, ok in [([sh, sz], True), ([sh], False), ([sh, dict(sz, f106=None)], False),
+                         ([sh, dict(sz, f124=1764745200)], False), ([sh, sh, sz], False)]:
+            def load(url, **kwargs):
+                return {"data": {"diff": rows if "ulist" in url else []}}
+            with self.subTest(rows=rows), mock.patch.object(feed, "_get_em_json", side_effect=load), \
+                    mock.patch.object(feed, "_fetch_qq_sectors", return_value=([], [])):
+                breadth = feed._load_overview()["breadth"]
+                if ok:
+                    self.assertEqual([breadth[k] for k in ("up_count","down_count","flat_count")], [270,400,0])
+                    self.assertIsNotNone(breadth["temperature"])
+                else:
+                    for key in ("up_count","down_count","flat_count","temperature","suggested_pos_cap_pct"):
+                        self.assertIsNone(breadth[key])
+        leading, lagging = market_feed._build_qq_sectors({"sh515880": "~".join([""]*32+["2.93"])})
+        self.assertEqual(len(leading)+len(lagging),1)
+        self.assertFalse((leading+lagging)[0].get("leader_name"))
+
     def test_keepalive_pool_reuses_socket_decompresses_gzip_and_retries_stale(self):
         srv = _CountingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
         port = srv.server_address[1]
@@ -706,7 +727,9 @@ class FeedPerfTests(unittest.TestCase):
             self.assertEqual(len(ov["leading_sectors"]), 6)
             self.assertEqual(len(ov["lagging_sectors"]), 4)
             self.assertGreater(ov["leading_sectors"][0]["pct_change"], ov["lagging_sectors"][0]["pct_change"])
-            self.assertTrue(all(s["leader_code"] is not None for s in ov["leading_sectors"]))
+            self.assertTrue(all(s["leader_code"] is None and s["proxy"] for s in ov["leading_sectors"]))
+            self.assertFalse(ov["breadth"]["available"])
+            self.assertIsNone(ov["breadth"]["suggested_pos_cap_pct"])
 
             day_chart = feed.stock_chart("sh.600519", period="day", limit=40)
             self.assertEqual(len(day_chart["bars"]), 40)

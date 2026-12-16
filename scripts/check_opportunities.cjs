@@ -29,7 +29,7 @@ async function run() {
         allowLaunch = false;
         return route.continue();
       }
-      if (url.origin !== origin || (req.method()!=='GET' && !['/api/v2/quant/backtest','/api/v2/quant/selection'].includes(url.pathname))) {
+      if (url.origin !== origin || (req.method()!=='GET' && !['/api/v2/quant/backtest','/api/v2/quant/selection','/api/v2/quant/copy-order/preview'].includes(url.pathname))) {
         errors.push('unexpected '+url.pathname);
         return route.abort();
       }
@@ -56,6 +56,9 @@ async function run() {
     await find('.tn-budget [name=cash]').fill('30001');
     await click('.tn-budget [type=submit]');
     assert.match(await find(pick).textContent(),/688002/);
+    assert.match(await find('.tn-status').innerText(),/选出前跳过/);
+    await click('.tn-picks > details > summary');
+    assert.match(await find('.tn-picks > details').innerText(),/688001.*超过预算/);
     await click('.tn-list summary');
     await find('.tn-panel').scrollIntoViewIfNeeded();
     await snapshot('picks');
@@ -73,18 +76,20 @@ async function run() {
     const ready = '#qbt-result[data-outcome=ready]';
     await find(ready).waitFor();
     assert.equal(await find('#qbt-cash').inputValue(),'3.0001');
+    assert.match(await find('#qbt-budget-origin').innerText(),/今晚先看本金.*30,001.*单只上限 25%.*本次回测用/);
     assert.equal(requests.at(-1).initial_cash,30001);
     assert.equal(requests.at(-1).universe_mode,'active36');
     const dates = await find('.qbt-capital span').innerText();
     await snapshot('active');
-    let warning = '';
-    page.once('dialog', async dialog => {
-      warning = dialog.message();
-      await dialog.dismiss();
-    });
     const follow = find('[data-q-copy]').first();
     if (mobile) await follow.tap(); else await follow.click();
+    await find('#quant-copy-dialog[open] [data-qcopy-ready="1"]').waitFor();
+    const warning = await find('#quant-copy-dialog').innerText();
     assert.match(warning,/手动模拟盘总资产.*30,001/);
+    assert.match(warning,/股/);
+    assert.match(warning,/预估费用/);
+    await click('#qcopy-cancel');
+    assert.equal(await find('#quant-copy-dialog[open]').count(),0);
     await find('#qbt-scope').selectOption('weekly');
     assert.ok(await find('#qbt-launch-btn').isDisabled());
     await click('#qbt-run-btn');

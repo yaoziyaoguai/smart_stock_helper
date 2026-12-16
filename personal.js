@@ -14,8 +14,8 @@ const PersonalRecords = (() => {
 2026-12-09,,合计,沪A,600036,A01,,300,,3020.00,5.00,0.01,0,0,5.01,-3025.01
 2026-12-10,10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,0,6.60,3143.40`;
   let handoff = null;
-  function fromAction(id) {
-    handoff = id;
+  function fromAction(item) {
+    handoff = {owner:currentUser?.id, id:item.id, receipt:item.receipt_only && item.kind === 'price' ? item : null};
   }
 
   function fen(value) {
@@ -159,9 +159,11 @@ const PersonalRecords = (() => {
     const day = prior ? prior.business_at.slice(0,10) : event.observed_at.slice(0,10);
     const editor = byId('pr-editor');
     editor.innerHTML = `<form id="pr-report" class="v2-form-grid">
+      ${event?.late ? '<p>独立补记 · 原通知仍已过期，不改当时的决定。</p>' : ''}
+      <p>实际成交可独立导入。要归到某版计划，需有成交前已核验的该版到价提醒。</p>
       <div><b>${escapeHtml(data.account.alias)}</b> · ${event ? escapeHtml(event.reason) : '已登记的行动'} <a href="#actions?id=${encodeURIComponent(eventId)}">来源卡片</a></div>
       <div class="pr-fields">
-        <label class="v2-field">代码<input id="pr-code" required pattern="[0-9]{6}" inputmode="numeric" maxlength="6" value="${escapeHtml(codeOf(item))}" ${event && event.code ? 'readonly' : ''}></label>
+        <label class="v2-field">代码<input id="pr-code" required pattern="[0-9]{6}" inputmode="numeric" maxlength="6" value="${escapeHtml(codeOf(item))}" ${event?.code || prior?.code ? 'readonly' : ''}></label>
         <label class="v2-field">操作日期<input id="pr-date" type="date" value="${day}" required></label>
         <label class="v2-field">方向<select id="pr-side" required><option value="">请选择</option><option value="buy">买入</option><option value="sell">卖出</option></select></label>
         <label class="v2-field">本人选择<select id="pr-status">${Object.entries(reportNames).filter(([v]) => prior || v !== 'revoked').map(([v, name]) => `<option value="${v}">${name}</option>`).join('')}</select></label>
@@ -180,7 +182,7 @@ const PersonalRecords = (() => {
       e.preventDefault();
       const quantity = byId('pr-quantity').value;
       const price = byId('pr-price').value.trim();
-      save('report', {event_id:eventId, version:prior ? prior.version : 0, code:byId('pr-code').value,
+      save('report', {event_id:eventId, late_receipt:event?.late === true, version:prior ? prior.version : 0, code:byId('pr-code').value,
         side:byId('pr-side').value, status:byId('pr-status').value, business_at:byId('pr-date').value,
         quantity:quantity === '' ? null : Number(quantity), price:price === '' ? null : price, note:byId('pr-note').value});
     };
@@ -221,6 +223,10 @@ const PersonalRecords = (() => {
           <label class="v2-field">快照时间（上海）<input id="pr-as-at" type="datetime-local" step="1"></label>
           <label class="v2-field">成本口径<select id="pr-basis"><option value="">请选择</option><option value="inclusive">含费成本</option><option value="unknown">成本未知</option></select></label>
         </div><p>按「代码 数量 成本」粘贴。快照仅证明当时持仓，不推断成交或费用。</p></div>
+        <details><summary>交割单字段和均价怎么填</summary>
+          <p>按券商分笔明细填写日期、方向、证券代码、股数、成交价、成交额和费用。汇总均价可能已舍入，请用原始分笔，不要调整成交额凑数。</p>
+          <p>红利入账按分红，股息红利税补缴按补税，银证转入和转出按证券账户的入金和出金。预览时核对净发生额的正负与费用。</p>
+        </details>
         <p>仅导入脱敏内容，不要包含姓名、账号或联系方式。文件在本机解码，文本提交至当前工作台。</p>
         <label class="v2-field">CSV / TSV（UTF-8 或 GB18030）<input id="pr-file" type="file" accept=".csv,.tsv,.txt"></label>
         <span role="status" id="pr-file-status"></span>
@@ -389,7 +395,8 @@ const PersonalRecords = (() => {
   async function open(screen, seq) {
     const target = destination?.owner === currentUser?.id ? destination : null;
     destination = null;
-    const eventId = handoff;
+    const source = handoff?.owner === currentUser?.id ? handoff : null;
+    const eventId = source?.id;
     handoff = null;
     let revision = 0;
     const active = token => token === revision && navGeneration === seq && !redirectingToAuth;
@@ -516,7 +523,14 @@ const PersonalRecords = (() => {
       for (const button of body.querySelectorAll('[data-edit-report]')) {
         button.onclick = () => editReport(data,button.dataset.editReport,save);
       }
-      if (selectedEvent) editReport(data,selectedEvent,save);
+      if (selectedEvent) {
+        const receipt = selectedEvent === eventId ? source?.receipt : null;
+        if (receipt && !data.pending.some(item => item.id === selectedEvent) &&
+            !data.reports.some(item => item.event_id === selectedEvent)) {
+          data.pending.push({...receipt, late:true});
+        }
+        editReport(data,selectedEvent,save);
+      }
       const authorize = enabled => perform('coverage', {enabled, allow_query:enabled && byId('pr-query').checked,
         version:data.coverage.version}, () => load(account,null,null,{item:{target:'pr-coverage'}}));
       byId('pr-enable').onclick = () => authorize(true);
@@ -552,7 +566,8 @@ const PersonalRecords = (() => {
         });
       });
     }
-    await select(accounts.find(a => a.id===target?.item.account_id) || accounts[0], eventId, target);
+    const preferred = target?.item.account_id || source?.receipt?.receipt_account;
+    await select(accounts.find(a => a.id===preferred) || accounts[0], eventId, target);
     if (seq === navGeneration && parseRoute().params.get('view') === 'import') revealImport();
   }
 

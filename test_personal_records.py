@@ -246,6 +246,61 @@ class PersonalCases:
             self.assertEqual(sorted(workers.map(do, range(2))), [0, 3])
         self.assertEqual(self.book()["summary"]["realized_pnl_fen"], 11839)
 
+    def test_copy_preview_belongs_to_one_workspace_and_does_not_change_books(self):
+        import quant_auto
+        blocked = quant_auto.preview_copy_signal_to_manual(self.db, dict(code="sh.600519", weight_pct=25),
+                                                          feed=self.feed, owner="workspace-A")
+        self.assertEqual(blocked["block_code"], "target_valuation_degraded")
+        self.feed.quotes["sz.000001"] = dict(self.feed.quotes["sh.600519"], code="sz.000001", price=10,
+                                              name="样例", prev_close=10, open=10, high=10, low=10)
+        pv = quant_auto.preview_copy_signal_to_manual(self.db, dict(code="sz.000001", side="sell", quantity=100),
+                                                      feed=self.feed, owner="workspace-A")
+        self.assertTrue(pv["can_submit"], pv["block_reason"])
+        with self.assertRaises(quant_auto.CopyOrderStaleError):
+            quant_auto.copy_signal_to_manual(self.db, dict(confirm_token=pv["confirm_token"]), feed=self.feed,
+                                              owner="workspace-B")
+
+    def test_late_receipt_requires_matching_expired_notice_and_never_changes_decisions(self):
+        with db_backend.transaction(self.db):
+            ref = action_center.emit(self.db, "price", 15, 1, observed_at="2026-12-09 10:00:00",
+                                     code="sz.000001", reason="回看", delivery_key="notice-15",
+                                     valid_until="2026-12-09 15:00:00")
+        request = dict(event_id=ref, code="000001", side="buy", business_at="2026-12-09",
+                       status="reported", version=0)
+        with self.assertRaisesRegex(ValueError, "没有可关联"):
+            self.post("report", **request)
+        with self.assertRaisesRegex(ValueError, "没有可关联"):
+            self.post("report", **dict(request, code="600519"), late_receipt=True)
+        self.post("report", **request, late_receipt=True)
+        self.assertEqual(len(self.book()["reports"]),1)
+        self.assertTrue(any(r["kind"] == "待补凭证" and r["event_id"] == ref for r in self.book()["issues"]))
+        second = self.post("accounts", alias="另一账户")["account"]["id"]
+        with self.assertRaisesRegex(ValueError, "另一个个人账户"):
+            self.post("report", **request, account_id=second, late_receipt=True)
+        self.assertFalse(self.book(account_id=second)["reports"])
+        self.assertFalse(self.book()["entries"])
+        item = action_center.read(self.db, {"id": ref}, "2026-12-09 17:01:00")["items"][0]
+        self.assertIsNone(item["decision"])
+        self.assertTrue(item["receipt_only"])
+        self.assertEqual(item["receipt_account"], self.account_id)
+        self.post("report", **dict(request, status="revoked", version=1))
+        self.post("report", **request, account_id=second, late_receipt=True)
+        with self.assertRaisesRegex(ValueError, "另一个个人账户"):
+            self.post("report", **dict(request, version=2))
+        self.assertEqual(action_center.read(self.db, {"id": ref}, "2026-12-09 17:01:00")["items"][0]["receipt_account"], second)
+
+    def test_statement_aliases_and_rounded_average(self):
+        import personal_statements as statements
+        for label, expected in [("红利入账", "dividend"), ("银证转入", "deposit"), ("银证转出", "withdrawal")]:
+            row = statements._parse_row(dict(date="2026-12-03", direction=label, amount="60",
+                                        code="688256" if label == "红利入账" else ""), 2)
+            self.assertEqual(row["kind"], expected)
+        fields = dict(date="2026-12-03", time="10:10:00", code="688256", direction="买入",
+                      quantity="300", price="10.33", amount="3099", fee="5")
+        self.assertEqual(statements._parse_row(fields, 2)["kind"], "trade")
+        with self.assertRaisesRegex(ValueError, "均价"):
+            statements._parse_row(dict(fields,amount="3100"), 2)
+
     def test_report_pair_revoke_export_and_confirmed_delete(self):
         with db_backend.transaction(self.db):
             ids = [

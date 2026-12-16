@@ -351,6 +351,16 @@ async function checkQuant(page) {
     assert.equal(current.length, 2);
     for (const bot of current) {
       await open(bot.id);
+      const follow = detail.locator('[data-bot-copy]:enabled').first();
+      await activate(follow);
+      const preview = page.locator('#quant-copy-dialog[open] [data-qcopy-ready]');
+      await preview.waitFor();
+      assert.match(await preview.innerText(), /目标账户.*手动模拟/);
+      assert.match(await preview.innerText(), /预估费用/);
+      await capture(page,preview,bot.strategy_id+'-confirm');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('#quant-copy-dialog[open]').count(),0);
+      assert.ok(await follow.evaluate(el=>el===document.activeElement));
       const signals = bot.signals.filter(s => s.signal_date === '2026-11-16');
       const fills = signals.filter(s => s.status === 'filled');
       assert.ok(fills.length > 0);

@@ -927,51 +927,52 @@ def _board_label(code):
     return "其他板块"
 
 
-def _industries_map_for_day(db, day, *, has_table=None):
-    """单次查询加载截至 day 已生效且已观测的行业分类，消除摘要循环中的逐股查库。"""
+def _industry_time(value):
+    # 只知道日期时保守地按当日结束处理，避免把盘后披露带进盘中。
+    if len(value) == 10:
+        return datetime.combine(date.fromisoformat(value), day_time.max)
+    stamp = datetime.fromisoformat(value)
+    return stamp.astimezone(SHANGHAI).replace(tzinfo=None) if stamp.tzinfo else stamp
+
+
+def industry_labels(rows, day, *cutoffs):
+    """按上海时间选择各股在决策当时已生效、可见的最新有效行业。"""
+    limit = min(_industry_time(stamp) for stamp in (day, *cutoffs) if stamp is not None)
+    labels, ranks = {}, {}
+    for row in rows:
+        if row["industry"] in (None, "", "—", "未知") or row["effective_date"] > day:
+            continue
+        seen = _industry_time(row["observed_at"])
+        if seen > limit:
+            continue
+        code = row["code"]
+        rank = (row["effective_date"], seen)
+        if code not in ranks or rank > ranks[code]:
+            labels[code], ranks[code] = row, rank
+    return labels
+
+
+def stored_industries(db, day, *, as_of=None, has_table=None, archive_at=None):
     if has_table is False or (has_table is None and not _has_table(db, "industry_classifications")):
         return {}
-    rows = db.execute(
-        """
-        SELECT code, industry, standard, effective_date, source
-        FROM industry_classifications
-        WHERE effective_date <= ? AND observed_at <= ?
-        ORDER BY code ASC, effective_date DESC, observed_at DESC
-        """,
-        (day, day),
-    ).fetchall()
-    result = {}
-    for row in rows:
-        code = str(row["code"])
-        if code in result:
-            continue
-        result[code] = {
-            "industry": f"{row['industry']}（{row['standard']}）",
-            "source": str(row["source"]),
-            "effective_date": str(row["effective_date"]),
-        }
-    return result
+    if archive_at is None and _has_table(db, "archives"):
+        archive = db.execute("SELECT created FROM archives WHERE day=?", (day,)).fetchone()
+        archive_at = archive[0] if archive else None
+    rows = db.execute("""SELECT code,industry,standard,effective_date,observed_at,source
+                         FROM industry_classifications WHERE effective_date<=? ORDER BY standard""", (day,))
+    return industry_labels(rows, day, as_of, archive_at)
+
+
+def _industries_map_for_day(db, day, *, has_table=None, archive_at=None):
+    rows = stored_industries(db, day, has_table=has_table, archive_at=archive_at)
+    return {code: {"industry": f"{r['industry']}（{r['standard']}）", "source": r["source"],
+                   "effective_date": r["effective_date"]} for code, r in rows.items()}
 
 
 def _industry_for(db, code, day):
-    if not _has_table(db, "industry_classifications"):
-        return {"industry": "未知（未导入带生效日行业分类）", "source": None, "effective_date": None}
-    row = db.execute(
-        """
-        SELECT industry, standard, effective_date, source
-        FROM industry_classifications
-        WHERE code=? AND effective_date<=? AND observed_at<=?
-        ORDER BY effective_date DESC, observed_at DESC LIMIT 1
-        """,
-        (code, day, day),
-    ).fetchone()
-    if row is None:
-        return {"industry": "未知（未导入带生效日行业分类）", "source": None, "effective_date": None}
-    return {
-        "industry": f"{row['industry']}（{row['standard']}）",
-        "source": str(row["source"]),
-        "effective_date": str(row["effective_date"]),
-    }
+    return _industries_map_for_day(db, day).get(code, {
+        "industry": "未知（未导入带生效日行业分类）", "source": None, "effective_date": None,
+    })
 
 
 def _watchlist_adjusted_metrics(db, w_code, w_added, day, snap, by_code):
@@ -1731,7 +1732,7 @@ def report_digest(db, day, horizon=20):
     if type(horizon) is not int or horizon not in live_quant.HORIZONS:
         raise ValueError("观察期应为 5、20 或 120 个交易日")
     arch_row = db.execute(
-        "SELECT report, snapshot, (SELECT MAX(day) FROM archives) AS latest_day FROM archives WHERE day=?",
+        "SELECT report, snapshot, created, (SELECT MAX(day) FROM archives) AS latest_day FROM archives WHERE day=?",
         (day,),
     ).fetchone()
     if arch_row is None:
@@ -1759,7 +1760,8 @@ def report_digest(db, day, horizon=20):
         equity_basis = available_cash
         budget_basis = "historical_reference"
     cap_yuan = round(equity_basis * cap_pct / 100.0, 2) if equity_basis is not None else None
-    industries_map = _industries_map_for_day(db, day, has_table=("industry_classifications" in tables))
+    industries_map = _industries_map_for_day(db, day, has_table=("industry_classifications" in tables),
+                                             archive_at=arch_row["created"])
     unknown_ind = {"industry": "未知（未导入带生效日行业分类）", "source": None, "effective_date": None}
 
     def _evaluate_candidate(row):
@@ -1870,7 +1872,7 @@ def report_digest(db, day, horizon=20):
         "affordable_boards": _board_counts(affordable_shortlist),
         "candidate_count": len(shortlist),
         "affordable_count": len(affordable_shortlist),
-        "industry_note": "行业仅展示已导入且生效日与观测日均不晚于当日的分类记录，缺失一律标注未知，不按代码板块猜测行业。",
+        "industry_note": "行业仅展示当日已生效且归档时已知的分类记录，缺失一律标注未知，不按代码板块猜测行业。",
     }
 
     buys = sum(1 for item in shortlist if item["decision"] == "consider")
@@ -2843,6 +2845,13 @@ def cli():
     server.add_argument("--public-origin", default=os.environ.get("GUANSHI_PUBLIC_ORIGIN"), help="反向代理公开来源，如 https://stock.wangjinkun333.me")
     server.add_argument("--after", default="20:30", help="开始尝试采集的上海时间")
     server.add_argument("--no-schedule", action="store_true", help="关闭后台归档、行情预热、提醒巡检、收盘冻结与策略同步；手动请求仍可联网和写入")
+    server.add_argument("--hithink-dir", type=Path, help="从独立本机观测目录读取财报与行业资料")
+    server.add_argument("--hithink-shared", action="store_true", help="PostgreSQL 盘后资料，默认仅已登录管理员读取")
+    server.add_argument("--hithink-readers", help="已确认有权共享资料时，额外允许读取的用户编号，英文逗号分隔")
+    server.add_argument("--hithink-coverage", type=int, choices=(30,60,100,300), help="公共资料覆盖上限，默认固定 30 只")
+    server.add_argument("--hithink-limit", type=int, help="盘后任务每日请求上限，默认 60 次")
+    server.add_argument("--hithink-auto", action="store_true", help="交易日 17:15 后更新盘后资料，20:30 后留存二筛对照")
+    server.add_argument("--hithink-follow", help="明确查询公告的 1 至 10 只股票，逗号分隔")
     server.add_argument("--local-model", metavar="MODEL", help="用本机已安装且支持工具调用的 Ollama 模型查研究证据")
     for name in ("run", "_collect"):
         run = commands.add_parser(name)
@@ -2880,7 +2889,49 @@ def cli():
     cal_cmd.add_argument("--start", required=True)
     cal_cmd.add_argument("--end", required=True)
     commands.add_parser("status")
+    hithink = commands.add_parser("hithink-check", help="同花顺个人研究核对，不启动采集或写入账本")
+    hithink.add_argument("--codes", help="逗号分隔的 1 至 10 只 A 股，省略使用六只公开样本")
+    hithink.add_argument("--report", type=Path, help="可选，保存本机离线 HTML 报告，不覆盖原文件")
+    observe = commands.add_parser("hithink-observe", help="固定 30 只公开样本，独立核对收盘数据")
+    observe.add_argument("--directory", type=Path, required=True, help="本机私人观测目录")
+    daily = commands.add_parser("hithink-update", help="更新独立本机观测、行业指数和指定股票公告")
+    target = daily.add_mutually_exclusive_group(required=True)
+    target.add_argument("--directory", type=Path)
+    target.add_argument("--shared", action="store_true", help="仅在当前 PostgreSQL 库更新已启用的公共资料")
+    daily.add_argument("--coverage", type=int, choices=(30,60,100,300), default=30, help="公共池覆盖上限")
+    daily.add_argument("--follow", help="需关注公告的 1 至 10 只股票，逗号分隔")
+    daily.add_argument("--limit", type=int, default=60, help="盘后任务每日请求上限，默认 60 次")
+    daily.add_argument("--retry", action="store_true", help="重试失败、缺项或版本落后的任务，中断半小时后可恢复")
+    observe_flags = observe.add_mutually_exclusive_group()
+    observe_flags.add_argument("--status", action="store_true", help="仅查看历史进度，不联网")
+    observe_flags.add_argument("--retry", action="store_true", help="当日重试，另存一版，不覆盖前次结果")
     args = parser.parse_args()
+    if args.command == "hithink-update":
+        import hithink_daily
+        try:
+            target = db_backend.resolve_db_target(args.db) if args.shared else args.directory
+            if args.shared and not db_backend.is_postgres_target(target):
+                parser.error("--shared 要求配置 PostgreSQL")
+            status = hithink_daily.run(target, args.follow, args.retry, limit=args.limit, coverage=args.coverage)
+        except db_backend.psycopg.Error as exc:
+            parser.error("公共资料数据库访问失败 " + type(exc).__name__)
+        except (ValueError, OSError, EOFError, sqlite3.Error) as exc:
+            parser.error(str(exc))
+        raise SystemExit(status)
+    if args.command == "hithink-observe":
+        import hithink_observation
+        try:
+            status = hithink_observation.run(args.directory, retry=args.retry, status=args.status)
+        except (ValueError, OSError, EOFError, sqlite3.Error) as exc:
+            parser.error(str(exc))
+        raise SystemExit(status)
+    if args.command == "hithink-check":
+        import provider_hithink
+        try:
+            status = provider_hithink.run(provider_hithink.SAMPLE if args.codes is None else args.codes, args.report)
+        except (ValueError, OSError, EOFError) as exc:
+            parser.error(str(exc))
+        raise SystemExit(status)
     if args.command == "_finance":
         from provider_baostock import collect_finance
         print(json.dumps(collect_finance(args.code, iso_day(args.date)), ensure_ascii=False))
@@ -2903,6 +2954,13 @@ def cli():
             result = live_research.status(research_path)
         print(json.dumps(result, ensure_ascii=False))
         return
+    research_config = None
+    if args.command == "serve":
+        import hithink_daily
+        try:
+            research_config = hithink_daily.configure(args, path)
+        except (ValueError, OSError, EOFError, sqlite3.Error) as exc:
+            parser.error(str(exc))
     initialize(path)
     if args.command == "serve":
         from live_http import serve, parse_public_origin
@@ -2919,7 +2977,7 @@ def cli():
             if not args.no_schedule:
                 threading.Thread(target=scheduled, args=(path, after), daemon=True).start()
             serve(path, args.port, model=model, host=args.host, public_origin=args.public_origin,
-                  schedule_enabled=not args.no_schedule)
+                  schedule_enabled=not args.no_schedule, hithink=research_config)
         finally:
             if previous is None:
                 os.environ.pop("GUANSHI_PUBLIC_ORIGIN", None)

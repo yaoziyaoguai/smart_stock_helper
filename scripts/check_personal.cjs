@@ -64,10 +64,10 @@ async function entry(page) {
   await page.locator('#pr-alias:focus').waitFor();
   await create(page, '通勤账户');
   await page.locator('#pr-import[open]').waitFor();
-  await activate(page.locator('#pr-import summary'));
+  await activate(page.locator('#pr-import > summary'));
   await activate(page.locator('.lesson-replay'));
   for(let step=0;step<2;step++) await activate(page.locator('.lesson-coach [data-next]'));
-  await activate(page.locator('#pr-import summary[data-tour-focus]'));
+  await activate(page.locator('#pr-import > summary[data-tour-focus]'));
   await page.locator('#import-choice').waitFor();
   assert.equal(await page.locator('.lesson-coach,.lesson-ring,[data-tour-focus]').count(),0,'导入弹窗不能被教学遮挡');
   await activate(page.locator('#choice-real'));
@@ -87,7 +87,7 @@ async function choose(page, alias) {
 async function openImport(page) {
   const raw=page.locator('#pr-text');
   if (!await raw.isVisible()) {
-    await activate(page.locator('#pr-import summary'));
+    await activate(page.locator('#pr-import > summary'));
     await activate(page.locator('#choice-real'));
   }
   return raw;
@@ -249,7 +249,7 @@ async function correction(page,context) {
   assert.match(await page.locator('#pr-realized').innerText(),/118\.39/);
   await activate(page.locator('#pr-current'));
   await verifyProfit(page,'118.38');
-  await checkContextTour(page,activate,evidence,['[data-trade-tab=personal]','#pr-account','#pr-import summary']);
+  await checkContextTour(page,activate,evidence,['[data-trade-tab=personal]','#pr-account','#pr-import > summary']);
   const exported=page.waitForResponse(r=>r.url().startsWith(base+'export'));
   const download=new Promise(resolve=>page.on('download',resolve));
   await activate(page.locator('#pr-export'));

@@ -364,7 +364,23 @@ def run(view: str, home: Path, evidence: Path, case: str):
                        cwd=home, env=dict(os.environ, UI_TEST_PASSWORD=password, UI_TEST_INVITE=invite), check=True, timeout=120)
 
     with patch.object(market_feed, 'default_feed', return_value=feed):
-        port, stop = _start_test_server(path)
+        config = None
+        if case == 'daily':
+            from test_hithink_daily import observe, NOW
+            from hithink_daily import LocalResearch
+            from test_workday_experiment import seed_signals
+            for d in (7, 8):
+                observe(home / view, NOW.replace(day=d))
+            config = LocalResearch(home / view)
+            config.brief = partial(config.brief, clock=lambda: NOW.replace(day=8,hour=19))
+            feed.advance_clock(NOW.replace(day=8), '2026-12-08')
+            with closing(guanshi.connect(path)) as db, db:
+                seed_signals(db, '2026-12-07', {'sh.688003':8})
+                seed_signals(db, '2026-12-08', {'sh.600519':42})
+                db.execute("UPDATE v2_candidate_snapshots SET min_lot=100, min_lot_cost=4200 WHERE code='sh.600519'")
+                db.execute("DELETE FROM v2_watchlist")
+                db.execute("INSERT INTO v2_watchlist(code,name,added_at) VALUES('sh.600519','样本','2026-12-08')")
+        port, stop = _start_test_server(path, hithink=config)
         try:
             if case in ('tours', 'opportunities'):
                 import live_http
@@ -377,6 +393,11 @@ def run(view: str, home: Path, evidence: Path, case: str):
                     history = home / 'research.sqlite3'
                     if not history.exists():
                         build_history(history, 310)
+                    # 为历史研究样本提供独立的当日报价，不能用回测收盘价冒充跟单参考价。
+                    for i in range(1, 301):
+                        code = f"sz.{i:06}"
+                        quant_feed.quotes[code] = dict(quant_feed.quotes["sh.600036"], code=code,
+                                                       name=f"示例{i}", price=10.0)
                     with closing(guanshi.connect(path)) as db, db:
                         seed_signals(db, '2026-12-07', {CODES[2]: 8})
                         seed_signals(db, '2026-12-08', dict(zip(CODES, (93.47, 25, 8))))
@@ -398,6 +419,38 @@ def run(view: str, home: Path, evidence: Path, case: str):
                         assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0, table
                     bots = [tuple(row) for row in db.execute('SELECT initial_cash, cash FROM v2_quant_bots')]
                     assert bots == ([(30001, 30001)] if case == 'opportunities' else [])
+                    assert db.execute('SELECT cash FROM v2_account').fetchone()[0] == 1000000
+            elif case == 'daily':
+                before = config.path.read_bytes()
+                browse('check_hithink_daily.cjs')
+                assert config.path.read_bytes() == before
+                with closing(guanshi.connect(path)) as db:
+                    for table in ('v2_orders', 'v2_quant_orders', 'v2_quant_bots', 'v2_conditional_orders',
+                                  'v2_trade_plans', 'v2_price_alerts', 'auth_ai_usage'):
+                        assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0, table
+                    assert db.execute('SELECT cash FROM v2_account').fetchone()[0] == 1000000
+            elif case == 'hithink':
+                from hithink_observation import save
+                from provider_hithink import write_report
+                from test_hithink_observation import collect, NOW
+                from test_provider_hithink import collect as sample
+                from test_workday_experiment import seed_signals
+                with closing(guanshi.connect(path)) as db, db:
+                    seed_signals(db, '2026-12-07', {'sh.688003': 8})
+                    seed_signals(db, '2026-12-08', {'sh.600519': 93.47, 'sh.688256': 25})
+                    # seed_signals 的科创板样本默认 200 股，主板样本按 100 股和对应金额核验。
+                    db.execute("UPDATE v2_candidate_snapshots SET min_lot=100, min_lot_cost=signal_close*100 "
+                               "WHERE code='sh.600519'")
+                report = collect(NOW.replace(day=8))
+                report['rows'][0]['valuations']['name'] = '仅本机样本-7319'
+                _, daily = save(home / view, report)
+                detail = home / f'{view}-small.html'
+                write_report(sample(), detail)
+                browse('check_hithink.cjs', str(daily), str(detail))
+                with closing(guanshi.connect(path)) as db:
+                    for table in ('v2_orders', 'v2_quant_orders', 'v2_quant_bots', 'v2_conditional_orders',
+                                  'v2_trade_plans', 'v2_price_alerts', 'auth_ai_usage'):
+                        assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0, table
                     assert db.execute('SELECT cash FROM v2_account').fetchone()[0] == 1000000
             elif case == 'onboarding':
                 browse('check_onboarding.cjs')
@@ -467,7 +520,7 @@ def check_radar(feed, browse):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence-dir', required=True, type=Path)
-    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'opportunities', 'tours', 'ledger', 'latency', 'radar'), default='import')
+    parser.add_argument('--case', choices=('import', 'plan', 'risk', 'patrol', 'delivery', 'quant', 'ai', 'onboarding', 'selection', 'opportunities', 'hithink', 'daily', 'tours', 'ledger', 'latency', 'radar'), default='import')
     args = parser.parse_args()
     evidence = args.evidence_dir.resolve()
     evidence.mkdir(parents=True)

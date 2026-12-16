@@ -19,7 +19,8 @@ const PeriodicReview = (() => {
 
   // 只在当页内存中留住回看位置；切换登录身份或账户绝不沿用原账户展开的证据。
   let state;
-  function reset() { state = null; }
+  let summary = null;
+  function reset() { state = null; summary = null; }
   function select(id, day) {
     state = {owner:currentUser?.id, id, day, period:'month', horizon:5, reference:'gross', mode:currentMode,
       phase:'changes', filter:'all', expanded:new Set(), variant:'substitute', timing:'next_open', provenance:'live_frozen'};
@@ -171,10 +172,13 @@ const PeriodicReview = (() => {
   }
 
   async function simulation(screen, seq) {
-    const period = parseRoute().params.get('period') === 'month' ? 'month' : 'week';
+    const requested = parseRoute().params.get('period');
+    const period = ['week','month'].includes(requested) ? requested :
+      summary?.owner===currentUser?.id ? summary?.period || 'week' : 'week';
     const data = await api('/api/v2/simulation/review?period='+period);
     if (seq !== navGeneration || !await ActionCenter.sameSession(seq)) return;
     const money = value => value == null ? '待核对' : escapeHtml(fen(value))+' 元';
+    summary = {owner:currentUser?.id, period};
     const periods = [['week','本周'],['month','本月']];
     screen.innerHTML = `<section id="sim-summary" class="v2-card ac-panel">
       <div class="ac-line"><h2>手动模拟盘 · ${escapeHtml(data.start)} 至 ${escapeHtml(data.end)}</h2>
@@ -193,7 +197,7 @@ const PeriodicReview = (() => {
           <a href="#trade?tab=manual&order_id=${escapeHtml(r.id)}">${escapeHtml(r.day)}${r.estimated_day?'（推定）':''} · ${escapeHtml(r.name)} ${escapeHtml(r.code)} · ${r.side==='sell'?'卖出':'买入'} #${escapeHtml(r.id)}</a>
           <p>整单净现金 ${money(r.cash)} · 费用 ${money(r.fee)}${r.side==='sell'?' · 已实现盈亏 '+money(r.profit):''}</p></div>`).join('')}</details>`
         : '<p>这段时间还没有手动模拟成交。可以先核对计划，不需要导入真实账户。</p>'}
-      <div class="gs-tools"><a class="v2-btn" href="#review">核对我的计划</a>
+      <div class="gs-tools"><a class="v2-btn" href="#review?view=plans">核对我的计划</a>
         <a class="v2-btn" href="#trade?tab=analytics">看累计归因与持仓风险 →</a></div>
       <small>打开原单或完整分析时，模拟盘会照常更新挂单与持仓。本页只汇总已记录的成交。</small>
     </section>`;
@@ -203,9 +207,9 @@ const PeriodicReview = (() => {
     const {accounts} = await api('/api/v2/personal/accounts');
     if (!await ActionCenter.sameSession(seq)) return;
     if (!accounts.length) {
-      reset();
+      state = null;
       if (parseRoute().params.get('source') !== 'personal') return simulation(screen,seq);
-      screen.innerHTML = '<section class="v2-card ac-panel" id="periodic-empty"><h2>周月复盘</h2><p>尚未登记真实凭证。只核对计划无需开户。</p><a href="#personal">前往个人记录 →</a>　<a href="#review">核对计划</a>　<a href="#periodic?source=simulation">看模拟盘归因</a></section>';
+      screen.innerHTML = '<section class="v2-card ac-panel" id="periodic-empty"><h2>周月复盘</h2><p>尚未登记真实凭证。只核对计划无需开户。</p><a href="#personal">前往个人记录 →</a>　<a href="#review?view=plans">核对计划</a>　<a href="#periodic?source=simulation">看模拟盘归因</a></section>';
       return;
     }
     if (state?.owner !== currentUser?.id || !accounts.some(a => a.id === state?.id)) select(accounts[0].id,null);

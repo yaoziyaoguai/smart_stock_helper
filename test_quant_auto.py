@@ -1723,6 +1723,549 @@ class QuantAutoTests(unittest.TestCase):
                     quant_auto._load_live_stock_panel(self.feed, "zz500", extra_codes=held)
         self.assertIn(code, quant_auto._load_live_stock_panel(self.feed, "zz500").series)
 
+    def test_empty_confirmation_cannot_fall_back_to_direct_order(self):
+        for token in (None, "", "   "):
+            with self.subTest(token=token), self.assertRaises(quant_auto.CopyOrderStaleError):
+                quant_auto.copy_signal_to_manual(self.db, dict(code="sh.600036", confirm_token=token), feed=self.feed)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 0)
+
+    def test_copy_preview_rejects_undated_suspended_or_old_quote(self):
+        from unittest.mock import patch
+        code = "sh.600036"
+        detail = self.feed.stock_detail(code)
+        for gap, reason in [({"trade_date": None}, "stale_quote"), ({"trade_date":"2025-01-01"}, "stale_quote"),
+                            ({"tradable": False}, "suspended")]:
+            with self.subTest(gap=gap), patch.object(self.feed, "stock_detail", return_value=detail | gap):
+                preview = quant_auto.preview_copy_signal_to_manual(
+                    self.db, dict(code=code, side="buy", weight_pct=15), feed=self.feed)
+                self.assertFalse(preview["can_submit"])
+                self.assertIsNone(preview["confirm_token"])
+                self.assertEqual(preview["block_code"], reason)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0],0)
+
+    def test_confirmed_copy_rechecks_last_quote_and_locked_cash(self):
+        from unittest.mock import patch
+        code = "sh.600036"
+        for mutation in ("price", "cash"):
+            with self.subTest(mutation=mutation):
+                quote = self.feed.stock_detail
+                preview = quant_auto.preview_copy_signal_to_manual(
+                    self.db, dict(code=code, side="buy", weight_pct=15), feed=self.feed)
+                self.assertTrue(preview["can_submit"])
+                reads = []
+                def changed(symbol):
+                    q = quote(symbol)
+                    reads.append(symbol)
+                    if len(reads) == 2:
+                        if mutation == "price":
+                            q["price"] += 0.01
+                        else:
+                            self.db.execute("UPDATE v2_account SET cash=cash-1 WHERE id=1")
+                    return q
+                with patch.object(self.feed, "stock_detail", side_effect=changed):
+                    with self.assertRaisesRegex(ValueError, "跟单确认期间"):
+                        quant_auto.copy_signal_to_manual(self.db, dict(confirm_token=preview["confirm_token"]),
+                                                         feed=self.feed)
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 0)
+                if mutation == "cash":
+                    self.db.execute("UPDATE v2_account SET cash=cash+1 WHERE id=1")
+
+    def test_copy_order_unified_preview_confirmation_stale_guards_and_replay_idempotency(self):
+        """04 回归：统一无副作用试算、2%/25% 明示与放大提示、目标估值缺失禁比例跟单、过期/价资变动拦截、重放幂等与旧接口契约。"""
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import timedelta
+        import threading
+        from unittest.mock import patch as _patch
+
+        # 先建一个策略舱作为独立账本参照，全程严禁被手动跟单影响。
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation", "initial_cash": 200_000.0}, feed=self.feed)
+        bot_before = (
+            list(map(tuple, self.db.execute("SELECT * FROM v2_quant_bots ORDER BY id"))),
+            list(map(tuple, self.db.execute("SELECT * FROM v2_quant_orders ORDER BY id"))),
+            list(map(tuple, self.db.execute("SELECT * FROM v2_quant_nav ORDER BY bot_id, day"))),
+        )
+
+        # 使用固定价格 10.00 元的盘中可控行情，复现 100 万手动盘 25% -> 25,000 股、2% -> 放大至 5% 得 5,000 股。
+        feed = QuantFakeFeed(extra_day=True)
+        feed.now_dt = feed.now_dt.replace(hour=10, minute=30, second=0)
+        target_code = "sh.600036"
+        other_code = "sh.600900"
+        live_px = {target_code: 10.0, other_code: 20.0}
+        orig_detail = feed.stock_detail
+        orig_bq = feed.batch_quotes
+
+        def _ctrl_detail(code: str):
+            canon = market_feed.normalize_symbol(code)
+            d = dict(orig_detail(canon))
+            if canon in live_px:
+                d["price"] = live_px[canon]
+                d["prev_close"] = live_px[canon]
+                d["limit_up"] = round(live_px[canon] * 1.1, 2)
+                d["limit_down"] = round(live_px[canon] * 0.9, 2)
+                d["tradable"] = True
+            return d
+
+        def _ctrl_bq(codes):
+            out = {k: dict(v) for k, v in orig_bq(codes).items()}
+            for c, p in live_px.items():
+                if c in out:
+                    out[c]["price"] = p
+                    out[c]["prev_close"] = p
+            return out
+
+        with _patch.object(feed, "stock_detail", side_effect=_ctrl_detail), _patch.object(
+            feed, "batch_quotes", side_effect=_ctrl_bq
+        ):
+            # 1) 试算必须零写库副作用，且精确明示数量、金额、费用、来源本金与手动盘总资产差异。
+            changes_before = self.db.total_changes
+            pv25 = live_http.dispatch(
+                self.db,
+                "POST",
+                "/api/v2/quant/copy-order/preview",
+                {},
+                {
+                    "code": target_code,
+                    "side": "buy",
+                    "weight_pct": 25.0,
+                    "strategy_name": "多因子截面合成",
+                    "source_kind": "backtest",
+                    "source_label": "多因子截面合成",
+                    "source_date": feed.trade_date,
+                    "reference_capital": 30001,
+                },
+                feed=feed,
+            )
+            self.assertEqual(self.db.total_changes, changes_before)
+            self.assertTrue(pv25["can_submit"])
+            self.assertIsNotNone(pv25["confirm_token"])
+            self.assertEqual(pv25["quantity"], 25_000)
+            self.assertEqual(pv25["estimated_amount"], 250_000.0)
+            expected_fee_25 = workbench_v2.ledger_fee(target_code, "buy", 250_000.0, feed.trade_date)
+            self.assertEqual(pv25["estimated_fee"], expected_fee_25)
+            self.assertEqual(pv25["weight_adjusted"], "none")
+            self.assertTrue(any("手动模拟盘总资产" in w and "30,001" in w for w in pv25["warnings"]))
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 0)
+
+            # 2) 传入 2% 权重：按 5% 下限放大至 5,000 股（5 万元），且必须在试算结果中显式告警，仍零写库。
+            pv2 = live_http.dispatch(
+                self.db,
+                "POST",
+                "/api/v2/quant/copy-order/preview",
+                {},
+                {
+                    "code": target_code,
+                    "side": "buy",
+                    "weight_pct": 2.0,
+                    "strategy_name": bot["name"],
+                    "source_kind": "bot",
+                },
+                feed=feed,
+            )
+            self.assertEqual(self.db.total_changes, changes_before)
+            self.assertTrue(pv2["can_submit"])
+            self.assertEqual(pv2["raw_weight_pct"], 2.0)
+            self.assertEqual(pv2["effective_weight_pct"], 5.0)
+            self.assertEqual(pv2["weight_adjusted"], "raised_to_min")
+            self.assertEqual(pv2["quantity"], 5_000)
+            self.assertEqual(pv2["estimated_amount"], 50_000.0)
+            self.assertIn("放大", pv2["weight_adjust_note"])
+
+            # 3) 参数篡改、非整数数量防截断、NaN 权重与跨空间令牌隔离均必须拒绝且 0 下单。
+            for bad_qty in (100.9, 100.0, "100.5", True, -100, 0):
+                with self.subTest(bad_qty=bad_qty), self.assertRaises(ValueError):
+                    quant_auto.preview_copy_signal_to_manual(
+                        self.db, {"code": target_code, "side": "buy", "quantity": bad_qty}, feed=feed
+                    )
+                with self.subTest(bad_qty_direct=bad_qty), self.assertRaises(ValueError):
+                    quant_auto.copy_signal_to_manual(
+                        self.db, {"code": target_code, "side": "buy", "quantity": bad_qty}, feed=feed
+                    )
+            with self.assertRaises(ValueError):
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": other_code, "side": "buy", "confirm_token": pv2["confirm_token"]}, feed=feed
+                )
+            with self.assertRaises(ValueError):
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": target_code, "side": "buy", "weight_pct": 25.0, "confirm_token": pv2["confirm_token"]}, feed=feed
+                )
+            with self.assertRaises(ValueError):
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": target_code, "side": "buy", "weight_pct": float("nan"), "confirm_token": pv2["confirm_token"]}, feed=feed
+                )
+            with self.assertRaises(ValueError):
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": target_code, "side": "buy", "quantity": 100, "confirm_token": pv2["confirm_token"]}, feed=feed
+                )
+            with self.assertRaises(quant_auto.CopyOrderStaleError):
+                quant_auto.copy_signal_to_manual(
+                    self.db,
+                    {"code": target_code, "side": "buy", "confirm_token": pv2["confirm_token"]},
+                    feed=feed,
+                    owner="user:other",
+                )
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 0)
+
+            # 4) 确认过期（推进模拟时钟 61 秒，无需 sleep）必须拒绝且 0 下单。
+            pv_exp = quant_auto.preview_copy_signal_to_manual(
+                self.db, {"code": target_code, "side": "buy", "weight_pct": 10.0}, feed=feed
+            )
+            saved_now = feed.now_dt
+            feed.now_dt = saved_now + timedelta(seconds=61)
+            with self.assertRaises(quant_auto.CopyOrderStaleError) as exp_ctx:
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": target_code, "side": "buy", "confirm_token": pv_exp["confirm_token"]}, feed=feed
+                )
+            self.assertEqual(exp_ctx.exception.reason_code, "expired")
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 0)
+            feed.now_dt = saved_now
+
+            # 5) 确认期间价格变动（10.00 -> 10.50）必须中止下单并提示新旧价格，0 写单。
+            pv_px = quant_auto.preview_copy_signal_to_manual(
+                self.db, {"code": target_code, "side": "buy", "weight_pct": 10.0}, feed=feed
+            )
+            live_px[target_code] = 10.50
+            with self.assertRaises(quant_auto.CopyOrderStaleError) as px_ctx:
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": target_code, "side": "buy", "confirm_token": pv_px["confirm_token"]}, feed=feed
+                )
+            self.assertEqual(px_ctx.exception.reason_code, "changed")
+            self.assertIn("10.00", str(px_ctx.exception))
+            self.assertIn("10.50", str(px_ctx.exception))
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 0)
+            live_px[target_code] = 10.00
+
+            # 6) 确认期间可用资金变动必须中止下单并提示复核，0 写单。
+            pv_cash = quant_auto.preview_copy_signal_to_manual(
+                self.db, {"code": target_code, "side": "buy", "weight_pct": 10.0}, feed=feed
+            )
+            with guanshi.transaction(self.db):
+                self.db.execute("UPDATE v2_account SET cash = cash - 10000 WHERE id = 1")
+            with self.assertRaises(quant_auto.CopyOrderStaleError) as cash_ctx:
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": target_code, "side": "buy", "confirm_token": pv_cash["confirm_token"]}, feed=feed
+                )
+            self.assertEqual(cash_ctx.exception.reason_code, "changed")
+            self.assertIn("可用现金", str(cash_ctx.exception))
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 0)
+            with guanshi.transaction(self.db):
+                self.db.execute("UPDATE v2_account SET cash = cash + 10000 WHERE id = 1")
+
+            # 7) 正常确认提交 + 事后重放（含超时后重放）均幂等不重复下单。
+            res_first = live_http.dispatch(
+                self.db,
+                "POST",
+                "/api/v2/quant/copy-order",
+                {},
+                {
+                    "code": target_code,
+                    "side": "buy",
+                    "weight_pct": 25.0,
+                    "strategy_name": "多因子截面合成",
+                    "confirm_token": pv25["confirm_token"],
+                },
+                feed=feed,
+            )
+            self.assertFalse(res_first["replayed"])
+            self.assertEqual(res_first["order"]["quantity"], 25_000)
+            self.assertEqual(res_first["order"]["status"], "filled")
+            self.assertIn("一键跟单", res_first["order"]["note"])
+            cash_after_first = self.db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()[0]
+
+            # 立即重放 & 模拟时钟超过 60s 后再重放，必须始终返回同一原单且绝不再扣款下单。
+            feed.now_dt = saved_now + timedelta(seconds=120)
+            res_replay = live_http.dispatch(
+                self.db,
+                "POST",
+                "/api/v2/quant/copy-order",
+                {},
+                {"code": target_code, "side": "buy", "weight_pct": 25.0, "confirm_token": pv25["confirm_token"]},
+                feed=feed,
+            )
+            self.assertTrue(res_replay["replayed"])
+            self.assertEqual(res_replay["order"]["id"], res_first["order"]["id"])
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 1)
+            self.assertEqual(self.db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()[0], cash_after_first)
+            feed.now_dt = saved_now
+
+            # 8) 已有同股持仓后再试算：明确展示已有持仓与本次新增量；并发 4 线程提交同一 confirm_token 仅成交 1 笔。
+            pv_add = quant_auto.preview_copy_signal_to_manual(
+                self.db, {"code": target_code, "side": "buy", "weight_pct": 10.0}, feed=feed
+            )
+            self.assertTrue(pv_add["can_submit"])
+            self.assertEqual(pv_add["existing_position"]["quantity"], 25_000)
+            self.assertEqual(pv_add["projected_total_quantity"], 25_000 + pv_add["quantity"])
+            self.assertTrue(any("已持有" in w and "本次为新增买入" in w for w in pv_add["warnings"]))
+
+            submit_calls = [0]
+            submit_entered = threading.Event()
+            submit_release = threading.Event()
+            wait_lock = threading.Lock()
+            waiters = [0]
+            all_followers_waiting = threading.Event()
+
+            class _ObservedCopyEvent:
+                def __init__(self) -> None:
+                    self._ev = threading.Event()
+
+                def wait(self, timeout=None):
+                    with wait_lock:
+                        waiters[0] += 1
+                        if waiters[0] >= 3:
+                            all_followers_waiting.set()
+                    return self._ev.wait(timeout)
+
+                def set(self) -> None:
+                    self._ev.set()
+
+                def is_set(self) -> bool:
+                    return self._ev.is_set()
+
+            class _TrackedCopyFlight(quant_auto._PanelFlight):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.event = _ObservedCopyEvent()
+
+            orig_submit = workbench_v2.submit_order
+
+            def _slow_submit(conn, pl, *, feed=None, confirmed_copy=None):
+                submit_calls[0] += 1
+                submit_entered.set()
+                submit_release.wait(timeout=5.0)
+                return orig_submit(conn, pl, feed=feed, confirmed_copy=confirmed_copy)
+
+            with _patch.object(quant_auto, "_PanelFlight", _TrackedCopyFlight), _patch.object(
+                workbench_v2, "submit_order", side_effect=_slow_submit
+            ):
+                barrier = threading.Barrier(4)
+
+                def _concurrent_confirm():
+                    with guanshi.connect(self.db_path) as wdb:
+                        barrier.wait(timeout=5.0)
+                        return quant_auto.copy_signal_to_manual(
+                            wdb,
+                            {"code": target_code, "side": "buy", "confirm_token": pv_add["confirm_token"]},
+                            feed=feed,
+                        )
+
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    futs = [ex.submit(_concurrent_confirm) for _ in range(4)]
+                    try:
+                        self.assertTrue(submit_entered.wait(timeout=5.0))
+                        self.assertTrue(all_followers_waiting.wait(timeout=5.0))
+                    finally:
+                        submit_release.set()
+                    conc_results = [f.result() for f in futs]
+
+            self.assertEqual(waiters[0], 3)
+            self.assertEqual(submit_calls[0], 1)
+            self.assertEqual(len({r["order"]["id"] for r in conc_results}), 1)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 2)
+
+            # 9) 目标手动账户估值缺失（任一持仓缺报价 -> valuation_degraded=True）：
+            #    禁用按比例试算与旧接口比例提交；但旧接口传显式 quantity 仍保留合法契约。
+            def _degraded_bq(codes):
+                out = _ctrl_bq(codes)
+                out.pop(target_code, None)
+                return out
+
+            with _patch.object(feed, "batch_quotes", side_effect=_degraded_bq):
+                changes_deg = self.db.total_changes
+                pv_deg = live_http.dispatch(
+                    self.db,
+                    "POST",
+                    "/api/v2/quant/copy-order/preview",
+                    {},
+                    {"code": other_code, "side": "buy", "weight_pct": 15.0},
+                    feed=feed,
+                )
+                self.assertEqual(self.db.total_changes, changes_deg)
+                self.assertFalse(pv_deg["can_submit"])
+                self.assertEqual(pv_deg["block_code"], "target_valuation_degraded")
+                self.assertIsNone(pv_deg["confirm_token"])
+                self.assertIsNone(pv_deg["quantity"])
+                self.assertTrue(pv_deg["target_account"]["valuation_degraded"])
+
+                with self.assertRaisesRegex(ValueError, "禁用按比例跟单"):
+                    live_http.dispatch(
+                        self.db,
+                        "POST",
+                        "/api/v2/quant/copy-order",
+                        {},
+                        {"code": other_code, "side": "buy", "weight_pct": 15.0},
+                        feed=feed,
+                    )
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 2)
+
+                # 旧接口传显式 quantity（不依赖目标总资产比例）保留合法契约。
+                explicit_res = live_http.dispatch(
+                    self.db,
+                    "POST",
+                    "/api/v2/quant/copy-order",
+                    {},
+                    {"code": other_code, "side": "buy", "quantity": 100, "strategy_name": "手动指定"},
+                    feed=feed,
+                )
+                self.assertEqual(explicit_res["order"]["code"], other_code)
+                self.assertEqual(explicit_res["order"]["quantity"], 100)
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 3)
+
+            # 10) 休市预埋单试算应明示 2% 缓冲冻结额，且严格保留策略舱独立账本零改动。
+            feed.now_dt = feed.now_dt.replace(hour=20, minute=0)
+            pv_off = quant_auto.preview_copy_signal_to_manual(
+                self.db, {"code": other_code, "side": "buy", "weight_pct": 10.0}, feed=feed
+            )
+            self.assertTrue(pv_off["can_submit"])
+            self.assertTrue(pv_off["has_offhours_buffer"])
+            self.assertGreater(pv_off["frozen_cash_required"], pv_off["estimated_total_cost"])
+
+        bot_after = (
+            list(map(tuple, self.db.execute("SELECT * FROM v2_quant_bots ORDER BY id"))),
+            list(map(tuple, self.db.execute("SELECT * FROM v2_quant_orders ORDER BY id"))),
+            list(map(tuple, self.db.execute("SELECT * FROM v2_quant_nav ORDER BY bot_id, day"))),
+        )
+        self.assertEqual(bot_before, bot_after)
+
+    def test_bot_return_calibers_common_period_settled_live_and_legacy_zero_mutation(self):
+        """08 回归：同舱共同区间、已结算累计（含首日费）、最新报价估算三口径清晰自洽，旧舱含日期，缺价/恢复刷新不改旧曲线。"""
+        from unittest.mock import patch as _patch
+
+        # 构造一个含 D1/D2/D3 净值与首日建仓费的旧版只读舱，以及对应手动账户共同区间净值，复现三数正负不同但账本一致的场景。
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "multifactor_core", "initial_cash": 100_000.0}, feed=self.feed)
+        next_feed = QuantFakeFeed(extra_day=True)
+        bot = quant_auto.sync_bot(self.db, bot["id"], feed=next_feed)
+        self.assertGreater(bot["position_count"], 0)
+        bid = bot["id"]
+        held_code = bot["positions"][0]["code"]
+        held_qty = int(bot["positions"][0]["quantity"])
+
+        # 构造连续共同净值日（d0, d1, d2），使共同区间（d1->d2）为 +0.89%，已结算累计（相对 10 万本金）为 +0.87%，
+        # 并在 d3 报价下跌使最新报价估算为负，同时保留真实首日建仓费用。
+        d0, d1, d2 = "2026-11-12", "2026-11-13", "2026-11-16"
+        with guanshi.transaction(self.db):
+            self.db.execute(
+                "UPDATE v2_quant_bots SET execution_version='legacy-v1', started_date=?, last_run_date=? WHERE id=?",
+                (d0, d2, bid),
+            )
+            self.db.execute("DELETE FROM v2_quant_nav WHERE bot_id=?", (bid,))
+            self.db.execute(
+                "INSERT INTO v2_quant_nav(bot_id, day, equity, cash, market_value, return_pct, position_count, regime_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (bid, d1, 99_980.0, bot["cash"], round(99_980.0 - bot["cash"], 2), -0.02, bot["position_count"], "结算"),
+            )
+            self.db.execute(
+                "INSERT INTO v2_quant_nav(bot_id, day, equity, cash, market_value, return_pct, position_count, regime_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (bid, d2, 100_870.0, bot["cash"], round(100_870.0 - bot["cash"], 2), 0.87, bot["position_count"], "结算"),
+            )
+            self.db.execute("DELETE FROM v2_equity_curve")
+            self.db.execute(
+                "INSERT INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (d1, 1_000_000.0, 1_000_000.0, 0.0, 1.0, 4000.0, 1.0, f"{d1} 15:00:00"),
+            )
+            self.db.execute(
+                "INSERT INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (d2, 1_000_000.0, 1_000_000.0, 0.0, 1.0, 4000.0, 1.0, f"{d2} 15:00:00"),
+            )
+
+        nav_before = list(map(tuple, self.db.execute("SELECT * FROM v2_quant_nav WHERE bot_id=? ORDER BY day", (bid,))))
+        orig_bq = next_feed.batch_quotes
+
+        # 让持仓在最新报价日下跌，使最新估算收益为负（晚于最后结算日 d2）。
+        def _dropped_bq(codes):
+            out = {k: dict(v) for k, v in orig_bq(codes).items()}
+            for c, q in out.items():
+                q["price"] = round(float(q["price"]) * 0.92, 3)
+                q["trade_date"] = next_feed.trade_date
+            return out
+
+        with _patch.object(next_feed, "batch_quotes", side_effect=_dropped_bq):
+            before_changes = self.db.total_changes
+            ov = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+            self.assertEqual(self.db.total_changes, before_changes)
+
+        b_row = next(b for b in ov["bots"] if b["id"] == bid)
+        a_row = next(r for r in ov["arena"]["leaderboard"] if r.get("bot_id") == bid)
+        self.assertEqual(ov["arena"]["common_start_date"], d1)
+        self.assertEqual(ov["arena"]["common_end_date"], d2)
+        self.assertEqual(a_row["period_start_date"], d1)
+        self.assertEqual(a_row["period_end_date"], d2)
+        self.assertEqual(a_row["period_start_value"], 99_980.0)
+        self.assertEqual(a_row["period_end_value"], 100_870.0)
+        self.assertEqual(a_row["period_return_pct"], 0.89)
+        self.assertEqual(b_row["settled_date"], d2)
+        self.assertEqual(b_row["settled_equity"], 100_870.0)
+        self.assertEqual(b_row["settled_return_pct"], 0.87)
+        self.assertEqual(b_row["live_quote_date"], next_feed.trade_date)
+        self.assertLess(b_row["total_return_pct"], 0.0)
+        self.assertGreater(b_row["total_fees"], 0.0)
+        self.assertGreater(b_row["first_day_fee"], 0.0)
+        self.assertIsNotNone(b_row["first_trade_date"])
+        self.assertEqual(b_row["started_date"], d0)
+        self.assertEqual(a_row["settled_date"], d2)
+        self.assertEqual(a_row["settled_return_pct"], 0.87)
+        self.assertEqual(a_row["live_quote_date"], next_feed.trade_date)
+        self.assertEqual(a_row["total_fees"], b_row["total_fees"])
+
+        # 缺价与恢复报价刷新均不得改写历史净值曲线或既往已结算/共同区间收益。
+        with _patch.object(next_feed, "batch_quotes", side_effect=market_feed.MarketDataError("盘口暂缺")):
+            ov_miss = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+        b_miss = next(b for b in ov_miss["bots"] if b["id"] == bid)
+        a_miss = next(r for r in ov_miss["arena"]["leaderboard"] if r.get("bot_id") == bid)
+        self.assertTrue(b_miss["valuation_degraded"])
+        self.assertEqual(b_miss["settled_date"], d2)
+        self.assertEqual(b_miss["settled_return_pct"], 0.87)
+        self.assertEqual(a_miss["period_return_pct"], 0.89)
+
+        ov_rec = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
+        b_rec = next(b for b in ov_rec["bots"] if b["id"] == bid)
+        a_rec = next(r for r in ov_rec["arena"]["leaderboard"] if r.get("bot_id") == bid)
+        self.assertFalse(b_rec["valuation_degraded"])
+        self.assertEqual(b_rec["settled_return_pct"], 0.87)
+        self.assertEqual(a_rec["period_return_pct"], 0.89)
+        self.assertEqual(
+            nav_before,
+            list(map(tuple, self.db.execute("SELECT * FROM v2_quant_nav WHERE bot_id=? ORDER BY day", (bid,)))),
+        )
+        self.assertEqual(held_code, b_rec["positions"][0]["code"])
+        self.assertEqual(held_qty, b_rec["positions"][0]["quantity"])
+
+    def test_strategy_showcase_signal_precision_counts_and_period_excess_fields(self):
+        """09 回归：策略卡与回测返回完整信号数、统一 1 位小数权重，且区间累计超额与起止日期、累计/基准收益严格对应。"""
+        quant_auto.invalidate_quant_caches()
+        ov = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=self.feed)
+        by_id = {s["id"]: s for s in ov["strategies"]}
+
+        # 多因子默认 max_positions=6：卡片必须保留全部信号（非后端截断为 3 只）且与回测详情 1 位小数权重一致。
+        mf_card = by_id["multifactor_core"]
+        mf_bt = quant_auto.run_portfolio_backtest(self.db, "multifactor_core", feed=self.feed)
+        self.assertEqual(mf_card["current_signals"], mf_bt["current_signals"])
+        self.assertGreater(len(mf_card["current_signals"]), 3)
+        for sig in mf_card["current_signals"]:
+            self.assertEqual(sig["target_weight_pct"], round(sig["target_weight_pct"], 1))
+
+        # 所有策略卡 metrics 均须带完整区间起止日与累计/基准收益，区间超额严格等于累计收益减去 ETF 基准收益（百分点）。
+        for sid, st in by_id.items():
+            m = st["metrics"]
+            self.assertIsNotNone(m, sid)
+            self.assertTrue(m["period_start"] and m["period_end"])
+            self.assertAlmostEqual(
+                m["excess_return_pct"],
+                round(m["total_return_pct"] - m["benchmark_return_pct"], 2),
+                places=1,
+            )
+
+        # 验证不同持仓只数（1 / 3 / 6 只）与均分权重均保持精确 1 位小数。
+        for max_pos in (1, 3, 6):
+            with self.subTest(max_positions=max_pos):
+                bt = quant_auto.run_portfolio_backtest(
+                    self.db,
+                    "multifactor_core",
+                    params={"max_positions": max_pos, "single_cap_pct": 100.0 if max_pos == 1 else 50.0},
+                    feed=self.feed,
+                )
+                self.assertLessEqual(len(bt["current_signals"]), max_pos)
+                if bt["current_signals"]:
+                    for sig in bt["current_signals"]:
+                        self.assertEqual(sig["target_weight_pct"], round(sig["target_weight_pct"], 1))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,10 +101,11 @@ const ActionCenter = (() => {
   function health(data, history) {
     const failed = Object.values(data.health.jobs).filter(job => job && ['failed', 'partial'].includes(job.status));
     const alerts = failed.map(job => job.reason);
-    if (data.windows.some(w => w.status === 'retry' || w.status === 'expired')) alerts.push('部分窗口缺少有效数据，请核对运行记录');
+    const missed = data.windows.filter(w => ['retry','expired'].includes(w.status));
+    if (missed.length) alerts.push(missed.map(w => `${w.day} ${windowNames[w.job]}${windowStates[w.status]}`).join(' · '));
     const times = [`最近成功：${data.last_success_at === null ? '暂无巡检记录' : data.last_success_at}`];
     if (!history) times.push(`下次窗口：${data.next_window === null ? '未排定' : data.next_window}`);
-    return `<summary>${alerts.length ? '部分检查未完成' : '检查状态'}</summary>
+    return `<summary>${failed.length ? '部分检查未完成' : missed.length ? '有待重试或过期的检查窗口' : '检查状态'}</summary>
       ${alerts.length ? `<strong class="ac-warn">${escapeHtml(alerts.join('；'))}</strong>` : ''}
       <span class="ac-time">${escapeHtml(times.join(' · '))}</span>`;
   }
@@ -194,8 +195,9 @@ const ActionCenter = (() => {
     const clock = (name, label, required) => `<label class="v2-field"><span>${label}</span>
       <input type="time" name="${name}" ${required ? 'required' : ''} value="${escapeHtml(s[name])}"></label>`;
     return `<details id="ac-preferences" class="v2-card ac-panel">
-      <summary>上班族模式 · ${s.enabled ? '已开启' : '已暂停'}</summary>
+      <summary>上班族定时检查 · ${s.enabled ? '已开启' : '已暂停'}${s.external ? '' : ' · 仅站内查看'}</summary>
       <form id="ac-settings" class="v2-form-grid">
+        <div class="ac-line"><span id="channel-brief" role="status"></span><a href="#settings?view=alerts">绑定与管理通知渠道</a></div>
         <label class="ac-check"><input type="checkbox" name="enabled" ${s.enabled ? 'checked' : ''}>启用定时检查</label>
         <div class="ac-fields">${Object.entries(windowNames).map(([k, v]) => clock(k, v, false)).join('')}</div>
         <div class="ac-time">上海时间，留空停用对应窗口。晨间只报新增或变化。</div>
@@ -205,7 +207,7 @@ const ActionCenter = (() => {
         <div class="ac-time">静默期合入下次摘要。重要条件独立于普通通知限额，站内保留全部记录。</div>
         <label class="v2-field"><span>关闭这些证券的持仓成本预警</span>
           <input id="ac-mute" name="mute" value="${escapeHtml(s.muted_codes.map(c => c.split('.').at(-1)).join('，'))}" placeholder="多个六位代码用逗号分开"></label>
-        <div class="ac-line"><span id="channel-brief" role="status"></span><a href="#settings?view=alerts">绑定与管理通知渠道</a><button class="v2-btn primary" type="submit">保存偏好</button></div>
+        <div class="ac-line"><button class="v2-btn primary" type="submit">保存偏好</button></div>
       </form></details>`;
   }
 
@@ -286,8 +288,11 @@ const ActionCenter = (() => {
       ${evidenceRows(data)}
       ${decision ? `<p data-current="${escapeHtml(decision.action)}" class="ac-choice">${choices[decision.action]} · ${escapeHtml(decision.created_at)} · 第 ${decision.version} 次记录
         ${decision.reason ? `<br>${escapeHtml(decision.reason)}` : ''}${decision.remind_at ? `<br>提醒时间 ${escapeHtml(decision.remind_at)}` : ''}</p>` : ''}
-      ${!day && !item.receipt_only && decision?.action === 'pending_reconcile' ? '<a id="ac-report" class="v2-btn" href="#personal">登记个人记录 →</a>' : ''}
-      ${item.receipt_only ? '<p>通知已过期，仅供回看。</p>' : day ? `<p>仅展示截至 ${escapeHtml(day)} 可见的记录。<a href="${escapeHtml(href(item.id))}">查看后续核实</a></p>` : `
+      ${!day && decision?.action === 'pending_reconcile' ? '<a id="ac-report" class="v2-btn" href="#personal">登记个人记录 →</a>' : ''}
+      ${item.receipt_only ? `<p>原通知已过期，仅供回看。补记不会重发提醒。</p>
+          ${!day && item.kind === 'price' && item.code && !['pending_reconcile','skip'].includes(decision?.action)
+            ? `<a id="ac-report" class="v2-btn" href="#personal">${item.receipt_account ? '已补记 · 查看记录' : '补记实际操作'}</a>`
+            : decision?.action==='skip' ? '当时选择了跳过。若实际成交，可在实盘记账中独立导入凭证。' : ''}` : day ? `<p>仅展示截至 ${escapeHtml(day)} 可见的记录。<a href="${escapeHtml(href(item.id))}">查看后续核实</a></p>` : `
         <div id="ac-decision" class="v2-form-grid">
           <div class="ac-line"><b>我的选择</b><small>不生成任何成交</small></div>
           <div class="ac-buttons"><button class="v2-btn" data-decision="read">标为已读</button>
@@ -303,7 +308,7 @@ const ActionCenter = (() => {
   function bindControls(root, seq, data) {
     const report = root.querySelector('#ac-report');
     if (report) report.onclick = event => {
-      if (!event.metaKey && !event.ctrlKey && !event.shiftKey) PersonalRecords.fromAction(data.items[0].id);
+      if (!event.metaKey && !event.ctrlKey && !event.shiftKey) PersonalRecords.fromAction(data.items[0]);
     };
     const form = root.querySelector('#ac-settings');
     async function save(block, endpoint, payload) {
@@ -351,6 +356,10 @@ const ActionCenter = (() => {
   }
 
   let previousCheck = null;
+  let lastList = null;
+  function resetList() {
+    lastList = previousCheck = null;
+  }
   async function open(screen, seq, params) {
     const day = params.get('as_of'), id = params.get('id');
     const query = new URLSearchParams();
@@ -381,10 +390,14 @@ const ActionCenter = (() => {
           ${data.checks.items.map((item,i) => `<a href="#personal" class="pr-jump" data-check="${i}">${escapeHtml(item.alias)} · ${escapeHtml(item.kind)} · ${escapeHtml(item.reason)} →</a>`).join('')}
           <small>同一行动计一次，现金与股数差异分别列出。</small></section>` : ''}
         ${day ? '' : '<div id="tonight-panel"></div>'}
-        <section class="v2-card ac-panel"><div class="ac-line"><h2>行动记录 <small>共 ${data.total} 条</small></h2>
-          <select id="ac-filter" aria-label="筛选行动"><option value="all">全部</option><option value="pending_only">待处理</option>
+        <section class="v2-card ac-panel"><div class="ac-line"><h2>行动记录 <small>${day ? '当时' : '现在'}待处理 ${data.items.filter(pending).length} 件 · 共 ${escapeHtml(data.total)} 条</small></h2>
+          <select id="ac-filter" aria-label="事件类型"><option value="all">全部类型</option>
             ${Object.entries(kinds).map(([value, name]) => `<option value="${value}">${name}</option>`).join('')}
-            <option value="expired">已过期</option><option value="deferred">已暂缓</option></select></div>
+          </select>
+          <select id="ac-state" aria-label="处理状态"><option value="all">全部状态</option>
+            <option value="pending_only">待处理</option><option value="expired">已过期</option><option value="deferred">已暂缓</option>
+          </select></div>
+          <p id="ac-count" role="status" class="ac-time"></p>
           <div id="ac-results"></div></section>`}</div>
         <aside>${coverage(data)}${day ? '' : settingsForm(data.settings)}${windows(data, day)}</aside></div></div>`;
     const center = byId('action-center');
@@ -406,7 +419,6 @@ const ActionCenter = (() => {
       };
       if (params.get('view') === 'schedule') {
         schedule.open = true;
-        schedule.scrollIntoView({block:'start'});
       }
     }
     for (const link of center.querySelectorAll('[data-manage]')) {
@@ -425,21 +437,53 @@ const ActionCenter = (() => {
     byId('ac-day').onchange = event => { location.hash = href(null, event.target.value); };
     if (!id) {
       const filter = byId('ac-filter');
+      const state = byId('ac-state');
       const results = byId('ac-results');
+      const restore = lastList && lastList.owner === currentUser?.id && lastList.day === day;
+      if (restore) {
+        filter.value = lastList.kind;
+        state.value = lastList.state;
+      }
       function show(expand) {
-        const k = filter.value;
-        const rows = data.items.filter(item => k === 'all' || (k === 'pending_only' && pending(item))
-          || (k === 'expired' && item.expired) || (k === 'deferred' && item.deferred) || item.kind === k);
+        const kind = filter.value;
+        lastList = {owner:currentUser?.id,day,kind,state:state.value,expand};
+        const rows = data.items.filter(item => (kind === 'all' || item.kind === kind)
+          && (state.value === 'all' || (state.value === 'pending_only' && pending(item))
+            || (state.value === 'expired' && item.expired) || (state.value === 'deferred' && item.deferred)));
+        byId('ac-count').textContent = `本次筛选 ${rows.length} 条 · 待处理 ${rows.filter(pending).length} · 已过期 ${rows.filter(i => i.expired).length}`;
         results.innerHTML = rows.length ? (expand ? rows : rows.slice(0, 3)).map(i => row(i, day)).join('')
-          : '<p class="ac-time">此范围暂无记录</p>';
+          : `<p class="ac-time">${data.total ? '这些条件下没有记录' : '还没有行动记录'}</p>`;
+        if (kind !== 'all' || state.value !== 'all') {
+          const clear = document.createElement('button');
+          clear.className = 'v2-btn sm';
+          clear.textContent = '清除筛选';
+          clear.onclick = () => {
+            filter.value = state.value = 'all';
+            show(false);
+            filter.focus();
+          };
+          results.append(clear);
+        }
+        if (!rows.length && state.value !== 'expired' && data.items.some(i=>i.expired)) {
+          const expired = document.createElement('button');
+          expired.className = 'v2-btn sm';
+          expired.textContent = '查看过期记录';
+          expired.onclick = () => {
+            filter.value = 'all';
+            state.value = 'expired';
+            show(false);
+            state.focus();
+          };
+          results.append(expired);
+        }
         if (rows.length > 3) {
           results.insertAdjacentHTML('beforeend', `<button class="v2-btn" data-expand>${expand ? '收起' : `展开其余 ${rows.length - 3} 条`}</button>`);
           results.querySelector('[data-expand]').onclick = () => show(!expand);
         }
         bindCopy(results);
       }
-      filter.onchange = () => show(false);
-      show(false);
+      filter.onchange = state.onchange = () => show(false);
+      show(restore && lastList.expand);
     } else bindCopy(center);
     bindControls(center, seq, data);
     const back = previousCheck;
@@ -455,6 +499,12 @@ const ActionCenter = (() => {
         link.scrollIntoView({block:'center'});
         return;
       }
+    }
+    if (schedule && params.get('view') === 'schedule') {
+      const heading = schedule.querySelector('summary');
+      heading.focus({preventScroll:true});
+      heading.scrollIntoView({block:'center'});
+      return;
     }
     byId('content').focus();
     window.scrollTo(0, 0);
@@ -493,5 +543,5 @@ const ActionCenter = (() => {
     }
   }
 
-  return {home, open, sameSession, planRule, bindRules, clearCache};
+  return {home, open, sameSession, planRule, bindRules, clearCache, resetList};
 })();

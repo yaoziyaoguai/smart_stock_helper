@@ -134,6 +134,10 @@ async function run(browser) {
       const archive = '#review-evidence';
       const group = archive+' details[data-ledger-snapshot-id="1"]';
       await click(archive+' > summary');
+      await click('#scorecard-checks > summary');
+      const record=find('#scorecard-checks tbody tr').filter({hasText:'688256'}).first();
+      await record.waitFor();
+      assert.match(await record.innerText(),/有/);
       await click(group+' > summary');
       const normalized = async item => (await item.innerText()).replaceAll(',','');
       assert.match(await normalized(find(group+' > summary')),/\+¥8149\.22/);

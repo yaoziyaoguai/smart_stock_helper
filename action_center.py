@@ -379,6 +379,8 @@ def read(db, query, stamp, owner='local'):
     refs = []
     if event_id is not None:
         item = items[0]
+        if item.get("receipt_only") and item["kind"] == "price" and cutoff == stamp:
+            item["receipt_account"] = personal_records.receipt_account(db, owner, event_id, stamp)
         refs = briefings.evidence(db,event_id,cutoff,owner)
         plan = None
         if item['evidence_ref'].startswith('plan:'):

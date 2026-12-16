@@ -115,18 +115,7 @@ def _load(db, cutoff, mode, horizon):
             codes.add(code)
             px = s["signal_close"]
             lot = s["min_lot"]
-            # 回填日再早，当时尚未看到的分类也不能算作已知行业。
-            observed_by = min(day + " 23:59:59", stamp)
-            label = next(
-                (
-                    r
-                    for r in classifications[code]
-                    if r["effective_date"] <= day
-                    and r["observed_at"].replace("T", " ")[:19] <= observed_by
-                    and r["industry"] not in ("", "—", "未知")
-                ),
-                None,
-            )
+            label = guanshi.industry_labels(classifications[code], day, stamp).get(code)
             candidates.append(
                 dict(
                     code=code,

@@ -28,7 +28,7 @@ from scripts import migrate_sqlite_to_pg
 from test_guanshi import snapshot as make_snapshot
 
 
-def _start_test_server(db_target, *, public_origin=None):
+def _start_test_server(db_target, *, public_origin=None, hithink=None):
     """在临时随机本机端口启动 live_http.serve 后台线程并返回 (port, base_stop_fn)。"""
     from http.server import ThreadingHTTPServer
 
@@ -44,7 +44,7 @@ def _start_test_server(db_target, *, public_origin=None):
     def run():
         ThreadingHTTPServer.__init__ = spy_init
         try:
-            live_http.serve(db_target, 0, host="127.0.0.1", public_origin=public_origin)
+            live_http.serve(db_target, 0, host="127.0.0.1", public_origin=public_origin, hithink=hithink)
         finally:
             ThreadingHTTPServer.__init__ = orig_init
 

@@ -645,6 +645,7 @@ function writeCache(key, data, ts = Date.now()) {
 }
 
 function invalidateDataCache() {
+  if (typeof HithinkView !== 'undefined') HithinkView.invalidateCache();
   cacheEpoch += 1;
   swrCache.clear();
   appliedBootSeq.clear();
@@ -655,6 +656,9 @@ function invalidateDataCache() {
 
 function resetClientSessionState() {
   Tonight.clear();
+  if (typeof HithinkView !== 'undefined') HithinkView.clear();
+  SelectionLab.reset();
+  ActionCenter.resetList();
   clearTimeout(screenerSearchTimer);
   resetScreener();
   screenerPool = 'hs300';
@@ -937,6 +941,36 @@ function prefetchStock(code, period = currentPeriod, mode = currentMode, needsBo
     });
 }
 
+// 未启用本机观测时，首屏和手动文件核对均不增加资源请求。
+const researchAssets = new Map();
+function loadResearchAsset(file) {
+  if (!researchAssets.has(file)) {
+    const task = new Promise((resolve, reject) => {
+      const style = file.endsWith('.css');
+      const el = document.createElement(style ? 'link' : 'script');
+      if (style) {
+        el.rel = 'stylesheet';
+        el.href = file;
+      } else el.src = file;
+      el.onload = () => resolve();
+      el.onerror = () => {
+        researchAssets.delete(file);
+        el.remove();
+        reject(new Error('本机研究组件加载失败'));
+      };
+      document.head.appendChild(el);
+    });
+    researchAssets.set(file, task);
+  }
+  return researchAssets.get(file);
+}
+
+async function readLocalResearch() {
+  const files = ['hithink_portfolio.css', 'hithink_research.css', 'hithink_portfolio.js', 'hithink_research.js'];
+  const [data] = await Promise.all([api('/api/v2/hithink/brief'), ...files.map(loadResearchAsset)]);
+  return data;
+}
+
 function ensureSession() {
   if (sessionChecked) return Promise.resolve(true);
   if (sessionPromise) return sessionPromise;
@@ -977,6 +1011,9 @@ function ensureSession() {
           badge.hidden = false;
         }
         if (logoutBtn) logoutBtn.hidden = false;
+      }
+      if (session.hithink_local && typeof HithinkView !== 'undefined') {
+        HithinkView.enableCache(readLocalResearch, currentUser?.id ?? null);
       }
       Onboarding.start(session);
       return true;
@@ -1228,13 +1265,19 @@ function renderSessionExpectHtml(sess, isCond = false) {
   return '<div class="session-expect-bar queue">🌙 <b>当前已休市（7×24 预埋模式）</b>：提交后作为隔夜预埋单冻结资金/股数，于下一交易日 09:30 开盘自动撮合。</div>';
 }
 
-function renderPatrolHealth({jobs, delivery}) {
+function renderPatrolHealth({jobs, delivery, hithink}) {
   const names = {patrol: '提醒巡检', freeze: '收盘冻结', strategy: '策略同步', daily: '日报'};
   const labels = {ok: '成功', partial: '部分缺失', failed: '失败', idle: '无待处理项'};
   const notice = delivery.unknown || delivery.sending || delivery.failed
     ? `<div class="pa-reason">投递结果未知 ${delivery.unknown} 条 · 发送中 ${delivery.sending} 条 · 失败 ${delivery.failed} 条，请在渠道侧核实后决定是否重发。</div>`
     : '';
-  return notice + Object.entries(names).map(([key, name]) => {
+  const study = hithink ? `<div data-job="hithink"><strong>盘后资料 · ${escapeHtml(hithink.note)}</strong>
+    <div>${escapeHtml([
+      hithink.at && '最近任务 '+hithink.at,
+      hithink.calls != null && `今日请求 ${hithink.calls}/${hithink.limit} 次`,
+      hithink.retry_at && '重试时间 '+hithink.retry_at,
+    ].filter(Boolean).join(' · '))}</div></div>` : '';
+  return notice + study + Object.entries(names).map(([key, name]) => {
     const job = jobs[key];
     if (job === null) return `<div data-job="${key}">${name} · 未运行或无记录</div>`;
     return `<div data-job="${key}">
@@ -1849,7 +1892,7 @@ function openQuickPlanModal(detail, score, position, minLot) {
           <span>目标执行日</span>
           <input type="date" id="qp-date" value="${escapeHtml(initDate)}" required>
         </label>
-        <label class="ac-check"><input type="checkbox" id="qp-notify">到价提醒（仅目标日）</label>
+        <label class="ac-check"><input type="checkbox" id="qp-notify">到价提醒（仅目标日）。未开启时，成交可独立记账，但缺少盘中触价证据</label>
       </div>
       <label class="v2-field">
         <span>计划依据与纪律</span>
@@ -2262,13 +2305,14 @@ function renderMarketStripHtml(overview) {
     </div>`;
   }).join('');
 
+  const proxySectors = overview.leading_sectors?.some(s => s.proxy);
   const sectorsHtml = (overview.leading_sectors || []).slice(0, 5).map(sec => `
     <span class="sector-chip">
       ${sec.board_code
         ? `<button type="button" class="sector-jump-btn" data-jump-sector="${escapeHtml(sec.board_code)}" title="点击穿透查看「${escapeHtml(sec.name)}」板块全部成分股评分">${escapeHtml(sec.name)}</button>`
         : `<strong>${escapeHtml(sec.name)}</strong>`}
       <b class="${signClass(sec.pct_change)}">${fmtPct(sec.pct_change)}</b>
-      ${sec.leader_code
+      ${sec.proxy ? `<small>ETF ${escapeHtml(sec.proxy)}</small>` : sec.leader_code
         ? `<button type="button" data-jump-stock="${escapeHtml(sec.leader_code)}">${escapeHtml(sec.leader_name)}</button>`
         : `<span class="flat">${escapeHtml(sec.leader_name)}</span>`}
     </span>
@@ -2280,6 +2324,7 @@ function renderMarketStripHtml(overview) {
         ? `<button type="button" class="sector-jump-btn" data-jump-sector="${escapeHtml(sec.board_code)}" title="点击查看「${escapeHtml(sec.name)}」板块成分股">${escapeHtml(sec.name)}</button>`
         : `<strong>${escapeHtml(sec.name)}</strong>`}
       <b class="${signClass(sec.pct_change)}">${fmtPct(sec.pct_change)}</b>
+      ${sec.proxy ? `<small>ETF ${escapeHtml(sec.proxy)}</small>` : ''}
     </span>
   `).join('');
   const defaultHint = !breadthAvail
@@ -2353,9 +2398,9 @@ function renderMarketStripHtml(overview) {
       </div>
     </section>
     <div class="v2-card sector-ribbon">
-      <span class="sector-ribbon-label">领涨主线</span>
+      <span class="sector-ribbon-label">${proxySectors ? 'ETF 参考' : '领涨主线'}</span>
       ${sectorsHtml || `<span class="flat">${sectorFallbackNote}</span>`}
-      ${lagHtml ? `<span class="sector-lag-sep" aria-hidden="true"></span><span class="sector-ribbon-label" style="color:var(--down-c)">领跌</span>${lagHtml}` : ''}
+      ${lagHtml ? `<span class="sector-lag-sep" aria-hidden="true"></span><span class="sector-ribbon-label" style="color:var(--down-c)">${proxySectors ? '相对落后' : '领跌'}</span>${lagHtml}` : ''}
       <span class="session-tag">
         <i class="session-dot${sess.is_trading_hours ? ' live' : ''}"></i>
         <span>${escapeHtml(overview.trade_date)} · ${escapeHtml(sess.label)}</span>
@@ -3766,8 +3811,17 @@ function beginWatchSwitchFeedback(screen, targetCode, targetName = '', source = 
 
 function consumePendingWatchFocus(screen, seq) {
   if (pendingWatchFocus?.seq !== seq) return false;
+  const showFinancials = pendingWatchFocus.report;
   pendingWatchFocus = null;
   if (Guide.active()) return false;
+  if (showFinancials) {
+    const evidence = screen.querySelector('#watch-hithink-slot .ht-watch-summary, #watch-hithink-slot [data-ht-miss]');
+    if (evidence) {
+      evidence.focus({preventScroll:true});
+      evidence.scrollIntoView({block:'start', behavior:'auto'});
+      return true;
+    }
+  }
   const banner = screen.querySelector('.stock-banner');
   if (!banner) return false;
   if (!isCompactWatchViewport()) {
@@ -3778,7 +3832,7 @@ function consumePendingWatchFocus(screen, seq) {
   return true;
 }
 
-function mountPartialWatch(screen, seq, boot, stock) {
+function mountPartialWatch(screen, seq, boot, stock, routeCtx = null, deepLinkArchive = null) {
   const detail = stock.detail;
   const unavailable = {day:'日 K 暂时无法获取', period:'当前周期图表暂时无法获取', quote:'个股报价暂时无法获取'};
   screen._watchShell = null;
@@ -3799,8 +3853,24 @@ function mountPartialWatch(screen, seq, boot, stock) {
         <a href="#trade" class="v2-btn">查看模拟账本</a><a href="#screener" class="v2-btn">选股雷达</a></div>
       <h3>自选与持仓</h3>
       <div class="partial-list" id="watch-rail-list">${[...list.values()].map(r=>`<a class="v2-btn" data-pick-code="${escapeHtml(r.code)}" href="#watch?code=${encodeURIComponent(r.code)}">${escapeHtml(r.name || r.code)} <small>${escapeHtml(r.code)}</small></a>`).join('') || '暂无自选和持仓'}</div>
-    </section>`;
+    </section>
+    <div id="watch-hithink-slot" data-ht-host="watch"></div>`;
   ActionCenter.home(byId('watch-actions'), seq, boot.overview.session);
+  if (typeof HithinkView !== 'undefined') {
+    const isHistoricalWatch = Boolean(
+      (routeCtx && routeCtx.requestedDate) || (deepLinkArchive && deepLinkArchive.target_code_record)
+    );
+    HithinkView.mountWatch(byId('watch-hithink-slot'), {
+      code: detail.code,
+      name,
+      referenceDate: detail.trade_date || boot.overview?.session?.today || '',
+      isHistorical: isHistoricalWatch,
+      requestedDate: routeCtx?.requestedDate || '',
+      ownerId: currentUser?.id ?? null,
+      isActive: () => seq === navGeneration && !redirectingToAuth && currentCode === detail.code,
+      onMessage: msg => showToast(msg),
+    });
+  }
   byId('retry-stock').onclick=()=>renderRoute(false);
   if (byId('back-day')) byId('back-day').onclick=()=>{currentPeriod='day';renderRoute(true)};
   consumePendingWatchFocus(screen,seq);
@@ -3821,7 +3891,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     }
   }
 
-  if (stockWs.unavailable) return mountPartialWatch(screen,seq,boot,stockWs);
+  if (stockWs.unavailable) return mountPartialWatch(screen,seq,boot,stockWs,routeCtx,deepLinkArchive);
   const detail = stockWs.detail;
   const score = stockWs.score;
   const lv = score.levels;
@@ -3883,7 +3953,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
             <div class="mobile-focus-actions">
               <button type="button" class="v2-btn sm" id="mob-focus-order-btn">试算模拟买入</button>
               <button type="button" class="v2-btn sm" id="mob-focus-plan-btn">记明日计划</button>
-              <button type="button" class="v2-btn sm" id="mob-focus-rail-btn">自选/持仓(${boot.watchlist.length})</button>
+              <button type="button" class="v2-btn sm" id="mob-focus-rail-btn">自选 ${boot.watchlist.length} · 持仓 ${boot.account.positions.length}</button>
             </div>
           </div>
 
@@ -3939,6 +4009,8 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
             <div class="fund-cell"><span>净利同比增速</span><strong class="${signClass(detail.net_profit_yoy)}">${fmtPct(detail.net_profit_yoy, 1)}</strong></div>
           </div>
         </div>
+
+        <div id="watch-hithink-slot" data-ht-host="watch"></div>
   `;
 
   const rightHtml = `
@@ -4090,14 +4162,14 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
         <aside class="v2-card rail-card" id="watch-rail-card" aria-label="快捷标的切换">
           <div class="rail-tabs">
             <button type="button" data-rail="watch" class="${railTab === 'watch' ? 'active' : ''}">自选 (${boot.watchlist.length})</button>
-            <button type="button" data-rail="pos" class="${railTab === 'pos' ? 'active' : ''}">持仓 (${boot.account.positions.length})</button>
+            <button type="button" data-rail="pos" class="${railTab === 'pos' ? 'active' : ''}">全部持仓 (${boot.account.positions.length})</button>
             <button type="button" data-rail="hot" class="${railTab === 'hot' ? 'active' : ''}">活跃榜</button>
           </div>
           <div class="rail-filter-bar" id="watch-rail-filters" ${railTab === 'watch' ? '' : 'hidden'}>
             <button type="button" class="rail-filter-pill${watchRailFilter === 'all' ? ' active' : ''}" data-rail-filter="all">全部</button>
             <button type="button" class="rail-filter-pill${watchRailFilter === 'signal' ? ' active' : ''}" data-rail-filter="signal" title="筛选触达低吸区、临近计划价、破止损位或提醒触发的自选股">重点信号</button>
             <button type="button" class="rail-filter-pill${watchRailFilter === 'plan' ? ' active' : ''}" data-rail-filter="plan" title="已制定待核验明日计划的自选股">有计划</button>
-            <button type="button" class="rail-filter-pill${watchRailFilter === 'pos' ? ' active' : ''}" data-rail-filter="pos" title="已持仓的自选股">已持仓</button>
+            <button type="button" class="rail-filter-pill${watchRailFilter === 'pos' ? ' active' : ''}" data-rail-filter="pos" title="已持仓的自选股">其中持仓 ${boot.watchlist.filter(w => w.in_position).length}</button>
           </div>
           <ul class="rail-list" id="watch-rail-list"></ul>
         </aside>
@@ -4132,6 +4204,21 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     catch (error) { logBackgroundWarning(error); showToast('当前浏览器无法记住看盘偏好'); }
   };
   Onboarding.mount(boot, detail);
+  if (typeof HithinkView !== 'undefined') {
+    const isHistoricalWatch = Boolean(
+      (routeCtx && routeCtx.requestedDate) || (deepLinkArchive && deepLinkArchive.target_code_record)
+    );
+    HithinkView.mountWatch(byId('watch-hithink-slot'), {
+      code: detail.code,
+      name: detail.name,
+      referenceDate: detail.trade_date || boot.overview?.session?.today || '',
+      isHistorical: isHistoricalWatch,
+      requestedDate: routeCtx?.requestedDate || '',
+      ownerId: currentUser?.id ?? null,
+      isActive: isActiveWatchView,
+      onMessage: msg => showToast(msg),
+    });
+  }
   byId('score-reading').ontoggle = ev => {
     if (ev.currentTarget.open) Onboarding.done('analysis');
   };
@@ -4165,7 +4252,8 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     name: w.name,
     price: w.code === detail.code ? detail.price : w.price,
     pct: w.code === detail.code ? detail.pct_change : w.pct_change,
-    badge: w.code === detail.code ? score.rating_label : w.rating_label,
+    badge: w.code === detail.code ? score.rating_label
+      : w.price == null ? '报价暂缺' : w.bar_scored ? w.rating_label : `快评 · ${w.rating_label}`,
     tone: w.code === detail.code ? score.rating_tone : w.rating_tone,
     radarTag: w.radar_tag || null,
     example: w.is_example,
@@ -4208,8 +4296,9 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       }
       rows = wList.map(toWatchRailRow);
     } else if (railTab === 'pos') {
+      const watched = new Set(boot.watchlist.map(row=>row.code));
       rows = boot.account.positions.map(p => ({
-        code: p.code, name: p.name, price: p.price, pct: p.pct_change, badge: `浮盈 ${fmtPct(p.pnl_pct, 1)}`, tone: p.pnl >= 0 ? 'bull' : 'bear', radarTag: p.sellable_qty === 0 ? 'T+1锁' : null, radarTone: 'neutral',
+        code: p.code, name: p.name, price: p.price, pct: p.pct_change, badge: `${watched.has(p.code) ? '' : '未自选 · '}浮盈 ${fmtPct(p.pnl_pct, 1)}`, tone: p.pnl >= 0 ? 'bull' : 'bear', radarTag: p.sellable_qty === 0 ? 'T+1锁' : null, radarTone: 'neutral',
       }));
     } else {
       if (!cachedHotPool) {
@@ -4312,7 +4401,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   }
 
   // 若首屏左栏含未带日K评分的快速快照，经 singleflight 去重同步 160 日 K 线全指标评分并写回缓存
-  if (Array.isArray(boot.watchlist) && boot.watchlist.some(w => !w.bar_scored)) {
+  if (!boot.watchChartsChecked && Array.isArray(boot.watchlist) && boot.watchlist.some(w => !w.bar_scored)) {
     const syncMode = currentMode;
     const syncEpoch = cacheEpoch;
     fetchCached('watchlist_bars:' + syncMode, '/api/v2/watchlist?' + new URLSearchParams({mode: syncMode}))
@@ -4320,6 +4409,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
         if (redirectingToAuth || syncEpoch !== cacheEpoch || !Array.isArray(res.items)) return;
         // 补齐本次快照内的评分，不延长账户有效期，也不覆盖之后取得的快照。
         boot.watchlist = res.items;
+        boot.watchChartsChecked = true;
         if (seq === navGeneration && currentMode === syncMode && cachedBootstrap === boot) paintRail();
       })
       .catch(logBackgroundWarning);
@@ -5730,7 +5820,13 @@ function mountReviewDom(screen, seq, rev, params) {
     ? Number(matchedCheckup.levels.stop_loss_price).toFixed(2)
     : '';
 
-  const checkupRows = rev.checkup.map(item => `
+  const unavailableCount = rev.checkup.filter(row => row.unavailable).length;
+  const quickCount = rev.checkup.filter(row => !row.unavailable && row.bar_scored === false).length;
+  const checkupRows = rev.checkup.map(item => item.unavailable ? `
+    <tr>
+      <td><a href="#watch?code=${encodeURIComponent(item.code)}">${escapeHtml(item.name)}</a> ${escapeHtml(item.code)}</td>
+      <td colspan="6">${escapeHtml(item.unavailable)} · 暂不评分</td>
+    </tr>` : `
     <tr>
       <td>
         <a href="#watch?code=${encodeURIComponent(item.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(item.name)}</a>
@@ -5740,7 +5836,7 @@ function mountReviewDom(screen, seq, rev, params) {
         <strong class="${signClass(item.pct_change)}">${fmtNum(item.price)}</strong>
         <div class="${signClass(item.pct_change)}" style="font-size:12px;font-weight:700">${fmtPct(item.pct_change)}</div>
       </td>
-      <td><span class="pill ${escapeHtml(item.rating_tone)}">${escapeHtml(item.total_score)}分 · ${escapeHtml(item.rating_label)}</span></td>
+      <td><span class="pill ${escapeHtml(item.rating_tone)}">${item.bar_scored === false ? '快评 ' : ''}${escapeHtml(item.total_score)}分 · ${escapeHtml(item.rating_label)}</span></td>
       <td>
         <div style="display:flex;gap:4px;flex-wrap:wrap">
           ${item.tags.map(t => `<span class="pill ${escapeHtml(t.tone)}">${escapeHtml(t.label)}</span>`).join('')}
@@ -5821,15 +5917,17 @@ function mountReviewDom(screen, seq, rev, params) {
   const filledCandidates = new Set(sc.execution_split.samples.map(sample => sample.snapshot_id));
   const ccNew = Array.isArray(cc.newly_entered) ? cc.newly_entered : [];
   const ccDrop = Array.isArray(cc.dropped_out) ? cc.dropped_out : [];
-  const hasExactCand = Boolean(cc.exact_date_found && ccItems.length > 0);
+  const candidateDay = cc.snapshot_date || cc.run_date;
+  const priorClose = candidateDay && candidateDay !== rev.trade_date;
+  const hasCandidateRows = Boolean(ccItems.length && (cc.exact_date_found || priorClose));
 
-  const newListHtml = !hasExactCand
+  const newListHtml = !hasCandidateRows
     ? `<div style="color:var(--text-sub)">${escapeHtml(cc.empty_reason || '该日期暂无收盘候选记录，不做跨期新进对比')}</div>`
     : (ccNew.length
       ? ccNew.map(it => `<div><a href="#watch?code=${encodeURIComponent(it.code)}" style="font-weight:700;text-decoration:none;color:var(--text)">#${it.rank} ${escapeHtml(it.name)}</a> <span class="pill bull">${fmtNum(it.total_score, 1)}分</span> · <span style="color:var(--text-sub)">${escapeHtml(it.entry_reason || it.rating_label)}</span></div>`).join('')
       : `<div style="color:var(--text-sub)">${cc.previous_snapshot_date ? '本期前排名单与上期一致，无新晋标的' : '首期候选基线建立后，下一交易日起自动对比新入选标的'}</div>`);
 
-  const dropListHtml = !hasExactCand
+  const dropListHtml = !hasCandidateRows
     ? `<div style="color:var(--text-sub)">当期无有效候选名单，不生成掉出解释</div>`
     : (ccDrop.length
       ? ccDrop.map(it => `<div><a href="#watch?code=${encodeURIComponent(it.code)}" style="font-weight:700;text-decoration:none;color:var(--text)">${escapeHtml(it.name)}</a> <small class="flat">(上期 #${it.prev_rank} · ${fmtNum(it.prev_score, 1)}分)</small> → <span class="down">${escapeHtml(it.drop_reason)}</span></div>`).join('')
@@ -5882,8 +5980,8 @@ function mountReviewDom(screen, seq, rev, params) {
     const hasBench = hasMat && h.avg_benchmark_return_pct !== null && h.avg_benchmark_return_pct !== undefined;
     const lfSt = h.live_frozen_stats || {};
     const bfSt = h.backfill_stats || {};
-    const lfTxt = `当晚存档 ${lfSt.settled_count ?? h.live_frozen_matured ?? '待核对'}/${lfSt.total_count ?? sc.live_frozen_snapshots ?? '待核对'} 笔${lfSt.avg_signal_return_pct !== null && lfSt.avg_signal_return_pct !== undefined ? ' (' + fmtPct(lfSt.avg_signal_return_pct) + ')' : ''}`;
-    const bfTxt = `事后补算 ${bfSt.settled_count ?? h.backfill_matured ?? '待核对'}/${bfSt.total_count ?? sc.backfill_snapshots ?? '待核对'} 笔${bfSt.avg_signal_return_pct !== null && bfSt.avg_signal_return_pct !== undefined ? ' (' + fmtPct(bfSt.avg_signal_return_pct) + ')' : ''}`;
+    const lfTxt = `当晚存档已结算 ${lfSt.settled_count ?? h.live_frozen_matured ?? '待核对'}/${lfSt.total_count ?? sc.live_frozen_snapshots ?? '待核对'} 笔${lfSt.avg_signal_return_pct !== null && lfSt.avg_signal_return_pct !== undefined ? ' (' + fmtPct(lfSt.avg_signal_return_pct) + ')' : ''}`;
+    const bfTxt = `事后补算已结算 ${bfSt.settled_count ?? h.backfill_matured ?? '待核对'}/${bfSt.total_count ?? sc.backfill_snapshots ?? '待核对'} 笔${bfSt.avg_signal_return_pct !== null && bfSt.avg_signal_return_pct !== undefined ? ' (' + fmtPct(bfSt.avg_signal_return_pct) + ')' : ''}`;
     return `
       <div class="scorecard-tile">
         <div class="scorecard-tile-head">
@@ -5894,7 +5992,7 @@ function mountReviewDom(screen, seq, rev, params) {
           <div><span>信号平均收益(同复权)</span><strong class="${hasMat ? signClass(h.avg_signal_return_pct) : ''}">${hasMat ? fmtPct(h.avg_signal_return_pct) : '待满期'}</strong></div>
           <div><span>较${escapeHtml(h.benchmark_name || sc.benchmark_name || '沪深300')}超额</span><strong class="${hasBench ? signClass(h.avg_excess_return_pct) : ''}">${hasBench ? fmtPct(h.avg_excess_return_pct) : (hasMat ? '基准缺失' : '—')}</strong></div>
           <div><span>正收益胜率</span><strong>${hasMat ? fmtNum(h.win_rate_pct, 1) + '%' : '—'}</strong></div>
-          <div><span>一手可买比例</span><strong>${hasMat && h.affordable_matured_ratio_pct !== null ? fmtNum(h.affordable_matured_ratio_pct, 1) + '%' : (sc.affordable_ratio_pct !== null && sc.affordable_ratio_pct !== undefined ? fmtNum(sc.affordable_ratio_pct, 1) + '%' : '—')}</strong></div>
+          <div><span>已结算中可买一手</span><strong>${hasMat && h.affordable_matured_ratio_pct != null ? `${escapeHtml(h.affordable_matured_count)}/${settledCnt} · ${fmtNum(h.affordable_matured_ratio_pct, 1)}%` : '尚不能计算'}</strong></div>
         </div>
         <div style="font-size:11px;color:var(--text-sub);margin-top:2px">${escapeHtml(lfTxt)} · ${escapeHtml(bfTxt)}</div>
       </div>
@@ -6047,7 +6145,7 @@ function mountReviewDom(screen, seq, rev, params) {
     <div class="scorecard-tile">
       <div class="scorecard-tile-head">
         <span>选股判断 vs 模拟执行逐笔对账（截止 ${escapeHtml(splitObj.cutoff_date || sc.cutoff_date || rev.trade_date)}）</span>
-        <span class="pill ${hasFollow ? 'bull' : 'neutral'}">候选 ${splitObj.followed_count || 0} 个 · 买入 ${followBuyCnt} 笔${followFillCnt == null ? '' : ` · 成交 ${followFillCnt} 笔`}</span>
+        <span class="pill ${hasFollow ? 'bull' : 'neutral'}">已跟单候选 ${escapeHtml(splitObj.followed_count ?? 0)} 个 · 买入 ${followBuyCnt} 笔${followFillCnt == null ? '' : ` · 成交 ${followFillCnt} 笔`}</span>
       </div>
       ${hasFollow ? `
         <div class="scorecard-kpis">
@@ -6220,8 +6318,10 @@ function mountReviewDom(screen, seq, rev, params) {
     : '';
 
   const candActionBtnsHtml = isHistView
-    ? (!hasExactCand ? `<button type="button" class="v2-btn sm" id="backfill-cand-btn" data-bf-date="${escapeHtml(rev.trade_date)}">⏪ 事后补算 ${escapeHtml(rev.trade_date)} 候选</button>` : `<span class="pill ${cc.provenance_summary === 'live_frozen' ? 'bull' : 'watch'}">${cc.provenance_summary === 'live_frozen' ? '当晚存档' : '事后补算'}</span>`)
-    : `<button type="button" class="v2-btn sm" id="freeze-cand-btn">📌 保存当日收盘候选</button>`;
+    ? (!hasCandidateRows ? `<button type="button" class="v2-btn sm" id="backfill-cand-btn" data-bf-date="${escapeHtml(rev.trade_date)}">⏪ 事后补算 ${escapeHtml(rev.trade_date)} 候选</button>` : `<span class="pill ${cc.provenance_summary === 'live_frozen' ? 'bull' : 'watch'}">${cc.provenance_summary === 'live_frozen' ? '当晚存档' : '事后补算'}</span>`)
+    : rev.can_save_close
+      ? `<button type="button" class="v2-btn sm" id="freeze-cand-btn">📌 保存当日收盘候选</button>`
+      : `<span class="board-tag">${rev.before_close ? '今日收盘后更新' : '仅交易日收盘后可保存'}</span>`;
 
   const scoresAtGlance = sc.horizons.map(h => {
     const live = h.live_frozen_stats;
@@ -6238,7 +6338,7 @@ function mountReviewDom(screen, seq, rev, params) {
       <section class="v2-card review-step-card" id="wrap-section">
         <div class="step-kicker">STEP 1 · ${isHistView ? '回看所选日期的盘面' : '今日盘面情绪与主线总结'}</div>
         <h2 class="section-h2" style="flex-wrap:wrap;gap:8px">
-          <span class="ai-card-title">${escapeHtml(rev.trade_date)} 盘后市场综述 ${isHistView ? '<span class="pill watch">历史只读视图</span>' : quotaPillHtml(currentAiQuota)}</span>
+          <span class="ai-card-title">${escapeHtml(rev.trade_date)} ${rev.before_close ? '收盘前快照' : '盘后市场综述'} ${isHistView ? '<span class="pill watch">历史只读视图</span>' : quotaPillHtml(currentAiQuota)}</span>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <input type="date" id="review-date-picker" value="${escapeHtml(rev.trade_date)}" max="${escapeHtml(rev.live_trade_date || rev.trade_date)}" aria-label="选择复盘交易日期" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:12px">
             ${isHistView ? `<a href="#review" class="v2-btn sm">返回最新日 (${escapeHtml(rev.live_trade_date || '')})</a>` : `<button type="button" class="v2-btn sm primary" id="gen-review-ai-btn">${rev.market_wrap_source === 'ai' ? '重新生成 AI 复盘' : '生成 AI 复盘'}</button>`}
@@ -6259,7 +6359,7 @@ function mountReviewDom(screen, seq, rev, params) {
       <section class="v2-card review-step-card" id="checkup-section">
         <div class="step-kicker">STEP 2 · 我的模拟持仓与自选异动体检</div>
         <h2 class="section-h2">
-          <span>持仓与自选的关键价位（共 ${escapeHtml(rev.checkup.length)} 只）</span>
+          <span>持仓与自选的关键价位（共 ${rev.checkup.length} 只 · 日线 ${rev.checkup.length-unavailableCount-quickCount} · 快评 ${quickCount} · 待核实 ${unavailableCount}）</span>
         </h2>
         <div class="v2-table-wrap">
           <table class="v2-table">
@@ -6324,7 +6424,7 @@ function mountReviewDom(screen, seq, rev, params) {
               <span>计划依据与纪律</span>
               <textarea name="rationale" rows="2" maxlength="220" placeholder="例如：缩量回踩20日线低吸，跌破止损位无条件离场"></textarea>
             </label>
-            <label class="ac-check"><input type="checkbox" id="pf-notify" ${isHistView ? 'disabled' : ''}>到价提醒${isHistView ? '（历史复盘不启用）' : '（仅目标日，不下单）'}</label>
+            <label class="ac-check"><input type="checkbox" id="pf-notify" ${isHistView ? 'disabled' : ''}>到价提醒${isHistView ? '（历史复盘不启用）' : '（仅目标日，不下单）。未开启时，成交可独立记账，但缺少盘中触价证据'}</label>
             <button type="submit" class="v2-btn primary">保存明日计划</button>
           </form>
 
@@ -6356,7 +6456,7 @@ function mountReviewDom(screen, seq, rev, params) {
       <section class="v2-card review-step-card" id="closing-cand-section">
         <div class="step-kicker">收盘候选记录与较上期变化（规则 ${escapeHtml(cc.rule_version || 'v2.2')}）</div>
         <h2 class="section-h2">
-          <span>${escapeHtml(rev.trade_date)} 收盘前排候选（${hasExactCand ? `共 ${escapeHtml(ccItems.length)} 只${cc.previous_snapshot_date ? ` · 对比 ${escapeHtml(cc.previous_snapshot_date)}` : ''}` : cc.run_status === 'empty_valid' ? '已核验，无匹配标的' : cc.run_status === 'failed' ? '冻结失败' : '当日无记录'}）</span>
+          <span>${priorClose ? '最近记录 · ' : ''}${escapeHtml(candidateDay || rev.trade_date)} 收盘前排候选（${hasCandidateRows ? `共 ${escapeHtml(ccItems.length)} 只${cc.previous_snapshot_date ? ` · 对比 ${escapeHtml(cc.previous_snapshot_date)}` : ''}` : cc.run_status === 'empty_valid' ? '已核验，无匹配标的' : cc.run_status === 'failed' ? '未能保存' : rev.before_close ? '尚未收盘' : '当日无记录'}）</span>
           ${candActionBtnsHtml}
         </h2>
         ${cc.run_status === 'missing' ? '' : renderRiskCoverage(cc.risk_coverage, cc.risk_attempts)}
@@ -6397,6 +6497,12 @@ function mountReviewDom(screen, seq, rev, params) {
           <span>${Guide.term('evidence')} 累计存档 ${escapeHtml(sc.total_snapshots)} 笔（当晚存档 ${escapeHtml(sc.live_frozen_snapshots ?? '未记录')} · 事后补算 ${escapeHtml(sc.backfill_snapshots ?? '未记录')}）</span>
           <span class="board-tag" id="scorecard-benchmark-tag">对比基准：${escapeHtml(sc.benchmark_label || '沪深300指数 (sh.000300)')}</span>
         </h2>
+        ${sc.total_snapshots ? `<p>全部存档中，当时可买一手 ${escapeHtml(sc.affordable_count)}/${escapeHtml(sc.total_snapshots)}（${fmtNum(sc.affordable_ratio_pct, 1)}%）</p>` : ''}
+        ${sc.snapshot_checks?.length ? `<details id="scorecard-checks"><summary>按日期和股票核对可买性、到期与跟单</summary>
+          <div class="v2-table-wrap"><table class="v2-table">
+          <thead><tr><th>存档日</th><th>股票</th><th>当时够一手</th><th>跟单成交</th>
+          ${sc.horizons.map(h=>`<th>${escapeHtml(h.horizon_days)} 日</th>`).join('')}</tr></thead>
+          <tbody></tbody></table></div></details>` : ''}
         <div class="scorecard-grid">
           ${horizonTilesHtml}
           ${execSplitTileHtml}
@@ -6410,11 +6516,21 @@ function mountReviewDom(screen, seq, rev, params) {
 
   bindSectorJumps(screen);
   bindReviewOrderLinks(screen, rev.trade_date);
+  const checks = byId('scorecard-checks');
+  if (checks) checks.ontoggle = () => {
+    if (!checks.open || checks.querySelector('tbody').childElementCount) return;
+    checks.querySelector('tbody').innerHTML = sc.snapshot_checks.map(row=>`<tr>
+      <td><a href="#review?date=${encodeURIComponent(row.snapshot_date)}">${escapeHtml(row.snapshot_date)}</a>
+      · ${row.provenance==='live_frozen'?'当晚':'补算'}</td>
+      <td>${escapeHtml(row.name)} ${escapeHtml(row.code)}</td>
+      <td>${row.affordable?'是':'否'}</td><td>${row.followed?'有':'无'}</td>
+      ${sc.horizons.map(h=>`<td>${escapeHtml(row[h.horizon_days])}</td>`).join('')}</tr>`).join('');
+  };
   const revDatePicker = byId('review-date-picker');
   if (revDatePicker) {
     revDatePicker.onchange = () => {
       const nextD = revDatePicker.value.trim();
-      if (!nextD || nextD === rev.live_trade_date) {
+      if (!nextD) {
         location.hash = '#review';
       } else {
         location.hash = `#review?date=${encodeURIComponent(nextD)}`;
@@ -6489,6 +6605,11 @@ function mountReviewDom(screen, seq, rev, params) {
       row.focus({preventScroll:true});
       row.scrollIntoView({block:'center',inline:'nearest'});
     } else showToast('当前复盘中没有这条计划，请核对日期或账户');
+  } else if (params.get('view') === 'plans') {
+    const section = byId('plan-section');
+    section.tabIndex = -1;
+    section.focus({preventScroll:true});
+    section.scrollIntoView({block:'start'});
   } else if (requestedPlanCode) {
     requestAnimationFrame(() => {
       const planSec = byId('plan-section');
@@ -6552,7 +6673,7 @@ function mountReviewDom(screen, seq, rev, params) {
     if (snapId) {
       hid.value = String(snapId);
       linkedPlanSnapCode = normalizeCodeClient(snapCode);
-      pill.textContent = `已关联收盘候选 #${snapId}（${snapDate || rev.trade_date} · ${linkedPlanSnapCode}）`;
+      pill.textContent = `候选来源 ${snapDate || rev.trade_date} · ${linkedPlanSnapCode} · 制定 ${rev.trade_date} · 目标 ${rev.next_target_date}`;
       pill.hidden = false;
     } else {
       hid.value = '';
@@ -6850,6 +6971,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       <div class="qbt-budget">
         <span>试算本金</span>
         ${[3,5,10].map(n => `<button type="button" class="v2-btn sm" data-qbt-cash="${n}">${n} 万</button>`).join('')}
+        <small id="qbt-budget-origin"></small>
         <small id="qbt-scope-hint"></small>
       </div>
     </form>
@@ -6874,6 +6996,12 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   }
   for (const field of qbtForm.querySelectorAll('input[type=number]')) field.required = true;
   function syncBudget() {
+    const amount = cashField.valueAsNumber * 10000;
+    const cap = byId('qbt-cap').valueAsNumber;
+    const origin = Tonight.amount() === null ? '' :
+      `今晚先看本金 ${fmtMoney(Tonight.amount())}，单只上限 ${Tonight.percent()}%。`;
+    byId('qbt-budget-origin').textContent = cashField.validity.valid && byId('qbt-cap').validity.valid
+      ? origin + `本次回测用 ${fmtMoney(amount)}，单票上限 ${cap}%，按策略分配。` : '请先核对本金和单票上限。';
     for (const button of qbtForm.querySelectorAll('[data-qbt-cash]')) {
       button.setAttribute('aria-pressed', String(Number(button.dataset.qbtCash) === cashField.valueAsNumber));
     }
@@ -6994,7 +7122,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         <div class="q-kpi-6" style="margin-bottom:12px">
           <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(bt.total_return_pct)}">${fmtPct(bt.total_return_pct)}</strong></div>
           <div class="q-kpi-cell"><span>年化收益</span><strong class="${signClass(bt.annual_return_pct)}">${fmtPct(bt.annual_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>较 510300 ETF 超额</span><strong class="${signClass(bt.excess_return_pct)}">${fmtPct(bt.excess_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>区间累计超额（较 510300）</span><strong class="${signClass(bt.excess_return_pct)}">${isFiniteQuantNum(bt.excess_return_pct) ? fmtExcess(bt.excess_return_pct) + ' 个百分点' : '—'}<small class="flat" style="display:block;font-size:11px;font-weight:500">${escapeHtml(bt.period_start)}~${escapeHtml(bt.period_end)} · 累计 ${fmtQuantPct(bt.total_return_pct)} vs ETF ${fmtQuantPct(bt.benchmark_return_pct)}</small></strong></div>
           <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(bt.max_drawdown_pct)}%</strong></div>
           <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(bt.sharpe_ratio, 2)}</strong></div>
           <div class="q-kpi-cell"><span>胜率 / 笔数</span><strong>${fmtNum(bt.win_rate_pct, 1)}% · ${bt.trade_count}笔</strong></div>
@@ -7010,7 +7138,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           <br>沿用模拟成交日对应的费用版本。选股实验室统一用现行费用重算，历史结果可能有差异。
         </div>
         ${renderDualCurveSvg(bt.equity_curve, 'strategy_return_pct', 'benchmark_return_pct', bt.strategy_name, '沪深300ETF（510300）')}
-        <div class="bt-section-h">${escapeHtml(bt.period_end)} 回测目标 · 手动跟单按手动账户资产另算</div>
+        <div class="bt-section-h">${escapeHtml(bt.period_end)} 回测目标（共 ${(bt.current_signals || []).length} 只） · 手动跟单按手动账户资产另算</div>
         <div class="v2-table-wrap">
           <table class="v2-table">
             <thead><tr><th>标的</th><th>参考价</th><th>目标权重</th><th>入选依据</th><th>跟单</th></tr></thead>
@@ -7027,30 +7155,30 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       `;
 
       for (const cb of resBox.querySelectorAll('[data-q-copy]')) {
-        cb.onclick = async () => {
+        cb.onclick = () => {
           const weight = Number(cb.dataset.qW);
           if (!Number.isFinite(weight) || weight <= 0) {
             showToast('缺少有效的目标权重，无法跟单');
             return;
           }
-          const ratio = fmtNum(Math.min(50, Math.max(5, weight)));
-          if (!window.confirm(`确认在手动模拟盘按市价买入 ${cb.dataset.qCopy}？\n信号来自 ${bt.period_end} 回测。下单按手动模拟盘总资产的 ${ratio}% 与可用现金的 95% 取较小值计算，不受回测本金 ${fmtMoney(config.initial_cash)} 限制，可能立即模拟成交。`)) return;
-          cb.disabled = true;
-          try {
-            const ordRes = await api('/api/v2/quant/copy-order', 'POST', {
+          openQuantCopyConfirmDialog({
+            triggerEl: cb,
+            reqPayload: {
               code: cb.dataset.qCopy,
               side: 'buy',
               weight_pct: weight,
               strategy_name: strategyCard.name,
-            });
-            invalidateDataCache();
-            manualDirty = true;
-            showToast(`已抄单到手动账户：${ordRes.order.name} ${ordRes.order.quantity}股（${ordRes.order.status_label}）`);
-          } catch (err) {
-            showToast(displayError(err));
-          } finally {
-            cb.disabled = false;
-          }
+              source_kind: 'backtest',
+              source_label: strategyCard.name,
+              source_date: bt.period_end,
+              reference_capital: config.initial_cash,
+            },
+            onSuccess: ordRes => {
+              invalidateDataCache();
+              manualDirty = true;
+              showToast(`已跟单到手动账户：${ordRes.order.name} ${ordRes.order.quantity}股（${ordRes.order.status_label}${ordRes.replayed ? ' · 已去重' : ''}）`);
+            },
+          });
         };
       }
       testedConfig = config;
@@ -7137,6 +7265,224 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   if (useBudget && !matchMedia('(pointer:coarse)').matches) cashField.focus({preventScroll:true});
 }
 
+let quantCopyDialogSeq = 0;
+
+function ensureQuantCopyDialog() {
+  let dlg = byId('quant-copy-dialog');
+  if (dlg) return dlg;
+  dlg = document.createElement('dialog');
+  dlg.id = 'quant-copy-dialog';
+  dlg.setAttribute('aria-labelledby', 'qcopy-title');
+  dlg.style.cssText = 'border:0;background:transparent;padding:12px;margin:auto;width:min(564px,100vw);max-width:100vw;max-height:100dvh;box-sizing:border-box;overflow:visible';
+  dlg.innerHTML = `
+    <div class="v2-modal compact" style="width:100%;box-sizing:border-box">
+      <div class="v2-modal-head">
+        <h2 id="qcopy-title">确认手动模拟跟单</h2>
+        <button type="button" class="v2-icon-btn" id="qcopy-close" aria-label="取消跟单">✕</button>
+      </div>
+      <div id="qcopy-body"></div>
+    </div>
+  `;
+  document.body.appendChild(dlg);
+  return dlg;
+}
+
+function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = null}) {
+  const dlg = ensureQuantCopyDialog();
+  const titleEl = byId('qcopy-title');
+  const bodyEl = byId('qcopy-body');
+  const closeBtn = byId('qcopy-close');
+  if (!dlg || !bodyEl) return;
+
+  ++quantCopyDialogSeq;
+  let submitting = false;
+  let currentPreview = null;
+
+  const closeDialog = () => {
+    ++quantCopyDialogSeq;
+    submitting = false;
+    currentPreview = null;
+    if (dlg.open) dlg.close();
+    if (triggerEl && triggerEl.isConnected && typeof triggerEl.focus === 'function') {
+      triggerEl.focus();
+    }
+  };
+
+  if (closeBtn) closeBtn.onclick = closeDialog;
+  dlg.oncancel = ev => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeDialog();
+  };
+  dlg.onkeydown = ev => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeDialog();
+    }
+  };
+  dlg.onclick = ev => {
+    if (ev.target === dlg) closeDialog();
+  };
+
+  if (!dlg.open) dlg.showModal();
+
+  async function loadPreview(staleNotice = '') {
+    const reqSeq = ++quantCopyDialogSeq;
+    currentPreview = null;
+    submitting = false;
+    dlg.dataset.state = 'loading';
+    if (titleEl) titleEl.textContent = '确认手动模拟跟单';
+    bodyEl.innerHTML = `
+      ${staleNotice ? `<div class="q-regime-note" role="alert" data-qcopy-stale="1" style="margin-bottom:10px;border-left:3px solid var(--watch-c, #d97706)"><b>需复核：</b>${escapeHtml(staleNotice)}</div>` : ''}
+      <div style="padding:18px 0;text-align:center;color:var(--text-sub);font-size:13px">正在按手动模拟盘当前可用现金与实时报价试算…</div>
+      <div class="v2-modal-foot">
+        <span></span>
+        <button type="button" class="v2-btn sm" id="qcopy-cancel">取消</button>
+      </div>
+    `;
+    const cancelPending = byId('qcopy-cancel');
+    if (cancelPending) cancelPending.onclick = closeDialog;
+
+    try {
+      const pv = await api('/api/v2/quant/copy-order/preview', 'POST', reqPayload);
+      if (reqSeq !== quantCopyDialogSeq || !dlg.open) return;
+      currentPreview = pv;
+      dlg.dataset.state = pv.can_submit ? 'ready' : 'blocked';
+      const src = pv.source || {};
+      const ta = pv.target_account || {};
+      const ex = pv.existing_position || {};
+      const srcKindLabel = src.kind === 'backtest' ? '回测结果' : (src.kind === 'bot' ? '策略舱持仓' : '量化信号');
+      const pxDigits = pv.price_digits || priceDigitsForCode(pv.code);
+      if (titleEl) titleEl.textContent = `确认手动模拟${pv.side_label} · ${pv.name}`;
+
+      let weightSummary = '指定股数';
+      if (pv.sizing_mode === 'weight' && pv.side === 'buy') {
+        const rawTxt = isFiniteQuantNum(pv.raw_weight_pct) ? `${fmtNum(pv.raw_weight_pct, 1)}%` : '—';
+        const effTxt = isFiniteQuantNum(pv.effective_weight_pct) ? `${fmtNum(pv.effective_weight_pct, 1)}%` : '—';
+        const actTxt = isFiniteQuantNum(pv.actual_order_weight_pct) ? ` · 实占 ${fmtNum(pv.actual_order_weight_pct, 1)}%` : '';
+        weightSummary = pv.weight_adjusted !== 'none'
+          ? `${rawTxt} → ${effTxt}${actTxt}`
+          : `${effTxt}${actTxt}`;
+      } else if (pv.sizing_mode === 'weight' && pv.side === 'sell') {
+        weightSummary = '全部可卖持仓';
+      }
+
+      const warnHtml = (pv.warnings || []).length
+        ? `<div class="q-regime-note" data-qcopy-warnings="1" style="margin-bottom:10px;border-left:3px solid var(--watch-c, #d97706)">
+            ${pv.warnings.map(w => `<div>• ${escapeHtml(w)}</div>`).join('')}
+          </div>`
+        : '';
+
+      const blockHtml = !pv.can_submit
+        ? `<div class="q-regime-note" role="alert" data-qcopy-blocked="${escapeHtml(pv.block_code || 'blocked')}" style="margin-bottom:10px;border-left:3px solid var(--up-c, #dc2626)">
+            <b>当前不可提交：</b>${escapeHtml(pv.block_reason || '暂不满足模拟跟单条件')}
+          </div>`
+        : '';
+
+      const amountCell = pv.can_submit && isFiniteQuantNum(pv.estimated_amount)
+        ? `${fmtMoney(pv.estimated_amount)}<small class="flat" style="display:block;font-size:11px;font-weight:500">预估费用 ${fmtMoney(pv.estimated_fee)}${pv.side === 'buy' ? ` · 合计 ${fmtMoney(pv.estimated_total_cost)}` : ` · 预计回款 ${fmtMoney(pv.estimated_net_proceeds)}`}</small>`
+        : '<span class="flat">—</span>';
+
+      const qtyCell = pv.can_submit && isFiniteQuantNum(pv.quantity)
+        ? `${fmtNum(pv.quantity, 0)} 股<small class="flat" style="display:block;font-size:11px;font-weight:500">参考价 ${fmtNum(pv.ref_price, pxDigits)} 元（${escapeHtml(pv.quote_trade_date || '')}）</small>`
+        : `<span class="flat">—</span><small class="flat" style="display:block;font-size:11px;font-weight:500">${isFiniteQuantNum(pv.ref_price) ? `参考价 ${fmtNum(pv.ref_price, pxDigits)} 元` : '暂无有效报价'}</small>`;
+
+      const cashLine = pv.side === 'buy'
+        ? `可用现金 ${fmtMoney(ta.available_cash)}${pv.can_submit && isFiniteQuantNum(pv.frozen_cash_required) ? ` · 本次冻结 ${fmtMoney(pv.frozen_cash_required)} → 剩余 ${fmtMoney(pv.available_cash_after)}` : ''}`
+        : `当前可卖 ${fmtNum(ex.sellable_qty || 0, 0)} 股`;
+
+      bodyEl.innerHTML = `
+        <div data-qcopy-ready="1">
+          ${staleNotice ? `<div class="q-regime-note" role="alert" data-qcopy-stale="1" style="margin-bottom:10px;border-left:3px solid var(--watch-c, #d97706)"><b>需复核：</b>${escapeHtml(staleNotice)}</div>` : ''}
+          ${blockHtml}
+          <div class="q-regime-note" style="margin-bottom:10px">
+            <div><b>来源：</b>${escapeHtml(srcKindLabel)} · ${escapeHtml(src.label || '')}${src.date ? `（截至 ${escapeHtml(src.date)}）` : ''}${isFiniteQuantNum(src.reference_capital) ? ` · 来源本金 ${fmtMoney(src.reference_capital)}` : ''}</div>
+            <div><b>目标账户：</b>${escapeHtml(ta.name || '我的手动模拟账户')}（与策略舱资金独立） · 总资产 ${fmtMoney(ta.total_assets)}${ta.valuation_degraded ? ' <span class="pill watch">含缺失/历史估值</span>' : ''}</div>
+            <div>${escapeHtml(cashLine)}</div>
+            ${ex.quantity > 0 ? `<div><b>已有同股持仓：</b>${fmtNum(ex.quantity, 0)} 股（约 ${fmtMoney(ex.market_value)}${isFiniteQuantNum(ex.weight_pct) ? `，占 ${fmtNum(ex.weight_pct, 1)}%` : ''}）${pv.can_submit && pv.side === 'buy' ? ` → 本次新增后合计 ${fmtNum(pv.projected_total_quantity, 0)} 股${isFiniteQuantNum(pv.projected_total_weight_pct) ? `（约 ${fmtNum(pv.projected_total_weight_pct, 1)}%）` : ''}` : ''}</div>` : ''}
+          </div>
+          <div class="q-kpi-4" style="margin-bottom:10px">
+            <div class="q-kpi-cell"><span>委托标的</span><strong>${escapeHtml(pv.name)}<small class="flat" style="display:block;font-size:11px;font-weight:500">${escapeHtml(pv.code)} · ${escapeHtml(pv.side_label)}${escapeHtml(pv.order_type_label)}</small></strong></div>
+            <div class="q-kpi-cell"><span>原权重 / 实际</span><strong>${escapeHtml(weightSummary)}</strong></div>
+            <div class="q-kpi-cell"><span>本次新增股数</span><strong>${qtyCell}</strong></div>
+            <div class="q-kpi-cell"><span>预计金额 / 费用</span><strong>${amountCell}</strong></div>
+          </div>
+          ${warnHtml}
+          <div class="v2-modal-foot">
+            <button type="button" class="v2-btn sm" id="qcopy-refresh">重新试算</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="v2-btn sm" id="qcopy-cancel">取消</button>
+              <button type="button" class="v2-btn sm primary" id="qcopy-confirm"${pv.can_submit ? '' : ' disabled'}>确认模拟${escapeHtml(pv.side_label)}</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const cancelBtn = byId('qcopy-cancel');
+      const refreshBtn = byId('qcopy-refresh');
+      const confirmBtn = byId('qcopy-confirm');
+      if (cancelBtn) cancelBtn.onclick = closeDialog;
+      if (refreshBtn) refreshBtn.onclick = () => loadPreview('');
+      if (confirmBtn) {
+        confirmBtn.onclick = async () => {
+          if (submitting || !currentPreview?.can_submit || !currentPreview?.confirm_token) return;
+          submitting = true;
+          confirmBtn.disabled = true;
+          confirmBtn.textContent = '提交中…';
+          if (refreshBtn) refreshBtn.disabled = true;
+          const submitSeq = reqSeq;
+          const token = currentPreview.confirm_token;
+          try {
+            const ordRes = await api('/api/v2/quant/copy-order', 'POST', {
+              ...reqPayload,
+              confirm_token: token,
+            });
+            if (submitSeq !== quantCopyDialogSeq) return;
+            closeDialog();
+            if (onSuccess) onSuccess(ordRes);
+          } catch (err) {
+            if (submitSeq !== quantCopyDialogSeq || !dlg.open) return;
+            submitting = false;
+            const msg = displayError(err);
+            if (err && err.status === 400) {
+              loadPreview(msg);
+            } else {
+              currentPreview = null;
+              showToast(msg);
+              if (confirmBtn.isConnected) {
+                confirmBtn.disabled = true;
+                confirmBtn.textContent = '请先重新试算';
+              }
+              if (refreshBtn && refreshBtn.isConnected) {
+                refreshBtn.disabled = false;
+                refreshBtn.focus();
+              }
+            }
+          }
+        };
+      }
+      if (cancelBtn) cancelBtn.focus();
+    } catch (err) {
+      if (reqSeq !== quantCopyDialogSeq || !dlg.open) return;
+      dlg.dataset.state = 'error';
+      bodyEl.innerHTML = `
+        <div class="q-regime-note" role="alert" style="margin-bottom:10px;border-left:3px solid var(--up-c, #dc2626)">${escapeHtml(displayError(err))}</div>
+        <div class="v2-modal-foot">
+          <button type="button" class="v2-btn sm" id="qcopy-refresh">重新试算</button>
+          <button type="button" class="v2-btn sm" id="qcopy-cancel">取消</button>
+        </div>
+      `;
+      const cancelErr = byId('qcopy-cancel');
+      const retryErr = byId('qcopy-refresh');
+      if (cancelErr) { cancelErr.onclick = closeDialog; cancelErr.focus(); }
+      if (retryErr) retryErr.onclick = () => loadPreview('');
+    }
+  }
+
+  loadPreview('');
+}
+
 function tradeDisclosure(id, title, content) {
   return `<button type="button" class="trade-disclosure" aria-expanded="false" aria-controls="${escapeHtml(id)}">${title}</button>
     <div id="${escapeHtml(id)}" class="trade-explanation">${content}</div>`;
@@ -7175,7 +7521,11 @@ function renderBotOrder(o) {
 }
 
 function botExecutionLabel(bot) {
-  if (bot.execution_version === 'legacy-v1') return '旧版只读 · 历史成交和持仓保留';
+  if (bot.execution_version === 'legacy-v1') {
+    const endDay = bot.settled_date || bot.last_run_date || bot.started_date || '';
+    const span = bot.started_date && endDay ? ` · 运行于 ${bot.started_date} 至 ${endDay}` : (endDay ? ` · 截至 ${endDay}` : '');
+    return `旧版只读${span} · 历史成交和持仓保留`;
+  }
   const next = bot.pending_signals[0];
   const target = next ? (next.target_date === null ? ' · 交易日待核验' : ` · 目标日 ${next.target_date}`) : '';
   const waiting = bot.pending_close_date ? ` · ${bot.pending_close_date} 收盘待结算` : '';
@@ -7223,33 +7573,74 @@ function fmtQuantSignedNum(v) {
   return `${n > 0 ? '+' : ''}${fmtNum(n)}`;
 }
 
+function fmtQuantShortDay(iso) {
+  if (!iso || typeof iso !== 'string') return '';
+  return iso.length >= 10 ? iso.slice(5, 10).replace('-', '/') : iso;
+}
+
+function renderBotReturnExplain(bot, arenaRow = null) {
+  const parts = [];
+  if (arenaRow && arenaRow.period_start_date && arenaRow.period_end_date && isFiniteQuantNum(arenaRow.period_return_pct)) {
+    const startVal = isFiniteQuantNum(arenaRow.period_start_value) ? fmtMoney(arenaRow.period_start_value) : '—';
+    const endVal = isFiniteQuantNum(arenaRow.period_end_value) ? fmtMoney(arenaRow.period_end_value) : '—';
+    const benchTxt = isFiniteQuantNum(arenaRow.benchmark_return_pct) ? `，同期沪深300指数（000300）${fmtQuantPct(arenaRow.benchmark_return_pct)}` : '';
+    parts.push(`<div><b>1. 共同区间收益（${escapeHtml(fmtQuantShortDay(arenaRow.period_start_date))}–${escapeHtml(fmtQuantShortDay(arenaRow.period_end_date))}）：</b>${fmtQuantPct(arenaRow.period_return_pct)}。按多账户共同首日净值起算（${startVal} → ${endVal}${benchTxt}），不重复计入共同首日之前的历史建仓费用。</div>`);
+  }
+  if (bot.settled_date && isFiniteQuantNum(bot.settled_return_pct)) {
+    const feeTxt = isFiniteQuantNum(bot.total_fees)
+      ? `；累计成交费 ${fmtMoney(bot.total_fees)}${bot.first_trade_date && isFiniteQuantNum(bot.first_day_fee) && Number(bot.first_day_fee) > 0 ? `（含首日 ${escapeHtml(bot.first_trade_date)} 建仓费 ${fmtMoney(bot.first_day_fee)}）` : ''}`
+      : '';
+    parts.push(`<div><b>2. 已结算累计收益（截至 ${escapeHtml(bot.settled_date)}）：</b>${fmtQuantPct(bot.settled_return_pct)}。相对初始本金 ${fmtMoney(bot.initial_cash)}，收盘已结算净值 ${fmtMoney(bot.settled_equity)}${feeTxt}。</div>`);
+  } else {
+    parts.push(`<div><b>2. 已结算累计收益：</b>暂无已结算收盘净值（初始本金 ${fmtMoney(bot.initial_cash)}）。</div>`);
+  }
+  if (!bot.valuation_degraded && isFiniteQuantNum(bot.total_return_pct)) {
+    const qDay = bot.live_quote_date ? `报价日期 ${escapeHtml(bot.live_quote_date)}` : '实时盘口';
+    parts.push(`<div><b>3. 最新报价估算：</b>${fmtQuantPct(bot.total_return_pct)}（${qDay}，估算资产 ${fmtMoney(bot.equity)}）。报价时点可晚于最后结算日，刷新报价不会改写历史已结算净值或既往收益。</div>`);
+  } else if (bot.confirmed_valuation) {
+    parts.push(`<div><b>3. 最新报价估算：</b>实时报价暂缺，当前展示 ${escapeHtml(bot.confirmed_valuation.date)} 收盘已确认估值（${fmtQuantPct(bot.confirmed_valuation.return_pct)}），未用成本价估算。</div>`);
+  } else {
+    parts.push('<div><b>3. 最新报价估算：</b>实时报价暂缺，且无对应当前持仓的收盘确认估值，未用成本价估算。</div>');
+  }
+  if (bot.execution_version === 'legacy-v1') {
+    parts.push(`<div><b>旧舱说明：</b>该旧版只读舱已停止自动调仓（运行于 ${escapeHtml(bot.started_date)} 至 ${escapeHtml(bot.settled_date || bot.last_run_date || bot.started_date)}），历史净值曲线保持只读，但持仓按最新报价动态估算。</div>`);
+  }
+  return parts.join('');
+}
+
 function quantValuationView(item, ratioDigits = 1) {
   const degraded = Boolean(item && item.valuation_degraded);
   const cv = item && item.confirmed_valuation && typeof item.confirmed_valuation === 'object'
     ? item.confirmed_valuation
     : null;
   const posCount = item && isFiniteQuantNum(item.position_count) ? Number(item.position_count) : 0;
+  const settledDay = item && item.settled_date ? fmtQuantShortDay(item.settled_date) : '';
+  const settledLine = settledDay && isFiniteQuantNum(item?.settled_return_pct)
+    ? `<small class="flat" style="display:block;font-size:11px;font-weight:500">已结算至 ${escapeHtml(settledDay)}：${fmtQuantPct(item.settled_return_pct)}</small>`
+    : '';
   if (!degraded && isFiniteQuantNum(item?.equity)) {
+    const qShort = item && item.live_quote_date ? fmtQuantShortDay(item.live_quote_date) : '';
     return {
       degraded: false,
-      equityHtml: fmtMoney(item.equity),
-      returnLabel: '最新估值收益',
+      equityHtml: `${fmtMoney(item.equity)}${qShort ? `<small class="flat" style="display:block;font-size:11px;font-weight:500">${escapeHtml(qShort)} 报价估算</small>` : ''}`,
+      returnLabel: qShort ? `最新估算 (${qShort})` : '最新估算',
       returnTone: signClass(item.total_return_pct),
-      returnHtml: fmtQuantPct(item.total_return_pct),
+      returnHtml: `${fmtQuantPct(item.total_return_pct)}${settledLine}`,
       ratioHtml: fmtQuantRatio(item.position_ratio_pct, ratioDigits),
       badgeHtml: '',
-      arenaEquityHtml: fmtMoney(item.equity),
+      arenaEquityHtml: `${fmtMoney(item.equity)}${qShort ? `<div class="flat" style="font-size:11px">${escapeHtml(qShort)} 报价估算</div>` : ''}`,
       arenaRatioHtml: `${fmtQuantRatio(item.position_ratio_pct, 1)} (${posCount}只)`,
     };
   }
   if (degraded && cv) {
     const day = escapeHtml(cv.date);
+    const shortDay = escapeHtml(fmtQuantShortDay(cv.date));
     return {
       degraded: true,
       equityHtml: `${fmtMoney(cv.equity)}<small class="flat" style="display:block;font-size:11px;font-weight:500">${day} 收盘确认</small>`,
-      returnLabel: `已确认收益 (${day})`,
+      returnLabel: `已结算至 ${shortDay} (${day})`,
       returnTone: signClass(cv.return_pct),
-      returnHtml: `${fmtQuantPct(cv.return_pct)}<small class="flat" style="display:block;font-size:11px;font-weight:500">实时报价暂缺</small>`,
+      returnHtml: `${fmtQuantPct(cv.return_pct)}<small class="flat" style="display:block;font-size:11px;font-weight:500">最新估算暂缺（报价缺失）</small>`,
       ratioHtml: `${fmtQuantRatio(cv.position_ratio_pct, ratioDigits)}`,
       badgeHtml: `<span class="pill watch">${day} 已确认估值</span>`,
       arenaEquityHtml: `${fmtMoney(cv.equity)}<div class="flat" style="font-size:11px">${day} 收盘确认</div>`,
@@ -7257,24 +7648,28 @@ function quantValuationView(item, ratioDigits = 1) {
     };
   }
   if (degraded && item?.kind === 'manual' && isFiniteQuantNum(item?.equity)) {
+    const quality = item.unpriced ? '含成本代估，未定价' : '含历史估值';
     return {
       degraded: true,
-      equityHtml: `${fmtMoney(item.equity)}<small class="flat" style="display:block;font-size:11px;font-weight:500">含历史估值</small>`,
-      returnLabel: '最新估值收益',
+      equityHtml: `${fmtMoney(item.equity)}<small class="flat" style="display:block;font-size:11px;font-weight:500">${quality}</small>`,
+      returnLabel: '最新估算',
       returnTone: signClass(item.total_return_pct),
-      returnHtml: fmtQuantPct(item.total_return_pct),
+      returnHtml: `待核实${settledLine}`,
       ratioHtml: fmtQuantRatio(item.position_ratio_pct, ratioDigits),
-      badgeHtml: '<span class="pill watch">含历史估值</span>',
-      arenaEquityHtml: `${fmtMoney(item.equity)}<div class="flat" style="font-size:11px">含历史估值</div>`,
+      badgeHtml: `<span class="pill watch">${quality}</span>`,
+      arenaEquityHtml: `${fmtMoney(item.equity)}<div class="flat" style="font-size:11px">${quality}</div>`,
       arenaRatioHtml: `${fmtQuantRatio(item.position_ratio_pct, 1)} (${posCount}只)`,
     };
   }
+  const prevSettledLine = settledDay && isFiniteQuantNum(item?.settled_return_pct)
+    ? `<small class="flat" style="display:block;font-size:11px;font-weight:500">前次结算至 ${escapeHtml(settledDay)}：${fmtQuantPct(item.settled_return_pct)}</small>`
+    : '';
   return {
     degraded: true,
     equityHtml: '<span class="flat">估值暂缺</span>',
-    returnLabel: '最新估值收益',
+    returnLabel: '最新估算',
     returnTone: 'flat',
-    returnHtml: '<span class="flat">估值暂缺</span>',
+    returnHtml: `<span class="flat">估值暂缺</span>${prevSettledLine}`,
     ratioHtml: '—',
     badgeHtml: '<span class="pill watch">实时估值暂缺</span>',
     arenaEquityHtml: '<span class="flat">估值暂缺</span>',
@@ -7282,7 +7677,7 @@ function quantValuationView(item, ratioDigits = 1) {
   };
 }
 
-function openQuantBotModal(bot, onChanged) {
+function openQuantBotModal(bot, onChanged, arenaRow = null) {
   const modal = byId('quant-bot-modal');
   const titleEl = byId('quant-bot-title');
   const bodyEl = byId('quant-bot-body');
@@ -7345,9 +7740,10 @@ function openQuantBotModal(bot, onChanged) {
     ${degradedBanner}
     <div class="q-regime-note" style="margin-bottom:10px">
       <b>${escapeHtml(botExecutionLabel(bot))}</b> · 可用现金 ${fmtMoney(bot.cash)}
-      <div>${escapeHtml(bot.strategy_name)} · 启动日 ${escapeHtml(bot.started_date)} · 最近同步 ${escapeHtml(bot.last_synced_at)}</div>
+      <div>${escapeHtml(bot.strategy_name)} · 启动日 ${escapeHtml(bot.started_date)} · 最近同步 ${escapeHtml(bot.last_synced_at)}${bot.settled_date ? ` · 已结算至 ${escapeHtml(bot.settled_date)}` : ''}</div>
       ${bot.predecessor_id === null ? '' : `<div>沿用旧舱 #${bot.predecessor_id} 的策略参数，收益独立计算。</div>`}
-      ${escapeHtml(bot.regime_note)}
+      <div>${escapeHtml(bot.regime_note)}</div>
+      <div style="margin-top:6px">${tradeDisclosure('qbm-return-explain-' + bot.id, '为什么不同（估值 / 结算 / 共同区间）', renderBotReturnExplain(bot, arenaRow))}</div>
     </div>
     ${renderBotSignals(bot)}
     <div class="bt-section-h">${navLabel} · 较沪深300指数（000300）超额 <span class="${signClass(bot.excess_return_pct)}">${bot.excess_return_pct === null || bot.excess_return_pct === undefined ? '—' : fmtExcess(bot.excess_return_pct) + ' 个百分点'}</span></div>
@@ -7393,7 +7789,7 @@ function openQuantBotModal(bot, onChanged) {
       try {
         const refreshed = await api('/api/v2/quant/bots?' + new URLSearchParams({id: String(bot.id)}));
         if (retryQuoteBtn.isConnected && !modal.hidden) {
-          openQuantBotModal(refreshed, onChanged);
+          openQuantBotModal(refreshed, onChanged, arenaRow);
           showToast(refreshed.valuation_degraded ? '实时报价仍未恢复，请稍后重试' : '已恢复实时估值');
         }
         if (onChanged) onChanged();
@@ -7408,28 +7804,30 @@ function openQuantBotModal(bot, onChanged) {
   }
 
   for (const cb of bodyEl.querySelectorAll('[data-bot-copy]')) {
-    cb.onclick = async () => {
+    cb.onclick = () => {
       const weight = Number(cb.dataset.botW);
       if (cb.disabled || bot.valuation_degraded || !Number.isFinite(weight) || weight <= 0) {
-        showToast('当前缺少完整实时估值与仓位权重，暂不可抄单');
+        showToast('当前缺少完整实时估值与仓位权重，暂不可跟单');
         return;
       }
-      cb.disabled = true;
-      try {
-        const res = await api('/api/v2/quant/copy-order', 'POST', {
+      openQuantCopyConfirmDialog({
+        triggerEl: cb,
+        reqPayload: {
           code: cb.dataset.botCopy,
           side: 'buy',
           weight_pct: weight,
           strategy_name: bot.name,
-        });
-        invalidateDataCache();
-        botManualDirty = true;
-        showToast(`已抄单到手动账户：${res.order.name} ${res.order.quantity}股（${res.order.status_label}）`);
-      } catch (err) {
-        showToast(displayError(err));
-      } finally {
-        cb.disabled = false;
-      }
+          source_kind: 'bot',
+          source_label: bot.name,
+          source_date: bot.live_quote_date || bot.settled_date || bot.last_run_date || bot.started_date,
+          reference_capital: bot.equity ?? bot.confirmed_valuation?.equity ?? bot.initial_cash,
+        },
+        onSuccess: res => {
+          invalidateDataCache();
+          botManualDirty = true;
+          showToast(`已跟单到手动账户：${res.order.name} ${res.order.quantity}股（${res.order.status_label}${res.replayed ? ' · 已去重' : ''}）`);
+        },
+      });
     };
   }
 
@@ -7444,7 +7842,7 @@ function openQuantBotModal(bot, onChanged) {
       try {
         const updated = await api('/api/v2/quant/bots/action', 'POST', {bot_id: bot.id, action});
         if (button.isConnected && !modal.hidden) {
-          openQuantBotModal(updated, onChanged);
+          openQuantBotModal(updated, onChanged, arenaRow);
           showToast(action === 'rebalance' && updated.pending_close_date ? '收盘待结算，调仓请求已保留' : messages[action]);
         }
         if (onChanged) onChanged();
@@ -7479,6 +7877,11 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       .catch(logBackgroundWarning);
   };
 
+  const commonStart = arena.common_start_date || (arena.dates.length >= 2 ? arena.dates[0] : null);
+  const commonEnd = arena.common_end_date || (arena.dates.length >= 2 ? arena.dates.at(-1) : null);
+  const commonRangeShort = commonStart && commonEnd ? `${fmtQuantShortDay(commonStart)}–${fmtQuantShortDay(commonEnd)}` : '';
+  const arenaByBotId = new Map(arena.leaderboard.filter(r => r.kind === 'bot').map(r => [r.bot_id, r]));
+
   const leaderRows = arena.leaderboard.map((row, idx) => {
     const matchedBot = row.kind === 'bot' ? bots.find(b => b.id === row.bot_id) : null;
     const valView = quantValuationView(row, 1);
@@ -7488,10 +7891,10 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         <td><b>${row.period_return_pct === null || row.period_return_pct === undefined ? '—' : '#' + (idx + 1)}</b></td>
         <td>
           <b>${escapeHtml(row.name)}</b>
-          ${row.kind === 'manual' ? '<span class="board-tag" style="margin-left:4px">手操</span>' : `<span class="board-tag" style="margin-left:4px">#${row.bot_id} · ${matchedBot && matchedBot.execution_version === 'legacy-v1' ? '旧版' : '开盘模拟'} · ${escapeHtml(row.category)}</span>`}
+          ${row.kind === 'manual' ? '<span class="board-tag" style="margin-left:4px">手操</span>' : `<span class="board-tag" style="margin-left:4px">#${row.bot_id} · ${matchedBot && matchedBot.execution_version === 'legacy-v1' ? `旧版 ${escapeHtml(fmtQuantShortDay(matchedBot.started_date))}–${escapeHtml(fmtQuantShortDay(matchedBot.settled_date || matchedBot.last_run_date || matchedBot.started_date))}` : '开盘模拟'} · ${escapeHtml(row.category)}</span>`}
         </td>
         <td data-label="最新总资产">${valView.arenaEquityHtml}</td>
-        <td class="${signClass(row.period_return_pct)}" data-label="区间收益"><b>${fmtQuantPct(row.period_return_pct)}</b></td>
+        <td class="${signClass(row.period_return_pct)}" data-label="共同区间收益"><b>${fmtQuantPct(row.period_return_pct)}</b>${commonRangeShort && isFiniteQuantNum(row.period_return_pct) ? `<div class="flat" style="font-size:11px">共同区间 ${escapeHtml(commonRangeShort)}</div>` : ''}</td>
         <td class="${signClass(excessVal)}" data-label="超额（百分点）">${fmtExcess(excessVal)}</td>
         <td class="${signClass(isFiniteQuantNum(row.max_drawdown_pct) ? -Number(row.max_drawdown_pct) : null)}" data-label="历史最大回撤">${fmtQuantNegPct(row.max_drawdown_pct)}</td>
         <td data-label="仓位">${valView.arenaRatioHtml}</td>
@@ -7499,9 +7902,30 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     `;
   }).join('');
 
+  const arenaExplainHtml = arena.leaderboard.map(row => {
+    const startVal = isFiniteQuantNum(row.period_start_value)
+      ? (row.kind === 'manual' ? `净值 ${fmtNum(row.period_start_value, 4)}` : fmtMoney(row.period_start_value))
+      : '—';
+    const endVal = isFiniteQuantNum(row.period_end_value)
+      ? (row.kind === 'manual' ? `净值 ${fmtNum(row.period_end_value, 4)}` : fmtMoney(row.period_end_value))
+      : '—';
+    const pTxt = row.period_start_date && row.period_end_date && isFiniteQuantNum(row.period_return_pct)
+      ? `共同区间 ${escapeHtml(fmtQuantShortDay(row.period_start_date))}–${escapeHtml(fmtQuantShortDay(row.period_end_date))} ${fmtQuantPct(row.period_return_pct)}（${startVal} → ${endVal}）`
+      : '共同区间样本不足 2 日';
+    const sTxt = row.settled_date && isFiniteQuantNum(row.settled_return_pct)
+      ? `已结算至 ${escapeHtml(row.settled_date)} 累计 ${fmtQuantPct(row.settled_return_pct)}`
+      : '尚无收盘结算';
+    const lTxt = !row.valuation_degraded && isFiniteQuantNum(row.total_return_pct)
+      ? `最新估算 ${fmtQuantPct(row.total_return_pct)}${row.live_quote_date ? `（${escapeHtml(row.live_quote_date)} 报价）` : ''}`
+      : (row.confirmed_valuation ? `报价暂缺，展示 ${escapeHtml(row.confirmed_valuation.date)} 确认估值` : '实时报价暂缺');
+    const feeTxt = isFiniteQuantNum(row.total_fees) ? ` · 累计费用 ${fmtMoney(row.total_fees)}` : '';
+    return `<div style="margin-top:4px"><b>${escapeHtml(row.name)}：</b>${pTxt} ｜ ${sTxt} ｜ ${lTxt}${feeTxt}</div>`;
+  }).join('');
+
   const botsHtml = bots.length
     ? bots.map(b => {
       const valView = quantValuationView(b, 0);
+      const arenaRow = arenaByBotId.get(b.id) || null;
       const syncDisabledAttr = b.valuation_degraded
         ? ' disabled title="当前缺少实时报价，请先重试获取估值后再同步"'
         : '';
@@ -7526,6 +7950,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
             <b>${escapeHtml(botExecutionLabel(b))}</b>
             ${b.valuation_degraded ? `<div data-bot-valuation-note="1">${escapeHtml(b.valuation_note || '当前实时报价暂缺，未用成本价估算。')}</div>` : ''}
             <div>${escapeHtml(b.regime_note)}</div>
+            <div style="margin-top:4px">${tradeDisclosure('qbot-diff-' + b.id, '为什么不同', renderBotReturnExplain(b, arenaRow))}</div>
           </div>
           <div class="q-card-foot">
             <button type="button" class="v2-btn sm primary" data-qbot-detail="${b.id}">${b.execution_version === 'legacy-v1' ? '持仓与日志' : '信号与成交'}</button>
@@ -7559,7 +7984,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
           <div class="q-kpi-4">
             <div class="q-kpi-cell"><span>历史年化</span><strong class="flat">—</strong></div>
-            <div class="q-kpi-cell"><span>较 510300 ETF 超额</span><strong class="flat">—</strong></div>
+            <div class="q-kpi-cell"><span>区间累计超额（较 510300）</span><strong class="flat">—</strong></div>
             <div class="q-kpi-cell"><span>最大回撤</span><strong class="flat">—</strong></div>
             <div class="q-kpi-cell"><span>夏普比率</span><strong class="flat">—</strong></div>
           </div>
@@ -7579,9 +8004,20 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       `;
     }
     const m = st.metrics;
-    const chips = (st.current_signals || []).slice(0, 3).map(sig =>
-      `<a class="q-signal-chip" href="#watch?code=${encodeURIComponent(sig.code)}">${escapeHtml(sig.name)} <span>${fmtNum(sig.target_weight_pct, 0)}%</span></a>`
-    ).join('');
+    const allSigs = st.current_signals || [];
+    const renderSigChip = sig => `<a class="q-signal-chip" href="#watch?code=${encodeURIComponent(sig.code)}">${escapeHtml(sig.name)} <span>${fmtNum(sig.target_weight_pct, 1)}%</span></a>`;
+    const headChips = allSigs.slice(0, 3).map(renderSigChip).join('');
+    const restSigs = allSigs.slice(3);
+    const restChips = restSigs.map(renderSigChip).join('');
+    const sigTitle = allSigs.length === 0
+      ? '本期 0 只：'
+      : (restSigs.length > 0 ? `本期 ${allSigs.length} 只 · 先看 3 只：` : `本期 ${allSigs.length} 只：`);
+    const sigMoreHtml = restSigs.length > 0
+      ? `<span data-qstrat-sig-extra="${escapeHtml(st.id)}" hidden style="display:none;flex-wrap:wrap;gap:6px">${restChips}</span><button type="button" class="v2-btn sm" data-qstrat-sig-toggle="${escapeHtml(st.id)}" data-more-count="${restSigs.length}" aria-expanded="false">展开其余 ${restSigs.length} 只</button>`
+      : '';
+    const excessHtml = isFiniteQuantNum(m.excess_return_pct)
+      ? `${fmtExcess(m.excess_return_pct)} 个百分点<small class="flat" style="display:block;font-size:11px;font-weight:500">${escapeHtml(m.period_start)}~${escapeHtml(m.period_end)}（累计 ${fmtQuantPct(m.total_return_pct)} vs ETF ${fmtQuantPct(m.benchmark_return_pct)}）</small>`
+      : '—';
     return `
       <div class="q-card" data-qstrat-id="${escapeHtml(st.id)}" data-qstrat-status="ready">
         <div class="q-card-head">
@@ -7594,13 +8030,14 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
         <div class="q-kpi-4">
           <div class="q-kpi-cell"><span>历史年化</span><strong class="${signClass(m.annual_return_pct)}">${fmtQuantPct(m.annual_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>较 510300 ETF 超额</span><strong class="${signClass(m.excess_return_pct)}">${fmtQuantPct(m.excess_return_pct)}</strong></div>
+          <div class="q-kpi-cell"><span>区间累计超额（较 510300）</span><strong class="${signClass(m.excess_return_pct)}">${excessHtml}</strong></div>
           <div class="q-kpi-cell"><span>最大回撤</span><strong class="${isFiniteQuantNum(m.max_drawdown_pct) ? 'down' : 'flat'}">${isFiniteQuantNum(m.max_drawdown_pct) ? '-' + fmtNum(m.max_drawdown_pct) + '%' : '—'}</strong></div>
           <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(m.sharpe_ratio, 2)}</strong></div>
         </div>
-        <div class="q-signal-row">
-          <span>当期信号：</span>
-          ${chips || '<span class="pill neutral">当前避险空仓</span>'}
+        <div class="q-signal-row" data-qstrat-sig-count="${allSigs.length}">
+          <span>${sigTitle}</span>
+          ${headChips || '<span class="pill neutral">当前避险空仓</span>'}
+          ${sigMoreHtml}
         </div>
         <div class="q-card-foot">
           <span style="font-size:11px;color:var(--text-sub)">回测 ${escapeHtml(m.period_start)}~${escapeHtml(m.period_end)}（${m.trade_count}笔） · <span class="pill ${m.universe_mode === 'pit_weekly' ? 'bull' : (m.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(m.universe_mode === 'pit_weekly' ? '历史周名单' : (m.universe_mode === 'etf_fixed' ? '固定核心ETF池' : '当前活跃股回看'))}</span></span>
@@ -7624,15 +8061,16 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     <div class="quant-stack">
       <section class="quant-arena-grid">
         <div class="v2-card side-card">
-          <h2><span>同场竞技 · 手动 vs 量化收益曲线</span></h2>
+          <h2><span>同场竞技 · 手动 vs 量化收益曲线</span>${commonRangeShort ? `<span class="board-tag">共同区间 ${escapeHtml(commonRangeShort)}</span>` : ''}</h2>
           ${renderMultiCurveSvg(arena.dates, arena.series)}
         </div>
         <div class="v2-card side-card">
-          <h2><span>模拟账户区间排名</span>${arena.dates.length ? `<span class="board-tag">${escapeHtml(arena.dates[0])} 至 ${escapeHtml(arena.dates.at(-1))}</span>` : ''}</h2>
-          <p class="ledger-note">模拟基准为沪深300指数（000300），策略回测基准为沪深300ETF（510300）。${arena.dates.length < 2 ? '至少需要两个共同净值日才能排名。' : '按共同首日净值起算，成交费用计入账户累计收益。'}</p>
+          <h2><span>模拟账户区间排名</span>${commonRangeShort ? `<span class="board-tag">共同区间 ${escapeHtml(commonRangeShort)}</span>` : (arena.dates.length ? `<span class="board-tag">${escapeHtml(arena.dates[0])} 至 ${escapeHtml(arena.dates.at(-1))}</span>` : '')}</h2>
+          <p class="ledger-note">模拟基准为沪深300指数（000300），策略回测基准为沪深300ETF（510300）。${arena.dates.length < 2 ? '至少需要两个共同净值日才能排名。' : `固定按共同区间 ${escapeHtml(commonStart)} 至 ${escapeHtml(commonEnd)} 首个净值起算，成交费用计入各自累计收益。`}</p>
+          <div style="margin-bottom:8px">${tradeDisclosure('qarena-why-diff', '为什么不同（共同区间 vs 已结算 vs 最新估算）', `<div>共同区间以多账户共同首日净值为 0% 起点；累计已结算以初始本金起算并含首日费用；最新估算按最新报价计算，刷新不会改写历史净值。</div>${arenaExplainHtml}`)}</div>
           <div class="v2-table-wrap">
             <table class="v2-table trade-cards trade-ranking">
-              <thead><tr><th>排名</th><th>账户 / 策略</th><th>最新总资产</th><th>区间收益</th><th>超额<br>（百分点）</th><th>历史最大回撤</th><th>仓位</th></tr></thead>
+              <thead><tr><th>排名</th><th>账户 / 策略</th><th>最新总资产</th><th>共同区间收益${commonRangeShort ? `<br><small>${escapeHtml(commonRangeShort)}</small>` : ''}</th><th>超额<br>（百分点）</th><th>历史最大回撤</th><th>仓位</th></tr></thead>
               <tbody>${leaderRows}</tbody>
             </table>
           </div>
@@ -7659,6 +8097,21 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   `;
 
   bindTradeModeBar(screen);
+  bindTradeDisclosures(screen);
+
+  for (const btn of screen.querySelectorAll('[data-qstrat-sig-toggle]')) {
+    btn.onclick = () => {
+      const sid = btn.dataset.qstratSigToggle;
+      const moreCount = Number(btn.dataset.moreCount || 0);
+      const extra = screen.querySelector(`[data-qstrat-sig-extra="${sid}"]`);
+      if (!extra) return;
+      const expanded = btn.getAttribute('aria-expanded') === 'true';
+      extra.hidden = expanded;
+      extra.style.display = expanded ? 'none' : 'inline-flex';
+      btn.setAttribute('aria-expanded', String(!expanded));
+      btn.textContent = expanded ? `展开其余 ${moreCount} 只` : `收起其余 ${moreCount} 只`;
+    };
+  }
 
   const syncAllBtn = byId('q-sync-all-btn');
   if (syncAllBtn) {
@@ -7683,7 +8136,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   for (const b of screen.querySelectorAll('[data-qbot-detail]')) {
     b.onclick = () => {
       const found = bots.find(x => x.id === Number(b.dataset.qbotDetail));
-      if (found) openQuantBotModal(found, refreshQuantInPlace);
+      if (found) openQuantBotModal(found, refreshQuantInPlace, arenaByBotId.get(found.id) || null);
     };
   }
 
@@ -8033,7 +8486,7 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
   const indRows = (pr.industry_exposure || []).map(item => `
     <div class="exposure-row">
       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml((item.codes || []).join('、'))}"><b>${escapeHtml(item.industry)}</b> <small class="flat">(${item.stock_count})</small></span>
-      <div class="exposure-track"><div class="exposure-fill${item.weight_pct >= 40 ? ' high' : ''}" style="width:${Math.min(100, item.weight_pct)}%"></div></div>
+      <div class="exposure-track"><div class="exposure-fill${item.classified && item.weight_pct >= 40 ? ' high' : ''}" style="width:${Math.min(100, item.weight_pct)}%"></div></div>
       <b style="text-align:right">${fmtNum(item.weight_pct, 1)}%</b>
     </div>
   `).join('');
@@ -8076,8 +8529,11 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
     <tr>
       <td>${escapeHtml(tr.date)}</td>
       <td><a href="#watch?code=${encodeURIComponent(tr.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(tr.name)}</a> <small class="flat">${escapeHtml(tr.code)}</small></td>
-      <td><span class="board-tag">${escapeHtml(tr.style)}</span></td>
-      <td>${tr.hold_days} 天</td>
+      <td><details><summary>${escapeHtml(tr.style)}${tr.partial ? ' · 部分卖出' : ''}</summary>
+        <small>成本来源 · ${escapeHtml(tr.cost_styles.join('、'))}。股数先匹配可卖的同来源批次，再按买入顺序扣减。盈亏沿用整笔卖单的移动均价口径。</small>
+        ${tr.sources.map(lot => `<div>${lot.buy_id ? `买单 #${escapeHtml(lot.buy_id)} · ${escapeHtml(lot.day)}` : '日期待核实'}
+          · ${escapeHtml(lot.style)} · ${escapeHtml(lot.quantity)} 股</div>`).join('')}</details></td>
+      <td>${tr.hold_days == null ? '未知' : `${fmtNum(tr.hold_days, 1)} 天`}</td>
       <td class="${signClass(tr.pnl)}"><b>${tr.pnl > 0 ? '+' : ''}${fmtMoney(tr.pnl)}</b></td>
     </tr>
   `).join('');
@@ -8091,35 +8547,42 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
     ${warnBanner}
     <section class="account-metrics" aria-label="交易归因与风控核心指标">
       <div class="v2-card metric-tile">
-        <span>已结清交易 / 胜率</span>
+        <span>卖出成交 / 胜率</span>
         <strong>${att.win_rate_pct !== null && att.win_rate_pct !== undefined ? fmtNum(att.win_rate_pct, 1) + '%' : '—'}</strong>
         <small>共 ${att.closed_trades || 0} 笔（${att.win_trades || 0}胜 / ${att.loss_trades || 0}负）</small>
       </div>
       <div class="v2-card metric-tile">
         <span>平均盈亏比</span>
         <strong>${att.payoff_ratio !== null && att.payoff_ratio !== undefined ? fmtNum(att.payoff_ratio, 2) : '—'}</strong>
-        <small>均盈 ${fmtNum(att.avg_win, 0)} / 均亏 ${fmtNum(att.avg_loss, 0)}</small>
+        <small>均盈 ${fmtNum(att.avg_win, 2)} / 均亏 ${fmtNum(att.avg_loss, 2)}</small>
       </div>
       <div class="v2-card metric-tile">
         <span>累计已实现盈亏</span>
         <strong class="${signClass(att.total_realized_pnl)}">${(att.total_realized_pnl || 0) > 0 ? '+' : ''}${fmtMoney(att.total_realized_pnl || 0)}</strong>
-        <small>平均持仓 ${att.avg_holding_days !== null && att.avg_holding_days !== undefined ? fmtNum(att.avg_holding_days, 1) + ' 天' : '—'} · 税费 ${fmtNum(att.total_fees, 0)}元</small>
+        <small>平均持仓 ${att.avg_holding_days !== null && att.avg_holding_days !== undefined ? fmtNum(att.avg_holding_days, 1) + ' 天' : '—'} · 累计税费 ${fmtNum(att.total_fees, 2)} 元</small>
       </div>
       <div class="v2-card metric-tile">
-        <span>第一大行业暴露</span>
-        <strong class="${(pr.top_industry_weight_pct || 0) >= 40 ? 'up' : ''}">${fmtNum(pr.top_industry_weight_pct || 0, 1)}%</strong>
+        <span>已知行业最高占比</span>
+        <strong class="${(pr.top_industry_weight_pct || 0) >= 40 ? 'up' : ''}">${pr.top_industry_weight_pct == null ? '暂无已知行业' : fmtNum(pr.top_industry_weight_pct, 1) + '%'}</strong>
         <small>单票最高权重 ${fmtNum(pr.max_single_weight_pct || 0, 1)}%</small>
       </div>
       <div class="v2-card metric-tile">
-        <span>知行合一纪律率</span>
-        <strong>${disc.stop_loss_coverage_pct !== null && disc.stop_loss_coverage_pct !== undefined ? fmtNum(disc.stop_loss_coverage_pct, 0) + '%' : '—'}</strong>
-        <small>买单止损覆盖 · 计划转化 ${disc.execution_rate_pct !== null && disc.execution_rate_pct !== undefined ? fmtNum(disc.execution_rate_pct, 0) + '%' : '—'}</small>
+        <span>保护条件覆盖全部股数的持仓</span>
+        <strong>${pr.position_count ? `${escapeHtml(disc.fully_protected)}/${escapeHtml(pr.position_count)} 只` : '暂无持仓'}</strong>
+        <small>买入计划已写止损 ${disc.buy_plans ? `${escapeHtml(disc.plans_with_stop)}/${escapeHtml(disc.buy_plans)}` : '—'}</small>
+        <details><summary>看保护数量和计划执行</summary>
+          ${disc.protection.map(p => `<div>${escapeHtml(p.code)} · 已设 ${escapeHtml(p.configured_qty)} 股，扣除在途卖单后覆盖 ${escapeHtml(p.protected_qty)}/${escapeHtml(p.quantity)} 股，现可卖 ${escapeHtml(p.sellable_qty)} 股</div>`).join('')}
+          <small>监控中的保护条件仍受可卖股数和成交条件限制。</small>
+          <div>交易计划 ${escapeHtml(disc.actionable_plans)} · 已关联有效委托 ${escapeHtml(disc.linked_plans)} · 已成交 ${escapeHtml(disc.executed_plans)}</div>
+        </details>
       </div>
     </section>
 
     <div class="analytics-grid-2" style="margin-bottom:14px">
       <section class="v2-card side-card">
         <h2><span>行业与板块仓位暴露</span><span class="board-tag">总仓位 ${fmtNum(pr.position_ratio_pct || 0, 1)}%</span></h2>
+        ${pr.industry_exposure.some(row=>!row.classified)
+          ? '<small>行业待确认和未穿透的 ETF 单独列出，暂不计算为同一行业。</small>' : ''}
         ${indRows ? `<div class="exposure-list">${indRows}</div>` : '<div style="padding:24px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">当前空仓，买入或导入实盘持仓后自动拆解行业集中度</div>'}
       </section>
       <section class="v2-card side-card">
@@ -8134,16 +8597,16 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
         <div class="v2-table-wrap">
           <table class="v2-table">
             <thead><tr><th>交易模式</th><th>样本数</th><th>胜率</th><th>盈亏比</th><th>净已实现盈亏</th></tr></thead>
-            <tbody>${styleRows || '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-sub)">完成首笔平仓卖出后自动按「回踩低吸 / 突破追入 / 量化跟单 / 盘中自主」归因统计</td></tr>'}</tbody>
+            <tbody>${styleRows || '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-sub)">完成首笔卖出后自动按「回踩低吸 / 突破追入 / 量化跟单 / 盘中自主」归因统计</td></tr>'}</tbody>
           </table>
         </div>
       </section>
       <section class="v2-card side-card">
-        <h2><span>近期结清交割复盘</span></h2>
+        <h2><span>近期卖出复盘</span></h2>
         <div class="v2-table-wrap">
           <table class="v2-table">
-            <thead><tr><th>平仓日</th><th>标的</th><th>归因标签</th><th>持有期</th><th>实现盈亏</th></tr></thead>
-            <tbody>${closedRows || '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-sub)">暂无已平仓交易记录</td></tr>'}</tbody>
+            <thead><tr><th>卖出日</th><th>标的</th><th>买入来源</th><th>股数加权持有期</th><th>实现盈亏</th></tr></thead>
+            <tbody>${closedRows || '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-sub)">暂无卖出成交记录</td></tr>'}</tbody>
           </table>
         </div>
       </section>
@@ -10324,7 +10787,7 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
     if ((opts.explicitStockSwitch || explicitFromUrl) && !routeCtx.requestedDate && !routeCtx.autoOpenBacktest) {
       const switchSource = opts.source || 'route';
       if (switchSource !== 'rail') watchRailReturn = null;
-      pendingWatchFocus = {seq};
+      pendingWatchFocus = {seq, report:explicitFromUrl && params.get('focus') === 'financials'};
     } else {
       pendingWatchFocus = null;
     }
@@ -10544,11 +11007,11 @@ window.addEventListener('pageshow', ev => {
 
 // 多标签页切换账号检测：重新回到前台时轻量校验会话用户是否一致，防止跨账号状态混染。
 let lastSessionRecheckAt = 0;
-document.addEventListener('visibilitychange', () => {
+function recheckSession() {
   if (document.hidden || redirectingToAuth || !sessionChecked || location.protocol === 'file:') return;
   ActionCenter.clearCache();
   const now = Date.now();
-  if (now - lastSessionRecheckAt < 5000) return;
+  if (now - lastSessionRecheckAt < (researchAssets.size ? 250 : 5000)) return;
   lastSessionRecheckAt = now;
   const prevUid = currentUser ? currentUser.id : null;
   fetch('/api/auth/session', {cache: 'no-store'})
@@ -10568,7 +11031,13 @@ document.addEventListener('visibilitychange', () => {
         csrfToken = session.csrf_token;
       }
     })
-    .catch(() => {});
+    .catch(() => {
+      if (typeof HithinkView !== 'undefined') HithinkView.invalidateCache();
+    });
+}
+document.addEventListener('visibilitychange', recheckSession);
+window.addEventListener('focus', () => {
+  if (researchAssets.size) recheckSession();
 });
 
 document.querySelector('.skip')?.addEventListener('click', ev => {

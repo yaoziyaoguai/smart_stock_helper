@@ -6,12 +6,13 @@ from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import itertools
 import json
 import math
 from pathlib import Path
+import secrets
 import sqlite3
 import sys
 import threading
@@ -194,6 +195,20 @@ _SHOWCASE_CACHE: dict[str, dict[str, tuple[float, dict]]] = {}
 _SHOWCASE_INFLIGHT: dict[tuple[str, int], _PanelFlight] = {}
 _SHOWCASE_CACHE_MAX = 16
 _QUANT_EXEC = ThreadPoolExecutor(max_workers=12, thread_name_prefix="guanshi-quant")
+
+COPY_PREVIEW_TTL_SECONDS = 60.0
+COPY_REPLAY_RETENTION_SECONDS = 900.0
+_COPY_PREVIEW_LOCK = threading.Lock()
+_COPY_PREVIEW_MAX = 512
+_COPY_PREVIEW_STORE: dict[tuple[str, str], dict] = {}
+
+
+class CopyOrderStaleError(ValueError):
+    """跟单试算确认已过期，或确认期间报价、资金、估值发生变动需重新复核。"""
+
+    def __init__(self, message: str, *, reason_code: str = "changed") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 def _cache_put(cache: dict[str, tuple[float, object]], key: str, value: object, ttl: float, max_size: int) -> None:
@@ -3328,6 +3343,7 @@ def _format_bot_row(
     signals,
     today,
     quotes_error: str | None = None,
+    fee_stat: dict | None = None,
 ) -> dict:
     bot_id = int(row["id"])
     strategy_id = str(row["strategy_id"])
@@ -3451,6 +3467,18 @@ def _format_bot_row(
     bench_ret = index_returns[-1] if index_returns else None
     closed = int(row["closed_trades"])
     wins = int(row["win_trades"])
+    last_nav = nav_rows[-1] if nav_rows else None
+    settled_date = str(last_nav["day"]) if last_nav is not None else None
+    settled_equity = round(float(last_nav["equity"]), 2) if last_nav is not None else None
+    settled_return_pct = round(float(last_nav["return_pct"]), 2) if last_nav is not None else None
+    live_quote_dates = [str(p["price_date"]) for p in positions if p.get("price_date")]
+    if valuation_status == "live":
+        live_quote_date: str | None = max(live_quote_dates) if live_quote_dates else (today if not positions else None)
+    else:
+        live_quote_date = valuation_date
+    total_fees = round(float((fee_stat or {}).get("total_fees") or 0.0), 2)
+    first_day_fee = round(float((fee_stat or {}).get("first_day_fee") or 0.0), 2)
+    first_trade_date = (fee_stat or {}).get("first_trade_date")
 
     out = {
         "execution_version": row['execution_version'],
@@ -3474,6 +3502,13 @@ def _format_bot_row(
         "equity": equity,
         "total_pnl": total_pnl,
         "total_return_pct": total_ret,
+        "settled_date": settled_date,
+        "settled_equity": settled_equity,
+        "settled_return_pct": settled_return_pct,
+        "live_quote_date": live_quote_date,
+        "total_fees": total_fees,
+        "first_day_fee": first_day_fee,
+        "first_trade_date": first_trade_date,
         "valuation_status": valuation_status,
         "valuation_degraded": valuation_degraded,
         "valuation_date": valuation_date,
@@ -3562,6 +3597,21 @@ def _read_bots(db, feed, index_closes, bot_id: int | None = None) -> list[dict]:
                 FROM v2_quant_signals WHERE bot_id IN ({selected})
             ) recent WHERE rn<=60 ORDER BY bot_id, rn""", ids):
             signals[r['bot_id']].append({k: r[k] for k in r.keys() if k not in ('bot_id', 'rn')})
+        fee_stats = {bid: {"total_fees": 0.0, "first_trade_date": None, "first_day_fee": 0.0} for bid in ids}
+        for r in db.execute(
+            f"""SELECT bot_id, trade_date, COALESCE(SUM(fee), 0.0) AS day_fee
+                FROM v2_quant_orders
+                WHERE bot_id IN ({selected}) AND status = 'filled'
+                GROUP BY bot_id, trade_date
+                ORDER BY bot_id, trade_date ASC""",
+            ids,
+        ):
+            st = fee_stats[r["bot_id"]]
+            df = float(r["day_fee"] or 0.0)
+            st["total_fees"] += df
+            if st["first_trade_date"] is None:
+                st["first_trade_date"] = str(r["trade_date"])
+                st["first_day_fee"] = df
         closing_day = _closing_day(db, feed)
 
     codes = list(dict.fromkeys(r['code'] for group in positions.values() for r in group))
@@ -3578,7 +3628,7 @@ def _read_bots(db, feed, index_closes, bot_id: int | None = None) -> list[dict]:
     return [_format_bot_row(r, quotes, index_closes=index_closes, closing_day=closing_day, today=today,
                             pos_rows=positions[r['id']], nav_rows=nav[r['id']],
                             order_rows=orders[r['id']], signals=signals[r['id']],
-                            quotes_error=quotes_error) for r in rows]
+                            quotes_error=quotes_error, fee_stat=fee_stats[r['id']]) for r in rows]
 
 
 def get_bot_detail(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -> dict:
@@ -3615,6 +3665,17 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
 
     # 统一竞技榜（手动账户 + 全部自动策略舱 + 沪深300基准）
     manual_degraded = bool(ms.get("valuation_degraded"))
+    # 资金清零后重新起算，不能把以前的成交费用计入新周期。
+    manual_fee_row = db.execute("""
+        SELECT COALESCE(SUM(fee), 0.0) FROM v2_orders o WHERE o.status = 'filled' AND NOT EXISTS (
+          SELECT 1 FROM v2_position_events e WHERE e.code='' AND e.capital_after_cents=0
+          AND (CASE WHEN o.fill_sequence IS NOT NULL THEN o.fill_sequence<=e.account_sequence
+                    ELSE COALESCE(o.settled_at,o.submitted_at)<=e.occurred_at END))
+    """).fetchone()
+    manual_total_fees = round(float(manual_fee_row[0] or 0.0), 2) if manual_fee_row is not None else 0.0
+    manual_live_dates = [str(p["price_date"]) for p in manual.get("positions", []) if p.get("valuation_status") == "live" and p.get("price_date")]
+    manual_settled_date = manual_curve[-1]["date"] if manual_curve else None
+    manual_settled_ret = manual_curve[-1]["account_return_pct"] if manual_curve else None
     arena_rows = [
         {
             "key": "manual",
@@ -3622,8 +3683,17 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
             "kind": "manual",
             "category": "人工操盘",
             "status": "active",
+            "initial_cash": ms["initial_cash"],
             "equity": ms["total_assets"],
-            "total_return_pct": ms["total_return_pct"],
+            "total_return_pct": round((ms["marked_nav"] - 1) * 100, 2) if ms["marked_nav"] is not None else None,
+            "unpriced": bool(ms.get("unpriced_position_codes")),
+            "settled_date": manual_settled_date,
+            "settled_equity": manual_curve[-1]["total_assets"] if manual_curve else None,
+            "settled_return_pct": manual_settled_ret,
+            "live_quote_date": max(manual_live_dates) if manual_live_dates else (manual["session"]["today"] if not manual.get("positions") else None),
+            "total_fees": manual_total_fees,
+            "first_day_fee": None,
+            "first_trade_date": None,
             "max_drawdown_pct": round(manual_max_dd, 2),
             "position_ratio_pct": ms["position_ratio_pct"],
             "position_count": ms["position_count"],
@@ -3642,10 +3712,20 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
                 "bot_id": b["id"],
                 "name": b["name"],
                 "kind": "bot",
+                "execution_version": b["execution_version"],
                 "category": b["category"],
                 "status": b["status"],
+                "started_date": b["started_date"],
+                "initial_cash": b["initial_cash"],
                 "equity": b["equity"],
                 "total_return_pct": b["total_return_pct"],
+                "settled_date": b["settled_date"],
+                "settled_equity": b["settled_equity"],
+                "settled_return_pct": b["settled_return_pct"],
+                "live_quote_date": b["live_quote_date"],
+                "total_fees": b["total_fees"],
+                "first_day_fee": b["first_day_fee"],
+                "first_trade_date": b["first_trade_date"],
                 "max_drawdown_pct": b["max_drawdown_pct"],
                 "position_ratio_pct": b["position_ratio_pct"],
                 "position_count": b["position_count"],
@@ -3678,6 +3758,18 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
             values = [None] * len(all_days)
         period_ret = values[-1] if len(values) >= 2 else None
         row["period_return_pct"] = period_ret
+        row["period_start_date"] = all_days[0] if len(all_days) >= 2 else None
+        row["period_end_date"] = all_days[-1] if len(all_days) >= 2 else None
+        row["period_start_value"] = (
+            round(float(levels[all_days[0]]), 4 if row["kind"] == "manual" else 2)
+            if len(all_days) >= 2 and all_days[0] in levels
+            else None
+        )
+        row["period_end_value"] = (
+            round(float(levels[all_days[-1]]), 4 if row["kind"] == "manual" else 2)
+            if len(all_days) >= 2 and all_days[-1] in levels
+            else None
+        )
         row["benchmark_return_pct"] = benchmark
         row["excess_return_pct"] = (
             round(period_ret - benchmark, 2) if period_ret is not None and benchmark is not None else None
@@ -3701,6 +3793,8 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
         "bots": bots,
         "arena": {
             "benchmark_code": SIMULATION_INDEX,
+            "common_start_date": all_days[0] if len(all_days) >= 2 else None,
+            "common_end_date": all_days[-1] if len(all_days) >= 2 else None,
             "leaderboard": arena_rows,
             "dates": all_days,
             "series": series_list,
@@ -3708,64 +3802,630 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
     }
 
 
-def copy_signal_to_manual(db, payload: dict, *, feed: market_feed.MarketFeed | None = None) -> dict:
-    """将量化策略或自动策略舱的推荐标的/持仓一键抄单至用户的手动模拟账户。"""
-    feed = feed or market_feed.default_feed()
-    workbench_v2.ensure_v2_schema(db, feed=feed)
+def _copy_order_scope(db, owner: str | None = None) -> str:
+    owner_tag = str(owner or "local")
+    if db_backend.is_postgres_conn(db):
+        return f"pg:{db.dsn}:{db.current_schema}:{owner_tag}"
+    row = db.execute("SELECT file FROM pragma_database_list WHERE name = 'main'").fetchone()
+    main_file = str(row[0] or "") if row is not None else ""
+    if main_file:
+        return f"sqlite:{Path(main_file).resolve()}:{owner_tag}"
+    return f"sqlite-mem:{id(db)}:{owner_tag}"
+
+
+def _prune_copy_preview_store_locked(now_m: float) -> None:
+    stale_keys = []
+    for k, rec in _COPY_PREVIEW_STORE.items():
+        state = rec.get("state")
+        if state == "in_flight":
+            continue
+        if state == "committed":
+            if now_m - float(rec.get("committed_mono", 0.0)) > COPY_REPLAY_RETENTION_SECONDS:
+                stale_keys.append(k)
+        elif now_m > float(rec.get("expires_mono", 0.0)):
+            stale_keys.append(k)
+    for k in stale_keys:
+        _COPY_PREVIEW_STORE.pop(k, None)
+    while len(_COPY_PREVIEW_STORE) >= _COPY_PREVIEW_MAX:
+        evict = next((k for k, r in _COPY_PREVIEW_STORE.items() if r.get("state") != "in_flight"), None)
+        if evict is None:
+            break
+        _COPY_PREVIEW_STORE.pop(evict, None)
+
+
+def _parse_positive_int_qty(raw_qty) -> int:
+    """严格解析正整数委托股数，拒绝布尔值、小数或非整数字符串（绝不静默截断）。"""
+    if isinstance(raw_qty, str) and raw_qty.strip().isdigit():
+        raw_qty = int(raw_qty.strip())
+    if type(raw_qty) is not int:
+        raise ValueError("委托数量须为正整数")
+    if raw_qty <= 0 or raw_qty > 100_000_000:
+        raise ValueError("委托数量须为 1 至 1 亿之间的正整数")
+    return raw_qty
+
+
+def _parse_copy_payload(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("跟单参数须为对象")
     canon = market_feed.normalize_symbol(str(payload.get("code", "")))
     side = str(payload.get("side") or "buy").strip().lower()
     if side not in ("buy", "sell"):
         raise ValueError("抄单方向须为 buy 或 sell")
-    strategy_name = str(payload.get("strategy_name") or "量化策略").strip()[:40]
+    strategy_name = str(payload.get("strategy_name") or "量化策略").strip()[:40] or "量化策略"
+    source_kind = str(payload.get("source_kind") or "").strip().lower()
+    if source_kind not in ("", "backtest", "bot", "signal"):
+        source_kind = ""
+    source_label = str(payload.get("source_label") or strategy_name).strip()[:60] or strategy_name
+    raw_sdate = str(payload.get("source_date") or "").strip()[:16]
+    source_date = raw_sdate or None
+
+    reference_capital: float | None = None
+    raw_ref_cap = payload.get("reference_capital")
+    if raw_ref_cap not in (None, ""):
+        if isinstance(raw_ref_cap, bool):
+            raise ValueError("来源参考本金须为正数")
+        try:
+            rc_val = float(raw_ref_cap)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("来源参考本金须为正数") from exc
+        if not math.isfinite(rc_val) or rc_val <= 0.0:
+            raise ValueError("来源参考本金须为正数")
+        reference_capital = round(rc_val, 2)
 
     raw_qty = payload.get("quantity")
     if raw_qty is not None and raw_qty != "":
-        if isinstance(raw_qty, bool):
-            raise ValueError("委托数量须为正整数")
-        try:
-            qty = int(raw_qty)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("委托数量须为正整数") from exc
-        if qty <= 0:
-            raise ValueError("委托数量须大于 0")
-    else:
-        if side == "buy":
-            # 仅省略参数时使用原有默认值。缺失估值产生的显式空权重不能触发委托。
-            raw_w = payload.get("weight_pct", 18.0)
-            if isinstance(raw_w, bool):
-                raise ValueError("目标仓位权重须为有效数字")
-            try:
-                weight_pct = float(raw_w)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError("目标仓位权重须为有效数字") from exc
-            if not math.isfinite(weight_pct) or weight_pct <= 0.0:
-                raise ValueError("目标仓位权重须为大于 0 的有限数字")
-        acc = workbench_v2.get_account_overview(db, feed=feed)
-        detail = feed.stock_detail(canon)
-        px = float(detail["price"] or 0.0)
-        if px <= 0.0:
-            raise ValueError(f"{detail['name']} 当前暂无有效报价")
-        if side == "buy":
-            weight = max(0.05, min(0.5, weight_pct / 100.0))
-            budget = min(acc["summary"]["available_cash"] * 0.95, acc["summary"]["total_assets"] * weight)
-            qty = _round_buy_qty(canon, budget, px)
-            if qty <= 0:
-                min_lot = 200 if canon.startswith(("sh.688", "sh.689")) else 100
-                raise ValueError(f"手动模拟账户可用现金不足买入 1 手（{min_lot} 股）{detail['name']}")
-        else:
-            pos = next((p for p in acc["positions"] if p["code"] == canon), None)
-            if pos is None or pos["sellable_qty"] <= 0:
-                raise ValueError(f"手动模拟账户当前无可卖持仓 {detail['name']}")
-            qty = int(pos["sellable_qty"])
+        qty = _parse_positive_int_qty(raw_qty)
+        return {
+            "code": canon,
+            "side": side,
+            "strategy_name": strategy_name,
+            "source_kind": source_kind,
+            "source_label": source_label,
+            "source_date": source_date,
+            "reference_capital": reference_capital,
+            "sizing_mode": "quantity",
+            "quantity": qty,
+            "weight_pct": None,
+        }
 
+    weight_pct: float | None = None
+    if side == "buy":
+        # 仅省略参数时使用原有默认值。缺失估值产生的显式空权重不能触发委托。
+        raw_w = payload.get("weight_pct", 18.0)
+        if isinstance(raw_w, bool):
+            raise ValueError("目标仓位权重须为有效数字")
+        try:
+            weight_pct = float(raw_w)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("目标仓位权重须为有效数字") from exc
+        if not math.isfinite(weight_pct) or weight_pct <= 0.0:
+            raise ValueError("目标仓位权重须为大于 0 的有限数字")
+
+    return {
+        "code": canon,
+        "side": side,
+        "strategy_name": strategy_name,
+        "source_kind": source_kind,
+        "source_label": source_label,
+        "source_date": source_date,
+        "reference_capital": reference_capital,
+        "sizing_mode": "weight",
+        "quantity": None,
+        "weight_pct": weight_pct,
+    }
+
+
+def _copy_quote_current(db, trade_date: str, now: datetime) -> bool:
+    """开盘后须有当日价。开盘前和休市日可用最近交易日，不跨已知开市日。"""
+    today = now.astimezone(SHANGHAI)
+    if not _valid_stamp(trade_date) or trade_date > today.date().isoformat():
+        return False
+    if trade_date == today.date().isoformat():
+        return True
+    start = today.date() - timedelta(days=30)
+    if trade_date < start.isoformat():
+        return False
+    calendar = workbench_v2._load_db_calendar_state(db, start.isoformat())
+    for offset in range(0 if today.strftime("%H:%M") >= "09:30" else 1, 31):
+        d = today.date() - timedelta(days=offset)
+        opened, known = workbench_v2._classify_calendar_day(d, *calendar)
+        if not known:
+            return False
+        if opened:
+            return d.isoformat() == trade_date
+    return False
+
+
+def _compute_copy_preview(db, parsed: dict, *, feed: market_feed.MarketFeed,
+                          confirming: bool = False) -> tuple[dict, dict]:
+    """预览只读。本人确认时先按手动盘规则核对已在途的订单和除权，快照改变则不跟单。"""
+    canon = parsed["code"]
+    side = parsed["side"]
+    sizing_mode = parsed["sizing_mode"]
+    digits = 3 if market_feed.is_etf_code(canon) else 2
+    min_lot = 200 if canon.startswith(("sh.688", "sh.689")) else 100
+    lot_step = 1 if canon.startswith(("sh.688", "sh.689", "bj.")) else 100
+
+    acc = workbench_v2.get_account_overview(
+        db,
+        feed=feed,
+        include_history=False,
+        persist_equity=False,
+        persist_marks=False,
+        reconcile_and_match=confirming,
+    )
+    detail = feed.stock_detail(canon)
+    name = str(detail.get("name") or canon)
+    raw_px_obj = detail.get("price")
+    has_valid_price = (
+        type(raw_px_obj) in (int, float)
+        and math.isfinite(float(raw_px_obj))
+        and float(raw_px_obj) > 0.0
+        and not detail.get("out_of_order")
+    )
+    raw_px = float(raw_px_obj) if has_valid_price else None
+    ref_price = round(raw_px, digits) if raw_px is not None else None
+
+    trade_date = str(detail.get("trade_date") or "")
+    sess = market_feed.session_info(feed._now(), latest_trade_date=trade_date)
+    is_trading = bool(sess["is_trading_hours"])
+    has_offhours_buffer = not is_trading
+    buffer_mult = 1.02 if has_offhours_buffer else 1.0
+
+    s_acc = acc["summary"]
+    available_cash = round(float(s_acc["available_cash"]), 2)
+    frozen_cash = round(float(s_acc["frozen_cash"]), 2)
+    total_assets = round(float(s_acc["total_assets"]), 2)
+    target_val_degraded = bool(s_acc.get("valuation_degraded"))
+    stale_codes = list(s_acc.get("stale_position_codes") or [])
+
+    existing_pos = next((p for p in acc["positions"] if p["code"] == canon), None)
+    existing_qty = int(existing_pos["quantity"]) if existing_pos is not None else 0
+    existing_sellable = int(existing_pos["sellable_qty"]) if existing_pos is not None else 0
+    existing_mv = round(float(existing_pos["market_value"]), 2) if existing_pos is not None else 0.0
+    existing_weight_pct = (
+        round(existing_mv / total_assets * 100.0, 1)
+        if (existing_pos is not None and not target_val_degraded and total_assets > 0.0)
+        else None
+    )
+
+    raw_weight_pct: float | None = None
+    effective_weight_pct: float | None = None
+    weight_adjusted = "none"
+    weight_adjust_note = ""
+    if sizing_mode == "weight" and side == "buy":
+        raw_w = float(parsed["weight_pct"])
+        raw_weight_pct = round(raw_w, 1)
+        clamped_w = max(5.0, min(50.0, raw_w))
+        effective_weight_pct = round(clamped_w, 1)
+        if raw_w < 5.0 - 1e-9:
+            weight_adjusted = "raised_to_min"
+            weight_adjust_note = f"来源权重 {raw_weight_pct:.1f}% 低于单笔比例跟单下限 5.0%，已按 5.0% 放大计算"
+        elif raw_w > 50.0 + 1e-9:
+            weight_adjusted = "capped_to_max"
+            weight_adjust_note = f"来源权重 {raw_weight_pct:.1f}% 高于单笔比例跟单上限 50.0%，已按 50.0% 截断计算"
+
+    can_submit = True
+    block_code: str | None = None
+    block_reason: str | None = None
+    qty: int | None = None
+    est_amount: float | None = None
+    est_fee: float | None = None
+    est_total_cost: float | None = None
+    est_net_proceeds: float | None = None
+    frozen_cash_required: float | None = None
+
+    def _buy_costs(n_shares: int, px_val: float) -> tuple[float, float, float]:
+        amt = round(px_val * n_shares, 2)
+        fee = workbench_v2.ledger_fee(canon, "buy", amt, sess["today"])
+        f_amt = round(px_val * buffer_mult * n_shares, 2)
+        f_fee = workbench_v2.ledger_fee(canon, "buy", f_amt, sess["today"])
+        return amt, fee, round(f_amt + f_fee, 2)
+
+    if not has_valid_price or raw_px is None:
+        can_submit = False
+        block_code = "missing_quote"
+        block_reason = f"{name} 当前暂无有效报价，无法试算或提交模拟委托"
+    elif not _copy_quote_current(db, trade_date, feed._now()):
+        can_submit = False
+        block_code = "stale_quote"
+        block_reason = f"{name} 的报价日期缺失或过旧，请等待行情更新后再试算"
+    elif detail.get("tradable") is not True:
+        can_submit = False
+        block_code = "suspended"
+        block_reason = f"{name} 暂无可交易的报价，可能停牌或仍未成交，请核对后再试"
+    elif sizing_mode == "weight" and side == "buy":
+        if target_val_degraded or total_assets <= 0.0:
+            can_submit = False
+            block_code = "target_valuation_degraded"
+            if target_val_degraded:
+                miss_txt = "、".join(stale_codes[:4]) + (" 等" if len(stale_codes) > 4 else "")
+                block_reason = (
+                    f"目标手动模拟账户估值暂缺（{miss_txt}），总资产含历史/成本估算，已禁用按比例跟单；"
+                    "请待报价恢复后重试，或前往手动模拟页按明确股数下单。"
+                )
+            else:
+                block_reason = "目标手动模拟账户总资产为 0，已禁用按比例跟单。"
+        else:
+            weight_frac = max(0.05, min(0.5, float(parsed["weight_pct"]) / 100.0))
+            budget = min(available_cash * 0.95, total_assets * weight_frac)
+            calc_qty = _round_buy_qty(canon, budget, raw_px)
+            # 若休市 2% 冻结缓冲叠加税费刚好超出可用现金，按最小交易步进向下收敛，避免试算通过但下单拒单。
+            while calc_qty >= min_lot:
+                _, _, f_need = _buy_costs(calc_qty, raw_px)
+                if f_need <= available_cash + 1e-6:
+                    break
+                calc_qty -= lot_step
+            if calc_qty < min_lot:
+                can_submit = False
+                block_code = "insufficient_cash"
+                block_reason = f"手动模拟账户可用现金不足买入 1 手（{min_lot} 股，含预估税费）{name}"
+            else:
+                qty = calc_qty
+    elif sizing_mode == "weight" and side == "sell":
+        if existing_sellable <= 0:
+            can_submit = False
+            block_code = "insufficient_shares"
+            block_reason = f"手动模拟账户当前无可卖持仓 {name}"
+        else:
+            qty = existing_sellable
+    else:
+        req_qty = int(parsed["quantity"])
+        try:
+            workbench_v2.validate_order_quantity(canon, side, req_qty, sellable_qty=existing_sellable)
+        except ValueError as exc:
+            can_submit = False
+            block_code = "invalid_quantity"
+            block_reason = str(exc)
+        else:
+            qty = req_qty
+            if side == "buy":
+                _, _, f_need = _buy_costs(qty, raw_px)
+                if f_need > available_cash + 1e-6:
+                    can_submit = False
+                    block_code = "insufficient_cash"
+                    block_reason = (
+                        f"可用资金不足：预计需冻结 {f_need:,.2f} 元（含预估税费），当前可用 {available_cash:,.2f} 元"
+                    )
+
+    if can_submit and qty is not None and raw_px is not None:
+        if side == "buy":
+            est_amount, est_fee, frozen_cash_required = _buy_costs(qty, raw_px)
+            est_total_cost = round(est_amount + est_fee, 2)
+        else:
+            est_amount = round(raw_px * qty, 2)
+            est_fee = workbench_v2.ledger_fee(canon, "sell", est_amount, sess["today"])
+            frozen_cash_required = 0.0
+            est_net_proceeds = round(est_amount - est_fee, 2)
+
+    actual_order_weight_pct = (
+        round(est_amount / total_assets * 100.0, 1)
+        if (est_amount is not None and not target_val_degraded and total_assets > 0.0)
+        else None
+    )
+    projected_total_qty = (
+        (existing_qty + qty if side == "buy" else max(0, existing_qty - qty))
+        if qty is not None
+        else existing_qty
+    )
+    projected_total_weight_pct = (
+        round((existing_mv + est_amount) / total_assets * 100.0, 1)
+        if (side == "buy" and est_amount is not None and not target_val_degraded and total_assets > 0.0)
+        else None
+    )
+    available_cash_after = (
+        round(available_cash - frozen_cash_required, 2)
+        if (side == "buy" and frozen_cash_required is not None)
+        else available_cash
+    )
+
+    warnings: list[str] = []
+    if acc["positions"] or s_acc["pending_count"] or s_acc["conditional_active_count"]:
+        warnings.append("试算不处理旧委托。确认时会先核对手动盘已有订单与分红送转，若资金或持仓变化，请重新试算。")
+    if weight_adjust_note:
+        warnings.append(weight_adjust_note)
+    if side == "buy" and existing_qty > 0:
+        if qty is not None:
+            w_before_txt = f"，原占 {existing_weight_pct:.1f}%" if existing_weight_pct is not None else ""
+            w_after_txt = f"（约占 {projected_total_weight_pct:.1f}%）" if projected_total_weight_pct is not None else ""
+            warnings.append(
+                f"手动模拟盘已持有 {name} {existing_qty} 股（约 {existing_mv:,.2f} 元{w_before_txt}），"
+                f"本次为新增买入 {qty} 股，成交后合计 {projected_total_qty} 股{w_after_txt}。"
+            )
+        else:
+            warnings.append(f"手动模拟盘当前已持有 {name} {existing_qty} 股（约 {existing_mv:,.2f} 元）。")
+    ref_cap = parsed["reference_capital"]
+    if ref_cap is not None and abs(ref_cap - total_assets) >= 1.0:
+        warnings.append(
+            f"下单金额按手动模拟盘总资产（¥{total_assets:,.2f}）与可用现金另算，不受来源本金（¥{ref_cap:,.2f}）约束。"
+        )
+    if can_submit:
+        if has_offhours_buffer and side == "buy" and frozen_cash_required is not None:
+            warnings.append(
+                f"当前非连续竞价时段，确认后作为预埋市价单提交（次日开盘撮合），按参考价上浮 2% 冻结 ¥{frozen_cash_required:,.2f}。"
+            )
+        elif is_trading:
+            warnings.append("当前为连续竞价时段，确认后可能按实时盘口立即模拟成交（A 股当日买入 T+1 次日可卖）。")
+
+    preview = {
+        "can_submit": can_submit,
+        "block_code": block_code,
+        "block_reason": block_reason,
+        "code": canon,
+        "name": name,
+        "side": side,
+        "side_label": "买入" if side == "buy" else "卖出",
+        "order_type": "market",
+        "order_type_label": "市价单",
+        "sizing_mode": sizing_mode,
+        "source": {
+            "kind": parsed["source_kind"] or "signal",
+            "label": parsed["source_label"],
+            "strategy_name": parsed["strategy_name"],
+            "date": parsed["source_date"],
+            "reference_capital": ref_cap,
+        },
+        "target_account": {
+            "name": "我的手动模拟账户",
+            "available_cash": available_cash,
+            "frozen_cash": frozen_cash,
+            "total_assets": total_assets,
+            "valuation_degraded": target_val_degraded,
+            "stale_position_codes": stale_codes,
+            "valuation_note": str(s_acc.get("valuation_note") or ""),
+        },
+        "existing_position": {
+            "quantity": existing_qty,
+            "sellable_qty": existing_sellable,
+            "market_value": existing_mv,
+            "weight_pct": existing_weight_pct,
+        },
+        "raw_weight_pct": raw_weight_pct,
+        "effective_weight_pct": effective_weight_pct,
+        "weight_adjusted": weight_adjusted,
+        "weight_adjust_note": weight_adjust_note,
+        "actual_order_weight_pct": actual_order_weight_pct,
+        "projected_total_quantity": projected_total_qty,
+        "projected_total_weight_pct": projected_total_weight_pct,
+        "min_lot": min_lot,
+        "quantity": qty,
+        "ref_price": ref_price,
+        "price_digits": digits,
+        "quote_trade_date": trade_date,
+        "is_trading_hours": is_trading,
+        "has_offhours_buffer": has_offhours_buffer,
+        "estimated_amount": est_amount,
+        "estimated_fee": est_fee,
+        "estimated_total_cost": est_total_cost,
+        "estimated_net_proceeds": est_net_proceeds,
+        "frozen_cash_required": frozen_cash_required,
+        "available_cash_after": available_cash_after,
+        "warnings": warnings,
+    }
+    snapshot = {
+        "raw_price": round(raw_px, 6) if raw_px is not None else None,
+        "ref_price": ref_price,
+        "quote_trade_date": trade_date,
+        "is_trading_hours": is_trading,
+        "available_cash": available_cash,
+        "frozen_cash": frozen_cash,
+        "total_assets": total_assets,
+        "target_val_degraded": target_val_degraded,
+        "existing_qty": existing_qty,
+        "existing_sellable": existing_sellable,
+        "quantity": qty,
+        "estimated_amount": est_amount,
+        "estimated_fee": est_fee,
+        "frozen_cash_required": frozen_cash_required,
+    }
+    return preview, snapshot
+
+
+def _describe_copy_snapshot_diff(old: dict, new: dict, digits: int) -> str:
+    diffs: list[str] = []
+    if old["quote_trade_date"] != new["quote_trade_date"]:
+        diffs.append("报价日期已切换")
+    if old["raw_price"] != new["raw_price"]:
+        fmt = f".{digits}f"
+        o_px = f"{old['ref_price']:{fmt}}" if old["ref_price"] is not None else "—"
+        n_px = f"{new['ref_price']:{fmt}}" if new["ref_price"] is not None else "—"
+        diffs.append(f"参考价由 {o_px} 变为 {n_px}")
+    if old["available_cash"] != new["available_cash"]:
+        diffs.append(f"手动盘可用现金由 ¥{old['available_cash']:,.2f} 变为 ¥{new['available_cash']:,.2f}")
+    elif old["total_assets"] != new["total_assets"] or old["frozen_cash"] != new["frozen_cash"]:
+        diffs.append(f"手动盘总资产由 ¥{old['total_assets']:,.2f} 变为 ¥{new['total_assets']:,.2f}")
+    if old["is_trading_hours"] != new["is_trading_hours"]:
+        diffs.append("交易时段已切换")
+    if old["existing_qty"] != new["existing_qty"] or old["existing_sellable"] != new["existing_sellable"]:
+        diffs.append(f"同股持仓由 {old['existing_qty']} 股变为 {new['existing_qty']} 股")
+    if old["quantity"] != new["quantity"]:
+        diffs.append(f"预计股数由 {old['quantity']} 股变为 {new['quantity']} 股")
+    elif old["estimated_amount"] != new["estimated_amount"] or old["estimated_fee"] != new["estimated_fee"] or old["frozen_cash_required"] != new["frozen_cash_required"]:
+        diffs.append("预计金额或费用已变化")
+    return "、".join(diffs)
+
+
+def preview_copy_signal_to_manual(
+    db,
+    payload: dict,
+    *,
+    feed: market_feed.MarketFeed | None = None,
+    owner: str | None = None,
+) -> dict:
+    """统一无副作用跟单试算：供回测结果与策略舱持仓共用，签发短时确认令牌（绝不写库）。"""
+    feed = feed or market_feed.default_feed()
+    workbench_v2.ensure_v2_schema(db, feed=feed)
+    parsed = _parse_copy_payload(payload)
+    preview, snapshot = _compute_copy_preview(db, parsed, feed=feed)
+
+    confirm_token: str | None = None
+    expires_in: int | None = None
+    if preview["can_submit"]:
+        scope = _copy_order_scope(db, owner)
+        now_m = time.monotonic()
+        now_feed_ts = feed._now().timestamp()
+        ttl = float(COPY_PREVIEW_TTL_SECONDS)
+        confirm_token = secrets.token_urlsafe(24)
+        with _COPY_PREVIEW_LOCK:
+            _prune_copy_preview_store_locked(now_m)
+            _COPY_PREVIEW_STORE[(scope, confirm_token)] = {
+                "state": "pending",
+                "parsed": dict(parsed),
+                "snapshot": snapshot,
+                "digits": preview["price_digits"],
+                "created_mono": now_m,
+                "expires_mono": now_m + ttl,
+                "created_feed_ts": now_feed_ts,
+                "ttl": ttl,
+                "flight": None,
+                "result": None,
+                "committed_mono": 0.0,
+            }
+        expires_in = int(ttl)
+
+    return dict(preview, confirm_token=confirm_token, expires_in_seconds=expires_in)
+
+
+def copy_signal_to_manual(
+    db,
+    payload: dict,
+    *,
+    feed: market_feed.MarketFeed | None = None,
+    owner: str | None = None,
+) -> dict:
+    """将量化策略或自动策略舱的推荐标的/持仓跟单至用户的手动模拟账户。
+
+    - 带 confirm_token 时执行严格试算一致性校验（过期、报价/资金/估值变动拒绝下单）与重放幂等保护；
+    - 不带 confirm_token 时保留旧手动接口合法契约，但统一受目标估值缺失禁比例跟单约束。
+    """
+    feed = feed or market_feed.default_feed()
+    workbench_v2.ensure_v2_schema(db, feed=feed)
+    if not isinstance(payload, dict):
+        raise ValueError("跟单参数须为对象")
+
+    scope = _copy_order_scope(db, owner)
+    raw_token = payload.get("confirm_token")
+    if "confirm_token" in payload:
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            raise CopyOrderStaleError("无效的跟单确认凭证，请重新试算后再确认", reason_code="expired")
+        token = raw_token.strip()
+        now_m = time.monotonic()
+        now_feed_ts = feed._now().timestamp()
+        wait_flight: _PanelFlight | None = None
+        rec: dict | None = None
+        with _COPY_PREVIEW_LOCK:
+            _prune_copy_preview_store_locked(now_m)
+            rec = _COPY_PREVIEW_STORE.get((scope, token))
+            if rec is None:
+                raise CopyOrderStaleError("本次跟单试算已过期或不存在，请重新试算并复核后再确认", reason_code="expired")
+            state = rec["state"]
+            # 防止调用方将令牌错配到不同标的、方向或显式数量/权重。
+            if payload.get("code") not in (None, ""):
+                if market_feed.normalize_symbol(str(payload["code"])) != rec["parsed"]["code"]:
+                    raise ValueError("确认标的与试算记录不一致，请重新试算")
+            if payload.get("side") not in (None, ""):
+                if str(payload["side"]).strip().lower() != rec["parsed"]["side"]:
+                    raise ValueError("确认方向与试算记录不一致，请重新试算")
+            if payload.get("quantity") not in (None, ""):
+                if rec["parsed"]["sizing_mode"] != "quantity" or _parse_positive_int_qty(payload["quantity"]) != rec["parsed"]["quantity"]:
+                    raise ValueError("确认股数与试算记录不一致，请重新试算")
+            if payload.get("weight_pct") not in (None, ""):
+                raw_w_chk = payload["weight_pct"]
+                if isinstance(raw_w_chk, bool):
+                    raise ValueError("确认权重与试算记录不一致，请重新试算")
+                try:
+                    w_chk = float(raw_w_chk)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError("确认权重与试算记录不一致，请重新试算") from exc
+                if (
+                    rec["parsed"]["sizing_mode"] != "weight"
+                    or rec["parsed"]["weight_pct"] is None
+                    or not math.isfinite(w_chk)
+                    or abs(w_chk - float(rec["parsed"]["weight_pct"])) > 1e-6
+                ):
+                    raise ValueError("确认权重与试算记录不一致，请重新试算")
+            if state == "committed":
+                return dict(rec["result"], replayed=True)
+            if state == "in_flight":
+                wait_flight = rec["flight"]
+            elif state != "pending":
+                raise CopyOrderStaleError("本次跟单试算已失效，请重新试算并复核后再确认", reason_code="expired")
+            else:
+                if now_m > rec["expires_mono"] or (now_feed_ts - rec["created_feed_ts"]) > rec["ttl"]:
+                    rec["state"] = "expired"
+                    raise CopyOrderStaleError("本次跟单试算已过期，请重新试算并复核后再确认", reason_code="expired")
+                flight = _PanelFlight()
+                rec["state"] = "in_flight"
+                rec["flight"] = flight
+
+        if wait_flight is not None:
+            wait_flight.event.wait()
+            with _COPY_PREVIEW_LOCK:
+                if rec["state"] == "committed":
+                    return dict(rec["result"], replayed=True)
+                err = wait_flight.error
+            if err is not None:
+                raise err
+            raise CopyOrderStaleError("本次跟单试算已失效，请重新试算并复核后再确认", reason_code="expired")
+
+        assert rec is not None
+        flight = rec["flight"]
+        assert flight is not None
+        parsed = rec["parsed"]
+        snap = rec["snapshot"]
+        try:
+            fresh_preview, fresh_snap = _compute_copy_preview(db, parsed, feed=feed, confirming=True)
+            if not fresh_preview["can_submit"]:
+                rc = "valuation_degraded" if fresh_preview["block_code"] == "target_valuation_degraded" else "changed"
+                raise CopyOrderStaleError(
+                    fresh_preview["block_reason"] or "账户估值或报价状态已变动，请重新试算复核",
+                    reason_code=rc,
+                )
+            diff_text = _describe_copy_snapshot_diff(snap, fresh_snap, rec["digits"])
+            if diff_text:
+                raise CopyOrderStaleError(
+                    f"确认期间{diff_text}，已中止本次下单，请按最新试算复核后再确认",
+                    reason_code="changed",
+                )
+            res = workbench_v2.submit_order(
+                db,
+                {
+                    "code": parsed["code"],
+                    "side": parsed["side"],
+                    "order_type": "market",
+                    "quantity": int(snap["quantity"]),
+                    "note": f"一键跟单 · {parsed['strategy_name']}",
+                },
+                feed=feed, confirmed_copy=snap,
+            )
+            final_res = dict(res, replayed=False)
+        except BaseException as exc:
+            with _COPY_PREVIEW_LOCK:
+                rec["state"] = "invalidated"
+                flight.error = exc
+                flight.event.set()
+            raise
+        with _COPY_PREVIEW_LOCK:
+            rec["state"] = "committed"
+            rec["result"] = final_res
+            rec["committed_mono"] = time.monotonic()
+            flight.value = final_res
+            flight.event.set()
+        return dict(final_res)
+
+    # 旧接口兼容路径（无 confirm_token），统一复用试算风控（含目标估值缺失禁比例跟单）。
+    parsed = _parse_copy_payload(payload)
+    preview, _ = _compute_copy_preview(db, parsed, feed=feed)
+    if not preview["can_submit"] or preview["quantity"] is None:
+        raise ValueError(preview["block_reason"] or "当前不满足模拟跟单条件")
     return workbench_v2.submit_order(
         db,
         {
-            "code": canon,
-            "side": side,
+            "code": parsed["code"],
+            "side": parsed["side"],
             "order_type": "market",
-            "quantity": qty,
-            "note": f"一键跟单 · {strategy_name}",
+            "quantity": int(preview["quantity"]),
+            "note": f"一键跟单 · {parsed['strategy_name']}",
         },
         feed=feed,
     )

@@ -11,6 +11,7 @@ from copy import deepcopy
 from statistics import median
 
 import db_backend
+import guanshi
 import market_feed
 import quant_auto as qa
 import workbench_v2 as workbench
@@ -281,18 +282,9 @@ def _coverage(panel, first, end):
     return observed[first:], available[first:]
 
 
-def _classification(db, day):
-    if not db_backend.has_table(db, "industry_classifications"):
-        return {}
-    rows = db.execute("""SELECT code, industry, standard FROM industry_classifications
-        WHERE effective_date<=? AND observed_at<=?
-        ORDER BY code, effective_date DESC, observed_at DESC, standard""", (day, day + " 23:59:59"))
-    result = {}
-    for row in rows:
-        if row["industry"] in ("", "未知", "—", None):
-            continue
-        result.setdefault(row["code"], f"{row['industry']} · {row['standard']}")
-    return result
+def _classification(db, day, *, as_of=None):
+    rows = guanshi.stored_industries(db, day, as_of=as_of)
+    return {code: f"{r['industry']} · {r['standard']}" for code, r in rows.items()}
 
 
 def _candidates(study, t, cash):
@@ -328,7 +320,7 @@ def _candidates(study, t, cash):
                          factors=[round(factors[0], 3), round(factors[1]*100, 2), round(factors[2]*100, 2)]
                          if factors else None, reason=item["reason"]))
     return dict(rows=rows, eligible=len(ranked), affordable=affordable, slots=n, skipped=skipped,
-                slot_budget=round(limit, 2))
+                slot_budget=round(limit, 2), cap_pct=params["single_cap_pct"])
 
 
 def freeze(db, clock):
@@ -464,7 +456,9 @@ def compare(db, body, feed):
         raise ValueError("研究本金须为 1 万至 1 亿元的整数")
     now = feed._now().astimezone(qa.SHANGHAI)
     latest = now.date() if now.hour >= 15 else now.date() - timedelta(days=1)
-    until = body.get("as_of", latest.isoformat())
+    explicit = "as_of" in body
+    closes = [] if explicit else _recent_closes(db, now.strftime("%F %T"))
+    until = body.get("as_of", closes[0] if closes else latest.isoformat())
     if not isinstance(until, str) or not qa._valid_stamp(until) or until > latest.isoformat():
         raise ValueError("请选择已收盘的历史截止日期")
     forward = _forward(db, cash, min(now.strftime("%F %T"), until + " 23:59:59"))
@@ -489,8 +483,9 @@ def compare(db, body, feed):
     finally:
         _RESEARCH_LOCK.release()
     result["cutoff"] = until
+    result["cutoff_source"] = "selected" if explicit else "calendar" if closes else "unknown"
     result["forward"] = forward
-    industries = _classification(db, result["end"])
+    industries = _classification(db, result["end"], as_of=now.isoformat())
     for variant in result["results"]:
         candidates = variant["candidates"]
         for item in candidates["rows"]:

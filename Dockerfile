@@ -53,6 +53,17 @@ COPY --chown=guanshi:guanshi \
     periodic_review.py \
     workday_experiment.py \
     briefings.py \
+    provider_hithink.py \
+    hithink_observation.py \
+    hithink_daily.py \
+    hithink_store.py \
+    hithink_study.py \
+    hithink_portfolio.js \
+    hithink_portfolio.css \
+    hithink_research.js \
+    hithink_research.css \
+    hithink_view.js \
+    hithink_report.html \
     provider_baostock.py \
     research_history.py \
     research_model.py \

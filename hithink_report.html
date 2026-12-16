@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>观市 · 行业与财报核对</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#14213e;font:15px/1.55 system-ui,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main,header>div,footer{max-width:1180px;margin:auto;padding:0 28px}header{background:#14213e;color:#fff;padding:28px 0 24px}
+nav,.spread,.identity,.legend,.line{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+nav b{font-size:19px;letter-spacing:.1em}nav span,header p{color:#c4d2ee;font-size:13px}
+h1{font-size:clamp(24px,3vw,34px);margin:23px 0 5px;letter-spacing:.01em}h2,h3,p{margin:0}h2{font-size:23px}h3{font-size:16px}
+#stats{display:flex;gap:18px;font-size:13px;flex-wrap:wrap;margin:12px 0 0;color:#c4d2ee}#stats b{color:white;margin-left:5px}
+main{display:grid;grid-template-columns:minmax(294px,30%) minmax(0,1fr);gap:22px;margin-top:22px;align-items:start}
+section,aside{background:white;border:1px solid #dfe5f0;border-radius:16px;padding:21px;min-width:0}section+section{margin-top:15px}
+small,.sub,footer{font-size:13px;color:#5b6a82}.sub{margin:7px 0}.tag{color:#2857bb;background:#eef3ff;border-radius:8px;padding:3px 9px;font-weight:600;font-size:13px}
+button,select{font:inherit;font-size:14px;color:inherit;background:white;border:1px solid #dfe5f0;border-radius:9px;cursor:pointer;min-height:41px;padding:6px 9px}
+#choices{display:grid;gap:7px;margin-top:14px}#choices button{display:grid;grid-template-columns:minmax(0,1fr) auto;text-align:left;gap:3px 7px;padding:12px 11px;align-items:center}
+#choices b{font-size:16px;overflow-wrap:anywhere}#choices button :nth-child(even){text-align:right}
+button[aria-pressed=true]{border-color:#3667d6;background:#f2f6ff;box-shadow:inset 3px 0 #3667d6}button:hover{background:#f6f9ff}
+:focus-visible{outline:3px solid #3572da;outline-offset:3px}#detail{min-width:0;overflow-wrap:anywhere}.identity{justify-content:flex-start}
+.up{color:#bf303b}.down{color:#047456}.price{font-size:24px}.line{justify-content:flex-start;gap:14px;margin:13px 0}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}.metrics div{background:#f5f7fb;border-radius:9px;padding:11px 13px;display:grid}.metrics b{font-size:18px}
+.stamp{display:flex;flex-wrap:wrap;gap:0 18px}.stamp span{white-space:nowrap}
+.compare{padding:13px 0 0}.compare button{font-size:13px;min-height:38px;padding:5px;color:#2857bb}.compare td:first-child{font-weight:600}
+.compare th:first-child{width:25%}.compare tr.active{background:#f1f5ff}.compare td,.compare th{padding:6px 4px}
+.note{border-left:3px solid #ca8c22;background:#fff8ea;color:#7c5314;padding:11px 13px;margin:14px 0 0;line-height:1.65;font-size:14px}
+.legend{justify-content:flex-start;font-size:13px;color:#455471;margin:12px 0}.legend span:before{content:"";display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px;background:#396bd1}
+.legend span+span:before{background:#178678}.pair{display:grid;grid-template-columns:3em minmax(0,1fr) minmax(5em,auto);gap:4px 11px;align-items:center;margin:10px 0;font-size:13px}
+.pair b{grid-row:span 2}.pair strong{text-align:right}.track{background:#f1f4f9;height:9px;border-radius:4px}.bar{display:block;border-radius:4px;height:100%}
+details{margin-top:14px;border-top:1px solid #e1e7f1}summary{cursor:pointer;padding:13px 0 4px;font-weight:600;color:#244f9f}
+table{border-collapse:collapse;width:100%;margin:6px 0;font-size:13px;table-layout:fixed}th,td{padding:9px 3px;border-bottom:1px solid #e7edf6;text-align:right;overflow-wrap:anywhere}th:first-child,td:first-child{text-align:left}th{color:#52627c}
+a{color:#2456a7;text-decoration:underline;text-underline-offset:3px}.notice{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:8px;padding:10px 0;border-bottom:1px solid #edf1f6}
+#choices.long{max-height:min(60vh,580px);overflow:auto;padding:6px;margin-left:-6px;margin-right:-6px}
+#history{grid-column:1/-1;padding:14px 21px}#history .sub{margin-bottom:0}#history th:first-child{width:26%}
+@media(max-width:780px){#choices.long{max-height:220px}#history{padding:13px}#history th:first-child{width:32%}}
+footer{padding-top:18px;padding-bottom:35px}footer p{margin:5px 0}
+@media(max-width:780px){main{grid-template-columns:100%;gap:12px;margin-top:12px}main,header>div,footer{padding-left:13px;padding-right:13px}section,aside{padding:15px;border-radius:13px}header{padding:16px 0}h1{margin-top:16px}#choices{grid-template-columns:repeat(2,minmax(0,1fr));margin-top:9px}#choices button{padding:9px;grid-template-columns:minmax(0,1fr) auto}#choices b{font-size:14px}#choices small{font-size:12px}#choices span{font-size:12px}#choices .wide{display:none}.line{gap:6px 10px}#stats{gap:5px 12px}.metrics{grid-template-columns:1fr 1fr}.notice{grid-template-columns:1fr;gap:2px}th,td{font-size:12px;padding:8px 2px}#detail{scroll-margin-top:10px}select{max-width:60%}}
+@media(max-width:460px){#choices button{grid-template-columns:1fr;gap:1px}#choices button :nth-child(even){text-align:left}#choices small:not(.wide){display:none}#choices .wide{display:block}.pair{gap:4px 7px}nav span{font-size:12px}}
+</style>
+<header><div>
+<nav><b>观市 <span>／ 个人研究</span></b><span id="stamp"></span></nav>
+<h1>行业与财报核对</h1>
+<p>先看同行估值，再看利润和经营现金流是否同步，最后核对公告。</p>
+<div id="stats"></div>
+</div></header>
+<main>
+<aside><div class="spread"><h3 id="amount">研究样本</h3><select id="filter" aria-label="按行业查看"></select></div>
+<div id="choices"></div></aside>
+<div id="detail" tabindex="-1" aria-live="polite"></div>
+</main>
+<footer>
+<p>同花顺金融数据 API · 本地静态快照。时间按上海时区显示，行情与估值时间分别取各自批次的最新有效时间，个别标的可能更早。</p>
+<p>仅用于核对公开资料。样本按输入顺序展示，不代表选股信号。财报可能含后续更正，不能据此重建历史持仓。</p>
+</footer>
+<script id="data" type="application/json"><!--STUDY_DATA--></script>
+<script>
+'use strict';
+const model=JSON.parse(document.getElementById('data').textContent);
+const {rows,labels}=model, filter=document.getElementById('filter'),choices=document.getElementById('choices'),detail=document.getElementById('detail');
+const node=(tag,txt,cls)=>{const n=document.createElement(tag); if(txt!=null)n.textContent=txt;if(cls)n.className=cls;return n};
+const block=(cls,...parts)=>{const n=node('div',null,cls);n.append(...parts);return n};
+const number=(v,scale=1)=>Number.isFinite(v)?(v/scale).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2}):'—';
+const yuan=v=>Number.isFinite(v)?'¥'+number(v):'暂无报价';
+const amount=v=>Number.isFinite(v)&&v!==0&&Math.abs(v)<500000?number(v)+' 元':number(v,1e8);
+const pct=v=>node('span',Number.isFinite(v)?(v>0?'+':'')+number(v)+'%':'—', v>0?'up':v<0?'down':'');
+const folio=r=>r.industry?.name??'行业待定';
+const title=r=>r.valuations?.name||r.code;
+const counts=new Map();
+for(const row of rows)counts.set(folio(row),(counts.get(folio(row))||0)+1);
+document.getElementById('stamp').textContent=model.observed_at+' 采集';
+const stats=document.getElementById('stats');
+for(const [k,v] of [['行业已识别',rows.filter(r=>r.industry).length+'/'+rows.length],['三年核心字段齐备',rows.filter(r=>r.years.length===3&&r.years.every(y=>y.complete)).length+' 只'],['同花顺请求成功',model.succeeded+'/'+model.planned]]){
+  const n=node('span',k);n.append(node('b',v));stats.append(n);
+}
+if(model.progress){
+  const p=model.progress, current=p.days.at(-1);
+  document.querySelector('h1').textContent='收盘核对 · '+p.observed+' / '+p.target+' 个交易日';
+  document.querySelector('header p').textContent='固定 30 只公开样本，比较同花顺未复权日线与观市行情。行业和财报供逐股查阅。';
+  choices.classList.add('long');
+  const history=node('section'), more=node('details');
+  history.id='history';
+  const heading=current.day+' · '+current.matched+' / '+current.expected+' 只价差不超过一分';
+  history.append(block('spread',node('h3',heading),node('span','超出一分 '+current.different+' · 待核 '+current.missing,'tag')));
+  history.append(node('p','另核同花顺快照与日线 · 冲突 '+current.conflict+' 只 · 未能比较 '+current.snapshot_missing+' 只','sub'));
+  more.append(node('p','自 '+p.first+' 起累计记录 '+p.lifetime+' 个交易日。下表仅含最近十个交易日。','sub'));
+  const ratio=p.agreement===null?'暂无可比数据':'可比样本中 '+number(p.agreement)+'% 价差不超过一分';
+  more.append(node('summary','逐日记录 · 累计可比 '+p.comparable+' / '+p.expected+' 股次'));
+  more.append(node('p',ratio+'。同日未复权日线和独立行情有效时即可比，快照冲突另计。漏跑每天记 30 股次待核。同日仅统计最后一版。','sub'));
+  table(more,['交易日','版本','≤ 1 分','> 1 分','待核'],p.days.map(d=>[d.day,d.version||'漏跑',d.matched,d.different,d.missing]));
+  more.append(node('p','窗口内快照冲突 '+p.conflict+' 股次，未能比较 '+p.snapshot_missing+' 股次。可打开对应日期的报告逐股查看。','sub'));
+  history.append(more);
+  document.querySelector('main').prepend(history);
+}
+filter.add(new Option('全部行业',''));
+for (const [name,n] of counts)filter.add(new Option(name+' · '+n,name));
+function renderList(selected){
+  const subset=rows.filter(r=>!filter.value||folio(r)===filter.value);
+  document.getElementById('amount').textContent='研究样本 · '+subset.length;
+  choices.replaceChildren();
+  choices.scrollTop=0;
+  for(const r of subset){
+    const b=node('button');
+    b.setAttribute('aria-pressed',String(r===selected));
+    b.setAttribute('aria-label',[title(r),r.code,folio(r)].join(' '));
+    b.append(node('b',title(r)),pct(r.quotes?.price_change_ratio_pct),node('small',r.code),node('small',folio(r),'wide'));
+    b.onclick=()=>{
+      for(const item of choices.children)item.setAttribute('aria-pressed',String(item===b));
+      show(r);
+      if(matchMedia('(max-width:780px)').matches){detail.focus({preventScroll:true});detail.scrollIntoView({block:'start'})}
+    };
+    choices.append(b);
+  }
+  const chosen=choices.querySelector('[aria-pressed=true]');
+  if(chosen)choices.scrollTop=Math.max(0,chosen.offsetTop-choices.firstElementChild.offsetTop);
+  show(selected);
+}
+function table(parent,headers,lines){
+  const t=node('table');
+  for(const [i,cells] of [headers,...lines].entries()){
+    const tr=node('tr');
+    for(const cell of cells)tr.append(node(i===0?'th':'td',cell??'—'));
+    t.append(tr);
+  }
+  parent.append(t);
+}
+function show(r){
+  const q=r.quotes||{},v=r.valuations||{};
+  const top=node('section'),fund=node('section'),news=node('section');
+  detail.replaceChildren(top,fund,news);
+  top.append(block('identity',node('h2',title(r)),node('small',r.code),node('span',folio(r),'tag')),
+    block('line',node('b',yuan(q.last_price),'price'),pct(q.price_change_ratio_pct),node('small','成交额 '+number(q.amount,1e8)+' 亿元')),
+    block('stamp sub',node('span','行情批次 '+(q.timestamp||'未知')),node('span','估值批次 '+(v.timestamp||'未知'))));
+  if(r.industry_as_of || r.years_as_of)top.append(block('stamp sub',
+    node('span','行业核对 '+(r.industry_as_of||'待核')),node('span','年报核对 '+(r.years_as_of||'待核'))));
+  if([q.timestamp,v.timestamp].some(ts=>ts && ts.slice(11)<'15:00:00'))top.append(node('p','含收盘前快照，价格和估值之后可能有变化。','note'));
+  const metrics=block('metrics');
+  for(const [name,value] of [['市盈率 TTM',v.pe_ttm],['市净率 MRQ',v.pb_mrq],['市销率 TTM',v.ps_ttm],['市现率 TTM',v.pcf_ttm]])
+    metrics.append(block('',node('small',name),node('b',number(value))));
+  top.append(metrics);
+  if(r.verification){
+    const check=r.verification;
+    const label={within:'可比 · 价差不超过一分',different:'价差超过一分，请核对',conflict:'快照冲突',missing:'暂不可比'}[check.state];
+    const src={eastmoney:'东方财富',tencent:'腾讯行情'}[check.source]||'观市行情';
+    const text=check.reason||('日线减去独立报价 '+(check.delta_fen>0?'+':'')+check.delta_fen+' 分');
+    top.append(node('p',label+'。'+text+'。',check.state==='within'?'sub':'note'));
+    if(check.snapshot_state!=='same')top.append(node('p',check.snapshot_state==='conflict'?
+      '同花顺快照与日线价格不同，请另行核实。':'未能另行核对同花顺快照，请查看时间和成交状态。','note'));
+    table(top,['未复权日线','同花顺快照',src],[[check.daily_fen,check.snapshot_fen,check.reference_fen].map(f=>number(f,100))]);
+    top.append(node('small',src+' · '+(check.at||'未取得时间')+' · 单位 元'));
+  }
+  for(const [k,msg] of Object.entries(r.errors)){
+    if(model.progress&&k==='notices')continue;
+    top.append(node('p',labels[k]+' · '+msg,'note'));
+  }
+  const peers=r.industry?rows.filter(s=>s.industry?.code===r.industry.code):[];
+  if(peers.length>1){
+    const compare=node('details',null,'compare');
+    compare.open=peers.length<=3;
+    compare.append(node('summary',folio(r)+' · 同行比较（'+peers.length+' 只）'));
+    const fields=['pe_ttm','pb_mrq','ps_ttm','pcf_ttm'];
+    if(peers.some(s=>s.errors.valuations || !s.valuations?.timestamp || s.valuations.timestamp!==v.timestamp)){
+      compare.append(node('p','同行估值有缺项或批次不同，请分别核对时间。','note'));
+    }
+    table(compare,['样本','市盈率','市净率','市销率','市现率'],
+      peers.map(s=>[title(s),...fields.map(k=>number(s.valuations?.[k]))]));
+    for(const [i,tr] of [...compare.querySelectorAll('tr')].slice(1).entries()){
+      const s=peers[i];
+      if(s===r)tr.className='active';
+      else{
+        const button=node('button',title(s));
+        button.setAttribute('aria-label','查看'+title(s)+'的财报');
+        button.onclick=()=>{
+          renderList(s);
+          detail.focus({preventScroll:true});detail.scrollIntoView({block:'start'});
+        };
+        tr.firstChild.replaceChildren(button);
+      }
+    }
+    compare.append(node('small','仅比较本次样本。负市盈率表示亏损，不按低估处理。'));
+    top.append(compare);
+  }
+  fund.append(block('spread',node('h3','合并年报'),node('small','单位 亿元 · 小额标元 · — 表示未取得')));
+  if(r.years.length){
+    const bank=/银行|保险|证券|多元金融/.test(folio(r));
+    if(bank)fund.append(node('p','金融企业的现金流受存贷款或投资业务影响，不能套用一般企业的利润现金比。','note'));
+    const latest=r.years[0];
+    if(!bank&&r.industry&&latest.complete){
+      const gap=latest.act_cash_flow_net-latest.net_profit;
+      const phrase=Math.abs(gap)<500000?'两项金额相近':'经营现金流净额比合并净利润'+(gap>0?'多 ':'少 ')+amount(Math.abs(gap))+' 亿元';
+      fund.append(node('p',latest.period.slice(0,4)+' 年'+phrase+'。可结合应收账款及往年变化核对。','sub'));
+    }
+    const fields=['net_profit','act_cash_flow_net'];
+    const scale=Math.max(1,...r.years.flatMap(y=>fields.map(k=>Math.abs(y[k]??0))));
+    fund.append(block('legend',node('span','合并净利润'),node('span','经营现金流净额'),node('small','条长按绝对值，正负看数字')));
+    for(const y of r.years){
+      const pair=block('pair',node('b',y.period.slice(0,4)));
+      for(const [i,k] of fields.entries()){
+        const bar=node('i',null,'bar');
+        bar.style.width=(Math.abs(y[k]??0)/scale*100)+'%';bar.style.background=i?'#178678':'#396bd1';
+        pair.append(block('track',bar),node('strong',amount(y[k]),y[k]<0?'down':''));
+      }
+      fund.append(pair);
+    }
+    const mixed=r.years.filter(y=>y.mixed_dates);
+    if(mixed.length)fund.append(node('p',mixed.map(y=>y.period.slice(0,4)).join('、')+' 年的报表披露日期不同。下表逐项列出数据源返回的日期，可能包含后续更新。','note'));
+    const more=node('details');
+    more.open=!!mixed.length;
+    more.append(node('summary','核对各张报表的披露日'));
+    table(more,['报告期','利润表','资产负债表','现金流量表'],r.years.map(y=>[y.period.slice(0,4),...y.dates]));
+    fund.append(more);
+    const other=node('details');
+    other.append(node('summary','查看收入、归母利润和资产负债'));
+    table(other,['年报','营收','归母利润','应收账款','总资产','总负债'],r.years.map(y=>[y.period.slice(0,4),...[y.operating_income,y.parent_holder_net_profit,y.accounts_receivable,y.assets_total,y.total_debt].map(amount)]));
+    fund.append(other);
+  }else fund.append(node('p','暂无可核对的年报。','sub'));
+  news.append(node('h3','近期公告'));
+  if(model.progress)news.append(node('p','固定样本未查逐股公告。需要核对时，可用 hithink-check 对这只股票单独生成报告。','sub'));
+  else news.append(node('p','仅查看首屏最多两条。点标题可前往同花顺核实。','sub'));
+  if(!model.progress&&!r.notices?.length)news.append(node('p',r.errors.notices?'本次未能核对公告。':'查询范围内没有记录。'));
+  if(matchMedia('(max-width:780px)').matches){
+    const back=node('button','返回样本');
+    back.onclick=()=>{filter.focus({preventScroll:true});choices.parentElement.scrollIntoView({block:'start'})};
+    top.querySelector('.identity').append(back);
+  }
+  for(const item of r.notices||[]){
+    const label=node(item.url?'a':'span',item.title);
+    if(item.url){label.href=item.url;label.target='_blank';label.rel='noopener noreferrer'}
+    news.append(block('notice',node('small',item.date),label));
+  }
+}
+filter.onchange=()=>renderList(rows.find(r=>!filter.value||folio(r)===filter.value));
+renderList(rows[0]);
+</script></html>

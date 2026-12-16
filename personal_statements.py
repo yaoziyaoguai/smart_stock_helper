@@ -84,6 +84,10 @@ _DIRECTIONS = {
     "补税": "tax",
     "入金": "deposit",
     "出金": "withdrawal",
+    "红利入账": "dividend",
+    "股息红利税补缴": "tax",
+    "银证转入": "deposit",
+    "银证转出": "withdrawal",
 }
 
 
@@ -171,7 +175,7 @@ def check_cash(row):
 def _parse_row(fields: dict, line: int) -> dict:
     direction = _DIRECTIONS.get(fields["direction"])
     if direction is None:
-        raise ValueError("方向无效")
+        raise ValueError("方向无效，请对照交割单示例核对买卖、分红、补税或资金方向")
     moment = _business_at(fields["date"], fields.get("time", ""))
     code = None
     if fields.get("code") or direction not in ("deposit", "withdrawal"):
@@ -235,7 +239,7 @@ def _parse_row(fields: dict, line: int) -> dict:
         or row["amount_fen"] <= 0
         or (price * qty * 100).to_integral_value(rounding=ROUND_HALF_UP) != row["amount_fen"]
     ):
-        raise ValueError("成交价、股数与成交额不符")
+        raise ValueError("成交价、股数与成交额不符。若为舍入后的汇总均价，请改用券商分笔明细，保留原始成交额")
     row.update(kind="trade", side=direction, price=format(price, "f"))
     _cash(row, direction)
     return row

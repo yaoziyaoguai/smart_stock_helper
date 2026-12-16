@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import threading
 import time
 from contextlib import closing
@@ -43,7 +44,7 @@ _RE_LLM_PROVIDER_DEL = re.compile(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]
 _RE_DECISION_ACK = re.compile(r"/api/decisions/[0-9]+/ack")
 _RE_WATCHLIST_DEL = re.compile(r"/api/watchlist/(?:sh|sz)\.[0-9]{6}")
 _RE_ORDER_CANCEL = re.compile(r"/api/orders/[0-9]+/cancel")
-ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
+ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js hithink_view.js hithink_portfolio.js hithink_portfolio.css hithink_research.js hithink_research.css selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 GZIP_MIN_BYTES = 512
 _TIMED_READS = frozenset({"/api/v2/bootstrap", "/api/v2/stock", "/api/v2/screener", "/api/v2/review"})
@@ -715,8 +716,14 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         except KeyError as exc:
             raise app.NotFound(str(exc)) from exc
         raise ValueError("action 仅支持 sync / rebalance / pause / resume / delete / restart / cancel_signals / sync_all")
+    if path == "/api/v2/quant/copy-order/preview" and method == "POST":
+        return quant_auto.preview_copy_signal_to_manual(
+            db, body, feed=feed, owner=action_center.workspace(db, user)
+        )
     if path == "/api/v2/quant/copy-order" and method == "POST":
-        return quant_auto.copy_signal_to_manual(db, body, feed=feed)
+        return quant_auto.copy_signal_to_manual(
+            db, body, feed=feed, owner=action_center.workspace(db, user)
+        )
     raise app.NotFound("没有这个 v2 接口")
 
 
@@ -1023,8 +1030,16 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._executor.shutdown(wait=False, cancel_futures=False)
 
 
-def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, schedule_enabled=True):
+def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, schedule_enabled=True, hithink=None):
+    if hithink:
+        hithink.check_server(path, host, public_origin, schedule_enabled)
+
+    def local_reader(user):
+        return hithink is not None and hithink.can_read(user)
+
     parsed_origin = parse_public_origin(public_origin)
+    if hithink and hithink.shared:
+        hithink.prepare()
     rate_limiter = auth_service.RateLimiter(max_attempts=10, window_seconds=300)
     alert_test_limiter = auth_service.RateLimiter(max_attempts=6, window_seconds=60)
     # 反向代理公开部署（public_origin 非空）强制开启全站鉴权，杜绝空库或未设环境变量时 fail-open 匿名管理员。
@@ -1172,6 +1187,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         {
                             "authenticated": True,
                             "auth_required": active,
+                            **({"hithink_local": True} if local_reader(session_user) else {}),
                             "registration_open": settings["registration_open"],
                             "onboarding": auth_service.onboarding_progress(db, session_user["id"]),
                             "user": {
@@ -1189,6 +1205,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                     {
                         "authenticated": False,
                         "auth_required": active,
+                        **({"hithink_local": True} if not active and local_reader(None) else {}),
                         "registration_open": settings["registration_open"],
                         "user": None,
                     },
@@ -1507,6 +1524,19 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         if db.current_schema != schema_name:
                             raise db_backend.TenantWorkspaceError("用户独立工作空间尚未初始化，请联系管理员")
                         alert_detached_schema = schema_name
+                    if url.path == "/api/v2/hithink/brief" and self.command == "GET":
+                        if not local_reader(session_user):
+                            self.as_json(404, {"error": "未启用盘后资料"})
+                            return
+                        try:
+                            brief = hithink.brief(db)
+                        except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, db_backend.psycopg.Error) as exc:
+                            log.warning("个人资料暂不可读 %s", type(exc).__name__)
+                            self.as_json(503, {"error": "盘后资料暂不可读，请检查观测库"})
+                            return
+                        brief["owner"] = session_user["id"] if session_user else None
+                        self.as_json(200, brief)
+                        return
                     if url.path == "/api/v2/alerts/test" and self.command == "POST":
                         uid_tag = int(session_user["id"]) if session_user is not None else "anon"
                         alert_bucket = f"alert_test:{self._client_ip()}:{uid_tag}"
@@ -1521,6 +1551,12 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         scan_request = _screen_request(db, query, session_user)
                     elif not run_detached_alert_test:
                         data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user, external=True)
+                        if url.path == "/api/v2/patrol/health" and self.command == "GET" and local_reader(session_user):
+                            try:
+                                data["hithink"] = hithink.patrol(db)
+                            except (ValueError,OSError,sqlite3.Error,db_backend.psycopg.Error) as exc:
+                                log.warning("盘后资料状态不可读 %s",type(exc).__name__)
+                                data["hithink"] = dict(status="unknown",note="暂时无法读取采集状态")
                 if scan_request is not None:
                     data = workbench_v2.resume_screen(*scan_request, market_feed.default_feed())
                 if run_detached_alert_test:
@@ -1677,6 +1713,11 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
             qt = threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True)
             qt.start()
             bg_threads.append(qt)
+            if hithink and hithink.request:
+                worker = threading.Thread(target=hithink.scheduled, args=(path, bg_stop),
+                                          name="guanshi-hithink", daemon=True)
+                worker.start()
+                bg_threads.append(worker)
         origin_hint = f"（公开来源 {parsed_origin[0]}://{parsed_origin[1]}）" if parsed_origin is not None else ""
         print(f"观市个人工作台 http://{host}:{server.server_port}/{origin_hint}", flush=True)
         try:

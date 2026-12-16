@@ -91,6 +91,12 @@ async function checkFlow(page, context) {
   assert.ok(await data.locator('[data-event]').count() > 3);
   await page.locator('#ac-filter').selectOption('price');
   assert.equal(await data.locator('[data-event]').count(), 1);
+  assert.match(await page.locator('#ac-count').innerText(),/本次筛选 1 条/);
+  await page.locator('#ac-state').selectOption('expired');
+  assert.match(await page.locator('#ac-count').innerText(),/本次筛选 0 条/);
+  await activate(page.getByRole('button',{name:'清除筛选'}));
+  assert.equal(await page.locator('#ac-state').inputValue(),'all');
+  assert.equal(await page.locator('#ac-filter').inputValue(),'all');
   await activate(page.locator('#ac-preferences summary'));
   await page.locator('#ac-limit').fill('2');
   await page.locator('#ac-mute').fill('000001');
@@ -103,6 +109,11 @@ async function checkFlow(page, context) {
   assert.match(await page.locator('#ac-mute').inputValue(), /000001/);
   await page.locator('#ac-settings').evaluate(el => el.scrollIntoView({block:'center', behavior:'instant'}));
   await capture(page, 'settings');
+  await page.evaluate(()=>{ location.hash = '#actions?view=schedule'; });
+  const anchor = page.locator('#ac-preferences[open] > summary:focus');
+  await anchor.waitFor();
+  const pos = await anchor.boundingBox();
+  assert.ok(pos.y>=0 && pos.y+pos.height<page.viewportSize().height,JSON.stringify(pos));
   await activate(page.locator('#ac-preferences summary'));
   await page.locator('#ac-day').fill('2026-12-08');
   await data.locator('[data-event]').filter({hasText:'昨晚的摘要'}).waitFor();

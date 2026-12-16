@@ -85,6 +85,11 @@ async function run() {
     await press(page.locator('[data-cash="30000"]'));
     await pick('quiet').waitFor();
     await press(pick('quiet'));
+    await press(page.locator('.sl-line a[href="#screener"]'));
+    await page.locator('#screener-tbody').waitFor();
+    await page.goBack();
+    await done(/30,?000/);
+    assert.equal(await pick('quiet').getAttribute('aria-pressed'),'true');
     await widthOK();
     assert.match(await page.locator('.sl-stocks').innerText(),/预算不足/);
     const first=page.locator('.sl-stocks summary').first();

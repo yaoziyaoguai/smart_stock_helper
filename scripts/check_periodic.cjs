@@ -34,10 +34,15 @@ async function checkEmpty(page) {
   await page.locator('#screen[aria-busy=false]').waitFor();
   assert.ok(!evidence.requests.some(r => r.includes('bootstrap')),'直达周月复盘不可预载模拟账户');
   await page.locator('#sim-summary').waitFor();
+  await activate(page.locator('#sim-summary a[href*="period=month"]'));
+  await page.locator('#sim-summary a.primary[href*="period=month"]').waitFor();
   await activate(page.locator('.work-tabs a[href="#periodic?source=personal"]'));
   await capture(page, 'no-account', '#periodic-empty');
   await checkContextTour(page, activate, evidence,
     ['#periodic-empty h2','#periodic-empty a[href="#personal"]','#periodic-empty a[href*="source=simulation"]']);
+  await activate(page.locator('#periodic-empty a[href*="source=simulation"]'));
+  await page.locator('#sim-summary a.primary[href*="period=month"]').waitFor();
+  assert.equal(await page.locator('#sim-summary a[href="#review?view=plans"]').count(),1);
 }
 
 async function checkEvidence(page, context) {

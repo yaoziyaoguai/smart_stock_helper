@@ -103,6 +103,32 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(lab.tonight(self.db, "2026-12-06 17:00:00", owner="local")["day"], "2026-12-04")
         self.assertIsNone(lab.tonight(self.db, "2040-02-08 17:00:00", owner="local")["day"])
 
+    def test_industry_visibility_matches_archive_time_in_lab_and_digest(self):
+        day = "2026-12-16"
+        self.db.execute("""INSERT INTO archives(day,mode,strategy,created,fingerprint,verified,origin,snapshot,compact,report)
+            VALUES(?,'forward','fixture',?,'test',1,'provider',?,?,?)""",
+            (day, day+"T15:05:00+08:00", b"test", b"test", b"test"))
+        times = [" 13:50:00", "T13:50:00+08:00", "T07:05:00+00:00", " 15:05:00",
+                 " 15:05:01", " 17:30:00"]
+        codes = [f"sh.{600001+i}" for i in range(6)]
+        self.db.executemany("INSERT INTO industry_classifications VALUES(?,?,?,?,?,?)",
+            [(c, "样本", "材料", day, day+suffix, "合成") for c, suffix in zip(codes, times)])
+        self.assertEqual(set(guanshi._industries_map_for_day(self.db, day)), set(codes[:4]))
+        self.assertEqual(set(lab._classification(self.db, day)), set(codes[:4]))
+        self.assertIsNone(guanshi._industry_for(self.db, codes[-1], day)["source"])
+        self.assertEqual(set(lab._classification(self.db, "2026-12-17")), set(codes))
+
+    def test_industry_no_future_classification_or_unknown_overwrite(self):
+        code = "sh.600001"
+        self.db.executemany("INSERT INTO industry_classifications VALUES(?,?,?,?,?,?)", [
+            (code, "标准", "旧行业", "2026-12-14", "2026-12-14", "合成"),
+            (code, "标准", "未知", "2026-12-15", "2026-12-15 10:00:00", "合成"),
+            (code, "标准", "新行业", "2026-12-16", "2026-12-16 20:00:00", "合成"),
+        ])
+        current = lab._classification(self.db, "2026-12-16", as_of="2026-12-16 19:59:59")
+        self.assertEqual(current[code], "旧行业 · 标准")
+        self.assertEqual(lab._classification(self.db, "2026-12-16")[code], "新行业 · 标准")
+
     def test_tonight_requires_actual_forward_archive_and_contemporaneous_quiet_rank(self):
         code = "sh.688001"
         for day, mode in (("2026-12-07", "backfill"), ("2026-12-08", "forward")):
@@ -131,6 +157,17 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(risks)
         self.assertNotIn("不可外传", str(risks))
         self.assertEqual(self.tonight(dict(role="user", id=17))["sources"][0]["rows"][0]["risks"], [])
+
+    def test_default_cutoff_uses_confirmed_close_keeps_explicit_weekend(self):
+        build_history(self.history)
+        for now, expected in [("2026-12-13T16:00:00", "2026-12-11"), ("2026-12-14T09:00:00", "2026-12-11"),
+                              ("2026-12-14T15:00:00", "2026-12-14"), ("2026-10-02T16:00:00","2026-09-30")]:
+            self.feed.advance_clock(datetime.fromisoformat(now+"+08:00"),now[:10])
+            data=self.report()
+            self.assertEqual((data["cutoff"],data["cutoff_source"]), (expected,"calendar"))
+            self.assertLess(data["end"], expected)
+        data = self.report(as_of="2025-07-06")
+        self.assertEqual((data["cutoff"],data["cutoff_source"]), ("2025-07-06","selected"))
 
     def test_explicit_ranges_reject_damaged_week_list_benchmark_or_coverage(self):
         days = build_history(self.history)

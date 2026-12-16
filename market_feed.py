@@ -1314,41 +1314,19 @@ def _parse_csindex_xls(raw: bytes) -> list[str]:
 
 
 def _build_qq_sectors(qq_lines: dict[str, str]) -> tuple[list[dict], list[dict]]:
-    """根据腾讯批量报价字典构建领涨前 6 与领跌前 4 行业板块冷热列表。"""
-    sectors: list[dict] = []
-    for board_code, sec_name, etf_qq, lead_canon, lead_qq, default_lead_name in _QQ_SECTOR_PROXIES:
-        etf_pct: float | None = None
-        etf_body = qq_lines.get(etf_qq)
-        if etf_body is not None:
-            etf_parts = etf_body.split("~")
-            if len(etf_parts) > 32:
-                etf_pct = _num(etf_parts[32])
-        lead_pct: float | None = None
-        lead_name = default_lead_name
-        lead_body = qq_lines.get(lead_qq)
-        if lead_body is not None:
-            lead_parts = lead_body.split("~")
-            if len(lead_parts) > 1 and lead_parts[1].strip():
-                lead_name = lead_parts[1].strip()
-            if len(lead_parts) > 32:
-                lead_pct = _num(lead_parts[32])
-        sec_pct = etf_pct if etf_pct is not None else lead_pct
-        if sec_pct is None:
+    """板块备用报价仅说明 ETF 表现，不推断个股排名。"""
+    sectors = []
+    for board_code, sec_name, etf_qq, *_ in _QQ_SECTOR_PROXIES:
+        parts = qq_lines.get(etf_qq, "").split("~")
+        pct = _num(parts[32]) if len(parts) > 32 else None
+        if pct is None:
             continue
-        sectors.append(
-            {
-                "board_code": board_code,
-                "name": sec_name,
-                "pct_change": sec_pct,
-                "leader_name": lead_name,
-                "leader_code": lead_canon,
-                "leader_pct": lead_pct,
-            }
-        )
-    sectors.sort(key=lambda s: float(s["pct_change"]), reverse=True)
-    leading = sectors[:6]
-    lagging = list(reversed(sectors[-4:])) if len(sectors) >= 4 else list(reversed(sectors))
-    return leading, lagging
+        sectors.append({
+            "board_code": board_code, "name": sec_name, "pct_change": pct,
+            "proxy": etf_qq, "leader_name": None, "leader_code": None, "leader_pct": None,
+        })
+    sectors.sort(key=lambda s: s["pct_change"], reverse=True)
+    return sectors[:6], list(reversed(sectors[6:]))[:4]
 
 
 _EM_CB_LOCK = threading.Lock()
@@ -1790,9 +1768,7 @@ class MarketFeed:
 
     def _fetch_qq_sectors(self) -> tuple[list[dict], list[dict]]:
         syms: list[str] = []
-        for _, _, etf_qq, _, lead_qq, _ in _QQ_SECTOR_PROXIES:
-            syms.append(etf_qq)
-            syms.append(lead_qq)
+        syms.extend(row[2] for row in _QQ_SECTOR_PROXIES)
         try:
             raw = self._http_get(f"https://qt.gtimg.cn/q={','.join(syms)}", timeout=5.5)
         except MarketDataError:
@@ -1800,11 +1776,9 @@ class MarketFeed:
         return _build_qq_sectors(self._parse_qq_raw_map(raw))
 
     def _fetch_qq_overview_bundle(self) -> tuple[list[dict], float, str | None, list[dict], list[dict]]:
-        """东财熔断期内单次请求拉取腾讯四大核心指数 + 12 大行业 ETF 及龙头股。"""
+        """东财熔断期内单次请求拉取腾讯四大核心指数 + 行业 ETF。"""
         syms = [item[2] for item in CORE_INDICES]
-        for _, _, etf_qq, _, lead_qq, _ in _QQ_SECTOR_PROXIES:
-            syms.append(etf_qq)
-            syms.append(lead_qq)
+        syms.extend(row[2] for row in _QQ_SECTOR_PROXIES)
         raw = self._http_get(f"https://qt.gtimg.cn/q={','.join(syms)}", timeout=5.5)
         qq_lines = self._parse_qq_raw_map(raw)
 
@@ -1827,9 +1801,8 @@ class MarketFeed:
 
     def _load_overview(self) -> dict:
         indices: list[dict] = []
-        up_count = 0
-        down_count = 0
-        flat_count = 0
+        counts = {}
+        invalid_counts = False
         total_turnover_yi = 0.0
         trade_date: str | None = None
 
@@ -1882,9 +1855,14 @@ class MarketFeed:
                     amt = _num(row.get("f6"))
                     amt_yi = round(amt / 1e8, 2) if amt is not None else 0.0
                     if c6 in ("000001", "399001"):
-                        up_count += int(_num_or(row.get("f104"), 0.0))
-                        down_count += int(_num_or(row.get("f105"), 0.0))
-                        flat_count += int(_num_or(row.get("f106"), 0.0))
+                        values = [_num(row.get(key)) for key in ("f104", "f105", "f106")]
+                        stamp = _num(row.get("f124"))
+                        if (c6 in counts or not stamp or stamp <= 1_000_000_000
+                                or any(v is None or v < 0 or not v.is_integer() for v in values)
+                                or not sum(values)):
+                            invalid_counts = True
+                        else:
+                            counts[c6] = (datetime.fromtimestamp(stamp, SHANGHAI).date().isoformat(), values)
                         total_turnover_yi += amt_yi
                     ts = _num(row.get("f124"))
                     if ts is not None and ts > 1_000_000_000:
@@ -1919,15 +1897,19 @@ class MarketFeed:
 
         pcts = [float(i["pct_change"]) for i in indices if i.get("pct_change") is not None]
         avg_pct = (sum(pcts) / len(pcts)) if pcts else 0.0
-        if up_count == 0 and down_count == 0 and indices:
-            # 指数回退通道未返回家数时，按指数均幅做显式中性估计
-            up_count = max(300, min(4700, round(2500 + avg_pct * 750)))
-            down_count = 5100 - up_count
-
-        temp_score, temp_label = _temperature_summary(up_count, down_count, avg_pct)
-        action_hint, pos_cap_pct = _temperature_guidance(temp_score)
+        # 两市都返回同日完整家数才可计算广度，保留每个分项的合法零值。
+        available = (not invalid_counts and len(counts) == 2
+                     and all(day == trade_date for day, _ in counts.values()))
+        if available:
+            up_count, down_count, flat_count = (int(sum(col)) for col in zip(*(v for _, v in counts.values())))
+            temp_score, temp_label = _temperature_summary(up_count, down_count, avg_pct)
+            action_hint, pos_cap_pct = _temperature_guidance(temp_score)
+            up_ratio = round(up_count / (up_count + down_count + flat_count) * 100, 1)
+        else:
+            up_count = down_count = flat_count = up_ratio = temp_score = pos_cap_pct = None
+            temp_label = "数据暂缺"
+            action_hint = "沪深涨跌家数不全，暂不计算温度和参考仓位"
         sess = session_info(self._now(), latest_trade_date=trade_date)
-        total_breadth = max(up_count + down_count + flat_count, 1)
         return {
             "trade_date": trade_date if trade_date is not None else sess["today"],
             "session": sess,
@@ -1936,7 +1918,8 @@ class MarketFeed:
                 "up_count": up_count,
                 "down_count": down_count,
                 "flat_count": flat_count,
-                "up_ratio_pct": round(up_count / total_breadth * 100.0, 1),
+                "available": available,
+                "up_ratio_pct": up_ratio,
                 "total_turnover_yi": round(total_turnover_yi, 1),
                 "temperature": temp_score,
                 "temperature_label": temp_label,
@@ -2600,7 +2583,7 @@ class MarketFeed:
                     if SECTOR_BOARD_RE.fullmatch(bcode) and bcode not in seen_codes:
                         seen_codes.add(bcode)
                         rows_out.append(dict(s, board_code=bcode))
-                for bcode, sname, _, lead_canon, _, lead_name in _QQ_SECTOR_PROXIES:
+                for bcode, sname, *_ in _QQ_SECTOR_PROXIES:
                     if bcode not in seen_codes:
                         seen_codes.add(bcode)
                         rows_out.append(
@@ -2608,8 +2591,8 @@ class MarketFeed:
                                 "board_code": bcode,
                                 "name": sname,
                                 "pct_change": None,
-                                "leader_name": lead_name,
-                                "leader_code": lead_canon,
+                                "leader_name": None,
+                                "leader_code": None,
                                 "leader_pct": None,
                             }
                         )
