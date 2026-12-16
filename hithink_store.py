@@ -50,6 +50,15 @@ def initialize(db):
                 day TEXT NOT NULL, version INTEGER NOT NULL, observed_at TEXT NOT NULL,
                 calendar TEXT NOT NULL, stats TEXT NOT NULL, samples TEXT NOT NULL,
                 PRIMARY KEY(day,version))""")
+            # 按版本保存扩展行，切换名单或补采不能覆盖首次留存的报告。
+            db.execute("""CREATE TABLE IF NOT EXISTS public.hithink_index_reports(
+                day TEXT NOT NULL, version INTEGER NOT NULL, updated TEXT NOT NULL,
+                status TEXT NOT NULL, note TEXT NOT NULL, members TEXT NOT NULL,
+                extra TEXT NOT NULL, sectors TEXT NOT NULL, PRIMARY KEY(day,version),
+                FOREIGN KEY(day,version) REFERENCES public.hithink_observations(day,version))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS public.hithink_fundamentals(
+                code TEXT NOT NULL, kind TEXT NOT NULL, checked TEXT NOT NULL, value TEXT,
+                PRIMARY KEY(code,kind))""")
         db.execute(f"""CREATE TABLE IF NOT EXISTS {p}daily_research(
             day TEXT PRIMARY KEY, updated TEXT NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL,
             version INTEGER, extra TEXT, notices TEXT, sectors TEXT)""")
@@ -61,13 +70,15 @@ def initialize(db):
             refresh INTEGER NOT NULL, failures INTEGER NOT NULL)""")
 
 
-def reserve(target, stamp, retry=False, *, automatic=False, limit=DEFAULT_LIMIT):
+def reserve(target, stamp, retry=False, *, automatic=False, limit=DEFAULT_LIMIT, hs300=False):
     """返回当天尝试序号。重启和多个进程共用同一份计数和重试时间。"""
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("每日请求上限应在 1 至 1000 之间")
+    if hs300 and limit > 60:
+        raise ValueError("沪深300每日最多 60 次")
     day = stamp[:10]
     with closing(connect(target, create=True)) as db:
-        if not exists(db, "daily_usage"):
+        if not exists(db, "daily_usage") or (hs300 and not exists(db, "index_reports")):
             initialize(db)
         p = prefix(db)
         with backend.transaction(db):
@@ -77,10 +88,15 @@ def reserve(target, stamp, retry=False, *, automatic=False, limit=DEFAULT_LIMIT)
                 current = db.execute(f"SELECT day,status,updated FROM {p}daily_research ORDER BY day DESC LIMIT 1").fetchone()
             if current and current[0] > day:
                 raise ValueError("已有观测记录晚于当前日期")
+            increment = 1
             if current and current[0] == day:
                 if not (retry or automatic):
                     return False
-                if current[1] == "ready" and db.execute(f"""SELECT 1 FROM {p}daily_research WHERE day=?
+                if not hs300 and p and exists(db, "index_reports") and db.execute(
+                        "SELECT 1 FROM public.hithink_index_reports WHERE day=?", (day,)).fetchone():
+                    return False
+                table = "index_reports" if hs300 else "daily_research"
+                if current[1] == "ready" and db.execute(f"""SELECT 1 FROM {p}{table} WHERE day=?
                         AND version=(SELECT max(version) FROM {p}observations WHERE day=?)""",(day,day)).fetchone():
                     return False
                 usage = db.execute(f"""SELECT attempts,retry_at,changed,calls,ceiling FROM {p}daily_usage
@@ -91,19 +107,25 @@ def reserve(target, stamp, retry=False, *, automatic=False, limit=DEFAULT_LIMIT)
                         if automatic:
                             return False
                         raise ValueError("当日任务仍在执行，半小时后才能手动恢复")
-                elif automatic and (not usage or not usage[1] or stamp < usage[1]):
+                elif automatic and not (hs300 and current[1] == "ready") and (
+                        not usage or not usage[1] or stamp < usage[1]):
                     return False
                 if usage:
                     # 重启或手动恢复不能放宽当天已经设置的上限。
                     limit = min(limit, usage[4])
+                    # 等待名单时不发供应商请求。首轮取数仍保留两次故障重试机会。
+                    if hs300 and current[1] == "waiting" and not usage[3]:
+                        increment = 0
+                if hs300 and usage and usage[3] >= limit:
+                    return False
                 if automatic and usage and (usage[0] > len(RETRY_MINUTES) or usage[3] >= limit):
                     return False
             db.execute(f"""INSERT INTO {p}daily_updates(day,updated,status,note) VALUES(?,?,'running','正在更新')
                 ON CONFLICT(day) DO UPDATE SET updated=excluded.updated,status='running',note=excluded.note""",
                        (day, stamp))
             db.execute(f"""INSERT INTO {p}daily_usage AS u(day,attempts,calls,ceiling,by_kind,changed,refresh,failures)
-                VALUES(?,1,0,?,'{{}}',?,0,0) ON CONFLICT(day) DO UPDATE SET attempts=u.attempts+1,
-                changed=excluded.changed,ceiling=excluded.ceiling,retry_at=NULL""", (day,limit,stamp))
+                VALUES(?,1,0,?,'{{}}',?,0,0) ON CONFLICT(day) DO UPDATE SET attempts=u.attempts+?,
+                changed=excluded.changed,ceiling=excluded.ceiling,retry_at=NULL""", (day,limit,stamp,increment))
             return db.execute(f"SELECT attempts FROM {p}daily_usage WHERE day=?", (day,)).fetchone()[0]
 
 
@@ -122,10 +144,17 @@ class Meter:
         self.counts, self.refresh, self.limit = json.loads(row[0]), bool(row[1]), row[2]
 
     def __call__(self, path, params):
+        kind = path.split("/")[-1] if "financials/" in path else path
+        return self.counted(kind, lambda: self.request(path, params))
+
+    @property
+    def remaining(self):
+        return self.limit - sum(self.counts.values())
+
+    def counted(self, kind, send):
         stamp = self.clock().strftime("%F %T")
         if stamp[:10] != self.day:
             raise ValueError("采集跨日")
-        kind = path.split("/")[-1] if "financials/" in path else path
         self.counts[kind] = self.counts.get(kind,0)+1
         with backend.transaction(self.db):
             changed = self.db.execute(f"""UPDATE {prefix(self.db)}daily_usage
@@ -135,7 +164,7 @@ class Meter:
             self.blocked = True
             raise th.StopCollection("已达到观市当日请求上限或任务已交接，停止更新")
         try:
-            return self.request(path,params)
+            return send()
         except (th.StopCollection, th.MissingPermission):
             self.blocked = True
             self.failures += 1
@@ -146,9 +175,10 @@ class Meter:
                 self.transient = True
             raise
 
-    def finish(self, stamp, status, note, version=None, extra=None, notices=None, sectors=None):
+    def finish(self, stamp, status, note, version=None, extra=None, notices=None, sectors=None,
+               *, members=None, defer_until=None):
         p = prefix(self.db)
-        retry_at = None
+        retry_at = defer_until
         if (self.transient and not self.blocked and self.attempt <= len(RETRY_MINUTES)
                 and status in ("failed","partial")):
             later = datetime.fromisoformat(stamp)+timedelta(minutes=RETRY_MINUTES[self.attempt-1])
@@ -162,7 +192,11 @@ class Meter:
                 raise ValueError("当日任务已由其他进程接管")
             self.db.execute(f"UPDATE {p}daily_updates SET updated=?,status=?,note=? WHERE day=?",
                             (stamp,status,note,self.day))
-            if status in ("ready","partial"):
+            if members is not None:
+                self.db.execute("""INSERT INTO public.hithink_index_reports
+                    (day,version,updated,status,note,members,extra,sectors) VALUES(?,?,?,?,?,?,?,?)""",
+                    (self.day,version,stamp,status,note,dump(members),dump(extra),dump(sectors)))
+            elif status in ("ready","partial"):
                 self.db.execute(f"""INSERT INTO {p}daily_research VALUES(?,?,?,?,?,?,?,?)
                     ON CONFLICT(day) DO UPDATE SET updated=excluded.updated,status=excluded.status,
                     note=excluded.note,version=excluded.version,extra=excluded.extra,
@@ -173,8 +207,11 @@ class Meter:
 def previous_rows(db, day):
     """只取上一个已存截面，不回看未来日期，不按用户或股票逐行查库。"""
     p = prefix(db)
+    reports = f"SELECT day,version,extra FROM {p}daily_research"
+    if p and exists(db, "index_reports"):
+        reports += " UNION ALL SELECT day,version,extra FROM public.hithink_index_reports"
     last = db.execute(f"""SELECT o.day,o.samples,d.extra FROM {p}observations o
-        LEFT JOIN {p}daily_research d ON d.day=o.day AND d.version=o.version
+        LEFT JOIN ({reports}) d ON d.day=o.day AND d.version=o.version
         WHERE o.day<? ORDER BY o.day DESC,o.version DESC LIMIT 1""",(day,)).fetchone()
     if not last:
         return {}
@@ -210,6 +247,9 @@ def health(db, info, stamp, limit):
     report = info.get("report") or {}
     observed = report.get("observed_at","")[:10]
     rows = report.get("rows",[])
+    if info.get("coverage"):
+        members = set(info["coverage"]["members"])
+        rows = [r for r in rows if r["code"][7:].lower()+"."+r["code"][:6] in members]
     stats = dict(day=day, calls=0, limit=limit, attempts=0, failures=0, retry_at=None,
                  by_kind={}, gaps=[], last_close=observed or None)
     if exists(db,"daily_usage"):

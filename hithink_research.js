@@ -4,9 +4,26 @@
 const HithinkResearch = (() => {
   const labels = {pass:'未触发', watch:'需复核', unknown:'暂不判断'};
   const windows = {pct:'当日', five:'近 5 日', twenty:'近 20 日'};
+  const MAX_QUALITY_ROWS = 330;
+  const PAGE_SIZE = 20;
+  const CANON_CODE_RE = /^(sh\.6|sz\.[03]|bj\.[489])\d{5}$/;
   const num = n => n.toLocaleString('zh-CN', {minimumFractionDigits:2,maximumFractionDigits:2});
   const money = fen => Number.isFinite(fen) ? num(fen / 100) + ' 元' : '待核';
   const pct = v => Number.isFinite(v) ? (v>0?'+':'') + num(v) + '%' : '待核';
+  function sanitizeQuality(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [], seen = new Set();
+    for (const item of raw) {
+      if (out.length >= MAX_QUALITY_ROWS) break;
+      if (!item || typeof item !== 'object' || typeof item.code !== 'string') continue;
+      if (!CANON_CODE_RE.test(item.code) || seen.has(item.code)) continue;
+      seen.add(item.code);
+      const status = Object.prototype.hasOwnProperty.call(labels, item.status) ? item.status : 'unknown';
+      const reasons = Array.isArray(item.reasons) ? item.reasons.filter(r => typeof r === 'string' && r.trim()) : [];
+      out.push({...item, status, reasons});
+    }
+    return out;
+  }
   function node(parent, tag, text, cls) {
     const el = parent.ownerDocument.createElement(tag);
     if (cls) el.className = cls;
@@ -25,11 +42,24 @@ const HithinkResearch = (() => {
     const field = node(parent,'label',label,'hr-field');
     const select = node(field,'select',null);
     select.setAttribute(attr,'');
-    for (const [key, title] of Object.entries(options)) node(select,'option',title).value = key;
+    const entries = Object.entries(options);
+    for (const [key, title] of entries) node(select,'option',title).value = key;
+    if (entries.length) select.value = entries[0][0];
     return select;
   }
-  function explain(item) {
+  function missingHints(row) {
+    if (!row) return ['资料待补'];
+    const hints = [];
+    if (!row.quotes || row.errors?.quotes || row.errors?.close || row.errors?.snapshot) hints.push('价格待核');
+    if (!row.valuations || row.errors?.valuations) hints.push('当日估值待补');
+    if (!row.industry || row.errors?.industry) hints.push('行业待补');
+    const fullYears = Array.isArray(row.years) && row.years.length === 3 && row.years.every(y => y && y.complete);
+    if (!fullYears || row.errors?.years) hints.push('三年年报待补');
+    return hints.length ? hints : ['资料待补'];
+  }
+  function explain(item, reportRow) {
     const parts = item.reasons.slice();
+    if (!parts.length && item.status === 'unknown') parts.push(...missingHints(reportRow));
     if (item.period) parts.push(`${item.period.slice(0,4)} 年报${item.mixed ? '（三表披露日不同）':''}`);
     if (item.both_zero) parts.push('两年应收均为零，不计算增速');
     if (Number.isFinite(item.gap)) parts.push(`应收增速减营收增速 ${num(item.gap)} 个百分点`);
@@ -45,18 +75,30 @@ const HithinkResearch = (() => {
     }
     return parts.join(' · ');
   }
-  function stock(parent, item) {
+  function stock(parent, item, reportRow, cov) {
     const card = node(parent, 'article', null, 'hr-stock');
     card.dataset.hrStock = item.code;
-    const link = node(card,'a',`${item.name || item.code} ↗`);
+    const displayName = item.name || reportRow?.name || item.code;
+    const link = node(card,'a',`${displayName} ↗`);
     link.href = '#watch?code='+encodeURIComponent(item.code)+'&focus=financials';
+    if (cov && displayName !== item.code) node(card,'span',item.code.slice(3),'hr-code');
     node(card,'strong',labels[item.status], 'hr-'+item.status);
-    node(card,'p',explain(item));
+    if (cov && !cov.memberSet.has(item.code)) node(card,'span','成员外固定样本','hr-tag').dataset.hrExtra='';
+    node(card,'p',explain(item, reportRow));
   }
-  function quality(parent, data, opts, sameDay) {
-    const all = data.quality;
+  function matchesQuery(item, rawQuery, reportRow) {
+    const q = rawQuery.trim().toLowerCase();
+    if (!q) return true;
+    const bare = q.replace(/^(?:sh|sz|bj)\./, '').replace(/\.(?:sh|sz|bj)$/, '');
+    const code = item.code.toLowerCase();
+    const digits = code.slice(3);
+    const name = String(item.name || reportRow?.name || '').toLowerCase();
+    return name.includes(q) || code.includes(q) || (bare.length > 0 && digits.includes(bare));
+  }
+  function quality(parent, data, report, opts, sameDay, cov, all) {
+    const rowMap = report?.byCode && typeof report.byCode.get === 'function' ? report.byCode : new Map();
     const seen = new Map(all.map(q => [q.code, q]));
-    const candidates = opts.items.map(c => {
+    const candidates = (opts.items || []).map(c => {
       const q = seen.get(c.code);
       const why = !sameDay ? '资料与候选日期不同' : !q ? '本次没有覆盖这只股票'
         : q.close_fen !== Math.round(c.price*100) ? '两份收盘价不一致' : '';
@@ -64,26 +106,117 @@ const HithinkResearch = (() => {
     });
     const select = (items,k) => items.filter(q=>q.status===k);
     const pass = select(candidates,'pass'), watch = select(candidates,'watch');
-    const note = `候选 ${candidates.length} 只 · ${watch.length} 只需复核 · ${candidates.length-pass.length-watch.length} 只待核`;
+    const hs300 = cov ? all.filter(q => cov.memberSet.has(q.code)) : [];
+    const hs300Watch = cov ? select(hs300, 'watch') : [];
+    const hs300Pass = cov ? select(hs300, 'pass') : [];
+    const hs300Unknown = cov ? select(hs300, 'unknown') : [];
+    const extra = cov ? all.filter(q => !cov.memberSet.has(q.code)) : [];
+    const pending = cov ? cov.total - cov.complete : 0;
+    const note = cov
+      ? `候选 ${candidates.length} 只（${watch.length} 复核）· 沪深300 齐全 ${cov.complete}/${cov.total}${pending ? ` · 待补 ${pending}` : ''}`
+      : `候选 ${candidates.length} 只 · ${watch.length} 只需复核 · ${candidates.length-pass.length-watch.length} 只待核`;
     const panel = section(parent,'quality','财报与估值二筛',note);
-    const filter = menu(panel, '核对范围','data-hr-filter', {
+    const tools = cov ? node(panel,'div',null,'hr-tools') : panel;
+    const filterOpts = cov ? {
+      candidates:`今晚候选（${candidates.length}）`,
+      pass:`候选中未触发（${pass.length}）`,
+      watch:`候选中需复核（${watch.length}）`,
+      hs300:`沪深300 成分（${hs300.length}）`,
+      hs300_watch:`沪深300 需复核（${hs300Watch.length}）`,
+      hs300_pass:`沪深300 未触发（${hs300Pass.length}）`,
+      hs300_unknown:`沪深300 待核/缺资料（${hs300Unknown.length}）`,
+      ...(extra.length ? {extra:`成员外固定样本（${extra.length}）`} : {}),
+      sample:`全部收录（${all.length}）`,
+    } : {
       candidates:`今晚候选（${candidates.length}）`, pass:`候选中未触发（${pass.length}）`,
       watch:`候选中需复核（${watch.length}）`, sample:`${data.shared?'公共':'本机'}样本（${all.length}）`,
-    });
+    };
+    const filter = menu(tools, '核对范围','data-hr-filter', filterOpts);
+    let search = null;
+    if (cov) {
+      const sField = node(tools,'label','快找沪深300','hr-field hr-search-field');
+      search = node(sField,'input',null);
+      search.type = 'search';
+      search.setAttribute('data-hr-search','');
+      search.setAttribute('placeholder','名称或6位代码，如 茅台 / 600519');
+      search.setAttribute('autocomplete','off');
+      search.setAttribute('maxlength','30');
+    }
     const count = node(panel,'p',null,'hr-note');
     count.setAttribute('role','status');
     const list = node(panel,'div',null,'hr-stocks');
-    filter.onchange = () => {
-      const items = {candidates,pass,watch,sample:all}[filter.value];
+    const moreBox = cov ? node(panel,'div',null,'hr-more') : null;
+    if (moreBox) moreBox.setAttribute('data-hr-more','');
+
+    const pools = cov
+      ? {candidates, pass, watch, hs300, hs300_watch:hs300Watch, hs300_pass:hs300Pass, hs300_unknown:hs300Unknown, extra, sample:all}
+      : {candidates, pass, watch, sample:all};
+    const scopeNames = cov ? {
+      candidates:'当前预算筛出的候选',
+      pass:'候选中未触发',
+      watch:'候选中需复核',
+      hs300:`沪深300 成分（${cov.roster_day} 名单，齐全 ${cov.complete}/${cov.total}）`,
+      hs300_watch:'沪深300 需复核',
+      hs300_pass:'沪深300 未触发',
+      hs300_unknown:'沪深300 暂不判断/待补资料',
+      extra:'沪深300 成员外固定样本',
+      sample:`全部收录（沪深300 ${hs300.length} + 成员外 ${extra.length}）`,
+    } : null;
+
+    let shown = PAGE_SIZE;
+    function renderList() {
+      const qText = search ? String(search.value || '').trim() : '';
+      const baseKey = filter.value;
+      const base = pools[baseKey] || [];
+      const items = qText ? base.filter(item => matchesQuery(item, qText, rowMap.get(item.code))) : base;
       list.replaceChildren();
-      const scope = filter.value === 'sample' ? '全部样本，含候选以外的股票' : '当前预算筛出的候选';
+      if (moreBox) moreBox.replaceChildren();
       const counts = Object.entries(labels).map(([k,label]) => label+' '+select(items,k).length).join(' · ');
-      count.textContent = items.length
-        ? `${scope} ${items.length} 只 · ${counts}。点股票查看原表。`
-        : '这个范围内没有股票。可切回今晚候选或查看全部样本。';
-      for (const q of items) stock(list,q);
+      const scope = cov ? scopeNames[baseKey] : (filter.value === 'sample' ? '全部样本，含候选以外的股票' : '当前预算筛出的候选');
+      if (!items.length) {
+        count.textContent = qText
+          ? `${scope}内未找到匹配“${qText}”的股票，可核对代码或切换范围。`
+          : '这个范围内没有股票。可切回今晚候选或查看其他范围。';
+        return;
+      }
+      const visible = cov && items.length > shown ? items.slice(0, shown) : items;
+      const tail = cov && items.length > visible.length
+        ? `当前显示前 ${visible.length}/${items.length} 只，可输入名称/代码快找或展开更多。`
+        : '点股票查看原表。';
+      count.textContent = qText
+        ? `${scope}匹配 ${items.length} 只 · ${counts}。${tail}`
+        : `${scope} ${items.length} 只 · ${counts}。${tail}`;
+      for (const q of visible) stock(list, q, rowMap.get(q.code), cov);
+      if (moreBox && items.length > visible.length) {
+        const rest = items.length - visible.length;
+        const btn = node(moreBox,'button',`显示更多（+${Math.min(PAGE_SIZE, rest)}，剩余 ${rest} 只）`,'hr-more-btn');
+        btn.type = 'button';
+        btn.setAttribute('data-hr-load-more','');
+        btn.onclick = () => {
+          shown = Math.min(items.length, shown + PAGE_SIZE);
+          renderList();
+        };
+      }
+    }
+    let beforeSearch = null;
+    filter.onchange = () => {
+      beforeSearch = null;
+      if (search) search.value = '';
+      shown = PAGE_SIZE;
+      renderList();
     };
-    filter.onchange();
+    if (search) search.oninput = () => {
+      if (search.value.trim() && ['candidates', 'pass', 'watch'].includes(filter.value)) {
+        beforeSearch = filter.value;
+        filter.value = 'hs300';
+      } else if (!search.value.trim() && beforeSearch) {
+        filter.value = beforeSearch;
+        beforeSearch = null;
+      }
+      shown = PAGE_SIZE;
+      renderList();
+    };
+    renderList();
     const rule = node(panel,'details',null,'hr-rule');
     node(rule,'summary','哪些情况需要复核？');
     node(rule,'p','净利润、经营现金流或滚动市盈率非正，应收增速高于营收增速超过 10 个百分点，或市盈率超过固定样本同行中位数的 1.5 倍。至少有两只可比同行才比较溢价。金融企业和资料不足的情况单列。');
@@ -148,10 +281,16 @@ const HithinkResearch = (() => {
     }
   }
   function watch(parent, data, code) {
-    const q = data.quality.find(q=>q.code===code);
-    if (q) node(parent,'p',labels[q.status]+' · '+explain(q),'hr-verdict').dataset.hrVerdict=q.status;
-    const quote = data.report.rows.find(r=>r.code===code.slice(3)+'.'+code.slice(0,2).toUpperCase());
-    const sector = data.sectors.find(s=>s.code===quote?.industry?.code);
+    const all = sanitizeQuality(data.quality);
+    const cov = data.shared ? HithinkView.sharedCoverage(data, data.report?.observed_at?.slice(0, 10)) : null;
+    const thsCode = code.slice(3)+'.'+code.slice(0,2).toUpperCase();
+    const quote = data.report?.rows?.find(r=>r.code===thsCode) || null;
+    const q = all.find(q=>q.code===code);
+    if (q) node(parent,'p',labels[q.status]+' · '+explain(q, quote),'hr-verdict').dataset.hrVerdict=q.status;
+    if (cov && quote && !cov.memberSet.has(code)) {
+      node(parent,'p','此股属于沪深300 成员外固定样本，不计入 300 成分覆盖统计。','hr-note').dataset.hrScope='extra';
+    }
+    const sector = data.sectors?.find(s=>s.code===quote?.industry?.code);
     const change = quote?.quotes?.price_change_ratio_pct;
     if (sector && Number.isFinite(sector.pct) && Number.isFinite(change)
         && quote.verification?.snapshot_state==='same' && quote.verification?.state==='within') {
@@ -166,34 +305,62 @@ const HithinkResearch = (() => {
       `与 ${n.previous_at} 相比，最新两条中新增 ${n.additions.length} 条`;
     node(parent,'p',`公告核对 · ${note}。`,'hr-note').dataset.hrNotice=n.status;
   }
-  function freshness(parent, data, date) {
+  function freshness(parent, data, date, cov, all) {
     const h = data.health, state = data.state;
     const mode = data.shared ? '公共资料' : '本机资料';
     const status = state ? state.note : '尚未核对行业指数';
-    const pending = data.automatic && h?.retry_at;
-    const alert = state?.status === 'failed' || state?.status === 'older' || h?.gaps?.length;
-    const panel = section(parent, 'freshness', `${date} 收盘资料`, [
-      status, `本期样本 ${data.quality.length} 只`, pending && `${pending.slice(11,16)} 重试`,
-      h?.gaps?.length && `漏采 ${h.gaps.length} 天`
-    ].filter(Boolean).join(' · '));
+    const pendingRetry = data.automatic && h?.retry_at;
+    const extraCount = cov ? all.filter(q => !cov.memberSet.has(q.code)).length : 0;
+    const pendingCount = cov ? cov.total - cov.complete : 0;
+    const alert = state?.status === 'failed' || state?.status === 'older' || Boolean(h?.gaps?.length) || pendingCount > 0;
+    const caption = cov
+      ? [
+        (state?.status !== 'ready' && state?.status !== 'partial') && status,
+        `沪深300 齐全 ${cov.complete}/${cov.total}`,
+        pendingCount && `待补 ${pendingCount}`,
+        extraCount && `另含成员外样本 ${extraCount} 只`,
+        pendingRetry && `${pendingRetry.slice(11,16)} 重试`,
+        h?.gaps?.length && `漏采 ${h.gaps.length} 天`,
+      ].filter(Boolean).join(' · ')
+      : [
+        status, `本期样本 ${all.length} 只`, pendingRetry && `${pendingRetry.slice(11,16)} 重试`,
+        h?.gaps?.length && `漏采 ${h.gaps.length} 天`,
+      ].filter(Boolean).join(' · ');
+    const panel = section(parent, 'freshness', `${date} 收盘资料`, caption);
     panel.dataset.hrState = state?.status || 'waiting';
     if (alert) panel.classList.add('hr-attention');
     const at = state ? ` · ${state.at}` : '';
     node(panel,'p',mode+' · '+(data.automatic?'自动更新已开启':'仅查看已存资料')+at,'hr-note');
-    if (h) {
+    if (cov || h) {
       const sources = node(panel,'dl',null,'hr-dates');
+      if (cov) sources.setAttribute('data-hr-coverage','hs300');
       const line = (label, value) => {
         node(sources,'dt',label);
         node(sources,'dd',value);
       };
-      line('收盘行情与估值',`按 ${date} 核对，盘中现价请看盯盘页`);
-      for (const [key,title] of [['industry','行业分类'],['years','三年年报']]) {
-        const oldest = h[key+'_oldest'], reused = h[key+'_reused'];
-        line(title, oldest ? (reused ? `沿用 ${reused} 只，最早核对于 ${oldest}` : `本次核对 ${oldest}`) : '核对日期未知');
+      if (cov) {
+        const total = cov.total;
+        const gapTxt = n => (n < total ? `（待补 ${total - n}）` : '');
+        line('沪深300 成分', `${cov.roster_day} 名单 ${total} 只${extraCount ? ` · 共收录 ${all.length} 只（另含成员外固定样本 ${extraCount} 只）` : ` · 本次收录 ${all.length} 只`}`);
+        line('资料齐全', `${cov.complete} / ${total} 只${pendingCount ? ` · 待补 ${pendingCount} 只，暂不判断` : ' · 价格、估值、行业与三年年报均齐'}`);
+        line('收盘行情与估值', `收盘价已核对 ${cov.prices}/${total}${gapTxt(cov.prices)} · 当日估值 ${cov.valuations}/${total}${gapTxt(cov.valuations)} · 盘中现价请看盯盘页`);
+        for (const [key,title,cnt] of [['industry','行业分类',cov.industries],['years','三年年报',cov.years]]) {
+          const oldest = h?.[key+'_oldest'], reused = h?.[key+'_reused'];
+          const ageTxt = oldest ? (reused ? ` · 沿用 ${reused} 只，最早 ${oldest}` : ` · 本次核对 ${oldest}`) : '';
+          line(title, `${cnt}/${total} 只${gapTxt(cnt)}${ageTxt}`);
+        }
+      } else {
+        line('收盘行情与估值',`按 ${date} 核对，盘中现价请看盯盘页`);
+        for (const [key,title] of [['industry','行业分类'],['years','三年年报']]) {
+          const oldest = h[key+'_oldest'], reused = h[key+'_reused'];
+          line(title, oldest ? (reused ? `沿用 ${reused} 只，最早核对于 ${oldest}` : `本次核对 ${oldest}`) : '核对日期未知');
+        }
       }
-      line('今日采集请求',`${h.calls} / ${h.limit} 次${h.failures ? `，失败 ${h.failures} 次` : ''}`);
-      if (h.gaps?.length) line('近期漏采',h.gaps.join('、')+'，缺失日不补造');
-      node(panel,'p','一次请求可以查多只股票。上限按天计算，重新查看只读数据库，不消耗次数。','hr-note');
+      if (h) {
+        line('今日采集请求',`${h.calls} / ${h.limit} 次${h.failures ? `，失败 ${h.failures} 次` : ''}`);
+        if (h.gaps?.length) line('近期漏采',h.gaps.join('、')+'，缺失日不补造');
+        node(panel,'p','一次请求可以查多只股票。上限按天计算，重新查看只读数据库，不消耗次数。','hr-note');
+      }
     }
     if (data.shared) node(panel,'p','公共池只采集公开股票资料，不查询个人关注公告。持仓试算仅自己可见。','hr-note');
   }
@@ -206,10 +373,12 @@ const HithinkResearch = (() => {
   }
   function tonight(parent, data, report, opts) {
     const same = opts.referenceDate === report.observedDate;
+    const all = sanitizeQuality(data.quality);
+    const cov = data.shared ? HithinkView.sharedCoverage(data, report.observedDate) : null;
     const body = node(parent,'div',null,'hr-suite');
     if (!same) node(body,'p','日期不同，暂停候选二筛和加仓试算。行业与公告请以各自日期为准。','ht-note');
-    freshness(body,data,report.observedDate);
-    quality(body,data,opts,same);
+    freshness(body,data,report.observedDate,cov,all);
+    quality(body,data,report,opts,same,cov,all);
     const host = node(body,'div',null);
     HithinkPortfolio.render(host,{report, items:same && !data.account?.summary?.intraday_book ? opts.items : [], account:data.account,
       valuationNote:valuationNote(data.account), watchlist:data.watchlist, notices:same ? data.notices : null, day:opts.referenceDate, shared:data.shared});

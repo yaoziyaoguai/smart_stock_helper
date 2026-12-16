@@ -188,7 +188,15 @@ PostgreSQL 版默认关闭。已有服务配置 `DATABASE_URL`、登录与 HTTPS
 
 现有容器可以在部署环境里设置 `GUANSHI_HITHINK_MODE=shared-read` 或 `shared-auto`，默认值为 `off`。自动模式另配 `HITHINK_FINANCE_API_KEY`，可选 `GUANSHI_HITHINK_COVERAGE` 和 `GUANSHI_HITHINK_LIMIT`。仅配置密钥不会启用采集。不要把密钥放进仓库、启动参数或截图。
 
-默认只观察固定 30 只。可选覆盖上限 60、100、300 只，按前一交易日已核对的公开成分逐批补充。没有合格名单就只查固定样本。60 次是观市每天给盘后任务设的默认上限。数据商实际额度以账号为准，详见[请求明细、分批扩容与失败恢复](docs/hithink-data-plan.md)。
+**按当日沪深 300 名单核对**。管理员在「选股雷达 → 今晚先看」打开「收盘资料」，查看收盘价、估值、行业和三年年报各自覆盖多少只。在「财报与估值二筛」把核对范围切到「沪深300 成分」，也可以直接搜名称或代码。点股票名查看证据，清空快找可回到之前的候选范围。
+
+```sh
+.venv/bin/python guanshi.py --db postgres serve --hithink-shared --hithink-auto --hithink-coverage hs300 --hithink-limit 60
+```
+
+容器设置 `GUANSHI_HITHINK_MODE=shared-auto`、`GUANSHI_HITHINK_UNIVERSE=hs300`、`GUANSHI_HITHINK_LIMIT=60`，移除旧的数字范围或设为 `300`，不配置额外读者。这个模式仅向管理员开放。行情与估值按交易日重取，行业和年报保留核对日期，额度不足就分日补齐。报告中的“齐全”表示收盘核对、滚动市盈率、行业和年报四项都有，金融企业等仍可能暂不判断。
+
+默认只观察固定 30 只。旧版数字范围可选覆盖上限 60、100、300 只，按前一交易日已核对的公开成分逐批补充。没有合格名单就只查固定样本。60 次是观市每天给盘后任务设的默认上限。数据商实际额度以账号为准，详见[请求明细、分批扩容与失败恢复](docs/hithink-data-plan.md)。
 
 <details>
 <summary>准备历史研究库，查看调度状态</summary>

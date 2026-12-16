@@ -26,7 +26,10 @@ function createFakeDocument() {
       this.parentNode = null;
       this.children = [];
       this.attrs = new Map();
-      this.dataset = {};
+      this.dataset = new Proxy({}, {
+        get: (_, k) => this.attrs.get('data-' + String(k).replace(/[A-Z]/g, m => '-' + m.toLowerCase())),
+        set: (_, k, v) => { this.attrs.set('data-' + String(k).replace(/[A-Z]/g, m => '-' + m.toLowerCase()), String(v)); return true; },
+      });
       this.style = {};
       this.className = '';
       this.classList = new FakeClassList(this);
@@ -42,6 +45,7 @@ function createFakeDocument() {
       this.rel = '';
       this.onclick = null;
       this.onchange = null;
+      this.oninput = null;
     }
     get isConnected() {
       let cur = this;
@@ -741,5 +745,263 @@ test('二筛只比较固定样本里的其他公司，同行表列出整份报�
   assert.equal(peerSec.querySelector('summary').textContent, '白酒 · 同行估值（本期 3 只，含本股）');
   assert.match(peerSec.textContent, /本表列出本次报告中的同行业股票/);
   assert.match(peerSec.textContent, /贵州茅台（当前）/);
+  HithinkView.clear();
+});
+
+test('沪深300 完整盘后覆盖：300-330 并集校验、区分齐全/待补与成员外样本、本地快找与分页、缺报表诚实展示及旧版兼容', async () => {
+  const researchSrc = readFileSync(join(__dirname, 'hithink_research.js'), 'utf8');
+  for (const forbidden of ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'DOMParser', 'fetch(', 'localStorage', 'sessionStorage']) {
+    assert.equal(researchSrc.includes(forbidden), false, `hithink_research.js 禁止出现 ${forbidden}`);
+  }
+  const researchCtx = {HithinkView, HithinkPortfolio: {render: host => { host.setAttribute('data-hp-stub', '1'); }}};
+  runInNewContext(researchSrc + '\n;this.__out = HithinkResearch;', researchCtx);
+  const HithinkResearch = researchCtx.__out;
+
+  const makeCode = (prefix, idx) => `${String(prefix + idx).padStart(6, '0')}.${prefix >= 600000 ? 'SH' : 'SZ'}`;
+  const toCanon = ths => `${ths.slice(7).toLowerCase()}.${ths.slice(0, 6)}`;
+
+  // 构造 300 只沪深300成分 + 12 只成员外固定样本 = 312 只并集，其中部分成分缺价格/缺估值/缺行业/缺年报
+  const hs300Ths = Array.from({length: 300}, (_, i) => makeCode(600001, i));
+  const extraThs = Array.from({length: 12}, (_, i) => makeCode(300001, i));
+  const hs300Canon = hs300Ths.map(toCanon);
+  const allThs = [...hs300Ths, ...extraThs];
+
+  const rows = [];
+  const quality = [];
+  for (let i = 0; i < allThs.length; i++) {
+    const ths = allThs[i];
+    const canon = toCanon(ths);
+    const isExtra = i >= 300;
+    const name = isExtra ? `外样本${i - 299}` : (i === 0 ? '贵州茅台' : `沪深样本${i + 1}`);
+    const missingYears = !isExtra && i >= 285; // 15 只缺年报
+    const missingQuoteVal = !isExtra && i >= 295; // 5 只同时缺行情与估值
+    const missingInd = !isExtra && i >= 298; // 2 只缺行业
+    const row = makeSampleRow(ths, name, {
+      industry: missingInd ? null : {code: '881173.TI', name: '白酒'},
+      quotes: missingQuoteVal ? null : {last_price: 50, price_change_ratio_pct: 1.2, volume: 1000, amount: 5e7, timestamp: '2026-12-16 15:00:01'},
+      valuations: missingQuoteVal ? null : {name, pe_ttm: 20, pb_mrq: 3, ps_ttm: 4, pcf_ttm: 10, timestamp: '2026-12-16 15:00:01'},
+      years: missingYears ? [] : [
+        {period: '2025-12-31', dates: ['2026-04-10', '2026-04-10', '2026-04-10'], complete: true, mixed_dates: false, operating_income: 100e8, net_profit: 20e8, parent_holder_net_profit: 19e8, accounts_receivable: 5e8, assets_total: 200e8, total_debt: 50e8, act_cash_flow_net: 22e8},
+        {period: '2024-12-31', dates: ['2025-04-10', '2025-04-10', '2025-04-10'], complete: true, mixed_dates: false, operating_income: 90e8, net_profit: 18e8, parent_holder_net_profit: 17e8, accounts_receivable: 4e8, assets_total: 180e8, total_debt: 45e8, act_cash_flow_net: 20e8},
+        {period: '2023-12-31', dates: ['2024-04-10', '2024-04-10', '2024-04-10'], complete: true, mixed_dates: false, operating_income: 80e8, net_profit: 16e8, parent_holder_net_profit: 15e8, accounts_receivable: 4e8, assets_total: 160e8, total_debt: 40e8, act_cash_flow_net: 18e8},
+      ],
+      notices: undefined,
+      errors: {notices: '观测样本不查询逐股公告'},
+    });
+    if (missingQuoteVal) row.name = name;
+    rows.push(row);
+
+    const status = (missingYears || missingQuoteVal || missingInd) ? 'unknown' : (i % 5 === 0 ? 'watch' : 'pass');
+    const reasons = missingQuoteVal ? [] : (missingYears ? ['三年报表或披露日期待核'] : (status === 'watch' ? ['年报净利润非正'] : []));
+    quality.push({
+      code: canon,
+      name: missingQuoteVal ? null : name,
+      status,
+      reasons,
+      pe: missingQuoteVal ? null : 20,
+      close_fen: missingQuoteVal ? null : 5000,
+    });
+  }
+
+  const coverage = {
+    index: 'hs300',
+    roster_day: '2026-12-16',
+    members: hs300Canon,
+    prices: 295,
+    valuations: 295,
+    industries: 298,
+    years: 285,
+    complete: 285,
+  };
+  const payload = makePayload(rows, '2026-12-16 15:27:35');
+  const dailyData = {
+    owner: 'u1',
+    shared: true,
+    automatic: true,
+    report: payload,
+    quality,
+    coverage,
+    sectors: [],
+    forward: {rows: [], counted: 0, comparable: 0},
+    state: {status: 'ok', at: '2026-12-16 17:20:00', note: '已核对行业指数'},
+    health: {calls: 18, limit: 120, failures: 0, gaps: [], industry_oldest: '2026-12-16', industry_reused: 290, years_oldest: '2026-12-10', years_reused: 280},
+    account: null,
+    watchlist: [],
+    notices: null,
+  };
+
+  // 1) HithinkView.refreshCache 接受 shared=true 312 只并集，缺估值行仍保留名称
+  HithinkView.clear();
+  HithinkView.enableCache(async () => dailyData, 'u1');
+  await HithinkView.refreshCache(true);
+  const parsedReport = HithinkView.getReport();
+  assert.equal(parsedReport.rows.length, 312);
+  assert.equal(parsedReport.byCode.get(hs300Canon[295]).name, '沪深样本296');
+
+  // 2) 收盘资料与二筛渲染：区分成分日期/齐全/待补/成员外样本，不把 312 行当齐全
+  const doc = createFakeDocument();
+  const host = doc.createElement('div');
+  doc.body.appendChild(host);
+  HithinkResearch.tonight(host, dailyData, parsedReport, {
+    items: [{code: hs300Canon[0], name: '贵州茅台', price: 50}],
+    referenceDate: '2026-12-16',
+  });
+
+  const fresh = host.querySelector('[data-hr="freshness"]');
+  assert.match(fresh.textContent, /沪深300 齐全 285\/300/);
+  assert.match(fresh.textContent, /待补 15/);
+  assert.match(fresh.textContent, /另含成员外样本 12 只/);
+  const covDl = host.querySelector('[data-hr-coverage="hs300"]');
+  assert.ok(covDl);
+  assert.match(covDl.textContent, /2026-12-16 名单 300 只/);
+  assert.match(covDl.textContent, /共收录 312 只/);
+  assert.match(covDl.textContent, /收盘价已核对 295\/300（待补 5）/);
+  assert.match(covDl.textContent, /当日估值 295\/300（待补 5）/);
+  assert.match(covDl.textContent, /行业分类298\/300 只（待补 2）/);
+  assert.match(covDl.textContent, /三年年报285\/300 只（待补 15）/);
+
+  // 3) 二筛默认仍为 candidates；切 hs300 仅展示前 20 只（避免铺开 300 条）；点加载更多到 40 只
+  const qPanel = host.querySelector('[data-hr="quality"]');
+  const filter = qPanel.querySelector('[data-hr-filter]');
+  const search = qPanel.querySelector('[data-hr-search]');
+  assert.equal(filter.value, 'candidates');
+  assert.equal(qPanel.querySelectorAll('[data-hr-stock]').length, 1);
+
+  filter.value = 'hs300';
+  filter.onchange();
+  assert.equal(qPanel.querySelectorAll('[data-hr-stock]').length, 20);
+  const moreBtn = qPanel.querySelector('[data-hr-load-more]');
+  assert.ok(moreBtn);
+  assert.match(moreBtn.textContent, /剩余 280 只/);
+  moreBtn.click();
+  assert.equal(qPanel.querySelectorAll('[data-hr-stock]').length, 40);
+
+  // 4) 切 hs300_unknown：展示 15 只缺报表/缺价股票，空 reasons 也诚实提示缺失项
+  filter.value = 'hs300_unknown';
+  filter.onchange();
+  assert.equal(qPanel.querySelectorAll('[data-hr-stock]').length, 15);
+  const missingCard = qPanel.querySelector(`[data-hr-stock="${hs300Canon[295]}"]`);
+  assert.ok(missingCard);
+  assert.match(missingCard.textContent, /沪深样本296/);
+  assert.match(missingCard.textContent, /价格待核/);
+  assert.match(missingCard.textContent, /当日估值待补/);
+  assert.match(missingCard.textContent, /三年年报待补/);
+
+  // 5) 切 extra：成员外固定样本 12 只单独可看，每条带成员外标签
+  filter.value = 'extra';
+  filter.onchange();
+  assert.equal(qPanel.querySelectorAll('[data-hr-stock]').length, 12);
+  assert.equal(qPanel.querySelectorAll('[data-hr-extra]').length, 12);
+  assert.ok(qPanel.querySelector(`[data-hr-stock="${toCanon(extraThs[0])}"]`));
+
+  // 6) 本地快速找股：回到 candidates 后输入 6 位代码或股票名，命中沪深300内标的并可跳个股
+  filter.value = 'candidates';
+  filter.onchange();
+  search.value = '600250';
+  search.oninput();
+  assert.equal(filter.value, 'hs300');
+  assert.equal(qPanel.querySelectorAll('[data-hr-stock]').length, 1);
+  const foundCard = qPanel.querySelector(`[data-hr-stock="${hs300Canon[249]}"]`);
+  assert.ok(foundCard);
+  const foundLink = foundCard.querySelector('a');
+  assert.ok(foundLink);
+  assert.equal(foundLink.href, `#watch?code=${encodeURIComponent(hs300Canon[249])}&focus=financials`);
+
+  search.value = '贵州茅台';
+  search.oninput();
+  assert.equal(qPanel.querySelectorAll('[data-hr-stock]').length, 1);
+  assert.ok(qPanel.querySelector(`[data-hr-stock="${hs300Canon[0]}"]`));
+
+  search.value = '';
+  search.oninput();
+  assert.equal(filter.value, 'candidates');
+  assert.equal(qPanel.querySelectorAll('[data-hr-stock]').length, 1);
+
+  // 7) HithinkView.mountTonight & mountWatch 端到端集成：元信息条诚实显示齐全数，缺价缺年报个股同日仍展暂不判断结论
+  const prevGlobalResearch = global.HithinkResearch;
+  global.HithinkResearch = HithinkResearch;
+  try {
+    const tnHost = doc.createElement('div');
+    doc.body.appendChild(tnHost);
+    HithinkView.mountTonight(tnHost, {
+      items: [{code: hs300Canon[0], name: '贵州茅台', price: 50}, {code: hs300Canon[295], name: '沪深样本296', price: 50}],
+      referenceDate: '2026-12-16',
+      ownerId: 'u1',
+    });
+    assert.match(tnHost.querySelector('[data-ht-observed]').textContent, /收录 312 只（沪深300 齐全 285\/300）/);
+    assert.match(tnHost.querySelector('[data-ht-tonight-summary]').textContent, /年报未齐 1 只/);
+    assert.match(tnHost.querySelector('[data-ht-tonight-summary]').textContent, /价格\/估值待核 1 只/);
+
+    const wMissing = doc.createElement('div');
+    doc.body.appendChild(wMissing);
+    HithinkView.mountWatch(wMissing, {
+      code: hs300Canon[295],
+      name: '沪深样本296',
+      referenceDate: '2026-12-16',
+      isHistorical: false,
+      ownerId: 'u1',
+    });
+    assert.equal(wMissing.querySelector('[data-hr-verdict="unknown"]') !== null, true);
+    assert.match(wMissing.querySelector('[data-hr-verdict="unknown"]').textContent, /价格待核.*三年年报待补/);
+    assert.match(wMissing.querySelector('[data-ht-section="years"]').textContent, /暂无可核对的年报记录/);
+
+    const wExtra = doc.createElement('div');
+    doc.body.appendChild(wExtra);
+    HithinkView.mountWatch(wExtra, {
+      code: toCanon(extraThs[0]),
+      name: '外样本1',
+      referenceDate: '2026-12-16',
+      isHistorical: false,
+      ownerId: 'u1',
+    });
+    assert.ok(wExtra.querySelector('[data-hr-scope="extra"]'));
+  } finally {
+    if (prevGlobalResearch === undefined) delete global.HithinkResearch;
+    else global.HithinkResearch = prevGlobalResearch;
+  }
+
+  // 8) 边界与旧版兼容：非 shared 忽略 coverage；非法 coverage 安全降级；超 330 行与非 shared 超 40 行均拒绝
+  const legacyHost = doc.createElement('div');
+  doc.body.appendChild(legacyHost);
+  HithinkResearch.tonight(legacyHost, {...dailyData, shared: false, quality: quality.slice(0, 30)}, parsedReport, {
+    items: [],
+    referenceDate: '2026-12-16',
+  });
+  assert.equal(legacyHost.querySelector('[data-hr-coverage]'), null);
+  assert.equal(legacyHost.querySelector('[data-hr-search]'), null);
+  const legacyFilter = legacyHost.querySelector('[data-hr-filter]');
+  legacyFilter.value = 'sample';
+  legacyFilter.onchange();
+  assert.equal(legacyHost.querySelectorAll('[data-hr-stock]').length, 30);
+
+  for (const badCov of [
+    {...coverage, complete: 299, years: 285},
+    {...coverage, members: [...hs300Canon, 'sh.609999']},
+    {...coverage, members: [hs300Canon[0], hs300Canon[0]]},
+    {...coverage, members: ['600519.SH']},
+    {...coverage, roster_day: '2026-12-17'},
+    {...coverage, roster_day: '2026-12-15'},
+    {...coverage, members: ['sh.609999', ...hs300Canon.slice(1)]},
+  ]) {
+    const badHost = doc.createElement('div');
+    doc.body.appendChild(badHost);
+    HithinkResearch.tonight(badHost, {...dailyData, coverage: badCov}, parsedReport, {
+      items: [],
+      referenceDate: '2026-12-16',
+    });
+    assert.equal(badHost.querySelector('[data-hr-coverage]'), null);
+    assert.equal(badHost.querySelector('[data-hr-search]'), null);
+  }
+
+  // shared=true 超过 330 行拒绝加载
+  const overRows = [...rows, ...Array.from({length: 19}, (_, i) => makeSampleRow(makeCode(601000, i), `超限${i}`))];
+  HithinkView.enableCache(async () => ({...dailyData, report: makePayload(overRows, '2026-12-16 15:27:35')}), 'u1');
+  await HithinkView.refreshCache(true);
+  assert.equal(HithinkView.getReport(), null);
+
+  // shared=false 超过 40 行拒绝加载
+  HithinkView.enableCache(async () => ({...dailyData, shared: false, report: makePayload(rows.slice(0, 41), '2026-12-16 15:27:35')}), 'u1');
+  await HithinkView.refreshCache(true);
+  assert.equal(HithinkView.getReport(), null);
   HithinkView.clear();
 });

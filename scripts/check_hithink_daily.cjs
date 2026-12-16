@@ -192,6 +192,60 @@ async function run() {
     assert.match(await find(watchSel).innerText(), /年报核对 2026-12-07/);
     await snapshot(watchSel, 'watch');
 
+    // 6. 在原样本上扩出 300 只合成成分，另保留一个成分外样本。真实数据库路径由 PostgreSQL 测试覆盖。
+    const briefPath = '/api/v2/hithink/brief';
+    const brief = await (await ctx.request.get(origin + briefPath)).json();
+    const seed = brief.report.rows[0], example = brief.quality[0];
+    for (let i = 0; i < 271; i++) {
+      const code = String(603000+i);
+      const name = `沪深样本${i}`;
+      brief.report.rows.push({...seed, code:code+'.SH', valuations:{...seed.valuations,name},
+        years:[],years_as_of:null,errors:{years:'三年年报待补'}});
+      brief.quality.push({code:'sh.'+code,name,status:'unknown',reasons:['三年年报待补'],close_fen:example.close_fen});
+    }
+    brief.shared = true;
+    brief.notices = [];
+    brief.health.industry_reused = brief.health.years_reused = 29;
+    brief.coverage = {index:'hs300', roster_day:'2026-12-08', members:brief.quality.filter((_,i)=>i!==29).map(q=>q.code),
+      prices:300, valuations:300, industries:300, years:29, complete:29};
+    let briefReads = 0;
+    await page.route('**'+briefPath, route => {
+      assert.equal(route.request().method(),'GET');
+      briefReads++;
+      return route.fulfill({json:brief});
+    });
+    await page.goto(origin + '/live.html#screener');
+    await page.reload();
+    await setOpen('.tn-panel',true);
+    await find('[data-hr-coverage="hs300"]').waitFor({state:'attached'});
+    await setOpen(freshness,true);
+    assert.match(await find(freshness).innerText(), /齐全 29\/300/);
+    assert.match(await find(freshness).innerText(), /收盘价已核对 300\/300/);
+    await snapshot(freshness,'index');
+    await setOpen(qualitySel,true);
+    const reads = briefReads;
+    await selectOpt(filterSel,'hs300');
+    await waitCount(stockSel,20);
+    await click('[data-hr-load-more]');
+    await waitCount(stockSel,40);
+    await selectOpt(filterSel,'extra');
+    await waitCount(stockSel,1);
+    await selectOpt(filterSel,'candidates');
+    await find('[data-hr-search]').fill('603270');
+    assert.equal(await find(filterSel).inputValue(),'hs300');
+    await waitCount(stockSel,1);
+    assert.match(await find(stockSel).innerText(),/沪深样本270[\s\S]*三年年报待补/);
+    await find('[data-hr-search]').fill('沪深样本270');
+    await waitCount(stockSel,1);
+    await snapshot(qualitySel,'index-search');
+    await find('[data-hr-search]').fill('');
+    assert.equal(await find(filterSel).inputValue(),'candidates');
+    assert.equal(briefReads,reads,'翻页和搜索只读本地缓存');
+    await find('[data-hr-search]').fill('600519');
+    await click(`${qualitySel} [data-hr-stock="sh.600519"] a`);
+    await find(`${watchSel}[data-ht-code="sh.600519"]`).waitFor({state:'visible'});
+    await setOpen(watchSel,true);
+    await checkOverflow('index-to-watch');
     assert.deepEqual(errors, []);
     console.log(view, 'ok');
   } finally {

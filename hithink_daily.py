@@ -95,7 +95,7 @@ def _sample(target, meter, reference, clock, reuse):
 
 
 def _public_pool(db, previous, stamp):
-    """只使用上一交易日已验证的公开成分。排除另存的跟踪行情和个人名单。"""
+    """只使用指定交易日已验证的公开成分。排除另存的跟踪行情和个人名单。"""
     import guanshi
     row = db.execute("""SELECT compact FROM public.archives WHERE day=? AND verified=1
         AND origin='provider' AND mode='forward' AND substr(replace(created,'T',' '),1,19)
@@ -176,14 +176,14 @@ def update(directory, request, follow=(), *, clock=now, reference=None, retry=Fa
     started = clock()
     obs._check_window(started)
     shared = db_backend.is_postgres_target(directory)
-    if coverage not in (30,60,100,300) or (coverage > 30 and not shared):
+    if coverage not in (30,60,100,300,"hs300") or (coverage != 30 and not shared):
         raise ValueError("扩展公开池仅供 PostgreSQL 服务使用")
     if shared and follow:
         raise ValueError("公共采集不接收私人关注名单")
     if follow and list(follow) != th.codes_for(",".join(follow)):
         raise ValueError("关注列表限十只不重复的 A 股")
     day, stamp = started.strftime("%F"), started.strftime("%F %T")
-    attempt = _reserve(directory,stamp,retry,automatic=automatic,limit=limit)
+    attempt = _reserve(directory,stamp,retry,automatic=automatic,limit=limit,hs300=coverage=="hs300")
     if not attempt:
         return False
     with closing(store.connect(directory,write=True)) as db:
@@ -199,6 +199,9 @@ def update(directory, request, follow=(), *, clock=now, reference=None, retry=Fa
                     meter.transient = True
                     raise
 
+            if coverage == "hs300":
+                from hithink_index import collect
+                return collect(meter,started,verify)
             reuse = store.previous_rows(db,day)
             version, rows, calendar, pending = _sample(directory,meter,verify,clock,reuse)
             refresh_next = meter.transient
@@ -276,12 +279,23 @@ def _changes(db, day, records):
     return changes
 
 
-def _rotation(db, day, sectors):
+def _reports(db):
+    p = store.prefix(db)
+    base = f"SELECT day,updated,status,note,version,extra,notices,sectors,NULL AS members FROM {p}daily_research"
+    if p and store.exists(db,"index_reports"):
+        base += """ UNION ALL SELECT day,updated,status,note,version,extra,'[]',sectors,members
+                   FROM public.hithink_index_reports"""
+    return base
+
+
+def _rotation(db, day, sectors, reports, cutoff):
     history = {}
     sessions = set()
-    for date, raw, calendar in db.execute(f"""SELECT d.day,d.sectors,o.calendar FROM {store.prefix(db)}daily_research d
-            JOIN {store.prefix(db)}observations o ON o.day=d.day AND d.version=o.version WHERE d.day<=?
-            AND d.status IN ('ready','partial') ORDER BY d.day DESC LIMIT 20""", (day,)):
+    for date, raw, calendar in db.execute(f"""SELECT d.day,d.sectors,o.calendar FROM (
+            SELECT day,sectors,version,row_number() OVER(PARTITION BY day ORDER BY version DESC) AS n
+            FROM ({reports}) AS r WHERE day<=? AND updated<=? AND status IN ('ready','partial')) d
+            JOIN {store.prefix(db)}observations o ON o.day=d.day AND d.version=o.version
+            WHERE d.n=1 ORDER BY d.day DESC LIMIT 20""", (day,cutoff)):
         sessions.update(json.loads(calendar))
         history[date] = {s["code"]:s["pct"] for s in json.loads(raw)}
     def compounded(code, n):
@@ -307,23 +321,27 @@ def payload(db, cutoff):
         info["version"] = version
     if not store.exists(db, "daily_research"):
         return info
-    task = db.execute(f"SELECT day,updated,status,note,version,extra,notices,sectors FROM {p}daily_research "
-                      "WHERE updated<=? ORDER BY day DESC LIMIT 1", (cutoff,)).fetchone()
+    reports = _reports(db)
+    task = db.execute(f"SELECT * FROM ({reports}) AS r WHERE updated<=? ORDER BY day DESC,version DESC LIMIT 1",
+                      (cutoff,)).fetchone()
     latest = None
     if store.exists(db, "daily_updates"):
         latest = db.execute(f"""SELECT day,updated,status,note FROM {p}daily_updates WHERE updated<=?
                              ORDER BY day DESC LIMIT 1""",(cutoff,)).fetchone()
-    state = latest or task
+    # 重试会更新任务行。回看当日较早版本时，前一天的任务状态不能遮住当时已发布的资料。
+    state = task if task and (not latest or latest[0] < task[0]) else latest
     if not state:
         return info
     info["state"] = dict(day=state[0], at=state[1], status=state[2], note=state[3])
-    if not current or not task or task[0] != state[0] or task[2] not in ("ready","partial"):
+    if not current or not task or task[2] not in ("ready","partial"):
+        return info
+    if task[0] != state[0] and not (task[8] and state[2] in ("running","waiting","failed")):
         return info
     if (day, version) != (task[0], task[4]):
         if state[2] in ("ready","partial"):
             info["state"].update(status="older", note="增补资料与当前报告版本不一致，已隔离")
         return info
-    if state[2] in ("running","failed"):
+    if state[2] in ("running","waiting","failed"):
         info["state"]["note"] += "，仍显示上一次可用资料 " + task[1]
     rows.extend(json.loads(task[5]))
     info["report"]["observed_at"] = task[1]
@@ -338,7 +356,10 @@ def payload(db, cutoff):
             row["errors"].pop("notices", None)
         else:
             row["errors"]["notices"] = "本次未查到有效响应，请稍后核对"
-    info["sectors"] = _rotation(db, day, json.loads(task[7]))
+    info["sectors"] = _rotation(db, day, json.loads(task[7]), reports, cutoff)
+    if task[8] is not None:
+        from hithink_index import coverage
+        info["coverage"] = coverage(rows, json.loads(task[8]), day)
     return info
 
 
@@ -590,8 +611,13 @@ def configure(args, path):
                 args.hithink_limit = _env_number("GUANSHI_HITHINK_LIMIT")
             if args.hithink_coverage is None:
                 args.hithink_coverage = _env_number("GUANSHI_HITHINK_COVERAGE")
-    if args.hithink_coverage not in (None,30,60,100,300):
-        raise ValueError("公共范围可设为 30、60、100、300")
+            universe = os.environ.get("GUANSHI_HITHINK_UNIVERSE")
+            if universe:
+                if universe != "hs300" or args.hithink_coverage not in (None,300,"hs300"):
+                    raise ValueError("沪深300成分模式需使用 hs300，不能指定其他样本大小")
+                args.hithink_coverage = universe
+    if args.hithink_coverage not in (None,30,60,100,300,"hs300"):
+        raise ValueError("公共范围可设为 30、60、100、300 或 hs300")
     if args.hithink_auto and args.no_schedule:
         raise ValueError("已关闭计划任务，不能同时开启同花顺自动更新")
     if not args.hithink_auto and (args.hithink_follow or args.hithink_limit is not None or args.hithink_coverage):
@@ -606,6 +632,8 @@ def configure(args, path):
         if raw is not None and not re.fullmatch(r"[1-9][0-9]{0,18}(,[1-9][0-9]{0,18})*",raw):
             raise ValueError("请明确指定允许读取公共资料的用户编号，以英文逗号分隔")
         readers = [int(n) for n in raw.split(",")] if raw else []
+        if args.hithink_coverage == "hs300" and (limit > 60 or readers):
+            raise ValueError("沪深300仅限管理员，每日最多 60 次")
         config = SharedResearch(path,readers=readers,limit=limit,coverage=args.hithink_coverage or 30)
     else:
         if args.hithink_readers is not None or args.hithink_coverage:

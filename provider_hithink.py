@@ -371,6 +371,16 @@ def _prepare_reuse(codes, reuse, today_date):
     return reused_industry, reused_years
 
 
+def batch_rows(data, targets):
+    groups = {}
+    for row in _items(data):
+        code = row.get("thscode")
+        if not isinstance(code, str) or code not in targets or code in groups:
+            raise SourceError("批次含意外或重复标的")
+        groups[code] = row
+    return groups
+
+
 def collect(codes, request, *, observation=False, clock=lambda: datetime.now(SHANGHAI), reuse=None):
     """逐批按证券代码核对。请求成功、代码覆盖、字段可用是三种不同状态。"""
     started = clock()
@@ -404,15 +414,7 @@ def collect(codes, request, *, observation=False, clock=lambda: datetime.now(SHA
         targets = (params.get("thscodes") or params["thscode"]).split(",")
         try:
             data = request(path, params)
-            groups = {}
-            if kind == "notices":
-                groups[targets[0]] = data
-            else:
-                for row in _items(data):
-                    code = row.get("thscode")
-                    if code not in targets or code in groups:
-                        raise SourceError("批次含意外或重复标的")
-                    groups[code] = row
+            groups = {targets[0]: data} if kind == "notices" else batch_rows(data, targets)
         except StopCollection as exc:
             raise StopCollection(f"{LABELS[kind]} · {exc}") from None
         except SourceError as exc:

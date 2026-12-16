@@ -2835,6 +2835,10 @@ def scheduled(path, after):
         time.sleep(wait)
 
 
+def _hithink_coverage(value):
+    return value if value == "hs300" else int(value)
+
+
 def cli():
     parser = argparse.ArgumentParser(description="观市免费个人研究版")
     parser.add_argument("--db", default=None)
@@ -2848,7 +2852,7 @@ def cli():
     server.add_argument("--hithink-dir", type=Path, help="从独立本机观测目录读取财报与行业资料")
     server.add_argument("--hithink-shared", action="store_true", help="PostgreSQL 盘后资料，默认仅已登录管理员读取")
     server.add_argument("--hithink-readers", help="已确认有权共享资料时，额外允许读取的用户编号，英文逗号分隔")
-    server.add_argument("--hithink-coverage", type=int, choices=(30,60,100,300), help="公共资料覆盖上限，默认固定 30 只")
+    server.add_argument("--hithink-coverage", type=_hithink_coverage, choices=(30,60,100,300,"hs300"), help="公共资料覆盖上限，默认固定 30 只")
     server.add_argument("--hithink-limit", type=int, help="盘后任务每日请求上限，默认 60 次")
     server.add_argument("--hithink-auto", action="store_true", help="交易日 17:15 后更新盘后资料，20:30 后留存二筛对照")
     server.add_argument("--hithink-follow", help="明确查询公告的 1 至 10 只股票，逗号分隔")
@@ -2898,7 +2902,7 @@ def cli():
     target = daily.add_mutually_exclusive_group(required=True)
     target.add_argument("--directory", type=Path)
     target.add_argument("--shared", action="store_true", help="仅在当前 PostgreSQL 库更新已启用的公共资料")
-    daily.add_argument("--coverage", type=int, choices=(30,60,100,300), default=30, help="公共池覆盖上限")
+    daily.add_argument("--coverage", type=_hithink_coverage, choices=(30,60,100,300,"hs300"), default=30, help="公共池覆盖上限")
     daily.add_argument("--follow", help="需关注公告的 1 至 10 只股票，逗号分隔")
     daily.add_argument("--limit", type=int, default=60, help="盘后任务每日请求上限，默认 60 次")
     daily.add_argument("--retry", action="store_true", help="重试失败、缺项或版本落后的任务，中断半小时后可恢复")

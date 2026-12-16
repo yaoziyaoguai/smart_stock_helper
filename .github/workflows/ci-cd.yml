@@ -55,7 +55,7 @@ jobs:
           python -m unittest discover -v
           node --check live.js
           node --check auth.js
-          node --test quant.test.cjs paper.test.cjs watch.test.cjs
+          node --test
           bash -n scripts/deploy-guanshi.sh
 
       - name: Build linux/amd64 production image

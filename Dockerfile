@@ -56,6 +56,8 @@ COPY --chown=guanshi:guanshi \
     provider_hithink.py \
     hithink_observation.py \
     hithink_daily.py \
+    hithink_dump.py \
+    hithink_index.py \
     hithink_store.py \
     hithink_study.py \
     hithink_portfolio.js \

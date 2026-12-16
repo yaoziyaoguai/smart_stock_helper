@@ -1,3 +1,4 @@
 baostock==0.9.4
 xlrd==2.0.2
+pyarrow==26.0.1
 psycopg[binary]==3.2.6

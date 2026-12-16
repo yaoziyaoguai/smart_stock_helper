@@ -9,6 +9,8 @@ const HithinkView = (() => {
   const CLOSE_TAG = '</script>';
   const MAX_FILE_BYTES = 4 * 1024 * 1024;
   const MAX_LIMIT = 30;
+  const MAX_CACHE_LOCAL_LIMIT = 40;
+  const MAX_SHARED_LIMIT = 330;
   const MAX_TEXT_LEN = 300;
   const MAX_NUM_ABS = 1e30;
 
@@ -349,7 +351,7 @@ const HithinkView = (() => {
       const row = {
         canonCode: canon,
         code: toThsCode(canon),
-        name: valuations?.name || toThsCode(canon),
+        name: valuations?.name || cleanText(entry.name, 80) || toThsCode(canon),
         industry,
         quotes: sanitizeQuotes(entry.quotes),
         valuations,
@@ -667,6 +669,48 @@ const HithinkView = (() => {
     }
   }
 
+  function sharedCoverage(data, observedDate) {
+    const raw = data?.coverage;
+    if (data?.shared !== true || !isPlainObject(raw)) return null;
+    try {
+      assertSafeKeys(raw, 16, '覆盖统计');
+    } catch (_) {
+      return null;
+    }
+    if (raw.index !== 'hs300' || !isValidIsoDate(raw.roster_day)) return null;
+    if (raw.roster_day !== observedDate) return null;
+    if (!Array.isArray(raw.members) || raw.members.length !== 300) return null;
+    const seen = new Set();
+    for (const c of raw.members) {
+      if (typeof c !== 'string' || !/^(sh\.6|sz\.[03]|bj\.[489])\d{5}$/.test(c) || seen.has(c)) return null;
+      seen.add(c);
+    }
+    const rows = data.report?.rows, quality = data.quality;
+    if (!Array.isArray(rows) || !Array.isArray(quality) || rows.length > MAX_SHARED_LIMIT
+        || rows.length !== quality.length) return null;
+    const rowCodes = new Set(rows.map(r => normalizeCode(r?.code, false)));
+    const classified = new Set(quality.map(q => q?.code));
+    if (rowCodes.has(null) || rowCodes.size !== rows.length || classified.size !== quality.length
+        || raw.members.some(c => !rowCodes.has(c)) || rows.some(r => !classified.has(normalizeCode(r.code, false)))) return null;
+    const total = raw.members.length;
+    const nums = ['prices', 'valuations', 'industries', 'years', 'complete'];
+    for (const k of nums) {
+      if (!Number.isInteger(raw[k]) || raw[k] < 0 || raw[k] > total) return null;
+    }
+    if (raw.complete > Math.min(raw.prices, raw.valuations, raw.industries, raw.years)) return null;
+    return {
+      index: 'hs300',
+      memberSet: seen,
+      roster_day: raw.roster_day,
+      total,
+      prices: raw.prices,
+      valuations: raw.valuations,
+      industries: raw.industries,
+      years: raw.years,
+      complete: raw.complete,
+    };
+  }
+
   async function refreshCache(force = false) {
     if (!cacheSource || reading || (!force && currentReport && !daily)) return;
     const epoch = sessionEpoch, seq = ++loadSeq;
@@ -675,7 +719,9 @@ const HithinkView = (() => {
       const data = await cacheSource();
       if (epoch !== sessionEpoch || seq !== loadSeq) return;
       if (String(data.owner ?? '') !== String(currentOwner ?? '')) throw new Error('会话已变更');
-      const parsed = data.report ? validatePayload(data.report, data.shared === true ? 300 : 40) : null;
+      const parsed = data.report
+        ? validatePayload(data.report, data.shared === true ? MAX_SHARED_LIMIT : MAX_CACHE_LOCAL_LIMIT)
+        : null;
       if (!parsed && currentReport && !daily) {
         cacheError = '盘后资料尚未更新，继续显示你选择的文件。';
         return;
@@ -797,7 +843,11 @@ const HithinkView = (() => {
   function buildMetaStrip(doc, report, dateStatus, inSummary = false) {
     const strip = el(doc, 'div', 'ht-meta-strip');
     strip.setAttribute('role', 'status');
-    const obs = el(doc, 'span', 'ht-obs', `同花顺 · ${report.rows.length} 只 · ${report.observedAt} 采集`);
+    const cov = sharedCoverage(daily, report.observedDate);
+    const label = cov
+      ? `同花顺 · 收录 ${report.rows.length} 只（沪深300 齐全 ${cov.complete}/${cov.total}）· ${report.observedAt} 采集`
+      : `同花顺 · ${report.rows.length} 只 · ${report.observedAt} 采集`;
+    const obs = el(doc, 'span', 'ht-obs', label);
     obs.setAttribute('data-ht-observed', report.observedAt);
     strip.appendChild(obs);
     if (!inSummary && dateStatus.kind !== 'same') {
@@ -837,7 +887,8 @@ const HithinkView = (() => {
         const parts = [`离线核对：${indName}`];
         if (entry.peersInSelection > 1) parts.push(`同业重叠 ${entry.peersInSelection} 只`);
         if (!hasThreeYears(r)) parts.push('年报未齐');
-        if (r.errors.close || r.errors.snapshot) parts.push('收盘价待核');
+        if (!r.quotes || !r.valuations || r.errors.quotes || r.errors.valuations) parts.push('行情/估值待核');
+        else if (r.errors.close || r.errors.snapshot) parts.push('收盘价待核');
         if (r.years.some(y => y.mixed_dates)) parts.push('披露日有差异');
         line.textContent = parts.join(' · ');
       }
@@ -883,6 +934,8 @@ const HithinkView = (() => {
       sumParts.push(`报告命中 ${summary.matched}/${summary.total} 只`);
       const partial = hits.filter(r => !hasThreeYears(r)).length;
       if (partial) sumParts.push(`年报未齐 ${partial} 只`);
+      const priceGap = hits.filter(r => !r.quotes || !r.valuations || r.errors.quotes || r.errors.valuations || r.errors.close || r.errors.snapshot).length;
+      if (priceGap) sumParts.push(`价格/估值待核 ${priceGap} 只`);
       if (summary.overlaps.length > 0) {
         const ovTxt = summary.overlaps
           .map(g => `${g.name} ${g.items.length} 只（${g.items.map(i => i.name).join('、')}）`)
@@ -938,7 +991,7 @@ const HithinkView = (() => {
 
     appendErrorBanner(doc, box, mountRec.lastError || cacheError);
     container.appendChild(box);
-    if (daily) HithinkResearch.tonight(box, daily, report, opts);
+    if (daily && typeof HithinkResearch !== 'undefined') HithinkResearch.tonight(box, daily, report, opts);
   }
 
   function renderWatchMount(mountRec) {
@@ -1025,7 +1078,11 @@ const HithinkView = (() => {
       body.appendChild(staleNote);
     }
 
-    if (daily && dateStatus.kind === 'same') HithinkResearch.watch(body, daily, canon);
+    const refDay = isValidIsoDate(opts.referenceDate) ? opts.referenceDate : shanghaiToday();
+    if (daily && typeof HithinkResearch !== 'undefined'
+        && (dateStatus.kind === 'same' || (dateStatus.kind === 'mixed' && report.observedDate === refDay))) {
+      HithinkResearch.watch(body, daily, canon);
+    }
     const stampRow = el(doc, 'div', 'ht-stamps');
     stampRow.appendChild(el(doc, 'span', '', `行情批次：${row.quotes?.timestamp || '未采集/未知'}`));
     stampRow.appendChild(el(doc, 'span', '', `估值批次：${row.valuations?.timestamp || '未采集/未知'}`));
@@ -1333,6 +1390,7 @@ const HithinkView = (() => {
     loadFile,
     enableCache,
     invalidateCache,
+    sharedCoverage,
     refreshCache,
     clear,
     mountTonight,
