@@ -60,6 +60,33 @@ class DumpTests(unittest.TestCase):
                 config()
         with self.assertRaises(ValueError):
             collect(":memory:",coverage="hs300")
+        with self.assertRaises(ValueError):
+            daily.SharedResearch("postgresql://localhost/guanshi_test", readers=[2], coverage="hs300")
+
+    def test_members_parse_and_http_incomplete_read_are_caught_cleanly(self):
+        import http.client
+        import xlrd.compdoc
+        fake_db = Mock()
+        fake_db.execute.return_value.fetchone.return_value = None
+        for err in (xlrd.compdoc.CompDocError("截断 OLE"), http.client.IncompleteRead(b"part")):
+            with self.subTest(err=type(err).__name__):
+                meter = Mock(db=fake_db, day="2026-12-16")
+                with patch("hithink_daily.payload", return_value={"report": None, "sectors": []}), \
+                        patch("hithink_index._members", side_effect=err):
+                    self.assertTrue(index.collect(meter, NOW, lambda c: {}))
+                    meter.finish.assert_called_once()
+                    self.assertEqual(meter.finish.call_args.args[1], "waiting")
+                with patch("hithink_daily.payload", return_value={"report": None, "sectors": []}), \
+                        patch("hithink_index._members", side_effect=err), \
+                        self.assertRaises(th.TemporarySourceError):
+                    index.collect(meter, NOW.replace(hour=20, minute=40), lambda c: {})
+
+    def test_non_admin_reports_sql_excludes_index_reports_table(self):
+        fake_db = Mock()
+        with patch("hithink_store.prefix", return_value="public.hithink_"), \
+                patch("hithink_store.exists", return_value=True):
+            self.assertIn("hithink_index_reports", daily._reports(fake_db, include_index=True))
+            self.assertNotIn("hithink_index_reports", daily._reports(fake_db, include_index=False))
 
 
 @unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "需要隔离 PostgreSQL 测试库")
@@ -252,3 +279,25 @@ class IndexTests(unittest.TestCase):
         self.db.execute("UPDATE public.hithink_fundamentals SET value=NULL WHERE code=? AND kind='years'",(c,))
         index._save_cache(self.db,[good],"2026-12-16",set())
         self.assertEqual(self.db.execute(sql,(c,)).fetchone()[0],expected)
+
+    def test_hs300_index_reports_stay_isolated_from_non_admin_readers_at_read_time(self):
+        import auth_service
+        import secrets
+        password = secrets.token_hex(24)
+        admin = auth_service.ensure_admin_user(self.db, email="hs300-admin@example.invalid",
+                                               display_name="管理员", password=password)
+        reader = auth_service.register_user(self.db, email="hs300-reader@example.invalid",
+                                            display_name="普通读者", password=password,
+                                            invite_code=auth_service.get_auth_settings(self.db)["invite_code"])
+        self.update()
+        # 切回 shared-read 并授权普通读者时，读时仍不得泄露仅限管理员的沪深300截面。
+        shared_read = daily.SharedResearch(self.dsn, readers=[reader["id"]], coverage=30)
+        with closing(guanshi.connect(self.dsn, user_schema=admin["schema_name"])) as admin_db:
+            admin_brief = shared_read.brief(admin_db, clock=lambda: NOW)
+        with closing(guanshi.connect(self.dsn, user_schema=reader["schema_name"])) as reader_db:
+            reader_brief = shared_read.brief(reader_db, clock=lambda: NOW)
+        self.assertEqual(len(admin_brief["report"]["rows"]), 301)
+        self.assertEqual(admin_brief["coverage"]["prices"], 300)
+        self.assertIsNone(reader_brief["report"])
+        self.assertNotIn("coverage", reader_brief)
+        self.assertIsNone(reader_brief["state"])

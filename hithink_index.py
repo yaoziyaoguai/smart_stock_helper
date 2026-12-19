@@ -1,9 +1,11 @@
 """沪深 300 盘后截面。成员覆盖、价格核验和财报完备分别计数。"""
 from datetime import date, timedelta
+import http.client
 import json
 import re
 
 import xlrd
+import xlrd.compdoc
 
 import db_backend
 import hithink_daily as daily
@@ -288,7 +290,7 @@ def collect(meter, started, reference):
     same = {r["code"]:r for r in old} if report.get("observed_at","")[:10] == day else {}
     try:
         members = _members(db, day, stamp)
-    except (ValueError, OSError, xlrd.biffh.XLRDError) as exc:
+    except (ValueError, OSError, http.client.HTTPException, xlrd.biffh.XLRDError, xlrd.compdoc.CompDocError) as exc:
         if stamp < day+" 20:35:00":
             meter.finish(stamp, "waiting", "等待当日中证名单，20:35 再核对", defer_until=day+" 20:35:00")
             return True

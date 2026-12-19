@@ -5,7 +5,6 @@ from datetime import datetime
 from decimal import Decimal
 import json
 import os
-from pathlib import Path
 import sqlite3
 
 import market_feed
@@ -246,9 +245,20 @@ def _filename(directory, day, version):
 
 
 def save(directory, result, *, retry=False):
-    with closing(_open(directory / FILENAME)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        return save_in_transaction(directory,db,result,retry=retry)
+    created = None
+    try:
+        with closing(_open(directory / FILENAME)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            summary, created = save_in_transaction(directory, db, result, retry=retry)
+        return summary, created
+    except BaseException:
+        # 仅在新建报告后提交失败回滚时清理本次新建文件，绝不误删已存在的同名文件。
+        if created is not None:
+            try:
+                os.unlink(created)
+            except OSError:
+                pass
+        raise
 
 
 def save_in_transaction(directory,db,result,*,retry):

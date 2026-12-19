@@ -1,6 +1,7 @@
 """盘后资料。采集与账户分离，页面只读已存结果。"""
 from contextlib import closing
 from datetime import datetime, timedelta
+import http.client
 import json
 import logging
 import math
@@ -55,12 +56,12 @@ def _late_batch(rows):
 def _publish_sample(target, meter, result):
     db = meter.db
     if db_backend.is_postgres_conn(db):
-        return store.save_public(db,result,meter.attempt)
+        return store.save_public(db,result,meter.attempt), None
     active = db.execute("SELECT attempts FROM daily_usage WHERE day=?", (meter.day,)).fetchone()
     if not active or active[0] != meter.attempt:
         raise ValueError("当日任务已由其他进程接管")
-    summary, _ = obs.save_in_transaction(target,db,result,retry=meter.refresh)
-    return summary["days"][-1]["version"]
+    summary, report_path = obs.save_in_transaction(target,db,result,retry=meter.refresh)
+    return summary["days"][-1]["version"], report_path
 
 
 def _sample(target, meter, reference, clock, reuse):
@@ -88,8 +89,17 @@ def _sample(target, meter, reference, clock, reuse):
     if row and row[0] == day:
         # 重试必须在行业等增补数据也就绪时一起发布。中途失败继续使用上一整版。
         return None, result["rows"], result["calendar"], result
-    with db_backend.transaction(db):
-        version = _publish_sample(target,meter,result)
+    created_report = None
+    try:
+        with db_backend.transaction(db):
+            version, created_report = _publish_sample(target,meter,result)
+    except BaseException:
+        if created_report is not None:
+            try:
+                os.unlink(created_report)
+            except OSError:
+                pass
+        raise
     meter.refresh = meter.transient
     return version, result["rows"], result["calendar"], None
 
@@ -233,17 +243,31 @@ def update(directory, request, follow=(), *, clock=now, reference=None, retry=Fa
             note = "部分资料待核，保留可用项" if partial else "更新完成"
             if short:
                 note = "请求预算不足，已缩小扩展范围" if other else "缺上一交易日已核对名单，仅查固定样本"
-            with db_backend.transaction(db):
-                if pending:
-                    version = _publish_sample(directory,meter,pending)
-                    meter.refresh = refresh_next
-                meter.finish(finished.strftime("%F %T"),"partial" if partial else "ready",
-                             note,version,extra,notices,sectors)
+            created_report = None
+            prev_refresh = meter.refresh
+            try:
+                with db_backend.transaction(db):
+                    if pending:
+                        version, created_report = _publish_sample(directory,meter,pending)
+                        meter.refresh = refresh_next
+                    meter.finish(finished.strftime("%F %T"),"partial" if partial else "ready",
+                                 note,version,extra,notices,sectors)
+            except BaseException:
+                meter.refresh = prev_refresh
+                if created_report is not None:
+                    try:
+                        os.unlink(created_report)
+                    except OSError:
+                        pass
+                raise
             return True
-        except (ValueError, OSError, KeyError, TypeError, market_feed.MarketDataError, *store.DB_ERRORS) as exc:
+        except Exception as exc:
             note = str(exc) if isinstance(exc, th.SourceError) else "更新失败，请检查数据和网络"
-            meter.transient |= isinstance(exc,th.TemporarySourceError)
-            meter.finish(clock().strftime("%F %T"),"failed",note)
+            meter.transient |= isinstance(exc,(th.TemporarySourceError,http.client.HTTPException))
+            try:
+                meter.finish(clock().strftime("%F %T"),"failed",note)
+            except Exception as finish_exc:
+                logging.getLogger("guanshi.hithink").warning("更新失败后回写任务状态失败 %s %s",day,type(finish_exc).__name__)
             raise
 
 
@@ -279,10 +303,10 @@ def _changes(db, day, records):
     return changes
 
 
-def _reports(db):
+def _reports(db, *, include_index=True):
     p = store.prefix(db)
     base = f"SELECT day,updated,status,note,version,extra,notices,sectors,NULL AS members FROM {p}daily_research"
-    if p and store.exists(db,"index_reports"):
+    if include_index and p and store.exists(db,"index_reports"):
         base += """ UNION ALL SELECT day,updated,status,note,version,extra,'[]',sectors,members
                    FROM public.hithink_index_reports"""
     return base
@@ -308,11 +332,20 @@ def _rotation(db, day, sectors, reports, cutoff):
     return [dict(s, five=compounded(s["code"], 5), twenty=compounded(s["code"], 20)) for s in sectors]
 
 
-def payload(db, cutoff):
+def payload(db, cutoff, *, include_index=True):
     """只接受同一交易日、同一版本的资料，不能把昨天的板块或公告拼到今天。"""
     p = store.prefix(db)
-    current = db.execute(f"""SELECT day,version,observed_at,samples FROM {p}observations
-                           WHERE observed_at<=? ORDER BY day DESC,version DESC LIMIT 1""",(cutoff,)).fetchone()
+    has_index_reports = bool(p and store.exists(db, "index_reports"))
+    if not include_index and has_index_reports:
+        # 沪深 300 截面仅限管理员；非管理员只读常规观测版本，不混入管理员截面。
+        current = db.execute(f"""SELECT o.day,o.version,o.observed_at,o.samples FROM {p}observations o
+                               WHERE o.observed_at<=? AND NOT EXISTS (
+                                   SELECT 1 FROM public.hithink_index_reports ir
+                                   WHERE ir.day=o.day AND ir.version=o.version
+                               ) ORDER BY o.day DESC,o.version DESC LIMIT 1""", (cutoff,)).fetchone()
+    else:
+        current = db.execute(f"""SELECT day,version,observed_at,samples FROM {p}observations
+                               WHERE observed_at<=? ORDER BY day DESC,version DESC LIMIT 1""",(cutoff,)).fetchone()
     info = dict(report=None, notices=None, sectors=[], state=None)
     if current:
         day, version, observed, raw = current
@@ -321,13 +354,17 @@ def payload(db, cutoff):
         info["version"] = version
     if not store.exists(db, "daily_research"):
         return info
-    reports = _reports(db)
+    reports = _reports(db, include_index=include_index)
     task = db.execute(f"SELECT * FROM ({reports}) AS r WHERE updated<=? ORDER BY day DESC,version DESC LIMIT 1",
                       (cutoff,)).fetchone()
     latest = None
     if store.exists(db, "daily_updates"):
         latest = db.execute(f"""SELECT day,updated,status,note FROM {p}daily_updates WHERE updated<=?
                              ORDER BY day DESC LIMIT 1""",(cutoff,)).fetchone()
+        if (not include_index and latest and has_index_reports and db.execute(
+                "SELECT 1 FROM public.hithink_index_reports WHERE day=? AND updated<=?",
+                (latest[0], cutoff)).fetchone()):
+            latest = None
     # 重试会更新任务行。回看当日较早版本时，前一天的任务状态不能遮住当时已发布的资料。
     state = task if task and (not latest or latest[0] < task[0]) else latest
     if not state:
@@ -442,9 +479,9 @@ class _Research:
             state.update(status="missed",note="今天尚无采集记录，请检查自动更新")
         return state
 
-    def _brief(self, cache, db, stamp):
+    def _brief(self, cache, db, stamp, *, include_index=True):
         import hithink_study
-        info = payload(cache,stamp)
+        info = payload(cache,stamp,include_index=include_index)
         info.update(automatic=bool(self.request), shared=self.shared,
                     health=store.health(cache,info,stamp,self.limit))
         if info["report"]:
@@ -466,11 +503,11 @@ class _Research:
                 try:
                     update(self.directory,self.request,self.follow,clock=clock,automatic=True,
                            limit=self.limit,coverage=self.coverage)
-                except (ValueError,OSError,KeyError,TypeError,market_feed.MarketDataError,*store.DB_ERRORS) as exc:
+                except Exception as exc:
                     log.warning("同花顺资料未完成 %s %s，请核对更新状态",day,type(exc).__name__)
                 try:
                     retry_at = store.next_attempt(self.directory,stamp)
-                except (ValueError,OSError,*store.DB_ERRORS) as exc:
+                except Exception as exc:
                     log.warning("无法确认盘后更新状态 %s %s",day,type(exc).__name__)
                     attempted = None
             if (at.weekday() < 5 and hm >= "20:30" and paired != day and (self.shared or self.path.is_file())
@@ -480,7 +517,7 @@ class _Research:
                 try:
                     if self.capture(path,stamp):
                         paired = day
-                except (ValueError,OSError,KeyError,TypeError,*store.DB_ERRORS) as exc:
+                except Exception as exc:
                     log.warning("当晚二筛对照尚未记录 %s %s",day,type(exc).__name__)
             stop.wait(60)
 
@@ -507,11 +544,11 @@ class LocalResearch(_Research):
     def can_read(self, user):
         return user is None or user["role"] == "admin"
 
-    def brief(self, db, clock=now):
+    def brief(self, db, clock=now, *, include_index=True):
         if not self.path.exists():
             return dict(report=None, automatic=bool(self.request), state=None)
         with closing(obs._checked(self.path)) as cache, db_backend.read_snapshot(cache):
-            return self._brief(cache,db,clock().strftime("%F %T"))
+            return self._brief(cache,db,clock().strftime("%F %T"),include_index=include_index)
 
     def capture(self, path, stamp):
         import hithink_study
@@ -534,6 +571,8 @@ class SharedResearch(_Research):
     follow = ()
 
     def __init__(self, path, *, readers=(), request=None, limit=store.DEFAULT_LIMIT, coverage=30):
+        if coverage == "hs300" and (limit > 60 or readers):
+            raise ValueError("沪深300仅限管理员，每日最多 60 次")
         self.directory, self.request = path, request
         self.readers, self.limit, self.coverage = frozenset(readers), limit, coverage
 
@@ -550,27 +589,39 @@ class SharedResearch(_Research):
             store.initialize(db)
 
     def can_read(self, user):
-        return bool(user and (user["role"] == "admin" or user["id"] in self.readers)
-                    and user.get("schema_name") == f"user_{user['id']}")
+        if not user or user.get("schema_name") != f"user_{user['id']}":
+            return False
+        if user["role"] == "admin":
+            return True
+        return self.coverage != "hs300" and user["id"] in self.readers
 
-    def brief(self, db, clock=now):
+    def brief(self, db, clock=now, *, include_index=None):
         if not db_backend.is_postgres_conn(db):
             raise ValueError("缺少个人空间")
         db_backend.validate_schema_name(db.current_schema,user_only=True)
         with db_backend.read_snapshot(db):
-            return self._brief(db,db,clock().strftime("%F %T"))
+            if include_index is None:
+                role_row = db.execute("SELECT role FROM public.auth_users WHERE schema_name=?",
+                                      (db.current_schema,)).fetchone()
+                include_index = bool(role_row and role_row[0] == "admin")
+            return self._brief(db,db,clock().strftime("%F %T"),include_index=bool(include_index))
 
     def capture(self, path, stamp):
         import hithink_study
         with closing(store.connect(path)) as market, db_backend.read_snapshot(market):
-            info = payload(market,stamp)
-            state = info["state"]
+            admin_info = payload(market,stamp,include_index=True)
+            state = admin_info["state"]
             if not state or state["day"] != stamp[:10] or state["status"] not in ("ready","partial"):
                 return False
             users = [dict(r) for r in market.execute("SELECT id,role,schema_name FROM public.auth_users")]
+            readable = [u for u in users if self.can_read(u)]
+            reader_info = (payload(market,stamp,include_index=False)
+                           if any(u["role"] != "admin" for u in readable) else None)
         complete = True
-        for user in users:
-            if not self.can_read(user):
+        for user in readable:
+            info = admin_info if user["role"] == "admin" else reader_info
+            u_state = info["state"] if info else None
+            if not u_state or u_state["day"] != stamp[:10] or u_state["status"] not in ("ready","partial"):
                 continue
             try:
                 with closing(db_backend.connect(path,user_schema=user["schema_name"])) as db, db:

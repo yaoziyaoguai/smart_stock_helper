@@ -2266,6 +2266,121 @@ class QuantAutoTests(unittest.TestCase):
                     for sig in bt["current_signals"]:
                         self.assertEqual(sig["target_weight_pct"], round(sig["target_weight_pct"], 1))
 
+    def test_live_stock_panel_allows_minor_dedup_on_sampled_pool_but_blocks_incomplete_fixed_pool(self):
+        from unittest.mock import patch as _patch
+
+        quant_auto.invalidate_quant_caches()
+        rows = list(self.feed.pool_rows)
+        self.assertGreaterEqual(len(rows), 10)
+        # 抽样池（cyb，sample=True）翻页换位去重 199/200（此处等价 9/10）仍可构建面板。
+        sampled_near_full = market_feed.PoolSnapshot(rows[:9], expected=10, sample=True)
+        with _patch.object(self.feed, "pool_snapshot", return_value=sampled_near_full):
+            panel = quant_auto._load_live_stock_panel(self.feed, "cyb", max_stocks=9)
+        self.assertEqual(len(panel.series), 10)  # 9 只股票 + 基准 sh.510300
+
+        # 抽样池严重截断（<80%，如 5/10）仍必须快速失败。
+        quant_auto.invalidate_quant_caches()
+        sampled_broken = market_feed.PoolSnapshot(rows[:5], expected=10, sample=True)
+        with _patch.object(self.feed, "pool_snapshot", return_value=sampled_broken):
+            with self.assertRaises(market_feed.MarketDataError):
+                quant_auto._load_live_stock_panel(self.feed, "cyb", max_stocks=9)
+
+        # 固定成分池（hs300，sample=False）少 1 只仍严格拦截。
+        quant_auto.invalidate_quant_caches()
+        fixed_missing = market_feed.PoolSnapshot(rows[:9], expected=10, sample=False)
+        with _patch.object(self.feed, "pool_snapshot", return_value=fixed_missing):
+            with self.assertRaises(market_feed.MarketDataError):
+                quant_auto._load_live_stock_panel(self.feed, "hs300", max_stocks=9)
+
+    def test_intraday_copy_order_tolerates_micro_tick_blocks_large_move_and_exposes_reason_code_over_http(self):
+        from unittest.mock import patch as _patch
+        from test_postgres_auth import _http, _start_test_server
+
+        feed = QuantFakeFeed(extra_day=True)
+        feed.now_dt = feed.now_dt.replace(hour=10, minute=30, second=0)
+        target_code = "sh.600036"
+        other_code = "sh.600900"
+        live_px = {target_code: 10.00, other_code: 20.00}
+        orig_detail = feed.stock_detail
+        orig_bq = feed.batch_quotes
+
+        def _ctrl_detail(code: str):
+            canon = market_feed.normalize_symbol(code)
+            d = dict(orig_detail(canon))
+            if canon in live_px:
+                d["price"] = live_px[canon]
+                d["prev_close"] = 10.00 if canon == target_code else 20.00
+                d["limit_up"] = round(d["prev_close"] * 1.1, 2)
+                d["limit_down"] = round(d["prev_close"] * 0.9, 2)
+                d["tradable"] = True
+            return d
+
+        def _ctrl_bq(codes):
+            out = {k: dict(v) for k, v in orig_bq(codes).items()}
+            for c, p in live_px.items():
+                if c in out:
+                    out[c]["price"] = p
+                    out[c]["prev_close"] = 10.00 if c == target_code else 20.00
+            return out
+
+        with _patch.object(feed, "stock_detail", side_effect=_ctrl_detail), \
+                _patch.object(feed, "batch_quotes", side_effect=_ctrl_bq):
+            # 1) 盘中 0.01 元（+0.1%，<=0.5%）微幅跳动应允许按原确认 10,000 股成交，且现金账本严格按成交价 10.01 扣减。
+            pv = quant_auto.preview_copy_signal_to_manual(
+                self.db, {"code": target_code, "side": "buy", "weight_pct": 10.0}, feed=feed
+            )
+            self.assertTrue(pv["can_submit"])
+            self.assertEqual(pv["quantity"], 10_000)
+            live_px[target_code] = 10.01
+            res = quant_auto.copy_signal_to_manual(
+                self.db, {"code": target_code, "side": "buy", "confirm_token": pv["confirm_token"]}, feed=feed
+            )
+            self.assertEqual(res["order"]["quantity"], 10_000)
+            self.assertEqual(res["order"]["status"], "filled")
+            self.assertAlmostEqual(res["order"]["filled_price"], 10.01, places=2)
+
+            # 2) 盘中超过 0.5% 波动（10.00 -> 10.06，+0.6%）必须拦截并给出 reason_code='changed'。
+            live_px[target_code] = 10.00
+            pv_big = quant_auto.preview_copy_signal_to_manual(
+                self.db, {"code": target_code, "side": "buy", "weight_pct": 10.0}, feed=feed
+            )
+            live_px[target_code] = 10.06
+            with self.assertRaises(quant_auto.CopyOrderStaleError) as big_ctx:
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": target_code, "side": "buy", "confirm_token": pv_big["confirm_token"]}, feed=feed
+                )
+            self.assertEqual(big_ctx.exception.reason_code, "changed")
+
+            # 3) 盘中微幅跳动但资金紧张（10.00 可买，10.01 超出可用现金）必须拒绝下单。
+            live_px[target_code] = 10.00
+            with guanshi.transaction(self.db):
+                # 1000 股 * 10.00 = 10,000 + 手续费 5.00 = 10,005.00；10.01 需要 10,015.00
+                self.db.execute("UPDATE v2_account SET cash = 10006.00 WHERE id = 1")
+            pv_tight = quant_auto.preview_copy_signal_to_manual(
+                self.db, {"code": target_code, "side": "buy", "quantity": 1000}, feed=feed
+            )
+            self.assertTrue(pv_tight["can_submit"])
+            live_px[target_code] = 10.01
+            with self.assertRaises(quant_auto.CopyOrderStaleError) as tight_ctx:
+                quant_auto.copy_signal_to_manual(
+                    self.db, {"code": target_code, "side": "buy", "confirm_token": pv_tight["confirm_token"]}, feed=feed
+                )
+            self.assertEqual(tight_ctx.exception.reason_code, "changed")
+
+            # 4) HTTP 响应必须透传 CopyOrderStaleError.reason_code（保持 400 以便前端自动刷新试算）。
+            with _patch("market_feed.default_feed", return_value=feed):
+                port, stop = _start_test_server(self.db_path)
+                self.addCleanup(stop)
+                status, _, _, body = _http(
+                    port,
+                    "POST",
+                    "/api/v2/quant/copy-order",
+                    body={"code": target_code, "side": "buy", "confirm_token": "expired-token-demo"},
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(body.get("reason_code"), "expired")
+                self.assertIn("error", body)
+
 
 if __name__ == "__main__":
     unittest.main()

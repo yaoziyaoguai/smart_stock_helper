@@ -5433,6 +5433,10 @@ def preview_order_impact(db, payload: dict, *, feed: market_feed.MarketFeed | No
     }
 
 
+# 盘中连续竞价跟单确认允许 ±0.5% 常规盘口微幅波动，避免 0.01 元正常跳动阻断确认；休市期间仍要求报价精确一致。
+COPY_INTRADAY_PRICE_TOLERANCE = 0.005
+
+
 def submit_order(db, payload: dict, *, feed: market_feed.MarketFeed | None = None,
                  confirmed_copy: dict | None = None) -> dict:
     """7×24 提交模拟买入/卖出委托：交易时段达价立即撮合，非交易时段或未触价限价单自动进入待成交队列。"""
@@ -5555,8 +5559,22 @@ def submit_order(db, payload: dict, *, feed: market_feed.MarketFeed | None = Non
             frozen = db.execute(
                 "SELECT COALESCE(SUM(frozen_cash),0) FROM v2_orders WHERE side='buy' AND status='pending'"
             ).fetchone()[0]
+            confirmed_px = confirmed_copy["raw_price"]
+            live_px_r = round(float(live_price), 6)
+            if confirmed_px == live_px_r:
+                price_ok = True
+            elif (
+                confirmed_copy["is_trading_hours"]
+                and bool(sess["is_trading_hours"])
+                and confirmed_px is not None
+                and float(confirmed_px) > 0
+                and live_px_r > 0
+            ):
+                price_ok = abs(live_px_r - float(confirmed_px)) / float(confirmed_px) <= COPY_INTRADAY_PRICE_TOLERANCE
+            else:
+                price_ok = False
             if (detail.get("tradable") is not True or confirmed_copy["quote_trade_date"] != trade_date
-                    or confirmed_copy["raw_price"] != round(float(live_price), 6)
+                    or not price_ok
                     or confirmed_copy["is_trading_hours"] != bool(sess["is_trading_hours"])
                     or confirmed_copy["available_cash"] != round(available_cash, 2)
                     or confirmed_copy["frozen_cash"] != round(float(frozen), 2)

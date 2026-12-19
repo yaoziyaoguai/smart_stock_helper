@@ -217,6 +217,7 @@ class HithinkTests(unittest.TestCase):
             output = io.StringIO()
             with patch.object(guanshi,"initialize",side_effect=AssertionError), \
                  patch.object(th,"client",return_value=request), \
+                 patch.object(th,"now",return_value=NOW), \
                  patch.dict(os.environ, HITHINK_FINANCE_API_KEY="fake-private-value"), \
                  patch("sys.argv", ["guanshi.py","hithink-check","--codes",",".join(CODES),"--report",str(path)]), \
                  redirect_stdout(output), self.assertRaises(SystemExit) as exit_status:

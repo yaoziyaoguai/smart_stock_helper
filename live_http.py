@@ -1529,7 +1529,8 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                             self.as_json(404, {"error": "未启用盘后资料"})
                             return
                         try:
-                            brief = hithink.brief(db)
+                            is_admin = session_user is None or session_user.get("role") == "admin"
+                            brief = hithink.brief(db, include_index=is_admin)
                         except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, db_backend.psycopg.Error) as exc:
                             log.warning("个人资料暂不可读 %s", type(exc).__name__)
                             self.as_json(503, {"error": "盘后资料暂不可读，请检查观测库"})
@@ -1620,6 +1621,10 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
             except screener.ScanExpired:
                 # 交互榜可恢复状态。过期与不属于当前账号的标识返回相同响应。
                 self.as_json(200, {"scan_expired": True})
+            except quant_auto.CopyOrderStaleError as exc:
+                if not body_consumed:
+                    self.close_connection = True
+                self.as_json(400, {"error": str(exc), "reason_code": exc.reason_code})
             except ValueError as exc:
                 if not body_consumed:
                     self.close_connection = True

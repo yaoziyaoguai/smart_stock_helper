@@ -1389,8 +1389,11 @@ def _load_live_stock_panel(
     def build(futs):
         pool_items = feed.pool_snapshot(pool)
         expected = getattr(pool_items, "expected", None)
-        if expected is not None and len(pool_items) != expected:
+        is_sample = bool(getattr(pool_items, "sample", False))
+        if expected is not None and not is_sample and len(pool_items) != expected:
             raise market_feed.MarketDataError(f"股票池 {pool} 报价仅有 {len(pool_items)}/{expected} 只，暂停排名")
+        if is_sample and expected is not None and len(pool_items) < max(1, int(expected * 0.8)):
+            raise market_feed.MarketDataError(f"股票池 {pool} 抽样报价仅有 {len(pool_items)}/{expected} 只，暂停排名")
         clean_items = [
             it for it in pool_items
             if it.get("code") and it.get("price") and not it.get("is_st") and float(it.get("price") or 0) > 0
@@ -4221,27 +4224,64 @@ def _compute_copy_preview(db, parsed: dict, *, feed: market_feed.MarketFeed,
     return preview, snapshot
 
 
-def _describe_copy_snapshot_diff(old: dict, new: dict, digits: int) -> str:
+def _copy_price_within_intraday_tolerance(old: dict, new: dict) -> bool:
+    if not (old.get("is_trading_hours") and new.get("is_trading_hours")):
+        return False
+    old_px, new_px = old.get("raw_price"), new.get("raw_price")
+    if old_px is None or new_px is None or old_px <= 0 or new_px <= 0:
+        return False
+    return abs(new_px - old_px) / old_px <= workbench_v2.COPY_INTRADAY_PRICE_TOLERANCE
+
+
+def _describe_copy_snapshot_diff(
+    old: dict,
+    new: dict,
+    digits: int,
+    *,
+    side: str = "buy",
+    canon: str | None = None,
+    today: str | None = None,
+) -> str:
     diffs: list[str] = []
+    intraday_both = bool(old.get("is_trading_hours") and new.get("is_trading_hours"))
     if old["quote_trade_date"] != new["quote_trade_date"]:
         diffs.append("报价日期已切换")
-    if old["raw_price"] != new["raw_price"]:
+    price_ok = old["raw_price"] == new["raw_price"] or _copy_price_within_intraday_tolerance(old, new)
+    if not price_ok:
         fmt = f".{digits}f"
         o_px = f"{old['ref_price']:{fmt}}" if old["ref_price"] is not None else "—"
         n_px = f"{new['ref_price']:{fmt}}" if new["ref_price"] is not None else "—"
         diffs.append(f"参考价由 {o_px} 变为 {n_px}")
     if old["available_cash"] != new["available_cash"]:
         diffs.append(f"手动盘可用现金由 ¥{old['available_cash']:,.2f} 变为 ¥{new['available_cash']:,.2f}")
-    elif old["total_assets"] != new["total_assets"] or old["frozen_cash"] != new["frozen_cash"]:
-        diffs.append(f"手动盘总资产由 ¥{old['total_assets']:,.2f} 变为 ¥{new['total_assets']:,.2f}")
+    elif old["frozen_cash"] != new["frozen_cash"]:
+        diffs.append(f"手动盘挂单冻结资金由 ¥{old['frozen_cash']:,.2f} 变为 ¥{new['frozen_cash']:,.2f}")
+    elif old["total_assets"] != new["total_assets"]:
+        ta_ok = (
+            intraday_both
+            and old["total_assets"] > 0
+            and abs(new["total_assets"] - old["total_assets"]) / old["total_assets"]
+            <= workbench_v2.COPY_INTRADAY_PRICE_TOLERANCE
+        )
+        if not ta_ok:
+            diffs.append(f"手动盘总资产由 ¥{old['total_assets']:,.2f} 变为 ¥{new['total_assets']:,.2f}")
     if old["is_trading_hours"] != new["is_trading_hours"]:
         diffs.append("交易时段已切换")
     if old["existing_qty"] != new["existing_qty"] or old["existing_sellable"] != new["existing_sellable"]:
         diffs.append(f"同股持仓由 {old['existing_qty']} 股变为 {new['existing_qty']} 股")
-    if old["quantity"] != new["quantity"]:
-        diffs.append(f"预计股数由 {old['quantity']} 股变为 {new['quantity']} 股")
-    elif old["estimated_amount"] != new["estimated_amount"] or old["estimated_fee"] != new["estimated_fee"] or old["frozen_cash_required"] != new["frozen_cash_required"]:
-        diffs.append("预计金额或费用已变化")
+    if intraday_both and price_ok and not diffs:
+        # 盘中微幅跳动允许继续按用户确认的股数成交，但仍必须保证按最新价计算不超可用现金。
+        if side == "buy" and old["quantity"] is not None and new["raw_price"] is not None and canon and today:
+            est_amt = round(float(new["raw_price"]) * int(old["quantity"]), 2)
+            est_fee = workbench_v2.ledger_fee(canon, "buy", est_amt, today)
+            need = round(est_amt + est_fee, 2)
+            if need > float(new["available_cash"]) + 1e-6:
+                diffs.append(f"最新价买入原确认 {old['quantity']} 股需 ¥{need:,.2f}，已超出可用现金")
+    else:
+        if old["quantity"] != new["quantity"]:
+            diffs.append(f"预计股数由 {old['quantity']} 股变为 {new['quantity']} 股")
+        elif old["estimated_amount"] != new["estimated_amount"] or old["estimated_fee"] != new["estimated_fee"] or old["frozen_cash_required"] != new["frozen_cash_required"]:
+            diffs.append("预计金额或费用已变化")
     return "、".join(diffs)
 
 
@@ -4381,23 +4421,35 @@ def copy_signal_to_manual(
                     fresh_preview["block_reason"] or "账户估值或报价状态已变动，请重新试算复核",
                     reason_code=rc,
                 )
-            diff_text = _describe_copy_snapshot_diff(snap, fresh_snap, rec["digits"])
+            diff_text = _describe_copy_snapshot_diff(
+                snap,
+                fresh_snap,
+                rec["digits"],
+                side=parsed["side"],
+                canon=parsed["code"],
+                today=fresh_snap["quote_trade_date"],
+            )
             if diff_text:
                 raise CopyOrderStaleError(
                     f"确认期间{diff_text}，已中止本次下单，请按最新试算复核后再确认",
                     reason_code="changed",
                 )
-            res = workbench_v2.submit_order(
-                db,
-                {
-                    "code": parsed["code"],
-                    "side": parsed["side"],
-                    "order_type": "market",
-                    "quantity": int(snap["quantity"]),
-                    "note": f"一键跟单 · {parsed['strategy_name']}",
-                },
-                feed=feed, confirmed_copy=snap,
-            )
+            try:
+                res = workbench_v2.submit_order(
+                    db,
+                    {
+                        "code": parsed["code"],
+                        "side": parsed["side"],
+                        "order_type": "market",
+                        "quantity": int(snap["quantity"]),
+                        "note": f"一键跟单 · {parsed['strategy_name']}",
+                    },
+                    feed=feed, confirmed_copy=snap,
+                )
+            except ValueError as exc:
+                if str(exc).startswith("跟单确认期间"):
+                    raise CopyOrderStaleError(str(exc), reason_code="changed") from None
+                raise
             final_res = dict(res, replayed=False)
         except BaseException as exc:
             with _COPY_PREVIEW_LOCK:

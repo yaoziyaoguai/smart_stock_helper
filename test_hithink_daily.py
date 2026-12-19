@@ -374,3 +374,46 @@ class DailyTests(unittest.TestCase):
             self.assertEqual(daily.run(self.app.directory,None,False),2)
         self.assertIn("关注公告 未核对",output.getvalue())
         self.assertEqual(failure.call_count,1)
+
+    def test_unexpected_exception_marks_failed_and_keeps_scheduler_alive(self):
+        import xlrd.compdoc
+        boom = Mock(side_effect=xlrd.compdoc.CompDocError("截断文件"))
+        with self.assertRaises(xlrd.compdoc.CompDocError):
+            observe(self.app.directory, request=boom)
+        self.assertEqual(self.brief()["state"]["status"], "failed")
+
+        self.app.request = Mock()
+        times = [NOW.replace(hour=17, minute=15), NOW.replace(hour=20, minute=30)]
+        stop = Mock()
+        stop.is_set.side_effect = lambda: not times
+        with closing(obs._open(self.app.path)), \
+                patch("hithink_daily.update", side_effect=xlrd.compdoc.CompDocError("截断文件")) as upd, \
+                patch.object(self.app, "capture", return_value=True) as cap:
+            self.app.scheduled(self.path, stop, clock=lambda: times.pop(0))
+        upd.assert_called_once()
+        cap.assert_called_once()
+
+    def test_rollback_removes_newly_created_html_report_for_clean_retry(self):
+        orig_finish = daily.store.Meter.finish
+        calls = [0]
+
+        def fail_once(meter_self, stamp, status, note, *args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1 and status in ("ready", "partial"):
+                raise sqlite3.OperationalError("模拟提交前失败")
+            return orig_finish(meter_self, stamp, status, note, *args, **kwargs)
+
+        # 首轮写入 pending retry 时事务回滚，不能遗留孤儿 HTML 阻塞下次重试。
+        self.assertTrue(observe(self.app.directory, follow=()))
+        first_html = self.app.directory / "guanshi-2026-12-16-v1.html"
+        self.assertTrue(first_html.is_file())
+        second_html = self.app.directory / "guanshi-2026-12-16-v2.html"
+        with closing(obs._checked(self.app.path, "rw")) as cache, cache:
+            cache.execute("UPDATE daily_usage SET refresh=1 WHERE day='2026-12-16'")
+            cache.execute("UPDATE daily_updates SET status='partial' WHERE day='2026-12-16'")
+        with patch.object(daily.store.Meter, "finish", fail_once):
+            with self.assertRaises(sqlite3.OperationalError):
+                observe(self.app.directory, follow=(), retry=True)
+        self.assertFalse(second_html.exists())
+        self.assertTrue(observe(self.app.directory, follow=(), retry=True))
+        self.assertTrue(second_html.is_file())

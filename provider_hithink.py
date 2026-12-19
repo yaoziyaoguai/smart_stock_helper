@@ -16,6 +16,10 @@ import market_feed
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def now():
+    return datetime.now(SHANGHAI)
 SAMPLE = "600519,000858,600036,000001,688256,688041"
 STATEMENTS = {
     "income-statements": ("operating_income", "net_profit", "parent_holder_net_profit"),
@@ -381,8 +385,9 @@ def batch_rows(data, targets):
     return groups
 
 
-def collect(codes, request, *, observation=False, clock=lambda: datetime.now(SHANGHAI), reuse=None):
+def collect(codes, request, *, observation=False, clock=None, reuse=None):
     """逐批按证券代码核对。请求成功、代码覆盖、字段可用是三种不同状态。"""
+    clock = now if clock is None else clock
     started = clock()
     today_date = started.date()
     today = today_date.isoformat()
@@ -527,11 +532,11 @@ def local_client():
     return client(key)
 
 
-def run(raw_codes, report):
+def run(raw_codes, report, *, clock=None):
     codes = codes_for(raw_codes)
     if report and (not report.expanduser().parent.is_dir() or report.suffix.lower() != ".html" or report.expanduser().exists()):
         raise ValueError("请指定尚不存在的 .html 报告路径")
-    result = collect(codes, local_client())
+    result = collect(codes, local_client(), clock=clock)
     print(f"同花顺 · 个人研究 · {result['observed_at']} 上海时间 · 请求成功 {result['succeeded']}/{result['planned']}")
     for row in result["rows"]:
         mismatches = sum(r["mixed_dates"] for r in row["years"])
