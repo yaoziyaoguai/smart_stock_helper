@@ -181,13 +181,13 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "category_tone": "neutral",
         "asset_class": "etf",
         "default_pool": "etf_core",
-        "tagline": "宽基 + 红利 + 黄金 + 国债 ETF 跨资产轮动，弱市自动切入国债避险，免印花税。",
-        "rules_summary": "在沪深300、中证500、创业板、红利、黄金5只风险ETF中按20日/60日趋势动量择强；未站上20日均线或动量为负的席位自动切入国债ETF（511010）避险。",
+        "tagline": "宽基 + 红利 + 黄金 + 国债 ETF 风险调整轮动，控波余仓自动切入国债避险，免印花税。",
+        "rules_summary": "在沪深300、中证500、创业板、红利、黄金5只风险ETF中按20/60/120日风险调整动量择强，要求站上60日均线且60日动量为正；按波动率倒数与15%目标波动率控仓，未用完的风险预算与空余席位自动切入国债ETF（511010）避险。",
         "default_params": {
             "max_positions": 2,
-            "rebalance_days": 10,
+            "rebalance_days": 20,
             "single_cap_pct": 55.0,
-            "stop_loss_pct": 8.0,
+            "stop_loss_pct": 12.0,
             "market_filter": True,
         },
     },
@@ -202,8 +202,8 @@ STRATEGY_PLAIN_GUIDES: dict[str, dict[str, str]] = {
     },
     "etf_rotation": {
         "suitable_for": "新手及不想研究个股踩雷风险、偏好低门槛分散配置的稳健投资者",
-        "market_fit": "全天候跨资产轮动，弱市自动切入国债ETF避险且免印花税",
-        "risk_level": "低风险（跨宽基/红利/黄金/国债分散，无个股黑天鹅）",
+        "market_fit": "全天候跨资产风险调整动量轮动，高波或弱市自动将余仓切入国债ETF控波避险且免印花税",
+        "risk_level": "低至中低风险（风险调整动量 + 15%目标波动率控仓 + 国债避险，无个股黑天鹅）",
     },
     "low_vol_value": {
         "suitable_for": "偏爱低波动、少盯盘、月度低换手调仓的稳健型投资者",
@@ -311,6 +311,8 @@ class _Series:
     open_tradable: list[bool] | None = None
     amount: list[float | None] | None = None
     industry: list[str | None] | None = None
+    profit_yoy: list[float | None] | None = None
+    revenue_yoy: list[float | None] | None = None
     # 1-indexed O(1) 前缀和缓存数组：彻底消除多策略组合回测中的 O(W) 列表推导与重复浮点除法
     _p_ready: bool = field(default=False, init=False, repr=False)
     _p_ac_sum: list[float] = field(default_factory=list, init=False, repr=False)
@@ -1021,6 +1023,8 @@ def _stream_research_panel_from_cursor(
     has_securities: bool,
     has_member_tables: bool,
     has_amount: bool = True,
+    has_industries: bool = False,
+    has_financials: bool = False,
     data_source: str,
     revision: str,
 ) -> _MarketPanel | None:
@@ -1052,7 +1056,8 @@ def _stream_research_panel_from_cursor(
                     names.setdefault(str(r[0]), str(r[1]))
         finally:
             mem_name_cur.close()
-    names.setdefault(BENCHMARK_CODE, "沪深300ETF")
+    for etf_code, etf_name in CORE_ETF_NAMES.items():
+        names.setdefault(etf_code, etf_name)
 
     has_pit_members = False
     if has_member_tables:
@@ -1194,6 +1199,76 @@ def _stream_research_panel_from_cursor(
         finally:
             mem_cur.close()
 
+    if has_industries:
+        ind_cur = exec_raw(
+            f"SELECT code, effective_date, industry FROM {table_prefix}industries ORDER BY code ASC, effective_date ASC"
+        )
+        try:
+            ind_rows_by_code: dict[str, list[tuple[str, str]]] = {}
+            for ir in ind_cur:
+                c_key = str(ir[0])
+                if c_key in series_map and ir[1] and ir[2]:
+                    ind_rows_by_code.setdefault(c_key, []).append((str(ir[1]), str(ir[2])))
+        finally:
+            ind_cur.close()
+        for c_key, timeline in ind_rows_by_code.items():
+            s_obj = series_map[c_key]
+            arr: list[str | None] = [None] * n_days
+            pos = 0
+            cur_ind: str | None = None
+            for idx_d, d_str in enumerate(dates):
+                while pos < len(timeline) and timeline[pos][0] <= d_str:
+                    cur_ind = _clean_classified_industry(timeline[pos][1])
+                    pos += 1
+                arr[idx_d] = cur_ind
+            if any(x is not None for x in arr):
+                s_obj.industry = arr
+
+    if has_financials:
+        fin_cur = exec_raw(
+            f"""
+            SELECT code, stat_date, pub_date, roe_ytd_pct, revenue_yoy_pct, net_profit_yoy_pct, parent_profit_yoy_pct
+            FROM {table_prefix}financials
+            ORDER BY code ASC, pub_date ASC, stat_date ASC
+            """
+        )
+        try:
+            fin_rows_by_code: dict[str, list[tuple]] = {}
+            for fr in fin_cur:
+                c_key = str(fr[0])
+                if c_key in series_map and fr[1] and fr[2]:
+                    fin_rows_by_code.setdefault(c_key, []).append(
+                        (
+                            str(fr[2]),
+                            str(fr[1]),
+                            _clean_finite(fr[4]),
+                            _clean_finite(fr[6]) if fr[6] is not None else _clean_finite(fr[5]),
+                        )
+                    )
+        finally:
+            fin_cur.close()
+        for c_key, ftimeline in fin_rows_by_code.items():
+            s_obj = series_map[c_key]
+            py_arr: list[float | None] = [None] * n_days
+            ry_arr: list[float | None] = [None] * n_days
+            pos = 0
+            best_key: tuple[str, str] | None = None
+            best_py: float | None = None
+            best_ry: float | None = None
+            for idx_d, d_str in enumerate(dates):
+                while pos < len(ftimeline) and ftimeline[pos][0] <= d_str:
+                    pub_d, stat_d, rev_yoy, prof_yoy = ftimeline[pos]
+                    cand_key = (stat_d, pub_d)
+                    if best_key is None or cand_key >= best_key:
+                        best_key = cand_key
+                        best_ry = rev_yoy
+                        best_py = prof_yoy
+                    pos += 1
+                py_arr[idx_d] = best_py
+                ry_arr[idx_d] = best_ry
+            s_obj.profit_yoy = py_arr
+            s_obj.revenue_yoy = ry_arr
+
     for s_item in series_map.values():
         _build_series_prefixes(s_item)
 
@@ -1258,7 +1333,7 @@ def _load_research_panel(db) -> _MarketPanel | None:
                 for r in db.execute(
                     """
                     SELECT table_name FROM information_schema.tables
-                    WHERE table_schema = 'research' AND table_name IN ('securities', 'calendar', 'weeks', 'members')
+                    WHERE table_schema = 'research' AND table_name IN ('securities', 'calendar', 'weeks', 'members', 'industries', 'financials')
                     """
                 ).fetchall()
             }
@@ -1278,6 +1353,8 @@ def _load_research_panel(db) -> _MarketPanel | None:
                 has_securities="securities" in meta_tbls,
                 has_member_tables={"calendar", "weeks", "members"}.issubset(meta_tbls),
                 has_amount=has_amount,
+                has_industries="industries" in meta_tbls,
+                has_financials="financials" in meta_tbls,
                 data_source="research_pg",
                 revision=rev,
             )
@@ -1298,6 +1375,8 @@ def _load_research_panel(db) -> _MarketPanel | None:
                     has_securities="securities" in meta_tbls,
                     has_member_tables={"calendar", "weeks", "members"}.issubset(meta_tbls),
                     has_amount=has_amount,
+                    has_industries="industries" in meta_tbls,
+                    has_financials="financials" in meta_tbls,
                     data_source="research_sqlite",
                     revision=rev,
                 )
@@ -1672,6 +1751,12 @@ def _load_live_stock_panel(
 def _resolve_panel(db, strategy_id: str, pool: str, *, feed: market_feed.MarketFeed, extra_codes: list[str] | None = None) -> _MarketPanel:
     spec = STRATEGY_BY_ID[strategy_id]
     if spec["asset_class"] == "etf" or pool == "etf_core":
+        res_panel = _load_research_panel(db)
+        if res_panel is not None and all(
+            (s := res_panel.series.get(c)) is not None and sum(1 for ok in s.tradable if ok) >= 60
+            for c, _, _ in CORE_ETFS
+        ):
+            return res_panel
         return _load_etf_panel(feed)
     if pool == "hs300" and not extra_codes:
         res_panel = _load_research_panel(db)
@@ -1862,9 +1947,11 @@ def _score_universe_at(
     if regime == "risk_off" and strategy_id != "etf_rotation":
         return regime, regime_note, []
 
-    # 2. 跨资产 ETF 动量轮动（独立资产池）
+    # 2. 跨资产 ETF 风险调整动量轮动（独立资产池 + 目标波动率控仓 + 国债余仓避险）
     if strategy_id == "etf_rotation":
         risk_candidates: list[dict] = []
+        target_vol = 0.15
+        single_cap = float(params.get("single_cap_pct", 55.0)) / 100.0
         for code, default_name, role in CORE_ETFS:
             if code == SAFE_HAVEN_ETF:
                 continue
@@ -1875,43 +1962,83 @@ def _score_universe_at(
             if adj_c is None or adj_c <= 0.0:
                 continue
             r20 = _series_return(s, t, 20)
-            r60 = _series_return(s, t, 60)
-            ma20 = _series_ma(s, t, 20)
             if r20 is None:
                 continue
-            mom = 0.55 * r20 + 0.45 * (r60 if r60 is not None else r20)
-            if not math.isfinite(mom):
+            r60 = _series_return(s, t, 60)
+            r120 = _series_return(s, t, 120)
+            if r60 is not None and r120 is not None:
+                raw_mom = 0.25 * r20 + 0.45 * r60 + 0.30 * r120
+            elif r60 is not None:
+                raw_mom = 0.40 * r20 + 0.60 * r60
+            else:
+                raw_mom = r20
+            ma_ref = _series_ma(s, t, 60)
+            ma_label = "MA60"
+            if ma_ref is None:
+                ma_ref = _series_ma(s, t, 20)
+                ma_label = "MA20"
+            v20 = _series_vol(s, t, 20)
+            v60 = _series_vol(s, t, 60)
+            if v20 is not None and v60 is not None:
+                ann_v = (0.5 * v20 + 0.5 * v60) * math.sqrt(242.0)
+            elif v20 is not None:
+                ann_v = v20 * math.sqrt(242.0)
+            else:
+                ann_v = 0.15
+            eff_v = max(ann_v, 0.08)
+            score = (raw_mom / eff_v) * 100.0
+            if not math.isfinite(score):
                 continue
-            above_ma = ma20 is None or adj_c >= ma20
-            if mom > 0.0 and above_ma:
+            above_ma = ma_ref is None or adj_c >= ma_ref
+            r60_ok = r60 is None or r60 > 0.0
+            if raw_mom > 0.0 and r60_ok and above_ma:
                 risk_candidates.append(
                     {
                         "code": code,
                         "name": s.name or default_name,
-                        "score": mom * 100.0,
-                        "weight_hint": 1.0,
-                        "reason": f"{role}强势动量（20日{r20*100:+.1f}%，站上MA20）",
+                        "score": score,
+                        "ann_vol": eff_v,
+                        "weight_hint": 1.0 / eff_v,
+                        "reason": f"{role}风险调整动量强势（20日{r20*100:+.1f}%，年化波{eff_v*100:.0f}%，站上{ma_label}）",
                     }
                 )
         risk_candidates.sort(key=lambda x: x["score"], reverse=True)
         k = int(params["max_positions"])
         picks = risk_candidates[:k]
-        # 风险资产不达标的空余席位全部自动切入国债 ETF 避险。
-        safe_slots = k - len(picks)
+        total_risk_w = 0.0
+        if picks:
+            inv_sum = sum(float(p["weight_hint"]) for p in picks) or 1.0
+            base_budget = len(picks) / k
+            for p in picks:
+                w = base_budget * (float(p["weight_hint"]) / inv_sum)
+                w = min(w, (target_vol / float(p["ann_vol"])) / k, single_cap)
+                p["weight_hint"] = w
+                total_risk_w += w
+        # 风险资产空余席位与波动率限额余仓统一自动切入国债 ETF 避险。
+        safe_w = max(0.0, 1.0 - total_risk_w)
         safe_s = panel.series.get(SAFE_HAVEN_ETF)
-        if safe_slots > 0 and safe_s is not None and safe_s.tradable[t]:
+        if safe_w > 0.08 and safe_s is not None and safe_s.tradable[t]:
+            risk_pct = round(total_risk_w * 100.0)
+            safe_pct = round(safe_w * 100.0)
             picks.append(
                 {
                     "code": SAFE_HAVEN_ETF,
                     "name": safe_s.name or CORE_ETF_NAMES[SAFE_HAVEN_ETF],
                     "score": 0.0,
-                    "weight_hint": float(safe_slots),
-                    "reason": f"风险资产趋势偏弱，{safe_slots}/{k} 席位切入国债ETF避险",
+                    "weight_hint": safe_w,
+                    "reason": f"风险控波余仓 {safe_pct}% 切入国债ETF避险",
                 }
             )
-            regime_note = f"风险资产占 {len(picks) - 1}/{k} 席，余仓切换国债ETF避险"
+            regime_note = f"风险资产占 {risk_pct}%（{len(picks) - 1}/{k} 席），余仓 {safe_pct}% 切换国债ETF避险"
+        elif picks and total_risk_w > 0.0:
+            norm_risk = 0.0
+            for p in picks:
+                w = min(single_cap, float(p["weight_hint"]) / total_risk_w)
+                p["weight_hint"] = w
+                norm_risk += w
+            regime_note = f"跨资产风险调整多头轮动（风险仓位 {round(norm_risk * 100.0)}%，{len(picks)}/{k} 席）"
         else:
-            regime_note = "跨资产多头动量轮动（满仓风险强势ETF）"
+            regime_note = "风险资产均未达标，空仓防守"
         return "risk_on", regime_note, picks
 
     # 3. 股票策略通用候选池过滤（剔除基准ETF、非当时成分股、停牌、ST、无量与非有限价量）
@@ -2421,8 +2548,9 @@ def run_portfolio_backtest(
     eff_n_days = bisect_right(panel.dates, clean_end_date) if clean_end_date is not None else len(panel.dates)
     warmup = 62 if eff_n_days >= 120 else max(22, eff_n_days // 4)
     start_t = warmup
-    if explicit_pit_mode:
-        # 研究库开头可能只有指标预热数据。两种显式范围从同一有效交易日开始。
+    is_etf_strat = spec["asset_class"] == "etf" or eff_pool == "etf_core"
+    if (explicit_pit_mode or (is_etf_strat and panel.data_source in ("research_sqlite", "research_pg"))) and panel.member_counts is not None:
+        # 研究库开头可能只有指标预热数据；显式周名单与跨资产 ETF 三年研究统一从有效区间首日开始。
         first_pit = next((i for i in range(eff_n_days) if panel.member_counts[i] > 0), eff_n_days)
         start_t = max(start_t, first_pit)
     if type(lookback_days) is int and lookback_days >= 40:
@@ -2651,7 +2779,13 @@ def run_portfolio_backtest(
 
         if pending_buys:
             for code, weight, reason, atr_opt in pending_buys:
-                if code not in positions and len(positions) >= max_pos:
+                is_safe_etf = strategy_id == "etf_rotation" and code == SAFE_HAVEN_ETF
+                occupied = (
+                    sum(1 for c in positions if c != SAFE_HAVEN_ETF)
+                    if strategy_id == "etf_rotation"
+                    else len(positions)
+                )
+                if code not in positions and not is_safe_etf and occupied >= max_pos:
                     continue
                 if code in positions and strategy_id != "etf_rotation":
                     continue
@@ -2989,7 +3123,7 @@ def run_portfolio_backtest(
     top_n = int(clean_params["max_positions"])
     last_idx = eff_n_days - 1
     current_signals = []
-    latest_picks = latest_ranked[:top_n]
+    latest_picks = latest_ranked if strategy_id == "etf_rotation" else latest_ranked[:top_n]
     w_sum = sum(float(it.get("weight_hint", 1.0)) for it in latest_picks) or 1.0
     last_scale = (
         _regime_exposure_scale(panel, last_idx, strategy_id, clean_params)
@@ -3049,14 +3183,17 @@ def run_portfolio_backtest(
         for s_obj in panel.series.values()
         if not s_obj.is_etf
     )
-    has_surv_bias = panel.universe_mode in ("live_active_lookback", "research_static")
+    has_surv_bias = False if is_etf_strat else (panel.universe_mode in ("live_active_lookback", "research_static"))
 
-    out_universe_mode = "pit_active36" if active36_mode else panel.universe_mode
-    out_universe_label = (
-        "历史周名单成交额前36+持仓（仅模拟范围近似，非线上复刻）"
-        if active36_mode
-        else panel.universe_label
-    )
+    if is_etf_strat:
+        out_universe_mode = "etf_fixed"
+        out_universe_label = "6大跨资产核心ETF固定池"
+    elif active36_mode:
+        out_universe_mode = "pit_active36"
+        out_universe_label = "历史周名单成交额前36+持仓（仅模拟范围近似，非线上复刻）"
+    else:
+        out_universe_mode = panel.universe_mode
+        out_universe_label = panel.universe_label
     bt_result = {
         "strategy_id": strategy_id,
         "strategy_name": spec["name"],
@@ -3754,8 +3891,8 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
     signals = [(c, positions[c]['name'], 'sell', 0, why, False) for c, why in sells.items()]
     if rebal_due and (regime != 'risk_off' or strategy_id == 'etf_rotation'):
         slots = max(0, max_pos - (len(positions) - len(sells)))
-        candidates = [it for it in ranked if it['code'] not in positions][:slots]
         etf = strategy_id == 'etf_rotation'
+        candidates = [it for it in ranked if it['code'] not in positions] if etf else [it for it in ranked if it['code'] not in positions][:slots]
         weights = ranked if etf else candidates
         total = sum(it['weight_hint'] for it in weights)
         # adaptive_alpha 与回测同口径：波动率倒数配权后乘以大盘三级控仓系数。

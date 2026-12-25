@@ -21,7 +21,7 @@ import workbench_v2 as w
 FIRST = '2026-11-16'
 DAY = '2026-11-17'
 NEXT = '2026-11-18'
-ETF = 'sh.510300'
+ETF = 'sh.510880'
 STOCK = 'sz.000858'
 
 
@@ -44,6 +44,9 @@ class SettlementCases:
         self.first = QuantFakeFeed()
         self.first.now_dt = self.first.now_dt.replace(hour=20, minute=30)
         self.feed = QuantFakeFeed(extra_day=True)
+        # 新版风险调整双动量在原始夹具上会续持红利ETF；仅压低 DAY 收盘价至 3.60（开盘不变）以构造次日换仓信号。
+        self.feed.quotes[ETF]['price'] = 3.60
+        self.feed.bars_by_code[ETF][-1]['close'] = 3.60
         qa.invalidate_quant_caches()
         self.addCleanup(qa.invalidate_quant_caches)
         self.target, self.schema = self.database()
@@ -72,7 +75,7 @@ class SettlementCases:
 
     def test_delayed_open_matches_complete_evidence(self):
         for strategy, symbol, count, cash, close, dd, excess in (
-                ('etf_rotation', ETF, 2, 27427, 9956467, 0.44, 0.38),
+                ('etf_rotation', ETF, 2, 26167, 9642157, 3.58, -2.76),
                 ('low_vol_value', STOCK, 5, 3374755, 9954355, 0.46, 0.36)):
             for mode in ('default', 'daily', 'force'):
                 with self.subTest(strategy=strategy, mode=mode):
@@ -146,7 +149,7 @@ class SettlementCases:
         self.assertIn('前序', waiting['pending_signals'][1]['decision'])
         complete = qa.sync_bot(self.db, bid, feed=self.feed)
         self.assertEqual([o['code'] for o in reversed(complete['orders'])], [first, second])
-        self.assertEqual(complete['cash'], 274.27)
+        self.assertEqual(complete['cash'], 261.67)
 
     def test_detail_does_not_mix_snapshots_while_fetching_quotes(self):
         bid = self.create()
@@ -154,6 +157,8 @@ class SettlementCases:
         self.assertEqual(len(prior['orders']), 1)
         quotes = self.feed.batch_quotes
         later = QuantFakeFeed(extra_day=True)
+        later.quotes[ETF]['price'] = 3.60
+        later.bars_by_code[ETF][-1]['close'] = 3.60
         later.now_dt = later.now_dt.replace(hour=16, minute=0)
 
         def finish_on_other_connection(codes):
@@ -165,7 +170,7 @@ class SettlementCases:
         with patch.object(self.feed, 'batch_quotes', side_effect=finish_on_other_connection):
             detail = qa.get_bot_detail(self.db, bid, feed=self.feed)
         self.assertEqual(detail, prior)
-        self.assertEqual(qa.get_bot_detail(self.db, bid, feed=later)['equity'], 99564.67)
+        self.assertEqual(qa.get_bot_detail(self.db, bid, feed=later)['equity'], 96421.57)
 
     def test_interruption_after_signal_insert_rolls_back_entire_close(self):
         bid = self.create(rebalance_days=1)
@@ -186,8 +191,8 @@ class SettlementCases:
         with self.connect() as db:
             closed = qa.sync_bot(db, bid, feed=self.feed)
             self.assertEqual(snapshot(db, bid)['orders'], state['orders'])
-        self.assertEqual(len(closed['pending_signals']), 3)
-        self.assertEqual(closed['nav_curve'][-1]['equity'], 99564.67)
+        self.assertEqual(len(closed['pending_signals']), 2)
+        self.assertEqual(closed['nav_curve'][-1]['equity'], 96421.57)
 
     def test_no_late_fill_or_retroactive_close_after_expiry(self):
         bid = self.create()
@@ -216,8 +221,8 @@ class SettlementCases:
         self.assertEqual(waiting['last_run_date'], FIRST)
         self.assertFalse(waiting['orders'])
         settled = qa.sync_bot(self.db, bid, feed=self.feed)
-        self.assertEqual(settled['nav_curve'][-1]['equity'], 99564.67)
-        self.assertEqual(len(settled['pending_signals']), 3)
+        self.assertEqual(settled['nav_curve'][-1]['equity'], 96421.57)
+        self.assertEqual(len(settled['pending_signals']), 2)
 
     def test_permanent_calendar_gap_expires_without_inventing_a_target(self):
         with patch.object(w, 'resolve_trade_date_offset', return_value=(DAY, False)):
@@ -236,16 +241,16 @@ class SettlementCases:
         with db_backend.transaction(self.db):
             self.db.execute('UPDATE v2_quant_bots SET peak_equity=101000, max_drawdown_pct=1.02 WHERE id=?', (bid,))
             self.db.execute("""INSERT INTO v2_quant_nav(bot_id, day, equity, cash, market_value, return_pct,
-                               position_count, regime_note) VALUES(?,?,99975.07,274.27,99700.8,-0.02,2,'目标日开盘模拟')""",
+                               position_count, regime_note) VALUES(?,?,99975.07,261.67,99713.4,-0.02,2,'目标日开盘模拟')""",
                             (bid, DAY))
         before = snapshot(self.db, bid)
         self.assertEqual([n['date'] for n in qa.get_bot_detail(self.db, bid, feed=self.feed)['nav_curve']], [FIRST])
         self.assertEqual(before, snapshot(self.db, bid))
         self.feed.now_dt = self.feed.now_dt.replace(hour=16)
         final = qa.sync_bot(self.db, bid, feed=self.feed)
-        self.assertEqual(final['nav_curve'][-1]['equity'], 99564.67)
+        self.assertEqual(final['nav_curve'][-1]['equity'], 96421.57)
         frozen = snapshot(self.db, bid)
-        self.assertEqual((frozen['bots'][0]['peak_equity'], final['max_drawdown_pct']), (100000, 0.44))
+        self.assertEqual((frozen['bots'][0]['peak_equity'], final['max_drawdown_pct']), (100000, 3.58))
         with patch.dict(self.feed.quotes[ETF], open=4.8, price=5):
             qa.sync_bot(self.db, bid, feed=self.feed, force_rebalance=True)
         self.assertEqual(frozen, snapshot(self.db, bid))
@@ -263,7 +268,7 @@ class SettlementCases:
         with self.connect() as db:
             result = qa.sync_bot(db, bid, feed=self.feed)
             self.assertEqual(snapshot(db, bid)['orders'], opened['orders'])
-        self.assertEqual(result['nav_curve'][-1]['equity'], 99564.67)
+        self.assertEqual(result['nav_curve'][-1]['equity'], 96421.57)
         self.assertIn((ETF, 'sell'), {(s['code'], s['side']) for s in result['pending_signals']})
 
     def test_competing_recovery_after_pending_force(self):
@@ -281,10 +286,10 @@ class SettlementCases:
             results = list(pool.map(recover, range(2)))
         state = snapshot(self.db, bid)
         self.assertEqual(len(state['orders']), 2)
-        self.assertEqual([n['equity'] for n in state['nav']], [100000, 99564.67])
+        self.assertEqual([n['equity'] for n in state['nav']], [100000, 96421.57])
         for result in results:
-            self.assertEqual(result['nav_curve'][-1]['equity'], 99564.67)
-            self.assertEqual(len(result['pending_signals']), 3)
+            self.assertEqual(result['nav_curve'][-1]['equity'], 96421.57)
+            self.assertEqual(len(result['pending_signals']), 2)
             self.assertIn((ETF, 'sell'), {(s['code'], s['side']) for s in result['pending_signals']})
 
 
@@ -301,7 +306,7 @@ class SQLiteSettlement(SettlementCases, unittest.TestCase):
         self.feed.now_dt = self.feed.now_dt.replace(hour=16, minute=0)
         stats = qa.run_scheduled_sync_all_users(self.target, feed=self.feed)
         self.assertEqual(stats, {'failed': 0, 'synced': 1})
-        self.assertEqual(snapshot(self.db, bid)['nav'][-1]['equity'], 99564.67)
+        self.assertEqual(snapshot(self.db, bid)['nav'][-1]['equity'], 96421.57)
 
 
 @unittest.skipUnless(os.environ.get('TEST_DATABASE_URL'), '需要独立测试 PostgreSQL')

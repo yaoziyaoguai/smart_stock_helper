@@ -1037,9 +1037,11 @@ class Audit:
             ),
             feed=first,
         )
-        qa.sync_bot(
-            self.db, bot["id"], feed=test_quant_auto.QuantFakeFeed(extra_day=True)
-        )
+        day_two = test_quant_auto.QuantFakeFeed(extra_day=True)
+        # 压低红利ETF收盘价以触发真实模拟调仓卖出信号。
+        day_two.quotes["sh.510880"]["price"] = 3.60
+        day_two.bars_by_code["sh.510880"][-1]["close"] = 3.60
+        qa.sync_bot(self.db, bot["id"], feed=day_two)
         days = test_quant_auto._weekdays("2026-04-01", 166)
         with patch.object(test_quant_auto, "_weekdays", return_value=days):
             later = test_quant_auto.QuantFakeFeed(extra_day=True)

@@ -18,12 +18,43 @@ import provider_baostock as bs_source
 
 
 BENCHMARK = "sh.510300"
+CORE_ETF_CODES: tuple[str, ...] = (
+    "sh.510300",
+    "sh.510500",
+    "sz.159915",
+    "sh.510880",
+    "sh.518880",
+    "sh.511010",
+)
 DEFAULT_PATH = Path.home() / ".guanshi" / "research.sqlite3"
 EXTRA = ("amount", "turn", "peTTM", "pbMRQ")
 FIELDS = bs_source.PRICE_FIELDS + "," + ",".join(EXTRA)
 COLUMNS = ("date", "code", "open", "high", "low", "close", "previous_close", "adjusted_close",
            "back_adjust_factor", "amount", "volume", "turnover", "pe_ttm", "pb", "tradable", "is_st")
 INSERT_BAR = "INSERT INTO bars VALUES(" + ",".join("?" for _ in COLUMNS) + ")"
+INDUSTRY_COLUMNS = ("code", "effective_date", "industry", "classification", "source")
+FINANCIAL_COLUMNS = (
+    "code", "stat_date", "pub_date", "roe_ytd_pct", "gp_margin_pct", "np_margin_pct",
+    "net_profit_yuan", "mb_revenue_yuan", "revenue_yoy_pct", "net_profit_yoy_pct",
+    "parent_profit_yoy_pct", "eps_yoy_pct", "equity_yoy_pct",
+)
+ENRICHMENT_STATE_COLUMNS = ("code", "scope", "through_date", "updated_at")
+RESEARCH_SYNC_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
+    ("build_state", ("id", "pid", "status", "error", "revision"), "id"),
+    ("extension", ("id", "pid", "target", "status", "error"), "id"),
+    ("quality", ("id", "revision", "slots", "priced", "amount", "turnover", "pe", "pb", "missing_etf"), "id"),
+    ("span", ("start", "end", "warmup_start"), None),
+    ("calendar", ("date", "previous", "week"), "date"),
+    ("weeks", ("week", "anchor", "stamp"), "week"),
+    ("members", ("stamp", "code", "name"), "stamp, code"),
+    ("symbols", ("code", "done"), "code"),
+    ("securities", ("code", "name", "ipo_date", "out_date", "security_type", "status"), "code"),
+    ("gap_notes", ("date", "code", "name", "reason", "evidence"), "date, code"),
+    ("revision_notes", ("id", "detected_at", "date", "code", "kind", "old_value", "new_value", "source"), "id"),
+    ("industries", INDUSTRY_COLUMNS, "code, effective_date"),
+    ("financials", FINANCIAL_COLUMNS, "code, stat_date, pub_date"),
+    ("enrichment_state", ENRICHMENT_STATE_COLUMNS, "code, scope"),
+)
 
 
 def open_research(path=DEFAULT_PATH):
@@ -89,6 +120,19 @@ def _setup(db):
       previous_close REAL, adjusted_close REAL, back_adjust_factor REAL, amount REAL, volume REAL,
       turnover REAL, pe_ttm REAL, pb REAL, tradable INTEGER NOT NULL, is_st INTEGER NOT NULL,
       PRIMARY KEY(date,code)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS industries(
+      code TEXT NOT NULL, effective_date TEXT NOT NULL, industry TEXT NOT NULL,
+      classification TEXT NOT NULL, source TEXT NOT NULL,
+      PRIMARY KEY(code, effective_date));
+    CREATE TABLE IF NOT EXISTS financials(
+      code TEXT NOT NULL, stat_date TEXT NOT NULL, pub_date TEXT NOT NULL,
+      roe_ytd_pct REAL, gp_margin_pct REAL, np_margin_pct REAL,
+      net_profit_yuan REAL, mb_revenue_yuan REAL, revenue_yoy_pct REAL,
+      net_profit_yoy_pct REAL, parent_profit_yoy_pct REAL, eps_yoy_pct REAL, equity_yoy_pct REAL,
+      PRIMARY KEY(code, stat_date, pub_date));
+    CREATE TABLE IF NOT EXISTS enrichment_state(
+      code TEXT NOT NULL, scope TEXT NOT NULL, through_date TEXT NOT NULL, updated_at TEXT NOT NULL,
+      PRIMARY KEY(code, scope));
     """)
 
 
@@ -144,7 +188,27 @@ def _price_tuple(row, factor):
     return tuple(bar[k] for k in COLUMNS)
 
 
-def _read_prices(api, code, start, end, trading, *, opening_factor=None):
+def _step_causal_factor(
+    prev_factor: float,
+    prev_vendor_factor: float,
+    new_vendor_factor: float,
+    scale: float,
+    prev_raw_close: float | None,
+    raw_preclose: float | None,
+) -> tuple[float, float]:
+    """用仅依赖昨收与今日除权参考价的因果比例拦截供应商缺失早期基准导致的复权跳变（如 sh.510500 2024-05-17）。"""
+    if prev_vendor_factor > 0.0 and prev_raw_close is not None and prev_raw_close > 0.0 and raw_preclose is not None and raw_preclose > 0.0:
+        m_vendor = new_vendor_factor / prev_vendor_factor
+        m_raw = prev_raw_close / raw_preclose
+        if m_raw > 0.0 and not (0.50 <= (m_vendor / m_raw) <= 2.00):
+            repaired = round(prev_factor * m_raw, 6)
+            return repaired, (repaired / new_vendor_factor)
+    if scale == 1.0:
+        return new_vendor_factor, 1.0
+    return round(scale * new_vendor_factor, 6), scale
+
+
+def _read_prices(api, code, start, end, trading, *, opening_factor=None, prev_close_before=None):
     if opening_factor is None:
         events = bs_source._events(api, code, end)
         factor = 1.0
@@ -157,6 +221,10 @@ def _read_prices(api, code, start, end, trading, *, opening_factor=None):
             raise bs_source.DataUnavailable(f"{code} 增量复权事件日期或代码异常")
         factor = opening_factor
     pos = 0
+    v_prev = 1.0 if opening_factor is None else opening_factor
+    scale = 1.0
+    prev_raw_close = prev_close_before
+    first_bar = True
     result = api.query_history_k_data_plus(code, FIELDS, start_date=start, end_date=end, frequency="d", adjustflag="3")
     prior_date = ""
     for row in bs_source._rows(result, code + " 研究行情"):
@@ -164,10 +232,26 @@ def _read_prices(api, code, start, end, trading, *, opening_factor=None):
         if row["code"] != code or day not in trading or not prior_date < day:
             raise bs_source.DataUnavailable(f"{code} 行情日期或证券代码无效，日期 {day}")
         prior_date = day
-        while pos < len(events) and events[pos]["dividOperateDate"] <= day:
-            factor = bs_source._factor(events[pos])
-            pos += 1
+        if first_bar and opening_factor is None:
+            # 窗口首日之前已生效的历史事件属于合法初始基准（如 sh.510300=1.18248、sh.510880=1.58045）。
+            while pos < len(events) and events[pos]["dividOperateDate"] <= day:
+                v_prev = bs_source._factor(events[pos])
+                factor = v_prev
+                pos += 1
+            first_bar = False
+        else:
+            first_bar = False
+            v_cur = None
+            while pos < len(events) and events[pos]["dividOperateDate"] <= day:
+                v_cur = bs_source._factor(events[pos])
+                pos += 1
+            if v_cur is not None:
+                raw_pre = None if row["preclose"] == "" else bs_source._number(row, "preclose")
+                factor, scale = _step_causal_factor(factor, v_prev, v_cur, scale, prev_raw_close, raw_pre)
+                v_prev = v_cur
         yield _price_tuple(row, factor)
+        if row["close"] != "":
+            prev_raw_close = bs_source._number(row, "close")
 
 
 def _totals(db):
@@ -191,6 +275,15 @@ def _revision(db):
         queries.append("SELECT code,name,ipo_date,out_date,security_type,status FROM securities ORDER BY code")
     if "gap_notes" in tables:
         queries.append("SELECT date,code,name,reason,evidence FROM gap_notes ORDER BY date,code")
+    if "industries" in tables and db.execute("SELECT 1 FROM industries LIMIT 1").fetchone() is not None:
+        queries.append("SELECT code,effective_date,industry,classification,source FROM industries ORDER BY code,effective_date")
+    if "financials" in tables and db.execute("SELECT 1 FROM financials LIMIT 1").fetchone() is not None:
+        queries.append(
+            "SELECT code,stat_date,pub_date,roe_ytd_pct,gp_margin_pct,np_margin_pct,"
+            "net_profit_yuan,mb_revenue_yuan,revenue_yoy_pct,net_profit_yoy_pct,"
+            "parent_profit_yoy_pct,eps_yoy_pct,equity_yoy_pct "
+            "FROM financials ORDER BY code,stat_date,pub_date"
+        )
     for query in queries:
         for row in db.execute(query):
             digest.update(json.dumps(tuple(row), separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode())
@@ -331,6 +424,30 @@ def coverage(db):
                 dict(detected_at=r[0], date=r[1], code=r[2], kind=r[3], old_value=r[4], new_value=r[5], source=r[6])
                 for r in db.execute("SELECT detected_at,date,code,kind,old_value,new_value,source FROM revision_notes ORDER BY id DESC LIMIT 50")
             ]
+        etf_marks = ",".join("?" for _ in CORE_ETF_CODES)
+        core_etfs_ready = int(
+            db.execute(
+                f"SELECT COUNT(DISTINCT code) FROM bars WHERE code IN ({etf_marks}) AND date>=?",
+                (*CORE_ETF_CODES, start),
+            ).fetchone()[0]
+        )
+        ind_syms = (
+            int(db.execute("SELECT COUNT(DISTINCT code) FROM industries").fetchone()[0])
+            if db_backend.has_table(db, "industries")
+            else 0
+        )
+        if db_backend.has_table(db, "financials"):
+            fin_syms, fin_rows = db.execute("SELECT COUNT(DISTINCT code), COUNT(*) FROM financials").fetchone()
+            fin_syms, fin_rows = int(fin_syms), int(fin_rows)
+        else:
+            fin_syms, fin_rows = 0, 0
+        result.update(
+            core_etfs_total=len(CORE_ETF_CODES),
+            core_etfs_ready=core_etfs_ready,
+            industry_symbols=ind_syms,
+            financial_symbols=fin_syms,
+            financial_rows=fin_rows,
+        )
     return result
 
 
@@ -460,9 +577,10 @@ def _append_day(db, api, day):
     members = dict(db.execute("""SELECT code,name FROM members JOIN weeks USING(stamp)
                                   WHERE week=?""", (week,)))
     old = {r[0] for r in db.execute("SELECT code FROM symbols WHERE done=1")}
+    tracked_etfs = {BENCHMARK} | (old & set(CORE_ETF_CODES))
     # 全市场按日接口包含个股成交额、估值与交易状态。ETF 有独立行情接口。
     # 逐日增量遇到周名单缺报时，先核验是否已在当日或之前终止上市，未查明缺报仍严格拦截。
-    daily, changes = bs_source._market_update(api, day, members, old-{BENCHMARK}, allow_missing=True)
+    daily, changes = bs_source._market_update(api, day, members, old - tracked_etfs, allow_missing=True)
     missing_members = sorted(set(members) - daily.keys())
     confirmed_delisted = set()
     if missing_members:
@@ -514,10 +632,31 @@ def _append_day(db, api, day):
             db.executemany(INSERT_BAR, history)
             db.execute("UPDATE symbols SET done=1 WHERE code=?", (code,))
         _sync_securities(db, api)
+        if db_backend.has_table(db, "industries") and db.execute("SELECT 1 FROM industries LIMIT 1").fetchone() is not None and hasattr(api, "query_stock_industry"):
+            ind_rows = []
+            for code in sorted(added):
+                got = bs_source.fetch_industry_at(api, code, day)
+                if got is not None and got[1]:
+                    ind_rows.append((code, got[0], got[1], got[2], "BaoStock query_stock_industry"))
+            if ind_rows:
+                db.executemany(
+                    """
+                    INSERT INTO industries(code,effective_date,industry,classification,source) VALUES(?,?,?,?,?)
+                    ON CONFLICT(code,effective_date) DO UPDATE SET
+                        industry=excluded.industry, classification=excluded.classification, source=excluded.source
+                    """,
+                    ind_rows,
+                )
     detected_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
     for code in sorted(daily.keys()-added):
         if code in changes:
-            factor = changes[code]
+            if code in prior_bars:
+                prev_close_val, prev_factor = prior_bars[code]
+                raw_pre = daily[code]["preclose"]
+                pre_val = float(raw_pre) if raw_pre not in ("", None) else prev_close_val
+                factor, _ = _step_causal_factor(prev_factor, prev_factor, changes[code], 1.0, prev_close_val, pre_val)
+            else:
+                factor = changes[code]
         elif code in prior:
             prev_close_val, prev_factor = prior_bars[code]
             raw_pre = daily[code]["preclose"]
@@ -541,10 +680,25 @@ def _append_day(db, api, day):
             factor = bs_source._factor(dates[-1]) if dates else 1.0
         db.execute(INSERT_BAR, _price_tuple(daily[code], factor))
     # ETF 按相同后复权定义核实除权，比对当日未复权 OHLC，不借用指数收盘价。
-    etf = list(_read_prices(api, BENCHMARK, day, day, {day}, opening_factor=prior.get(BENCHMARK)))
-    if len(etf) != 1 or not etf[0][COLUMNS.index("tradable")]:
-        raise bs_source.DataUnavailable(f"{day} 缺少可交易沪深300ETF收盘")
-    db.execute(INSERT_BAR, etf[0])
+    for etf_code in sorted(tracked_etfs):
+        prev_etf_close = prior_bars[etf_code][0] if etf_code in prior_bars else None
+        etf = list(
+            _read_prices(
+                api,
+                etf_code,
+                day,
+                day,
+                {day},
+                opening_factor=prior.get(etf_code),
+                prev_close_before=prev_etf_close,
+            )
+        )
+        if etf_code == BENCHMARK:
+            if len(etf) != 1 or not etf[0][COLUMNS.index("tradable")]:
+                raise bs_source.DataUnavailable(f"{day} 缺少可交易沪深300ETF收盘")
+        elif len(etf) != 1:
+            raise bs_source.DataUnavailable(f"{day} 缺少核心 ETF {etf_code} 收盘")
+        db.execute(INSERT_BAR, etf[0])
     db.execute('UPDATE span SET "end"=?', (day,))
 
 
@@ -602,8 +756,36 @@ def _expected_factor_at(events, day):
     return factor
 
 
+def _expected_causal_factors(events, rows):
+    """按与 _read_prices 完全一致的因果基准校验规则计算全历史预期复权因子序列。"""
+    pos = 0
+    v_prev = 1.0
+    factor = 1.0
+    scale = 1.0
+    prev_raw_close = None
+    expected_by_day = {}
+    for idx, (day, close_px, pre_close_px, _stored_factor) in enumerate(rows):
+        if idx == 0:
+            while pos < len(events) and events[pos]["dividOperateDate"] <= day:
+                v_prev = bs_source._factor(events[pos])
+                factor = v_prev
+                pos += 1
+        else:
+            v_cur = None
+            while pos < len(events) and events[pos]["dividOperateDate"] <= day:
+                v_cur = bs_source._factor(events[pos])
+                pos += 1
+            if v_cur is not None:
+                raw_pre = float(pre_close_px) if pre_close_px is not None else None
+                factor, scale = _step_causal_factor(factor, v_prev, v_cur, scale, prev_raw_close, raw_pre)
+                v_prev = v_cur
+        expected_by_day[day] = factor
+        prev_raw_close = float(close_px) if close_px is not None else prev_raw_close
+    return expected_by_day
+
+
 def reconcile_recent_factors(path=DEFAULT_PATH, *, lookback_days=10):
-    """回查最近 N 个交易日供应商后复权因子是否修订；任一标的命中修订时按该股全史重算，避免窗口左边界产生伪跳空。"""
+    """回查最近 N 个交易日供应商后复权因子是否修订；任一标的命中修订时按该股全史因果重算，避免窗口左边界产生伪跳空。"""
     if type(lookback_days) is not int or lookback_days < 1:
         raise ValueError("lookback_days 须为正整数")
     with _research_session(path, require_existing=True) as db:
@@ -623,38 +805,27 @@ def reconcile_recent_factors(path=DEFAULT_PATH, *, lookback_days=10):
         detected_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
         updates = []
         notes = []
+        reconciled_expected = {}
         reconciled_events = {}
         with bs_source._session() as api:
             for code in codes:
                 events = bs_source._events(api, code, end_day)
-                recent_rows = db.execute(
-                    "SELECT date, close, back_adjust_factor FROM bars WHERE code=? AND date BETWEEN ? AND ? ORDER BY date",
-                    (code, start_day, end_day),
+                all_rows = db.execute(
+                    "SELECT date, close, previous_close, back_adjust_factor FROM bars WHERE code=? ORDER BY date",
+                    (code,),
                 ).fetchall()
-                pos = 0
-                expected = 1.0
-                has_mismatch = False
-                for day, _close_px, stored_factor in recent_rows:
-                    while pos < len(events) and events[pos]["dividOperateDate"] <= day:
-                        expected = bs_source._factor(events[pos])
-                        pos += 1
-                    if stored_factor is None or abs(float(stored_factor) - expected) > 1e-6:
-                        has_mismatch = True
-                        break
+                expected_map = _expected_causal_factors(events, all_rows)
+                has_mismatch = any(
+                    day >= start_day and (stored_factor is None or abs(float(stored_factor) - expected_map[day]) > 1e-6)
+                    for day, _c, _pc, stored_factor in all_rows
+                )
                 if not has_mismatch:
                     continue
                 # 仅以 lookback_days 做发现触发器；命中后必须对该标的全历史重算因子与复权收盘，严禁在左边界截断制造伪跳空。
                 reconciled_events[code] = events
-                all_rows = db.execute(
-                    "SELECT date, close, back_adjust_factor FROM bars WHERE code=? ORDER BY date",
-                    (code,),
-                ).fetchall()
-                pos = 0
-                expected = 1.0
-                for day, close_px, stored_factor in all_rows:
-                    while pos < len(events) and events[pos]["dividOperateDate"] <= day:
-                        expected = bs_source._factor(events[pos])
-                        pos += 1
+                reconciled_expected[code] = expected_map
+                for day, close_px, _pc, stored_factor in all_rows:
+                    expected = expected_map[day]
                     if stored_factor is None or abs(float(stored_factor) - expected) > 1e-6:
                         new_adj = round(float(close_px) * expected, 6) if close_px is not None else None
                         updates.append((expected, new_adj, day, code))
@@ -680,8 +851,9 @@ def reconcile_recent_factors(path=DEFAULT_PATH, *, lookback_days=10):
                     ).fetchone()
                     if before_row is None or at_row is None:
                         continue
-                    exp_before = _expected_factor_at(events, before_row[0])
-                    exp_at = _expected_factor_at(events, at_row[0])
+                    exp_map = reconciled_expected[code]
+                    exp_before = exp_map[before_row[0]]
+                    exp_at = exp_map[at_row[0]]
                     if abs(float(before_row[1]) - exp_before) > 1e-6 or abs(float(at_row[1]) - exp_at) > 1e-6:
                         raise RuntimeError(f"{code} 在 {start_day} 边界复权因子校验不一致，已回滚")
                     has_boundary_event = any(
@@ -799,6 +971,73 @@ def iter_sessions(db, start=None, end=None, *, bars_by_date=None):
     )
     has_ipo_free = bool(ipo_free)
     has_out_dates = bool(out_dates)
+    has_ind = (
+        db_backend.has_table(db, "industries")
+        and db.execute("SELECT 1 FROM industries LIMIT 1").fetchone() is not None
+    )
+    ind_by_code: dict[str, list[tuple[str, str]]] = {}
+    ind_cursor: dict[str, int] = {}
+    ind_active: dict[str, str | None] = {}
+    if has_ind:
+        for ic, ieff, iname in _raw_tuple_cursor(
+            db, "SELECT code,effective_date,industry FROM industries ORDER BY code,effective_date", ()
+        ):
+            if ic and iname:
+                ind_by_code.setdefault(str(ic), []).append((str(ieff), str(iname)))
+
+    has_fin = (
+        db_backend.has_table(db, "financials")
+        and db.execute("SELECT 1 FROM financials LIMIT 1").fetchone() is not None
+    )
+    fin_by_code: dict[str, list[tuple]] = {}
+    fin_cursor: dict[str, int] = {}
+    fin_best: dict[str, tuple[tuple[str, str], tuple]] = {}
+    if has_fin:
+        for fc, fstat, fpub, froe, frev_yoy, fni_yoy, fpni_yoy in _raw_tuple_cursor(
+            db,
+            "SELECT code,stat_date,pub_date,roe_ytd_pct,revenue_yoy_pct,net_profit_yoy_pct,parent_profit_yoy_pct "
+            "FROM financials ORDER BY code,pub_date,stat_date",
+            (),
+        ):
+            if fc and fpub and fstat:
+                fin_by_code.setdefault(str(fc), []).append(
+                    (str(fpub), str(fstat), froe, frev_yoy, fpni_yoy if fpni_yoy is not None else fni_yoy)
+                )
+
+    def _enrich_bar_pit(code: str, day_str: str, target_bar: dict) -> None:
+        if has_ind:
+            timeline = ind_by_code.get(code)
+            if timeline:
+                pos = ind_cursor.get(code, 0)
+                cur_val = ind_active.get(code)
+                while pos < len(timeline) and timeline[pos][0] <= day_str:
+                    cur_val = timeline[pos][1]
+                    pos += 1
+                ind_cursor[code] = pos
+                ind_active[code] = cur_val
+                if cur_val is not None:
+                    target_bar["industry"] = cur_val
+        if has_fin:
+            ftimeline = fin_by_code.get(code)
+            if ftimeline:
+                fpos = fin_cursor.get(code, 0)
+                best = fin_best.get(code)
+                while fpos < len(ftimeline) and ftimeline[fpos][0] <= day_str:
+                    rec = ftimeline[fpos]
+                    cand_key = (rec[1], rec[0])
+                    if best is None or cand_key >= best[0]:
+                        best = (cand_key, rec)
+                    fpos += 1
+                fin_cursor[code] = fpos
+                if best is not None:
+                    fin_best[code] = best
+                    rec = best[1]
+                    target_bar["financial_pub_date"] = rec[0]
+                    target_bar["financial_stat_date"] = rec[1]
+                    target_bar["roe_ytd_pct"] = rec[2]
+                    target_bar["revenue_yoy"] = rec[3]
+                    target_bar["net_profit_yoy"] = rec[4]
+
     if bars_by_date is None:
         bars_by_date = {}
         cur_day = None
@@ -855,6 +1094,8 @@ def iter_sessions(db, start=None, end=None, *, bars_by_date=None):
                     b["name"] = n
                     free_days = ipo_free.get(c)
                     b["unbounded_ipo"] = free_days is not None and day in free_days
+                    if has_ind or has_fin:
+                        _enrich_bar_pit(c, day, b)
                     stocks.append(b)
         else:
             stocks = []
@@ -864,6 +1105,8 @@ def iter_sessions(db, start=None, end=None, *, bars_by_date=None):
                     b = q.copy()
                     b["name"] = n
                     b["unbounded_ipo"] = False
+                    if has_ind or has_fin:
+                        _enrich_bar_pit(c, day, b)
                     stocks.append(b)
 
         if len(seen) == len(members):
@@ -929,4 +1172,359 @@ def iter_sessions(db, start=None, end=None, *, bars_by_date=None):
             "delisted_details": delisted_details,
             "tracking_missing": tracking_missing,
         }
+
+
+def _quarter_end_iso(year: int, quarter: int) -> str:
+    quarter_ends = ((3, 31), (6, 30), (9, 30), (12, 31))
+    return date(year, *quarter_ends[quarter - 1]).isoformat()
+
+
+def _quarter_pairs_between(start_iso: str, end_iso: str) -> list[tuple[int, int]]:
+    sd = date.fromisoformat(start_iso)
+    ed = date.fromisoformat(end_iso)
+    pairs: list[tuple[int, int]] = []
+    for y in range(sd.year, ed.year + 1):
+        for q in (1, 2, 3, 4):
+            pe = _quarter_end_iso(y, q)
+            if start_iso <= pe <= end_iso:
+                pairs.append((y, q))
+    return pairs
+
+
+def _collect_industry_transitions(api, code: str, check_dates: list[str]) -> list[tuple[str, str, str, str, str]]:
+    """按周锚点稀疏探测 + 递归二分定位行业切换生效日，最小化 RPC 并严格杜绝前视回填。"""
+    if not check_dates:
+        return []
+    memo: dict[int, tuple[str, str, str] | None] = {}
+
+    def _probe(idx: int) -> tuple[str, str, str] | None:
+        if idx not in memo:
+            memo[idx] = bs_source.fetch_industry_at(api, code, check_dates[idx])
+        return memo[idx]
+
+    n = len(check_dates)
+    if n <= 4:
+        anchors = list(range(n))
+    else:
+        anchors = sorted({0, (n - 1) // 3, ((n - 1) * 2) // 3, n - 1})
+
+    def _key(val: tuple[str, str, str] | None) -> tuple[str, str] | None:
+        return (val[1], val[2]) if val is not None else None
+
+    def _bisect_pair(lo: int, hi: int) -> None:
+        if hi - lo <= 1:
+            return
+        if _key(_probe(lo)) == _key(_probe(hi)):
+            return
+        mid = (lo + hi) // 2
+        _probe(mid)
+        _bisect_pair(lo, mid)
+        _bisect_pair(mid, hi)
+
+    for idx in anchors:
+        _probe(idx)
+    for i in range(len(anchors) - 1):
+        _bisect_pair(anchors[i], anchors[i + 1])
+
+    observed = sorted(
+        (val for val in memo.values() if val is not None and val[1]),
+        key=lambda x: x[0],
+    )
+    transitions: list[tuple[str, str, str, str, str]] = []
+    last_pair: tuple[str, str] | None = None
+    for eff, ind, cls_name in observed:
+        pair = (ind, cls_name)
+        if pair == last_pair:
+            continue
+        transitions.append((code, eff, ind, cls_name, "BaoStock query_stock_industry"))
+        last_pair = pair
+    return transitions
+
+
+def _compute_revenue_yoy(rows_by_yq: dict[tuple[int, int], list[dict]]) -> None:
+    """按严格 pub_date <= 当前报告披露日口径计算营收同比，防止事后重述泄露。"""
+    for (y, q), cur_rows in rows_by_yq.items():
+        prev_rows = rows_by_yq.get((y - 1, q), ())
+        for row in cur_rows:
+            cur_rev = row["mb_revenue_yuan"]
+            if cur_rev is None:
+                row["revenue_yoy_pct"] = None
+                continue
+            eligible = [
+                pr for pr in prev_rows
+                if pr["pub_date"] <= row["pub_date"] and pr["mb_revenue_yuan"] is not None and pr["mb_revenue_yuan"] > 0.0
+            ]
+            if not eligible:
+                row["revenue_yoy_pct"] = None
+                continue
+            base_rev = max(eligible, key=lambda pr: pr["pub_date"])["mb_revenue_yuan"]
+            row["revenue_yoy_pct"] = round((cur_rev / base_rev - 1.0) * 100.0, 6)
+
+
+def enrich_research(
+    path=DEFAULT_PATH,
+    *,
+    etfs: bool = True,
+    industries: bool = True,
+    financials: bool = True,
+    max_items: int | None = None,
+) -> dict:
+    """可断点续跑地补齐 6 大核心 ETF 日线、按生效日对齐的行业变更史与按 pubDate 对齐的季报指标。"""
+    if max_items is not None and (type(max_items) is not int or max_items < 1):
+        raise ValueError("max_items 须为正整数")
+    with _research_session(path, require_existing=True) as db:
+        _setup(db)
+        start, end, warmup = _require_ready(db)
+        trading = {r[0] for r in db.execute("SELECT date FROM calendar")}
+        now_iso = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+
+        pending_etfs: list[str] = []
+        if etfs:
+            with db:
+                db.executemany(
+                    "INSERT INTO symbols(code, done) VALUES(?, 0) ON CONFLICT(code) DO NOTHING",
+                    ((c,) for c in CORE_ETF_CODES),
+                )
+            for c in CORE_ETF_CODES:
+                row = db.execute("SELECT done FROM symbols WHERE code=?", (c,)).fetchone()
+                has_start = db.execute(
+                    "SELECT 1 FROM bars WHERE code=? AND date>=? LIMIT 1", (c, start)
+                ).fetchone()
+                if row is None or int(row[0]) == 0 or has_start is None:
+                    pending_etfs.append(c)
+
+        etf_set = set(CORE_ETF_CODES)
+        stock_codes = [
+            r[0]
+            for r in db.execute("SELECT code FROM symbols WHERE done=1 ORDER BY code").fetchall()
+            if r[0] not in etf_set
+        ]
+        ind_done = {
+            r[0]
+            for r in db.execute(
+                "SELECT code FROM enrichment_state WHERE scope='industry' AND through_date>=?",
+                (end,),
+            ).fetchall()
+        }
+        fin_done = {
+            r[0]
+            for r in db.execute(
+                "SELECT code FROM enrichment_state WHERE scope='financials' AND through_date>=?",
+                (end,),
+            ).fetchall()
+        }
+        pending_ind = [c for c in stock_codes if c not in ind_done] if industries else []
+        pending_fin = [c for c in stock_codes if c not in fin_done] if financials else []
+
+        if not pending_etfs and not pending_ind and not pending_fin:
+            return coverage(db)
+
+        tasks = 0
+        dirty = False
+        bar_upsert = INSERT_BAR + " ON CONFLICT(date, code) DO NOTHING"
+        ind_upsert = """
+            INSERT INTO industries(code,effective_date,industry,classification,source) VALUES(?,?,?,?,?)
+            ON CONFLICT(code,effective_date) DO UPDATE SET
+                industry=excluded.industry, classification=excluded.classification, source=excluded.source
+        """
+        fin_upsert = """
+            INSERT INTO financials(
+                code,stat_date,pub_date,roe_ytd_pct,gp_margin_pct,np_margin_pct,
+                net_profit_yuan,mb_revenue_yuan,revenue_yoy_pct,net_profit_yoy_pct,
+                parent_profit_yoy_pct,eps_yoy_pct,equity_yoy_pct
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(code,stat_date,pub_date) DO UPDATE SET
+                roe_ytd_pct=excluded.roe_ytd_pct, gp_margin_pct=excluded.gp_margin_pct,
+                np_margin_pct=excluded.np_margin_pct, net_profit_yuan=excluded.net_profit_yuan,
+                mb_revenue_yuan=excluded.mb_revenue_yuan, revenue_yoy_pct=excluded.revenue_yoy_pct,
+                net_profit_yoy_pct=excluded.net_profit_yoy_pct, parent_profit_yoy_pct=excluded.parent_profit_yoy_pct,
+                eps_yoy_pct=excluded.eps_yoy_pct, equity_yoy_pct=excluded.equity_yoy_pct
+        """
+        state_upsert = """
+            INSERT INTO enrichment_state(code,scope,through_date,updated_at) VALUES(?,?,?,?)
+            ON CONFLICT(code,scope) DO UPDATE SET
+                through_date=excluded.through_date, updated_at=excluded.updated_at
+        """
+
+        try:
+            with bs_source._session() as api:
+                for etf_code in pending_etfs:
+                    rows = list(_read_prices(api, etf_code, warmup, end, trading))
+                    if not rows:
+                        raise bs_source.DataUnavailable(f"未取得核心 ETF {etf_code} 在研究期内的任何行情")
+                    with db:
+                        db.executemany(bar_upsert, rows)
+                        db.execute("UPDATE symbols SET done=1 WHERE code=?", (etf_code,))
+                    dirty = True
+                    tasks += 1
+                    if max_items is not None and tasks >= max_items:
+                        break
+
+                if (max_items is None or tasks < max_items) and (pending_ind or pending_fin):
+                    bar_bounds = {
+                        r[0]: (str(r[1]), str(r[2]))
+                        for r in db.execute("SELECT code, MIN(date), MAX(date) FROM bars GROUP BY code").fetchall()
+                    }
+                    week_anchors = sorted(
+                        {warmup, *(str(r[0]) for r in db.execute("SELECT DISTINCT anchor FROM weeks ORDER BY anchor").fetchall())}
+                    )
+                    ipo_map = {
+                        str(r[0]): str(r[1])
+                        for r in db.execute("SELECT code, ipo_date FROM securities").fetchall()
+                        if r[1]
+                    }
+
+                    for code in pending_ind:
+                        if max_items is not None and tasks >= max_items:
+                            break
+                        bounds = bar_bounds.get(code)
+                        if bounds is None:
+                            continue
+                        first_d, last_d = bounds
+                        check_dates = [d for d in week_anchors if first_d <= d <= last_d]
+                        if not check_dates or check_dates[0] != first_d:
+                            check_dates.insert(0, first_d)
+                        if check_dates[-1] != last_d:
+                            check_dates.append(last_d)
+                        transitions = _collect_industry_transitions(api, code, check_dates)
+                        with db:
+                            if transitions:
+                                db.executemany(ind_upsert, transitions)
+                            db.execute(state_upsert, (code, "industry", end, now_iso))
+                        dirty = True
+                        tasks += 1
+
+                    if max_items is None or tasks < max_items:
+                        q_start = (date.fromisoformat(warmup) - timedelta(days=400)).isoformat()
+                        all_quarters = _quarter_pairs_between(q_start, end)
+                        for code in pending_fin:
+                            if max_items is not None and tasks >= max_items:
+                                break
+                            bounds = bar_bounds.get(code)
+                            if bounds is None:
+                                continue
+                            _first_d, last_d = bounds
+                            ipo_iso = ipo_map.get(code, "")
+                            ipo_floor = (date.fromisoformat(ipo_iso) - timedelta(days=370)).isoformat() if ipo_iso else ""
+                            rows_by_yq: dict[tuple[int, int], list[dict]] = {}
+                            for y, q in all_quarters:
+                                pe = _quarter_end_iso(y, q)
+                                if pe > last_d or (ipo_floor and pe < ipo_floor):
+                                    continue
+                                rows_by_yq[(y, q)] = bs_source.fetch_quarter_financials(api, code, y, q)
+                            _compute_revenue_yoy(rows_by_yq)
+                            fin_tuples = [
+                                tuple(item[col] for col in FINANCIAL_COLUMNS)
+                                for q_rows in rows_by_yq.values()
+                                for item in q_rows
+                            ]
+                            with db:
+                                if fin_tuples:
+                                    db.executemany(fin_upsert, fin_tuples)
+                                db.execute(state_upsert, (code, "financials", end, now_iso))
+                            dirty = True
+                            tasks += 1
+        finally:
+            if dirty:
+                with db:
+                    _publish(db)
+        return coverage(db)
+
+
+def _quote_col(col: str) -> str:
+    return f'"{col}"' if col == "end" else col
+
+
+def _sqlite_has_table(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+
+def _copy_sqlite_research_table(
+    src: sqlite3.Connection,
+    dst: db_backend.PgConnection,
+    table: str,
+    columns: tuple[str, ...],
+) -> int:
+    if not _sqlite_has_table(src, table):
+        return 0
+    src_cols = {str(r[1]) for r in src.execute(f"PRAGMA table_info({table})").fetchall()}
+    eff_cols = tuple(c for c in columns if c in src_cols)
+    if not eff_cols:
+        return 0
+    col_sql = ", ".join(_quote_col(c) for c in eff_cols)
+    placeholders = ", ".join("?" for _ in eff_cols)
+    sql = f"INSERT INTO research.{table}({col_sql}) VALUES({placeholders})"
+    total = 0
+    batch: list[tuple] = []
+    for row in src.execute(f"SELECT {col_sql} FROM {table}"):
+        batch.append(tuple(row))
+        if len(batch) >= 2000:
+            dst.executemany(sql, batch)
+            total += len(batch)
+            batch.clear()
+    if batch:
+        dst.executemany(sql, batch)
+        total += len(batch)
+    return total
+
+
+def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
+    """将已就绪的本地 SQLite 研究库在单一 PostgreSQL 事务内原子替换同步至 research.* 并核对版本指纹。"""
+    src_path = Path(source_sqlite).expanduser().resolve()
+    if not src_path.is_file():
+        raise ValueError(f"未找到源研究库文件：{src_path}")
+    if not db_backend.is_postgres_target(pg_target):
+        raise ValueError("目标必须是 PostgreSQL 连接")
+    ro_uri = src_path.as_uri() + ("?mode=ro&immutable=1" if not Path(str(src_path) + "-wal").exists() else "?mode=ro")
+    with closing(sqlite3.connect(ro_uri, uri=True, timeout=30)) as rsrc:
+        rsrc.row_factory = sqlite3.Row
+        src_cov = coverage(rsrc)
+        if src_cov.get("status") != "ready":
+            raise ValueError("源 SQLite 研究库尚未就绪，拒绝同步至 PostgreSQL")
+        with db_backend.advisory_lock(pg_target, db_backend.RESEARCH_LOCK_KEY, non_blocking=False):
+            with closing(db_backend.connect(pg_target, research=True)) as pg:
+                db_backend.init_pg_research(pg)
+                bar_col_sql = ", ".join(COLUMNS)
+                with db_backend.transaction(pg):
+                    pg.execute(
+                        "TRUNCATE TABLE research.bars, research.build_state, research.extension, "
+                        "research.quality, research.span, research.calendar, research.weeks, "
+                        "research.members, research.symbols, research.securities, research.gap_notes, "
+                        "research.revision_notes, research.industries, research.financials, "
+                        "research.enrichment_state RESTART IDENTITY"
+                    )
+                    with pg._conn.cursor() as cur:
+                        with cur.copy(f"COPY research.bars({bar_col_sql}) FROM STDIN") as copy:
+                            for row in rsrc.execute(f"SELECT {bar_col_sql} FROM bars"):
+                                copy.write_row(tuple(row))
+                    for table, cols, _conflict in RESEARCH_SYNC_TABLES:
+                        _copy_sqlite_research_table(rsrc, pg, table, cols)
+                    max_rev_id = pg.execute("SELECT MAX(id) FROM research.revision_notes").fetchone()[0]
+                    if max_rev_id is None:
+                        pg.execute("SELECT setval(pg_get_serial_sequence('research.revision_notes', 'id'), 1, false)")
+                    else:
+                        pg.execute("SELECT setval(pg_get_serial_sequence('research.revision_notes', 'id'), ?, true)", (int(max_rev_id),))
+
+    with closing(open_research(pg_target)) as pg_res:
+        pg_cov = coverage(pg_res)
+    if (
+        pg_cov.get("status") != "ready"
+        or pg_cov.get("rows") != src_cov.get("rows")
+        or pg_cov.get("revision") != src_cov.get("revision")
+    ):
+        raise RuntimeError(
+            f"PostgreSQL 研究库同步校验失败：source=({src_cov.get('rows')},{src_cov.get('revision')}) "
+            f"pg=({pg_cov.get('rows')},{pg_cov.get('revision')})"
+        )
+    return {
+        "status": "ready",
+        "start": pg_cov.get("start"),
+        "end": pg_cov.get("end"),
+        "rows": pg_cov.get("rows"),
+        "revision": pg_cov.get("revision"),
+        "core_etfs_ready": pg_cov.get("core_etfs_ready"),
+        "industry_symbols": pg_cov.get("industry_symbols"),
+        "financial_symbols": pg_cov.get("financial_symbols"),
+        "financial_rows": pg_cov.get("financial_rows"),
+    }
 

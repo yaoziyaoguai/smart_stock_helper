@@ -1472,6 +1472,43 @@ def init_pg_research(db: PgConnection) -> None:
             """
             CREATE INDEX IF NOT EXISTS idx_bars_code_date ON research.bars(code, date)
             """,
+            """
+            CREATE TABLE IF NOT EXISTS research.industries(
+                code TEXT NOT NULL,
+                effective_date TEXT NOT NULL,
+                industry TEXT NOT NULL,
+                classification TEXT NOT NULL,
+                source TEXT NOT NULL,
+                PRIMARY KEY(code, effective_date)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.financials(
+                code TEXT NOT NULL,
+                stat_date TEXT NOT NULL,
+                pub_date TEXT NOT NULL,
+                roe_ytd_pct DOUBLE PRECISION,
+                gp_margin_pct DOUBLE PRECISION,
+                np_margin_pct DOUBLE PRECISION,
+                net_profit_yuan DOUBLE PRECISION,
+                mb_revenue_yuan DOUBLE PRECISION,
+                revenue_yoy_pct DOUBLE PRECISION,
+                net_profit_yoy_pct DOUBLE PRECISION,
+                parent_profit_yoy_pct DOUBLE PRECISION,
+                eps_yoy_pct DOUBLE PRECISION,
+                equity_yoy_pct DOUBLE PRECISION,
+                PRIMARY KEY(code, stat_date, pub_date)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.enrichment_state(
+                code TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                through_date TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(code, scope)
+            )
+            """,
         )
         for sql in statements:
             db.execute(sql)

@@ -1036,6 +1036,88 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual((int(chk[0]), int(chk[1])), (1, 0))
 
+    def test_sync_sqlite_research_to_pg_with_enrichment_and_etf_backtest(self) -> None:
+        """验证 SQLite 研究库（含 6 核心 ETF + PIT 行业 + PIT 季报）原子替换同步至 PG 且驱动 ETF/行业上限回测。"""
+        from datetime import date, timedelta
+        import quant_auto
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sq_path = Path(tmp) / "research.sqlite3"
+            days: list[str] = []
+            d = date(2024, 1, 2)
+            while len(days) < 100:
+                if d.weekday() < 5:
+                    days.append(d.isoformat())
+                d += timedelta(days=1)
+
+            with closing(sqlite3.connect(sq_path)) as sdb:
+                research_history._setup(sdb)
+                start_d, end_d = days[30], days[-1]
+                sdb.execute("INSERT INTO span VALUES(?,?,?)", (start_d, end_d, days[0]))
+                for idx, day in enumerate(days):
+                    dt = date.fromisoformat(day)
+                    wk = (dt - timedelta(days=dt.weekday())).isoformat()
+                    prev_d = days[idx - 1] if idx > 0 else None
+                    sdb.execute("INSERT INTO calendar VALUES(?,?,?)", (day, prev_d, wk))
+                    if day >= start_d:
+                        sdb.execute("INSERT INTO weeks(week,anchor,stamp) VALUES(?,?,?) ON CONFLICT(week) DO NOTHING", (wk, day, day))
+                for wk, stamp in sdb.execute("SELECT week, stamp FROM weeks").fetchall():
+                    for c, nm in (("sh.600036", "招商银行"), ("sh.600519", "贵州茅台")):
+                        sdb.execute("INSERT INTO members VALUES(?,?,?)", (stamp, c, nm))
+                all_codes = [*research_history.CORE_ETF_CODES, "sh.600036", "sh.600519"]
+                sdb.executemany("INSERT INTO symbols VALUES(?, 1)", [(c,) for c in all_codes])
+                bar_rows = []
+                for idx, day in enumerate(days):
+                    for c_idx, c in enumerate(all_codes):
+                        px = round(10.0 + c_idx * 2.0 + idx * (0.04 + c_idx * 0.01), 3)
+                        bar_rows.append((day, c, px, px + 0.1, px - 0.1, px, px, px, 1.0, 1e7, 1e5, 1.5, 12.0, 1.5, 1, 0))
+                sdb.executemany(research_history.INSERT_BAR, bar_rows)
+                sdb.executemany(
+                    "INSERT INTO industries VALUES(?,?,?,?,?)",
+                    [
+                        ("sh.600036", days[0], "J66货币金融服务", "证监会行业分类", "test"),
+                        ("sh.600519", days[0], "J66货币金融服务", "证监会行业分类", "test"),
+                    ],
+                )
+                sdb.executemany(
+                    "INSERT INTO financials VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        ("sh.600036", "2023-12-31", days[5], 12.0, 50.0, 30.0, 1e9, 3e9, 10.0, 12.0, 12.5, 12.0, 8.0),
+                        ("sh.600519", "2023-12-31", days[5], 24.0, 90.0, 50.0, 2e9, 4e9, 15.0, 18.0, 18.5, 18.0, 12.0),
+                    ],
+                )
+                research_history._publish(sdb)
+                sdb.commit()
+                sdb.row_factory = sqlite3.Row
+                src_cov = research_history.coverage(sdb)
+
+            # 首次同步与二次幂等原子替换
+            res1 = research_history.sync_sqlite_research_to_pg(sq_path, self.dsn)
+            res2 = research_history.sync_sqlite_research_to_pg(sq_path, self.dsn)
+            self.assertEqual(res1["revision"], src_cov["revision"])
+            self.assertEqual(res2["revision"], src_cov["revision"])
+            self.assertEqual(res2["core_etfs_ready"], 6)
+            self.assertEqual(res2["industry_symbols"], 2)
+            self.assertEqual(res2["financial_symbols"], 2)
+
+            quant_auto.invalidate_quant_caches()
+            with closing(db_backend.connect(self.dsn)) as pg_db:
+                etf_bt = quant_auto.run_portfolio_backtest(
+                    pg_db, "etf_rotation", initial_cash=500_000.0
+                )
+                self.assertEqual(etf_bt["data_source"], "research_pg")
+                self.assertEqual(etf_bt["universe_mode"], "etf_fixed")
+                self.assertFalse(etf_bt["has_survivorship_bias"])
+                self.assertEqual(etf_bt["covered_symbol_count"], 6)
+                self.assertEqual(etf_bt["period_start"], start_d)
+
+                aa_bt = quant_auto.run_portfolio_backtest(
+                    pg_db, "adaptive_alpha", pool="hs300", params={"industry_cap_pct": 45.0}, initial_cash=500_000.0
+                )
+                self.assertEqual(aa_bt["data_source"], "research_pg")
+                self.assertTrue(aa_bt["industry_cap_historical_covered"])
+                self.assertGreater(aa_bt["industry_cap_applied_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

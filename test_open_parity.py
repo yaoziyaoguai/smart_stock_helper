@@ -494,8 +494,8 @@ class OpeningParity(unittest.TestCase):
         days = _weekdays(prior.trade_date, 40)
         for code, q in day_two.quotes.items():
             yesterday = prior.quotes[code]['price']
-            # 刻意保持黄金 ETF 在 MA20 上方，构造保留一仓、换一仓的场景。
-            closing = round(yesterday * {'sh.510300': 0.93, 'sh.510500': 1.09, 'sh.518880': 1.04}.get(code, 1), 3)
+            # 刻意保持黄金 ETF 在 MA60 上方，温和压低红利 ETF 并小幅拉升中证500，构造保留一仓、等换一仓且不触发高波国债余仓的场景。
+            closing = round(yesterday * {'sh.510880': 0.94, 'sh.510300': 0.96, 'sh.510500': 1.04, 'sh.518880': 1.02}.get(code, 1), 3)
             q.update(price=closing, prev_close=yesterday, tradable=True)
             day_two.bars_by_code[code] = prior.bars_by_code[code] + [dict(
                 day_two.bars_by_code[code][-1], close=closing, previous_close=yesterday,
@@ -507,7 +507,7 @@ class OpeningParity(unittest.TestCase):
                 bot = qa.create_bot(self.db, args, feed=prior)
                 after_buy = qa.sync_bot(self.db, bot['id'], feed=day_two)
                 self.assertEqual({(s['code'], s['side']) for s in after_buy['pending_signals']},
-                                 {('sh.510300', 'sell'), ('sh.510500', 'buy')})
+                                 {('sh.510880', 'sell'), ('sh.510500', 'buy')})
                 later = QuantFakeFeed()
                 later.trade_date = days[2]
                 later.now_dt = datetime.fromisoformat(days[2] + 'T10:00:00+08:00')
@@ -540,6 +540,74 @@ class OpeningParity(unittest.TestCase):
                 if fills:
                     self.assertEqual(fills[-1]['cash_after_fen'], round(observed['cash'] * 100))
                 print('rotation missing', missing, json.dumps(fills, ensure_ascii=False))
+
+    def test_etf_rotation_vol_cap_safe_haven_third_slot_matches_backtest_to_the_cent(self):
+        """高波风险 ETF 触发目标波动率控仓时，2 只风险仓 + 国债避险第 3 仓须与零滑点回测逐笔按分一致。"""
+        prior = QuantFakeFeed()
+        opening = QuantFakeFeed(extra_day=True)
+        replay = QuantFakeFeed()
+        days = _weekdays(prior.trade_date, 40)
+        # 给所有风险 ETF 注入交替 ±2.5% 波动且整体向上（确保年化波动率明显高于 15%，触发国债余仓避险）。
+        for code in ('sh.518880', 'sh.510880', 'sh.510300', 'sh.510500', 'sz.159915'):
+            bars = [dict(b) for b in prior.bars_by_code[code]]
+            base_tail = bars[-30:]
+            start_px = base_tail[0]['close']
+            for i, b in enumerate(base_tail):
+                if i == 0:
+                    continue
+                swing = 1.028 if (i % 2 == 1) else 0.976
+                prev_c = base_tail[i - 1]['close']
+                new_c = round(prev_c * swing * 1.001, 3)
+                b.update(open=round(prev_c, 3), high=round(max(prev_c, new_c) * 1.005, 3),
+                         low=round(min(prev_c, new_c) * 0.995, 3), close=new_c, previous_close=prev_c)
+            last_c = base_tail[-1]['close']
+            prev_c = base_tail[-2]['close']
+            prior.bars_by_code[code] = bars
+            prior.quotes[code].update(price=last_c, prev_close=prev_c, tradable=True)
+        opening.trade_date = days[1]
+        opening.now_dt = datetime.fromisoformat(days[1] + 'T10:00:00+08:00')
+        for code, _name, _role in qa.CORE_ETFS:
+            prev_c = prior.quotes[code]['price']
+            op_px = round(prev_c * 1.002, 3)
+            low, high = market_feed.calc_price_limits(code, prev_c, day=days[1])
+            opening.quotes[code].update(
+                quote_at=days[1] + ' 09:30:00', trade_date=days[1], open=op_px, prev_close=prev_c,
+                price=op_px, high=op_px, low=op_px, limit_up=high, limit_down=low, tradable=True,
+            )
+            rbars = [dict(b) for b in prior.bars_by_code[code]]
+            for d in days[1:]:
+                rbars.append(dict(rbars[-1], date=d, open=op_px, high=op_px, low=op_px, close=op_px,
+                                  previous_close=prev_c, volume=10000, tradable=True, price_basis='raw'))
+            replay.bars_by_code[code] = rbars
+
+        qa.invalidate_quant_caches()
+        args = dict(strategy_id='etf_rotation', params=dict(max_positions=2, rebalance_days=20), initial_cash=500_000.0)
+        bot = qa.create_bot(self.db, args, feed=prior)
+        pending_codes = {s['code'] for s in bot['pending_signals'] if s['side'] == 'buy'}
+        self.assertEqual(len(pending_codes), 3, f'预期 2 风险 + 1 国债，实际={pending_codes}')
+        self.assertIn(qa.SAFE_HAVEN_ETF, pending_codes)
+
+        synced = qa.sync_bot(self.db, bot['id'], feed=opening)
+        self.assertEqual(len(synced['orders']), 3)
+        self.assertIn(qa.SAFE_HAVEN_ETF, {o['code'] for o in synced['orders']})
+
+        bt = qa.run_portfolio_backtest(self.db, **args, slippage_bps=0, lookback_days=40, feed=replay)
+        fills = [t for t in reversed(bt['recent_trades']) if t['trade_date'] == days[1]]
+        orders = [o for o in reversed(synced['orders']) if o['trade_date'] == days[1]]
+        self.assertEqual(len(fills), 3)
+        self.assertEqual(len(orders), 3)
+        self.assertIn(qa.SAFE_HAVEN_ETF, {f['code'] for f in fills})
+        for fill, order in zip(fills, orders, strict=True):
+            for key in ('signal_date', 'trade_date', 'code', 'side', 'quantity', 'amount', 'fee'):
+                self.assertEqual(fill[key], order[key])
+            self.assertEqual(fill['price'], order['exec_price'])
+            sig = next(s for s in synced['signals'] if s['order_id'] == order['id'])
+            self.assertEqual(fill['budget_fen'], sig['budget_fen'])
+        self.assertEqual(fills[-1]['cash_after_fen'], round(synced['cash'] * 100))
+        # 同时验证 current_signals 不再被 max_positions=2 截断：截止到高波信号日（days[0]）应返回全部 3 条。
+        bt_at_sig = qa.run_portfolio_backtest(self.db, **args, slippage_bps=0, lookback_days=40, end_date=days[0], feed=replay)
+        self.assertEqual(len(bt_at_sig['current_signals']), 3)
+        self.assertIn(qa.SAFE_HAVEN_ETF, {s['code'] for s in bt_at_sig['current_signals']})
 
     def test_default_slippage_and_chart_limitations_are_disclosed(self):
         feed = QuantFakeFeed()

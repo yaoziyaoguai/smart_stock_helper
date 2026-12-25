@@ -374,3 +374,160 @@ class HistoryTests(unittest.TestCase):
         self.assertIs(type(row2[tr_idx]), int)
         self.assertIs(type(row2[st_idx]), int)
         self.assertEqual((row2[tr_idx], row2[st_idx]), (0, 1))
+
+    def test_enrich_research_etfs_pit_industry_bisect_and_pit_financials(self):
+        """断点续跑补齐 6 只核心 ETF、二分定位行业切换生效日与严格按 pubDate 对齐的季报指标。"""
+        start_d, end_d, next_d = "2024-12-12", "2024-12-16", "2024-12-17"
+        switch_day = "2024-12-13"
+
+        class EnrichVendor(Vendor):
+            def query_stock_industry(self, code, date):
+                if code == A:
+                    if date < switch_day:
+                        eff = date if date < "2024-12-09" else "2024-12-09"
+                        return Result([dict(updateDate=eff, code=code, code_name="浦发", industry="J66货币金融服务", industryClassification="证监会行业分类")])
+                    return Result([dict(updateDate=switch_day, code=code, code_name="浦发", industry="J67资本市场服务", industryClassification="证监会行业分类")])
+                eff = date if date < "2024-12-09" else "2024-12-09"
+                return Result([dict(updateDate=eff, code=code, code_name="平安", industry="J66货币金融服务", industryClassification="证监会行业分类")])
+
+            def query_profit_data(self, code, year, quarter):
+                q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[quarter]
+                stat = f"{year}-{q_end}"
+                # 构造 A 在 2024Q3 披露日 2024-12-13；2024Q4 披露晚于研究期；2023Q3 提供营收同比基准
+                if code == A and (year, quarter) == (2023, 3):
+                    return Result([dict(code=code, pubDate="2023-10-28", statDate=stat, roeAvg="0.10", gpMargin="0.50", npMargin="0.30", netProfit="1000", MBRevenue="2000")])
+                if code == A and (year, quarter) == (2024, 3):
+                    return Result([dict(code=code, pubDate="2024-12-13", statDate=stat, roeAvg="0.125", gpMargin="0.55", npMargin="0.32", netProfit="1200", MBRevenue="2500")])
+                if code == A and (year, quarter) == (2023, 4):
+                    return Result([dict(code=code, pubDate="2024-03-30", statDate=stat, roeAvg="0.14", gpMargin="0.52", npMargin="0.31", netProfit="1500", MBRevenue="")])
+                return Result([])
+
+            def query_growth_data(self, code, year, quarter):
+                q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[quarter]
+                stat = f"{year}-{q_end}"
+                if code == A and (year, quarter) == (2024, 3):
+                    return Result([dict(code=code, pubDate="2024-12-13", statDate=stat, YOYEquity="0.08", YOYAsset="0.07", YOYNI="0.15", YOYEPSBasic="0.14", YOYPNI="0.16")])
+                if code == A and (year, quarter) == (2023, 4):
+                    return Result([dict(code=code, pubDate="2024-03-30", statDate=stat, YOYEquity="0.05", YOYAsset="0.05", YOYNI="0.09", YOYEPSBasic="0.09", YOYPNI="0.10")])
+                return Result([])
+
+        v = EnrichVendor()
+        with (
+            patch.object(source, "_session", side_effect=lambda: nullcontext(v)),
+            patch.object(source, "_members", side_effect=self.members),
+        ):
+            base = h.build_research(self.path, start_d, end_d)
+            self.assertEqual((base["core_etfs_ready"], base["core_etfs_total"], base["industry_symbols"], base["financial_symbols"]), (1, 6, 0, 0))
+
+            # 分批续跑：先补 2 只 ETF（max_items=2）
+            p1 = h.enrich_research(self.path, etfs=True, industries=False, financials=False, max_items=2)
+            self.assertEqual(p1["core_etfs_ready"], 3)
+            self.assertNotEqual(p1["revision"], base["revision"])
+
+            # 再补齐全部 ETF、行业与季报
+            full = h.enrich_research(self.path, etfs=True, industries=True, financials=True)
+            self.assertEqual((full["core_etfs_ready"], full["industry_symbols"], full["financial_symbols"]), (6, 2, 1))
+            self.assertGreater(full["financial_rows"], 0)
+
+            with closing(h.open_research(self.path)) as db:
+                # 验证 2024-12-12 行业仍为 J66、季报仍为 2023Q4（不提前泄漏 12-13 的 J67 与 2024Q3）
+                # 2024-12-13 起行业切为 J67、季报切为 2024Q3（且归母净利同比 0.16->16.0%，营收同比 (2500/2000-1)*100=25.0%）
+                s_thu, s_fri, s_mon = list(h.iter_sessions(db))
+                a_thu = s_thu["stocks"][0]
+                a_fri = s_fri["stocks"][0]
+                self.assertEqual(a_thu["industry"], "J66货币金融服务")
+                self.assertEqual(a_thu["financial_stat_date"], "2023-12-31")
+                self.assertIsNone(a_thu["revenue_yoy"])  # 空 MBRevenue 绝不伪造 0
+                self.assertAlmostEqual(a_thu["net_profit_yoy"], 10.0, places=4)
+
+                self.assertEqual(a_fri["industry"], "J67资本市场服务")
+                self.assertEqual(a_fri["financial_stat_date"], "2024-09-30")
+                self.assertAlmostEqual(a_fri["net_profit_yoy"], 16.0, places=4)
+                self.assertAlmostEqual(a_fri["revenue_yoy"], 25.0, places=4)
+                self.assertEqual(s_mon["stocks"][0]["code"], B)
+                self.assertEqual(s_mon["stocks"][0]["industry"], "J66货币金融服务")
+
+                # 回归：未变更时再次 enrich 幂等不增发新请求
+                v.calls.clear()
+                idem = h.enrich_research(self.path)
+                self.assertEqual(idem["revision"], full["revision"])
+                self.assertEqual(v.calls, [])
+
+                # 扩展 1 个交易日时，全部 6 只已跟踪核心 ETF 同步更新
+                ext = h.extend_research(self.path, next_d)
+                self.assertEqual(ext["end"], next_d)
+                self.assertEqual(ext["core_etfs_ready"], 6)
+                with closing(h.open_research(self.path)) as db2:
+                    cnt = db2.execute(
+                        f"SELECT COUNT(*) FROM bars WHERE date=? AND code IN ({','.join('?' for _ in h.CORE_ETF_CODES)})",
+                        (next_d, *h.CORE_ETF_CODES),
+                    ).fetchone()[0]
+                    self.assertEqual(int(cnt), 6)
+
+    def test_missing_prehistory_vendor_factor_jump_is_causally_chained_and_reconcile_safe(self):
+        """复现 sh.510500 缺失早期历史折算基准的 BaoStock 缺陷：因果链式修复并保证 extend 与 reconcile 不回退。"""
+        d1, d2, d3, d4 = "2024-05-16", "2024-05-17", "2024-05-20", "2024-05-21"
+        etf = "sh.510500"
+        raw_bars = {
+            d1: ("5.555", "5.560", "5.500", "5.513", "5.539"),
+            d2: ("5.439", "5.510", "5.420", "5.504", "5.426"),
+            d3: ("5.500", "5.550", "5.490", "5.520", str(round(5.504 / (0.331600 / 0.326220), 6))),
+            d4: ("5.520", "5.560", "5.500", "5.530", str(round(5.520 / (0.334090 / 0.331600), 6))),
+        }
+        all_events = [
+            dict(code=etf, dividOperateDate=d2, backAdjustFactor="0.326220"),
+            dict(code=etf, dividOperateDate=d3, backAdjustFactor="0.331600"),
+            dict(code=etf, dividOperateDate=d4, backAdjustFactor="0.334090"),
+        ]
+
+        class BrokenBaselineVendor(Vendor):
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                if code == etf:
+                    rows = []
+                    for day in trading(start_date, end_date):
+                        op, hi, lo, cl, pc = raw_bars.get(day, ("5.513", "5.550", "5.500", "5.513", "5.513"))
+                        rows.append(dict(
+                            code=code, date=day, open=op, high=hi, low=lo, close=cl, preclose=pc,
+                            volume="10000", tradestatus="1", isST="0", adjustflag="3",
+                            amount="55000", turn="1.0", peTTM="", pbMRQ="",
+                        ))
+                    return Result(rows)
+                return super().query_history_k_data_plus(code, fields, start_date, end_date, frequency, adjustflag)
+
+            def query_adjust_factor(self, code, start_date, end_date):
+                if code == etf:
+                    return Result([e for e in all_events if start_date <= e["dividOperateDate"] <= end_date])
+                return Result([])
+
+            def query_daily_history_k_AStock(self, date):
+                return Result([quote(A, date), quote(B, date)])
+
+        v = BrokenBaselineVendor()
+        with (
+            patch.object(source, "_session", side_effect=lambda: nullcontext(v)),
+            patch.object(source, "_members", return_value=({A: "浦发银行"}, "2024-05-13")),
+        ):
+            h.build_research(self.path, d1, d3)
+            h.enrich_research(self.path, etfs=True, industries=False, financials=False)
+            with closing(h.open_research(self.path)) as db:
+                got = {
+                    r[0]: r[1]
+                    for r in db.execute(
+                        "SELECT date, back_adjust_factor FROM bars WHERE code=? AND date IN (?,?,?) ORDER BY date",
+                        (etf, d1, d2, d3),
+                    ).fetchall()
+                }
+            self.assertAlmostEqual(got[d1], 1.0, places=6)
+            self.assertAlmostEqual(got[d2], round(5.513 / 5.426, 6), places=6)
+            # 后续事件沿用修复比例 scale 连续推进，不发生任何回退或暴跌跳空
+            self.assertAlmostEqual(got[d3], round(got[d2] * (0.331600 / 0.326220), 6), places=5)
+
+            # reconcile_recent_factors 与因果规则一致，不得把已修复序列改回脏值 0.32622
+            rec = h.reconcile_recent_factors(self.path, lookback_days=3)
+            self.assertEqual(rec["updated"], 0)
+
+            # extend_research 到 d4（再次除息），检查因子延续修复后比例而非跳回 0.33409
+            h.extend_research(self.path, d4)
+            with closing(h.open_research(self.path)) as db:
+                f_d4 = db.execute("SELECT back_adjust_factor FROM bars WHERE code=? AND date=?", (etf, d4)).fetchone()[0]
+            self.assertAlmostEqual(f_d4, round(got[d3] * (0.334090 / 0.331600), 6), places=5)

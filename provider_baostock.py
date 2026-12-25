@@ -153,6 +153,92 @@ def collect_finance(code: str, asof: str) -> dict:
             "report": report}
 
 
+def fetch_industry_at(bs, code: str, day: str) -> tuple[str, str, str] | None:
+    """在已登录会话内按指定日期查询证券行业归属，严防未来分类回填。"""
+    if not re.fullmatch(r"(sh|sz)\.[0-9]{6}", code):
+        raise ValueError("行业查询需要沪深证券代码")
+    target = _date(day).isoformat()
+    if not hasattr(bs, "query_stock_industry"):
+        raise DataUnavailable("当前上游未提供 query_stock_industry 接口")
+    rows = list(_rows(bs.query_stock_industry(code=code, date=target), f"{code} 行业分类"))
+    if not rows:
+        return None
+    if len(rows) > 1:
+        raise DataUnavailable(f"{code} {target} 返回多条行业分类")
+    row = rows[0]
+    if row["code"] != code:
+        raise DataUnavailable(f"{code} 行业分类代码不匹配：{row['code']}")
+    eff = _date(row["updateDate"]).isoformat()
+    if eff > target:
+        raise DataUnavailable(f"{code} 行业分类生效日 {eff} 晚于查询日 {target}")
+    ind = str(row["industry"] or "").strip()
+    cls_name = str(row.get("industryClassification") or "").strip() or "证监会行业分类"
+    return (eff, ind, cls_name)
+
+
+def _ratio_pct(row, field: str) -> float | None:
+    raw = row.get(field)
+    if raw is None or raw == "":
+        return None
+    return round(_number(row, field) * 100.0, 6)
+
+
+def fetch_quarter_financials(bs, code: str, year: int, quarter: int) -> list[dict]:
+    """在已登录会话内拉取单季盈利与成长数据，保留真实 pubDate 并把比例转为百分点。"""
+    if not re.fullmatch(r"(sh|sz)\.[0-9]{6}", code):
+        raise ValueError("财报查询需要沪深证券代码")
+    if quarter not in (1, 2, 3, 4):
+        raise ValueError(f"季度须在 1–4 之间：{quarter}")
+    if not hasattr(bs, "query_profit_data") or not hasattr(bs, "query_growth_data"):
+        raise DataUnavailable("当前上游未提供季频盈利或成长接口")
+    quarter_ends = ((3, 31), (6, 30), (9, 30), (12, 31))
+    period_end = date(year, *quarter_ends[quarter - 1])
+    merged: dict[str, dict] = {}
+
+    def _slot(pub_iso: str) -> dict:
+        item = merged.get(pub_iso)
+        if item is None:
+            item = {
+                "code": code,
+                "stat_date": period_end.isoformat(),
+                "pub_date": pub_iso,
+                "roe_ytd_pct": None,
+                "gp_margin_pct": None,
+                "np_margin_pct": None,
+                "net_profit_yuan": None,
+                "mb_revenue_yuan": None,
+                "net_profit_yoy_pct": None,
+                "parent_profit_yoy_pct": None,
+                "eps_yoy_pct": None,
+                "equity_yoy_pct": None,
+            }
+            merged[pub_iso] = item
+        return item
+
+    for row in _rows(bs.query_profit_data(code=code, year=year, quarter=quarter), f"{code} {year}Q{quarter} 季频盈利"):
+        published = _date(row["pubDate"])
+        if row["code"] != code or _date(row["statDate"]) != period_end or published < period_end:
+            raise DataUnavailable(f"{code} {year}Q{quarter} 盈利报表代码、报告期或披露日异常")
+        slot = _slot(published.isoformat())
+        slot["roe_ytd_pct"] = _ratio_pct(row, "roeAvg")
+        slot["gp_margin_pct"] = _ratio_pct(row, "gpMargin")
+        slot["np_margin_pct"] = _ratio_pct(row, "npMargin")
+        slot["net_profit_yuan"] = None if row["netProfit"] == "" else _number(row, "netProfit")
+        slot["mb_revenue_yuan"] = None if row["MBRevenue"] == "" else _number(row, "MBRevenue")
+
+    for row in _rows(bs.query_growth_data(code=code, year=year, quarter=quarter), f"{code} {year}Q{quarter} 季频成长"):
+        published = _date(row["pubDate"])
+        if row["code"] != code or _date(row["statDate"]) != period_end or published < period_end:
+            raise DataUnavailable(f"{code} {year}Q{quarter} 成长报表代码、报告期或披露日异常")
+        slot = _slot(published.isoformat())
+        slot["net_profit_yoy_pct"] = _ratio_pct(row, "YOYNI")
+        slot["parent_profit_yoy_pct"] = _ratio_pct(row, "YOYPNI")
+        slot["eps_yoy_pct"] = _ratio_pct(row, "YOYEPSBasic")
+        slot["equity_yoy_pct"] = _ratio_pct(row, "YOYEquity")
+
+    return [merged[k] for k in sorted(merged)]
+
+
 def _members(bs, day, market_dates):
     members = {}
     dates = set()

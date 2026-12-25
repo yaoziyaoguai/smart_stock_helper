@@ -202,11 +202,19 @@ class NextOpenCases:
         historical = [(r['code'], r['side'], r['quantity'], r['price'], r['fee'])
                       for r in bt['recent_trades'] if r['signal_date'] == day]
         print('comparison', day, tomorrow, 'backtest', historical, 'open-v2', actual)
-        self.assertEqual([(r['signal_date'], r['trade_date']) for r in result['orders']], [(day, tomorrow)] * 2)
-        # 相同 4 万预算：14700 份 × 2.720 = 39984；回测计入万五滑点后为 40003.992，须少买一手。
-        self.assertEqual(actual, [('sz.159915', 'buy', 14700, 2.720, 10), ('sh.518880', 'buy', 4200, 9.411, 9.88)])
-        self.assertEqual(historical, [('sz.159915', 'buy', 14600, 2.721, 9.93), ('sh.518880', 'buy', 4200, 9.416, 9.89)])
-        self.assertEqual(result['cash'], 20469.92)
+        self.assertEqual([(r['signal_date'], r['trade_date']) for r in result['orders']], [(day, tomorrow)] * 3)
+        # single_cap_pct=40% 下两只风险 ETF 各占 40%，余仓 20% 自动切入国债 ETF（511010）；回测计入万五滑点。
+        self.assertEqual(actual, [
+            ('sh.511010', 'buy', 100, 143.85, 5.0),
+            ('sh.510500', 'buy', 5200, 7.583, 9.86),
+            ('sh.518880', 'buy', 4200, 9.411, 9.88),
+        ])
+        self.assertEqual(historical, [
+            ('sh.511010', 'buy', 100, 143.922, 5.0),
+            ('sh.510500', 'buy', 5200, 7.587, 9.86),
+            ('sh.518880', 'buy', 4200, 9.416, 9.89),
+        ])
+        self.assertEqual(result['cash'], 6632.46)
         self.assertEqual((qa.BENCHMARK_CODE, result['benchmark_code']), ('sh.510300', 'sh.000300'))
         for code, side, qty, px, fee in historical:
             self.assertEqual(side, 'buy')

@@ -100,6 +100,9 @@ RESEARCH_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("securities", ("code", "name", "ipo_date", "out_date", "security_type", "status"), "code"),
     ("gap_notes", ("date", "code", "name", "reason", "evidence"), "date, code"),
     ("revision_notes", ("id", "detected_at", "date", "code", "kind", "old_value", "new_value", "source"), "id"),
+    ("industries", research_history.INDUSTRY_COLUMNS, "code, effective_date"),
+    ("financials", research_history.FINANCIAL_COLUMNS, "code, stat_date, pub_date"),
+    ("enrichment_state", research_history.ENRICHMENT_STATE_COLUMNS, "code, scope"),
 )
 
 UPSERT_SEED_TABLES = frozenset({"auto_ledgers", "manual_account", "v2_account", "v2_alert_settings", "strategy_settings", "runtime_state", "build_state", "extension", "quality"})
@@ -215,6 +218,7 @@ def migrate(
     admin_password: str | None = None,
     admin_name: str = "管理员",
     update_admin_password: bool = False,
+    replace_research: bool = False,
 ) -> dict:
     """将本地 SQLite 与模型配置迁入 PostgreSQL 并逐项校验行数与研究库版本一致性。"""
     report: dict = {"public": {}, "user_schema": None, "personal": {}, "research": {}, "llm_migrated": False}
@@ -294,33 +298,41 @@ def migrate(
                 report["llm_active_id"] = active_id
 
         if research_db is not None and research_db.is_file():
-            db_backend.init_pg_research(pg)
-            with closing(sqlite3.connect(research_db.as_uri() + "?mode=ro", uri=True)) as rsrc:
-                # 先在独立事务中迁入 bars，确保 build_state 仅在全部日线完整落库后才标记 ready。
-                with db_backend.transaction(pg):
-                    bars_src = _copy_research_bars(rsrc, pg)
-                    bars_pg = int(pg.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
-                    if bars_pg < bars_src:
-                        raise RuntimeError(f"表 research.bars 迁移行数不足：{bars_pg} < {bars_src}")
-                    report["research"]["bars"] = bars_pg
-                    for table, cols, conflict in RESEARCH_TABLES:
-                        count = _copy_table(rsrc, pg, schema="research", table=table, columns=cols, conflict_cols=conflict)
-                        pg_count = int(pg.execute(f"SELECT COUNT(*) FROM research.{table}").fetchone()[0])
-                        if pg_count < count:
-                            raise RuntimeError(f"表 research.{table} 迁移行数不足：{pg_count} < {count}")
-                        report["research"][table] = pg_count
-                    for seq_table in SERIAL_TABLES["research"]:
-                        _reset_sequence(pg, "research", seq_table)
+            if replace_research:
+                sync_res = research_history.sync_sqlite_research_to_pg(research_db, pg_target)
+                report["research_coverage"] = sync_res
+                report["research_sync_mode"] = "atomic_replace"
+            else:
+                db_backend.init_pg_research(pg)
+                with closing(sqlite3.connect(research_db.as_uri() + "?mode=ro", uri=True)) as rsrc:
+                    # 先在独立事务中迁入 bars，确保 build_state 仅在全部日线完整落库后才标记 ready。
+                    with db_backend.transaction(pg):
+                        bars_src = _copy_research_bars(rsrc, pg)
+                        bars_pg = int(pg.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
+                        if bars_pg < bars_src:
+                            raise RuntimeError(f"表 research.bars 迁移行数不足：{bars_pg} < {bars_src}")
+                        report["research"]["bars"] = bars_pg
+                        for table, cols, conflict in RESEARCH_TABLES:
+                            count = _copy_table(rsrc, pg, schema="research", table=table, columns=cols, conflict_cols=conflict)
+                            pg_count = int(pg.execute(f"SELECT COUNT(*) FROM research.{table}").fetchone()[0])
+                            if pg_count < count:
+                                raise RuntimeError(f"表 research.{table} 迁移行数不足：{pg_count} < {count}")
+                            report["research"][table] = pg_count
+                        for seq_table in SERIAL_TABLES["research"]:
+                            _reset_sequence(pg, "research", seq_table)
 
-            with closing(research_history.open_research(pg_target)) as pg_res:
-                cov = research_history.coverage(pg_res)
-                report["research_coverage"] = {
-                    "status": cov["status"],
-                    "start": cov.get("start"),
-                    "end": cov.get("end"),
-                    "rows": cov.get("rows"),
-                    "revision": cov.get("revision"),
-                }
+                with closing(research_history.open_research(pg_target)) as pg_res:
+                    cov = research_history.coverage(pg_res)
+                    report["research_coverage"] = {
+                        "status": cov["status"],
+                        "start": cov.get("start"),
+                        "end": cov.get("end"),
+                        "rows": cov.get("rows"),
+                        "revision": cov.get("revision"),
+                        "core_etfs_ready": cov.get("core_etfs_ready"),
+                        "industry_symbols": cov.get("industry_symbols"),
+                        "financial_symbols": cov.get("financial_symbols"),
+                    }
 
     report["migrated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return report
@@ -336,6 +348,7 @@ def main() -> None:
     parser.add_argument("--admin-name", default="管理员")
     parser.add_argument("--password-stdin", action="store_true", help="从标准输入读取管理员密码（避免出现在命令行历史）")
     parser.add_argument("--update-admin-password", action="store_true", help="若管理员已存在则同步更新其密码")
+    parser.add_argument("--replace-research", action="store_true", help="单事务原子替换 PostgreSQL research.* 并核对版本指纹")
     args = parser.parse_args()
 
     personal = args.personal_db if args.personal_db is not None else (args.sqlite_dir / "personal.sqlite3" if args.sqlite_dir is not None else None)
@@ -357,6 +370,7 @@ def main() -> None:
         admin_password=admin_pwd,
         admin_name=args.admin_name,
         update_admin_password=args.update_admin_password,
+        replace_research=args.replace_research,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

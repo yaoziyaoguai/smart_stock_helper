@@ -91,7 +91,8 @@ def _buy(db, bot, positions, signal, evidence, equity):
     code, px = signal['code'], evidence['open']
     safe = bot['strategy_id'] == 'etf_rotation' and code == SAFE_HAVEN_ETF
     existing = positions.get(code)
-    if existing is None and len(positions) >= params['max_positions']:
+    occupied = sum(1 for c in positions if c != SAFE_HAVEN_ETF) if bot['strategy_id'] == 'etf_rotation' else len(positions)
+    if existing is None and not safe and occupied >= params['max_positions']:
         return _decide(db, signal, evidence, 'rejected', '持仓席位已满')
     if existing is not None and not safe:
         return _decide(db, signal, evidence, 'rejected', '已有持仓，不重复建仓')

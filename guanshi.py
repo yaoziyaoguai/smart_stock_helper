@@ -2799,6 +2799,13 @@ def cli():
     research.add_argument("--end", required=True)
     update = commands.add_parser("research-update", help="追加新收盘至已有历史研究库")
     update.add_argument("--through", required=True)
+    enrich = commands.add_parser("research-enrich", help="断点续跑补齐 6 大核心 ETF 日线、历史行业变更与按披露日对齐的季报")
+    enrich.add_argument("--etfs", action="store_true", help="仅补齐 6 大核心 ETF 日线")
+    enrich.add_argument("--industries", action="store_true", help="仅补齐历史行业分类变更")
+    enrich.add_argument("--financials", action="store_true", help="仅补齐按披露日对齐的季报指标")
+    enrich.add_argument("--max-items", type=int, help="单次最多处理的标的数，便于分批断点续跑")
+    sync_pg = commands.add_parser("research-sync-pg", help="将本地已就绪 SQLite 研究库原子替换同步至 PostgreSQL research.*")
+    sync_pg.add_argument("--from", dest="source_sqlite", type=Path, required=True, help="源 SQLite research.sqlite3 文件路径")
     commands.add_parser("research-status", help="查看历史库采集进度和版本")
     lock = commands.add_parser("register-holdout", help="在采集之前登记独立历史验证期")
     lock.add_argument("--start", required=True)
@@ -2866,13 +2873,26 @@ def cli():
         research_path = path.with_name("research.sqlite3")
         if path == research_path:
             parser.error("--db 指向个人账本路径，research.sqlite3 为同目录的独立研究库")
-    if args.command in {"research-history", "research-update", "research-status"}:
+    if args.command in {"research-history", "research-update", "research-enrich", "research-sync-pg", "research-status"}:
         import live_research
         import research_history
         if args.command == "research-history":
             result = research_history.build_research(research_path, iso_day(args.start), iso_day(args.end))
         elif args.command == "research-update":
             result = research_history.extend_research(research_path, iso_day(args.through))
+        elif args.command == "research-enrich":
+            explicit = args.etfs or args.industries or args.financials
+            result = research_history.enrich_research(
+                research_path,
+                etfs=(args.etfs if explicit else True),
+                industries=(args.industries if explicit else True),
+                financials=(args.financials if explicit else True),
+                max_items=args.max_items,
+            )
+        elif args.command == "research-sync-pg":
+            if not db_backend.is_postgres_target(research_path):
+                parser.error("research-sync-pg 要求 --db 或 DATABASE_URL 指向 PostgreSQL")
+            result = research_history.sync_sqlite_research_to_pg(args.source_sqlite, research_path)
         else:
             result = live_research.status(research_path)
         print(json.dumps(result, ensure_ascii=False))

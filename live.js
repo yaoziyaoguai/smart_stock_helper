@@ -7470,7 +7470,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           ${bt.universe_mode === 'pit_weekly' ? `<span>${range === 'weekly' ? '有效名单起算' : '策略卡原区间'}</span>` : ''}
           <span class="pill ${['pit_weekly','pit_active36'].includes(bt.universe_mode) ? 'bull' : (bt.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(bt.universe_label || (bt.universe_mode === 'pit_weekly' ? '沪深300历史周名单' : '当前活跃股近似回看'))}</span>
           ${bt.covered_symbol_count ? `<span>行情库覆盖 <b>${escapeHtml(bt.covered_symbol_count)}</b> 只</span>` : ''}
-          <span>数据源 <code>${escapeHtml(bt.data_source === 'research_sqlite' ? '本地三年历史库' : (bt.data_source || ''))}</code></span>
+          <span>数据源 <code>${escapeHtml(bt.data_source === 'research_sqlite' ? '本地三年历史库' : (bt.data_source === 'research_pg' ? '三年历史研究库' : (bt.data_source || '')))}</code></span>
         </div>
         <div class="q-regime-note" style="margin-bottom:10px">
           ${escapeHtml(bt.trading_days)} 个交易日 · ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}%${isFiniteQuantNum(bt.total_fees) ? ` · 累计模拟税费 ${escapeHtml(fmtMoney(bt.total_fees))}` : ''} · 当前状态：${escapeHtml(bt.regime_note)}
