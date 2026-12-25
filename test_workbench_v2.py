@@ -5141,6 +5141,159 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 self.assertEqual(ld2["actual_fill_count"], 2)
                 self.assertEqual([e["order_id"] for e in ld2["entries"]], [ob1["order"]["id"], ob2["order"]["id"]])
 
+    def test_portfolio_volatility_xray_decomposition_and_honest_guards(self) -> None:
+        """持仓波动风险拆解（欧拉分解）：高低波双股拆解与预警、负相关对冲股标记、4 种降级边界及缓存防污染。"""
+        import math
+        from datetime import date, timedelta
+        import wb_analytics
+
+        def _make_bars_from_returns(rets: list[float], start_price: float = 100.0) -> list[dict]:
+            d = date(2026, 9, 1)
+            px = start_price
+            bars: list[dict] = []
+            idx = 0
+            while len(bars) < len(rets) + 1:
+                if d.weekday() < 5:
+                    if idx > 0:
+                        px = round(px * (1.0 + rets[idx - 1]), 4)
+                    bars.append({"date": d.isoformat(), "open": px, "high": px, "low": px, "close": px, "volume": 100000.0})
+                    idx += 1
+                d += timedelta(days=1)
+            return bars
+
+        def _ret_map_from_bars(bars: list[dict]) -> dict[str, float]:
+            return {
+                bars[i]["date"]: (bars[i]["close"] / bars[i - 1]["close"] - 1.0)
+                for i in range(1, len(bars))
+            }
+
+        class _ChartOverrideFeed(FakeMarketFeed):
+            def __init__(self, *args, custom_bars: dict[str, list[dict]], **kwargs):
+                super().__init__(*args, **kwargs)
+                self._custom_bars = custom_bars
+
+            def stock_chart(self, code: str, period: str = "day", limit: int = 160) -> dict:
+                if code in self._custom_bars:
+                    return {
+                        "code": code,
+                        "period": period,
+                        "trade_date": self.trade_date,
+                        "bars": list(self._custom_bars[code]),
+                    }
+                return super().stock_chart(code, period=period, limit=limit)
+
+        # 构造 40 个交易日收益率：sh.688256 波动剧烈（±4%），sh.600036 波动平缓（±0.4%）
+        hi_rets = [0.042 * math.sin(i * 0.9) + 0.015 * math.cos(i * 1.7) for i in range(40)]
+        lo_rets = [0.004 * math.sin(i * 0.9) + 0.002 * math.cos(i * 0.5) for i in range(40)]
+        bars_map = {
+            "sh.688256": _make_bars_from_returns(hi_rets, 100.0),
+            "sh.600036": _make_bars_from_returns(lo_rets, 100.0),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "vol_xray.sqlite3"
+            guanshi.initialize(db_path)
+            feed = _ChartOverrideFeed(
+                datetime(2026, 12, 3, 14, 0, tzinfo=SHANGHAI),
+                "2026-12-03",
+                custom_bars=bars_map,
+            )
+            with guanshi.connect(db_path) as db:
+                # 1. 空仓状态
+                ana_empty = workbench_v2.get_trading_analytics(db, feed=feed)
+                vx_empty = ana_empty["portfolio_risk"]["volatility_xray"]
+                self.assertEqual(vx_empty["status"], "empty")
+                self.assertIsNone(vx_empty["account_vol_pct"])
+                self.assertEqual(vx_empty["items"], [])
+
+                # 2. 持仓 2 只：高波股 (sh.688256) 与低波股 (sh.600036) 近似等权，验证欧拉分解合计 100% 且触发「波动来源集中」预警
+                feed.quotes["sh.688256"]["price"] = 100.0
+                feed.quotes["sh.600036"]["price"] = 100.0
+                workbench_v2.submit_order(
+                    db, {"code": "sh.688256", "side": "buy", "order_type": "market", "quantity": 1000}, feed=feed
+                )
+                workbench_v2.submit_order(
+                    db, {"code": "sh.600036", "side": "buy", "order_type": "market", "quantity": 1000}, feed=feed
+                )
+
+                ana_ready = workbench_v2.get_trading_analytics(db, feed=feed)
+                vx_ready = ana_ready["portfolio_risk"]["volatility_xray"]
+                self.assertEqual(vx_ready["status"], "ready")
+                self.assertEqual(vx_ready["sample_days"], 40)
+                self.assertEqual(len(vx_ready["items"]), 2)
+                self.assertAlmostEqual(sum(x["risk_share_pct"] for x in vx_ready["items"]), 100.0, delta=0.2)
+                top_item = vx_ready["items"][0]
+                self.assertEqual(top_item["code"], "sh.688256")
+                self.assertGreater(top_item["risk_share_pct"], 85.0)
+                self.assertFalse(top_item["is_hedge"])
+                self.assertGreater(vx_ready["basket_vol_pct"], 0.0)
+                self.assertGreater(vx_ready["account_vol_pct"], 0.0)
+                self.assertLess(vx_ready["account_vol_pct"], vx_ready["basket_vol_pct"])
+                self.assertTrue(
+                    any("波动来源集中" in w for w in ana_ready["portfolio_risk"]["risk_warnings"])
+                )
+
+                # 缓存深拷贝隔离：外部原地篡改返回结果不得污染缓存
+                vx_ready["items"][0]["risk_share_pct"] = -999.0
+                ana_again = workbench_v2.get_trading_analytics(db, feed=feed)
+                self.assertGreater(ana_again["portfolio_risk"]["volatility_xray"]["items"][0]["risk_share_pct"], 85.0)
+
+                # 3. 负相关对冲股（小仓位反向波动）应标记 is_hedge=True 且 risk_share_pct < 0
+                hedge_rets = [-0.03 * math.sin(i * 0.9) - 0.01 * math.cos(i * 1.7) for i in range(40)]
+                hedge_bars = _make_bars_from_returns(hedge_rets, 100.0)
+                rm_hi = _ret_map_from_bars(bars_map["sh.688256"])
+                rm_hedge = _ret_map_from_bars(hedge_bars)
+                ordered_40 = sorted(rm_hi.keys())
+                vx_hedge = wb_analytics._compute_volatility_xray(
+                    [
+                        {"code": "sh.688256", "name": "高波主仓", "market_value": 400_000.0},
+                        {"code": "sh.518880", "name": "对冲标的", "market_value": 100_000.0},
+                    ],
+                    {"sh.688256": rm_hi, "sh.518880": rm_hedge},
+                    ordered_40,
+                    total_assets=1_000_000.0,
+                    valuation_degraded=False,
+                )
+                self.assertEqual(vx_hedge["status"], "ready")
+                hedge_row = next(x for x in vx_hedge["items"] if x["code"] == "sh.518880")
+                self.assertTrue(hedge_row["is_hedge"])
+                self.assertLess(hedge_row["risk_share_pct"], 0.0)
+                self.assertAlmostEqual(sum(x["risk_share_pct"] for x in vx_hedge["items"]), 100.0, delta=0.2)
+
+                # 4. 诚实边界：degraded / insufficient_history / zero_volatility 绝不伪造波动率
+                vx_deg = wb_analytics._compute_volatility_xray(
+                    [{"code": "sh.688256", "name": "高波主仓", "market_value": 100_000.0}],
+                    {"sh.688256": rm_hi},
+                    ordered_40,
+                    total_assets=1_000_000.0,
+                    valuation_degraded=True,
+                )
+                self.assertEqual(vx_deg["status"], "degraded")
+                self.assertIsNone(vx_deg["account_vol_pct"])
+
+                short_rm = _ret_map_from_bars(_make_bars_from_returns([0.01] * 10, 100.0))
+                vx_short = wb_analytics._compute_volatility_xray(
+                    [{"code": "sh.688256", "name": "新股", "market_value": 100_000.0}],
+                    {"sh.688256": short_rm},
+                    sorted(short_rm.keys()),
+                    total_assets=1_000_000.0,
+                    valuation_degraded=False,
+                )
+                self.assertEqual(vx_short["status"], "insufficient_history")
+                self.assertIsNone(vx_short["account_vol_pct"])
+
+                zero_rm = _ret_map_from_bars(_make_bars_from_returns([0.0] * 30, 100.0))
+                vx_zero = wb_analytics._compute_volatility_xray(
+                    [{"code": "sh.688256", "name": "平盘股", "market_value": 100_000.0}],
+                    {"sh.688256": zero_rm},
+                    sorted(zero_rm.keys()),
+                    total_assets=1_000_000.0,
+                    valuation_degraded=False,
+                )
+                self.assertEqual(vx_zero["status"], "zero_volatility")
+                self.assertEqual(vx_zero["basket_vol_pct"], 0.0)
+                self.assertEqual(vx_zero["account_vol_pct"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

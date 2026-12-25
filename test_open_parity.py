@@ -686,3 +686,191 @@ class OpeningParity(unittest.TestCase):
         self.assertEqual(len(bot_fills), len(bt_fills))
         self.assertEqual([t['code'] for t in bt_fills], [o['code'] for o in bot_fills])
         self.assertEqual(bt_fills[-1]['cash_after_fen'], round(bot_d2['cash'] * 100))
+
+    def test_industry_exposure_cap_backtest_and_open_v2_cent_parity(self):
+        """单行业集中度上限（GroupExposure）：按比例压缩超限行业、保留现金、未分类不归并、无静态行业前视泄漏，且回测与 open-v2 分文一致。"""
+        qa.invalidate_quant_caches()
+
+        # 1. 纯数学单元测试：超限行业按比例缩放，留现不递补；未分类标的互不归并
+        ind_map = {
+            'sh.600001': '半导体',
+            'sh.600002': '半导体',
+            'sh.600003': '半导体',
+            'sh.600004': '未分类',
+            'sh.600005': '—',
+        }
+        scaled = qa._apply_industry_exposure_cap(
+            [
+                ('sh.600001', 0.25),
+                ('sh.600002', 0.25),
+                ('sh.600003', 0.25),
+                ('sh.600004', 0.20),
+                ('sh.600005', 0.20),
+            ],
+            industry_cap=0.45,
+            kept_weights_by_industry={},
+            industry_of=lambda c: ind_map.get(c),
+        )
+        clipped = {c for c, _, was_clipped in scaled if was_clipped}
+        self.assertEqual(clipped, {'sh.600001', 'sh.600002', 'sh.600003'})
+        w_map = {c: w for c, w, _ in scaled}
+        for c in ('sh.600001', 'sh.600002', 'sh.600003'):
+            self.assertAlmostEqual(w_map[c], 0.15, places=8)
+        self.assertAlmostEqual(w_map['sh.600004'], 0.20, places=8)
+        self.assertAlmostEqual(w_map['sh.600005'], 0.20, places=8)
+
+        # 既有持仓占满 45% 时，同行业新买目标压缩为 0
+        scaled_full = qa._apply_industry_exposure_cap(
+            [('sh.600002', 0.25)],
+            industry_cap=0.45,
+            kept_weights_by_industry={'半导体': 0.45},
+            industry_of=lambda c: ind_map.get(c),
+        )
+        self.assertEqual(scaled_full, [('sh.600002', 0.0, True)])
+
+        # 2. 零前视偏差：静态 meta['industry'] 只能落到最后一天，绝不回填历史交易日
+        base = QuantFakeFeed()
+        charts_meta_only = {
+            c: (
+                base.quotes[c]['name'],
+                [dict(b) for b in bars],
+                {'industry': '科技'},
+            )
+            for c, bars in base.bars_by_code.items()
+        }
+        panel_meta = qa._build_panel_from_charts(charts_meta_only, bench_code=qa.BENCHMARK_CODE, data_source='unit_meta')
+        sample_stock = next(c for c in panel_meta.series if c != qa.BENCHMARK_CODE)
+        ind_arr = panel_meta.series[sample_stock].industry
+        self.assertIsNotNone(ind_arr)
+        self.assertTrue(all(x is None for x in ind_arr[:-1]))
+        self.assertEqual(ind_arr[-1], '科技')
+
+        # 3. 端到端回测 vs open-v2 分文一致（所有候选同属「核心资产」，设单行业上限 45%）
+        d0 = base.trade_date
+        d1 = _weekdays(d0, 2)[1]
+
+        def _make_ind_feed(day_str: str, hms: str, with_d1: bool, extra_obs: int = 0) -> QuantFakeFeed:
+            f = QuantFakeFeed()
+            f.trade_date = day_str
+            f.now_dt = datetime.fromisoformat(f'{day_str}T{hms}+08:00')
+            obs_days = _weekdays(d1, extra_obs + 1)[1:] if (with_d1 and extra_obs > 0) else []
+            for c, bars in f.bars_by_code.items():
+                for b in bars:
+                    b['industry'] = '核心资产' if not market_feed.is_etf_code(c) else None
+                if with_d1:
+                    prev_b = bars[-1]
+                    cl = prev_b['close']
+                    first_d1 = dict(
+                        prev_b,
+                        date=d1,
+                        open=cl,
+                        high=round(cl * 1.005, 3 if market_feed.is_etf_code(c) else 2),
+                        low=round(cl * 0.995, 3 if market_feed.is_etf_code(c) else 2),
+                        close=cl,
+                        previous_close=cl,
+                    )
+                    bars.append(first_d1)
+                    for od in obs_days:
+                        bars.append(dict(first_d1, date=od))
+                last, prev = bars[-1], bars[-2]
+                end_day = last['date']
+                lo, hi = market_feed.calc_price_limits(c, prev['close'], day=end_day)
+                f.quotes[c].update(
+                    trade_date=end_day, quote_at=f'{end_day} {hms}',
+                    open=last['open'], high=last['high'], low=last['low'], price=last['close'],
+                    prev_close=prev['close'], limit_down=lo, limit_up=hi,
+                    industry=('核心资产' if not market_feed.is_etf_code(c) else ''),
+                    tradable=True,
+                )
+            f.days = [b['date'] for b in f.bars_by_code[qa.BENCHMARK_CODE]]
+            f.trade_date = f.days[-1]
+            return f
+
+        params_cap = {
+            'market_filter': False,
+            'max_positions': 4,
+            'rebalance_days': 15,
+            'single_cap_pct': 25.0,
+            'stop_loss_pct': 10.0,
+            'industry_cap_pct': 45.0,
+        }
+        bot = qa.create_bot(
+            self.db,
+            dict(strategy_id='steady_momentum', params=params_cap, initial_cash=500_000),
+            feed=_make_ind_feed(d0, '20:30:00', with_d1=False),
+        )
+        self.assertEqual(bot['params']['industry_cap_pct'], 45.0)
+        d0_buys = [s for s in bot['signals'] if s['signal_date'] == d0 and s['side'] == 'buy']
+        all_buy_w = sum(float(s['weight']) * 100.0 for s in d0_buys)
+        self.assertAlmostEqual(all_buy_w, 45.0, places=1)
+        self.assertTrue(any('行业限额控仓' in str(s['reason']) for s in d0_buys))
+        # 若有高价股因限额压缩后预算不足一手而被剔除，其拒单说明须如实指向单行业限额
+        for s in d0_buys:
+            if s['status'] == 'rejected':
+                self.assertEqual(s['decision'], '单行业限额后预算不足一手，未进入待执行名单')
+
+        bot_d1 = qa.sync_bot(self.db, bot['id'], feed=_make_ind_feed(d1, '09:35:00', with_d1=True))
+        qa.invalidate_quant_caches()
+        bt_cap = qa.run_portfolio_backtest(
+            self.db,
+            'steady_momentum',
+            params=params_cap,
+            initial_cash=500_000,
+            slippage_bps=0,
+            lookback_days=40,
+            feed=_make_ind_feed(d1, '15:30:00', with_d1=True, extra_obs=38),
+        )
+        self.assertEqual(bt_cap['period_start'], d0)
+        self.assertTrue(bt_cap['industry_cap_historical_covered'])
+        self.assertGreater(bt_cap['industry_cap_applied_count'], 0)
+        bt_fills = [t for t in reversed(bt_cap['recent_trades']) if t['trade_date'] == d1]
+        bot_fills = [o for o in reversed(bot_d1['orders']) if o['trade_date'] == d1]
+        self.assertGreater(len(bt_fills), 0)
+        self.assertEqual([(t['code'], t['quantity']) for t in bt_fills], [(o['code'], o['quantity']) for o in bot_fills])
+        self.assertEqual(bt_fills[-1]['cash_after_fen'], round(bot_d1['cash'] * 100))
+        # 总仓位被行业 45% 上限严格限制在 45% 以内
+        self.assertLessEqual(bot_d1['position_ratio_pct'], 45.5)
+
+        # 4. 当既有持仓已占满同行业 45% 上限时，下一期新买入同行业候选应明确记录拒单原因
+        feed_full = _make_ind_feed(d1, '15:30:00', with_d1=True)
+        d2 = _weekdays(d1, 2)[1]
+        for c, bars in feed_full.bars_by_code.items():
+            prev_b = bars[-1]
+            cl = prev_b['close']
+            bars.append(dict(prev_b, date=d2, open=cl, high=cl, low=cl, close=cl, previous_close=cl))
+            feed_full.quotes[c].update(trade_date=d2, quote_at=f'{d2} 15:30:00')
+        feed_full.trade_date = d2
+        feed_full.now_dt = datetime.fromisoformat(f'{d2}T15:30:00+08:00')
+        feed_full.days = [b['date'] for b in feed_full.bars_by_code[qa.BENCHMARK_CODE]]
+
+        # 构造一个已有单股持仓占 50% 仓位且属于「核心资产」的 bot，强制 d2 调仓尝试增持同赛道
+        qa.invalidate_quant_caches()
+        params_full = dict(params_cap, max_positions=3, single_cap_pct=60.0)
+        bot_full = qa.create_bot(
+            self.db,
+            dict(strategy_id='steady_momentum', params=params_full, initial_cash=500_000),
+            feed=_make_ind_feed(d0, '20:30:00', with_d1=False),
+        )
+        # 手动把持仓设为 1 只占 55%（已超 45% 单行业上限）并触发 d2 调仓
+        first_held = bot_full['pending_signals'][0]['code']
+        px_held = float(feed_full.quotes[first_held]['price'])
+        qty_55 = int((500_000 * 0.55) / px_held // 100) * 100
+        with guanshi.transaction(self.db):
+            self.db.execute("DELETE FROM v2_quant_signals WHERE bot_id=?", (bot_full['id'],))
+            self.db.execute("DELETE FROM v2_quant_positions WHERE bot_id=?", (bot_full['id'],))
+            self.db.execute(
+                """INSERT INTO v2_quant_positions(bot_id, code, name, quantity, avg_cost, opened_date, last_buy_date, highest_price, stop_price)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (bot_full['id'], first_held, feed_full.quotes[first_held]['name'], qty_55, px_held, d0, d0, px_held, px_held * 0.8),
+            )
+            self.db.execute(
+                "UPDATE v2_quant_bots SET cash=?, last_run_date=?, last_rebalance_date=?, force_rebalance_date=? WHERE id=?",
+                (500_000.0 - qty_55 * px_held, d1, d0, d2, bot_full['id']),
+            )
+        bot_full_d2 = qa.sync_bot(self.db, bot_full['id'], feed=feed_full)
+        rej_same_ind = [
+            s for s in bot_full_d2['signals']
+            if s['signal_date'] == d2 and s['side'] == 'buy' and s['status'] == 'rejected'
+        ]
+        self.assertGreater(len(rej_same_ind), 0)
+        self.assertTrue(all(s['decision'] == '单行业仓位已达上限，未再加仓同赛道' for s in rej_same_ind))

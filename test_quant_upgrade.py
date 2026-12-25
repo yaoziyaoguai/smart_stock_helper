@@ -1289,6 +1289,96 @@ class QuantAutoMultiRegimeAndRecommendationTests(unittest.TestCase):
         self.assertIsNone(s36.turnover[64])
         self.assertIsNone(s36.amount[64])
 
+    def test_backtest_fees_slippage_stress_and_recent_headwind(self):
+        """回测费用透明度、3×滑点压力测试缓存隔离与近 60 日风格逆风提示。"""
+        with patch.object(qa, "_resolve_panel", return_value=self.panel):
+            bt_plain = qa.run_portfolio_backtest(
+                self.db, "adaptive_alpha", pool="hs300", initial_cash=500_000.0, include_stress=False
+            )
+            self.assertNotIn("slippage_stress", bt_plain)
+            self.assertIn("total_fees", bt_plain)
+            self.assertGreater(bt_plain["total_fees"], 0.0)
+            self.assertIsNotNone(bt_plain["recent_60d_return_pct"])
+            self.assertIsNotNone(bt_plain["recent_60d_excess_pct"])
+            self.assertIsInstance(bt_plain["recent_headwind"], bool)
+
+            # 相同参数开启 include_stress=True 不应串用 include_stress=False 的缓存
+            bt_stress = qa.run_portfolio_backtest(
+                self.db, "adaptive_alpha", pool="hs300", initial_cash=500_000.0, include_stress=True
+            )
+            self.assertIn("slippage_stress", bt_stress)
+            st = bt_stress["slippage_stress"]
+            self.assertEqual(st["slippage_bps"], 15.0)
+            self.assertEqual(
+                st["return_drop_pct"],
+                round(bt_stress["total_return_pct"] - st["total_return_pct"], 2),
+            )
+            self.assertLessEqual(st["total_return_pct"], bt_stress["total_return_pct"])
+            self.assertGreaterEqual(st["total_fees"], 0.0)
+            self.assertTrue(json.dumps(bt_stress, ensure_ascii=False, allow_nan=False))
+
+            # 再次查询 include_stress=False 仍保持不含 slippage_stress
+            bt_plain2 = qa.run_portfolio_backtest(
+                self.db, "adaptive_alpha", pool="hs300", initial_cash=500_000.0, include_stress=False
+            )
+            self.assertNotIn("slippage_stress", bt_plain2)
+
+            # HTTP POST /api/v2/quant/backtest 自动附带 slippage_stress
+            http_bt = live_http.dispatch(
+                self.db,
+                "POST",
+                "/api/v2/quant/backtest",
+                {},
+                {"strategy_id": "adaptive_alpha", "pool": "hs300", "initial_cash": 500_000},
+                feed=QuantFakeFeed(),
+            )
+            self.assertIn("slippage_stress", http_bt)
+            self.assertEqual(http_bt["slippage_stress"]["slippage_bps"], 15.0)
+            self.assertEqual(http_bt["total_fees"], bt_stress["total_fees"])
+
+        # 构造近 60 日显著跑输基准（超额 <= -6%）的合成卡片，校验 headwind 透传且不扰动推荐排序
+        hw_card = {
+            "id": "adaptive_alpha",
+            "name": "全天候自适应阿尔法",
+            "category": "旗舰全天候",
+            "asset_class": "stock",
+            "available": True,
+            "default_params": {"max_positions": 5, "single_cap_pct": 24.0},
+            "metrics": {
+                "sharpe_ratio": 1.8,
+                "calmar_ratio": 1.5,
+                "max_drawdown_pct": 8.0,
+                "regime": "risk_on",
+                "regime_note": "多头趋势共振（目标总仓位 100%）",
+                "recent_60d_excess_pct": -8.4,
+                "recent_headwind": True,
+            },
+            "current_signals": [],
+        }
+        other_card = {
+            "id": "multifactor_core",
+            "name": "多因子截面合成（机构均衡）",
+            "category": "全天候多因子",
+            "asset_class": "stock",
+            "available": True,
+            "default_params": {"max_positions": 5, "single_cap_pct": 20.0},
+            "metrics": {
+                "sharpe_ratio": 1.1,
+                "calmar_ratio": 0.9,
+                "max_drawdown_pct": 12.0,
+                "regime": "risk_on",
+                "regime_note": "多头常态运行",
+                "recent_60d_excess_pct": 2.1,
+                "recent_headwind": False,
+            },
+            "current_signals": [],
+        }
+        rec = qa.build_quant_recommendations([hw_card, other_card], reference_capital=500_000.0)
+        self.assertEqual([f["strategy_id"] for f in rec["featured"]], ["adaptive_alpha", "multifactor_core"])
+        self.assertTrue(rec["featured"][0]["recent_headwind"])
+        self.assertEqual(rec["featured"][0]["recent_60d_excess_pct"], -8.4)
+        self.assertFalse(rec["featured"][1]["recent_headwind"])
+
 
 if __name__ == "__main__":
     unittest.main()

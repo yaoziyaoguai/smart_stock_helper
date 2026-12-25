@@ -7278,6 +7278,15 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           <span>弱市自动避险</span>
         </label>
       </label>
+      ${!isEtf ? `
+      <label class="v2-field" style="justify-content:flex-end">
+        <span>赛道集中度保护</span>
+        <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
+          <input type="checkbox" id="qbt-indcap" ${Number(dp.industry_cap_pct) > 0 && Number(dp.industry_cap_pct) < 100 ? 'checked' : ''} style="width:auto;min-height:auto">
+          <span>单行业上限 45%</span>
+        </label>
+      </label>
+      ` : ''}
       <div class="qbt-budget">
         <span>试算本金</span>
         ${[20,50,100].map(n => `<button type="button" class="v2-btn sm" data-qbt-cash="${n}">${n} 万</button>`).join('')}
@@ -7374,6 +7383,8 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
     if (bthEl) params.buy_threshold = parseFloat(bthEl.value);
     const sthEl = byId('qbt-sth');
     if (sthEl) params.sell_threshold = parseFloat(sthEl.value);
+    const indCapEl = byId('qbt-indcap');
+    if (indCapEl && indCapEl.checked) params.industry_cap_pct = 45;
     return {
       strategy_id: strategyCard.id,
       pool: isEtf ? 'etf_core' : byId('qbt-pool').value,
@@ -7426,6 +7437,22 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         </tr>
       `).join('');
 
+      const stStress = bt.slippage_stress && typeof bt.slippage_stress === 'object' ? bt.slippage_stress : null;
+      const stressLine = stStress && isFiniteQuantNum(stStress.total_return_pct)
+        ? `<br>滑点压力测试（扩至万 ${escapeHtml(fmtNum(stStress.slippage_bps, 0))}）：累计收益 <b class="${signClass(stStress.total_return_pct)}">${escapeHtml(fmtPct(stStress.total_return_pct))}</b>，较万 ${escapeHtml(fmtNum(bt.slippage_bps, 0))} 衰减 ${escapeHtml(fmtNum(stStress.return_drop_pct, 2))} 个百分点，最大回撤 -${escapeHtml(fmtNum(stStress.max_drawdown_pct))}%`
+        : '';
+      const headwindLine = bt.recent_headwind
+        ? `<br><span class="pill watch">近期风格逆风</span> 近 60 交易日相对基准超额 ${escapeHtml(isFiniteQuantNum(bt.recent_60d_excess_pct) ? fmtExcess(bt.recent_60d_excess_pct) + ' 个百分点' : '—')}，建议先小仓或观察确认节奏。`
+        : '';
+      const indCapPct = bt.params && Number(bt.params.industry_cap_pct) > 0 && Number(bt.params.industry_cap_pct) < 100
+        ? Number(bt.params.industry_cap_pct)
+        : null;
+      const indCapLine = indCapPct !== null
+        ? (bt.industry_cap_historical_covered
+            ? `<br>赛道集中度保护（单行业上限 ${escapeHtml(fmtNum(indCapPct, 0))}%）：历史回测共触发控仓 ${escapeHtml(bt.industry_cap_applied_count || 0)} 次，超限部分保留现金。`
+            : `<br>赛道集中度保护（单行业上限 ${escapeHtml(fmtNum(indCapPct, 0))}%）：本地三年历史库未收录逐日历史行业分类，为防回看偏差，历史回测未猜测行业；该上限会在最新选股信号及自动模拟舱按当日真实行业自动生效。`)
+        : '';
+
       resBox.innerHTML = `
         <p class="qbt-capital">模拟本金 <b>${escapeHtml(fmtMoney(config.initial_cash))}</b>
           ${bt.final_equity != null ? ` → 期末 <b>${escapeHtml(fmtMoney(bt.final_equity))}</b>` : ''}
@@ -7446,7 +7473,10 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           <span>数据源 <code>${escapeHtml(bt.data_source === 'research_sqlite' ? '本地三年历史库' : (bt.data_source || ''))}</code></span>
         </div>
         <div class="q-regime-note" style="margin-bottom:10px">
-          ${escapeHtml(bt.trading_days)} 个交易日 · ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}% · 当前状态：${escapeHtml(bt.regime_note)}
+          ${escapeHtml(bt.trading_days)} 个交易日 · ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}%${isFiniteQuantNum(bt.total_fees) ? ` · 累计模拟税费 ${escapeHtml(fmtMoney(bt.total_fees))}` : ''} · 当前状态：${escapeHtml(bt.regime_note)}
+          ${stressLine}
+          ${headwindLine}
+          ${indCapLine}
           <br>沿用模拟成交日对应的费用版本。选股实验室统一用现行费用重算，历史结果可能有差异。
         </div>
         ${renderDualCurveSvg(bt.equity_curve, 'strategy_return_pct', 'benchmark_return_pct', bt.strategy_name, '沪深300ETF（510300）')}
@@ -8325,6 +8355,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
               <span>${escapeHtml(b.name)}</span>
               ${b.execution_version === 'open-v2' ? `<span class="pill ${b.status === 'active' ? 'bull' : 'neutral'}">${b.status === 'active' ? '自动运行中' : '已暂停'}</span>` : ''}
               <span class="board-tag">${escapeHtml(b.pool_label)}</span>
+              ${b.params && Number(b.params.industry_cap_pct) > 0 && Number(b.params.industry_cap_pct) < 100 ? `<span class="board-tag">单行业≤${escapeHtml(fmtNum(b.params.industry_cap_pct, 0))}%</span>` : ''}
               ${valView.badgeHtml}
             </div>
             <span style="font-size:11.5px;color:var(--text-sub)">最近同步 ${escapeHtml((b.last_synced_at || '').slice(5, 16))}</span>
@@ -8413,6 +8444,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           <div class="q-card-title">
             <span>${escapeHtml(st.name)}</span>
             ${recIdSet.has(st.id) ? `<span class="pill bull" data-qstrat-rec-badge="${escapeHtml(st.id)}">★ 当前行情推荐</span>` : ''}
+            ${m.recent_headwind ? `<span class="pill watch" title="近 60 交易日相对基准超额 ${escapeHtml(isFiniteQuantNum(m.recent_60d_excess_pct) ? fmtExcess(m.recent_60d_excess_pct) + ' 个百分点' : '—')}">近期风格逆风</span>` : ''}
             <span class="pill ${escapeHtml(st.category_tone)}">${escapeHtml(st.category)}</span>
             <span class="board-tag">${escapeHtml(st.default_pool_label)}</span>
           </div>
@@ -8917,6 +8949,41 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
     `;
   }
 
+  const vx = pr.volatility_xray || null;
+  let xrayHtml = '<div style="padding:18px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">当前空仓，买入或导入实盘持仓后自动拆解每只股票对账户波动的贡献。</div>';
+  let xrayTag = '风险透视';
+  if (vx) {
+    if (vx.status === 'ready' && Array.isArray(vx.items) && vx.items.length) {
+      xrayTag = `近 ${vx.sample_days} 日 · 账户年化波动约 ${fmtNum(vx.account_vol_pct, 1)}%`;
+      const xrayRows = vx.items.map(it => {
+        const share = Number(it.risk_share_pct) || 0;
+        const barW = Math.min(100, Math.max(0, Math.abs(share)));
+        const fillCls = it.is_hedge ? ' hedge' : (share >= 50 ? ' high' : '');
+        const tag = it.is_hedge
+          ? ' <span class="pill bull" style="font-size:10.5px">对冲</span>'
+          : (share >= 50 && vx.items.length >= 2 ? ' <span class="pill watch" style="font-size:10.5px">主波动源</span>' : '');
+        return `
+          <div class="xray-row">
+            <span class="xray-name" title="${escapeHtml(it.code)} · 个股年化波动 ${fmtNum(it.stock_vol_pct, 1)}%">
+              <span><b>${escapeHtml(it.name)}</b>${tag}</span>
+              <small class="flat">占持仓 ${fmtNum(it.basket_weight_pct, 1)}% · 个股波动 ${fmtNum(it.stock_vol_pct, 1)}%</small>
+            </span>
+            <div class="exposure-track"><div class="exposure-fill${fillCls}" style="width:${barW}%"></div></div>
+            <b class="${it.is_hedge ? 'down' : (share >= 50 ? 'up' : '')}" style="text-align:right">${fmtNum(share, 1)}%</b>
+          </div>
+        `;
+      }).join('');
+      xrayHtml = `
+        <p class="xray-summary">${escapeHtml(vx.summary || '')}</p>
+        <div class="exposure-list">${xrayRows}</div>
+        <div class="xray-foot">口径：按前 10 大持仓近 ${escapeHtml(vx.sample_days)} 个共同交易日收益率协方差拆解（欧拉风险贡献，合计 100%）。占比明显高于持仓比例的个股是账户主要波动源；负贡献（绿色）表示与其他持仓走势对冲。</div>
+      `;
+    } else if (vx.summary) {
+      xrayTag = vx.status === 'degraded' ? '估值暂缺' : (vx.status === 'insufficient_history' ? '样本不足' : '风险透视');
+      xrayHtml = `<div style="padding:18px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">${escapeHtml(vx.summary)}</div>`;
+    }
+  }
+
   const styleRows = (att.by_style || []).map(st => `
     <tr>
       <td><b>${escapeHtml(st.style)}</b></td>
@@ -8992,6 +9059,11 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
         ${corrHtml}
       </section>
     </div>
+
+    <section class="v2-card side-card" id="ana-vol-xray" style="margin-bottom:14px">
+      <h2><span>持仓波动风险拆解（谁在带动账户起伏）</span><span class="board-tag">${escapeHtml(xrayTag)}</span></h2>
+      ${xrayHtml}
+    </section>
 
     <div class="analytics-grid-2">
       <section class="v2-card side-card">

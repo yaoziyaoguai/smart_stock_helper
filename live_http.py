@@ -660,6 +660,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             universe_mode=body.get("universe_mode"),
             lookback_days=raw_lb,
             end_date=str(raw_end) if raw_end not in (None, "") else None,
+            include_stress=True,
             feed=feed,
         )
     if path == "/api/v2/quant/bots" and method == "GET":

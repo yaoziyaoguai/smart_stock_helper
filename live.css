@@ -2431,6 +2431,45 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
 .exposure-fill.high {
   background: var(--up-c);
 }
+.exposure-fill.hedge {
+  background: var(--down-c);
+}
+.xray-summary {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.55;
+}
+.xray-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 230px) minmax(0, 1fr) 58px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.xray-name {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.xray-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.xray-name small {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.xray-foot {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
 .corr-table {
   width: 100%;
   border-collapse: separate;
@@ -2479,6 +2518,14 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
   }
 }
 @media (max-width: 640px) {
+  .xray-row {
+    grid-template-columns: minmax(0, 1fr) 54px;
+    gap: 6px 8px;
+  }
+  .xray-row .exposure-track {
+    grid-column: 1 / -1;
+    order: 3;
+  }
   .screener-filter-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

@@ -45,7 +45,153 @@ def _pearson_corr(xs: list[float], ys: list[float]) -> float | None:
 
 _ANALYTICS_LOCK = threading.Lock()
 _FIFO_ATTR_CACHE: dict[tuple, dict] = {}
-_CORR_MATRIX_CACHE: dict[tuple, tuple[weakref.ReferenceType | None, list[list[float | None]], list[dict], float | None]] = {}
+_CORR_MATRIX_CACHE: dict[tuple, tuple[weakref.ReferenceType | None, list[list[float | None]], list[dict], float | None, dict]] = {}
+
+
+def _clone_volatility_xray(vx: dict) -> dict:
+    return {
+        **vx,
+        "items": [dict(x) for x in vx.get("items", ())],
+    }
+
+
+def _compute_volatility_xray(
+    top_holdings: list[dict],
+    ret_maps: dict[str, dict[str, float]],
+    ordered_dates: list[str],
+    *,
+    total_assets: float,
+    valuation_degraded: bool,
+) -> dict:
+    """基于近 60 日共同日线做持仓年化波动率的欧拉边际风险贡献拆解（零外部依赖、严格诚实降级）。"""
+    if not top_holdings:
+        return {
+            "status": "empty",
+            "sample_days": 0,
+            "basket_vol_pct": None,
+            "account_vol_pct": None,
+            "covered_weight_pct": 0.0,
+            "items": [],
+            "summary": "当前空仓，买入或导入持仓后自动拆解波动风险来源。",
+        }
+    if valuation_degraded or not math.isfinite(total_assets) or total_assets <= 0.0:
+        return {
+            "status": "degraded",
+            "sample_days": 0,
+            "basket_vol_pct": None,
+            "account_vol_pct": None,
+            "covered_weight_pct": None,
+            "items": [],
+            "summary": "部分持仓实时估值缺失，暂不估算组合波动风险拆解。",
+        }
+    mvs: list[float] = []
+    for p in top_holdings:
+        raw_mv = p.get("market_value")
+        if raw_mv is None or isinstance(raw_mv, bool):
+            return {
+                "status": "degraded",
+                "sample_days": 0,
+                "basket_vol_pct": None,
+                "account_vol_pct": None,
+                "covered_weight_pct": None,
+                "items": [],
+                "summary": "部分持仓实时估值缺失，暂不估算组合波动风险拆解。",
+            }
+        mv_f = float(raw_mv)
+        if not math.isfinite(mv_f) or mv_f <= 0.0:
+            return {
+                "status": "degraded",
+                "sample_days": 0,
+                "basket_vol_pct": None,
+                "account_vol_pct": None,
+                "covered_weight_pct": None,
+                "items": [],
+                "summary": "部分持仓实时估值缺失，暂不估算组合波动风险拆解。",
+            }
+        mvs.append(mv_f)
+
+    basket_mv = math.fsum(mvs)
+    invested_ratio = min(1.0, basket_mv / total_assets)
+    covered_weight_pct = round(invested_ratio * 100.0, 1)
+    codes = [p["code"] for p in top_holdings]
+    common = [d for d in ordered_dates if all(d in ret_maps.get(c, {}) for c in codes)][-60:]
+    n_days = len(common)
+    if n_days < 20:
+        return {
+            "status": "insufficient_history",
+            "sample_days": n_days,
+            "basket_vol_pct": None,
+            "account_vol_pct": None,
+            "covered_weight_pct": covered_weight_pct,
+            "items": [],
+            "summary": f"持仓共同历史日线仅 {n_days} 个交易日（需至少 20 日），暂不拆解波动风险。",
+        }
+
+    ws = [mv / basket_mv for mv in mvs]
+    n_pos = len(codes)
+    port_rets = [math.fsum(ws[i] * ret_maps[codes[i]][d] for i in range(n_pos)) for d in common]
+    mean_p = math.fsum(port_rets) / n_days
+    var_p = math.fsum((r - mean_p) ** 2 for r in port_rets) / (n_days - 1)
+    if not math.isfinite(var_p) or var_p <= 1e-12:
+        return {
+            "status": "zero_volatility",
+            "sample_days": n_days,
+            "basket_vol_pct": 0.0,
+            "account_vol_pct": 0.0,
+            "covered_weight_pct": covered_weight_pct,
+            "items": [],
+            "summary": f"近 {n_days} 日持仓走势几乎无波动，暂不拆解风险占比。",
+        }
+
+    std_p = math.sqrt(var_p)
+    ann_factor = math.sqrt(242.0)
+    basket_vol_pct = round(std_p * ann_factor * 100.0, 2)
+    account_vol_pct = round(basket_vol_pct * invested_ratio, 2)
+
+    items: list[dict] = []
+    for i in range(n_pos):
+        ri = [ret_maps[codes[i]][d] for d in common]
+        mean_i = math.fsum(ri) / n_days
+        var_i = math.fsum((x - mean_i) ** 2 for x in ri) / (n_days - 1)
+        stock_vol_pct = round(math.sqrt(max(0.0, var_i)) * ann_factor * 100.0, 2)
+        cov_ip = math.fsum((ri[k] - mean_i) * (port_rets[k] - mean_p) for k in range(n_days)) / (n_days - 1)
+        rc_ann_pct = round((ws[i] * cov_ip / std_p) * ann_factor * 100.0, 2)
+        risk_share_pct = round((ws[i] * cov_ip / var_p) * 100.0, 1)
+        items.append(
+            {
+                "code": codes[i],
+                "name": str(top_holdings[i]["name"]),
+                "account_weight_pct": round(mvs[i] / total_assets * 100.0, 1),
+                "basket_weight_pct": round(ws[i] * 100.0, 1),
+                "stock_vol_pct": stock_vol_pct,
+                "risk_contribution_pct": rc_ann_pct,
+                "risk_share_pct": risk_share_pct,
+                "is_hedge": bool(cov_ip < -1e-12),
+            }
+        )
+    items.sort(key=lambda x: (-x["risk_share_pct"], x["code"]))
+
+    if len(items) == 1:
+        summary = (
+            f"近 {n_days} 日单股年化波动约 {items[0]['stock_vol_pct']:.1f}%，"
+            f"结合当前 {covered_weight_pct:.1f}% 仓位折算账户年化波动约 {account_vol_pct:.1f}%。"
+        )
+    else:
+        top_r = items[0]
+        summary = (
+            f"按近 {n_days} 日共同走势估算，账户整体年化波动约 {account_vol_pct:.1f}%（持仓篮子 {basket_vol_pct:.1f}%）；"
+            f"{top_r['name']} 占持仓 {top_r['basket_weight_pct']:.1f}%，贡献了 {top_r['risk_share_pct']:.1f}% 的波动风险。"
+        )
+
+    return {
+        "status": "ready",
+        "sample_days": n_days,
+        "basket_vol_pct": basket_vol_pct,
+        "account_vol_pct": account_vol_pct,
+        "covered_weight_pct": covered_weight_pct,
+        "items": items,
+        "summary": summary,
+    }
 
 
 def _invalidate_fifo_attr_cache(db) -> None:
@@ -393,20 +539,26 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
         reverse=True,
     )
 
-    top_holdings = sorted(positions, key=lambda x: float(x["market_value"]), reverse=True)[:10]
+    top_holdings = sorted(positions, key=lambda x: float(x.get("market_value") or 0.0), reverse=True)[:10]
     corr_codes = [p["code"] for p in top_holdings]
     corr_names = [p["name"] for p in top_holdings]
     corr_matrix: list[list[float | None]] = []
     high_corr_pairs: list[dict] = []
     avg_corr: float | None = None
+    valuation_degraded = bool(acc["summary"].get("valuation_degraded"))
+    volatility_xray = _compute_volatility_xray(
+        [], {}, [], total_assets=total_assets, valuation_degraded=valuation_degraded
+    )
 
-    if len(corr_codes) >= 2:
+    if len(corr_codes) >= 1:
         corr_key = (
             id(feed),
             str(acc.get("trade_date") or acc["session"].get("today") or ""),
             wb._feed_method_sig(feed, "stock_chart"),
             int(time.monotonic() // 15.0) if type(feed) is market_feed.MarketFeed else 0,
-            tuple((p["code"], p["name"], p["price"]) for p in top_holdings),
+            round(total_assets, 2),
+            valuation_degraded,
+            tuple((p["code"], p["name"], p.get("price"), p.get("quantity"), p.get("market_value")) for p in top_holdings),
         )
         corr_hit = None
         with _ANALYTICS_LOCK:
@@ -417,6 +569,7 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
             corr_matrix = [list(row_c) for row_c in corr_hit[1]]
             high_corr_pairs = [dict(hp) for hp in corr_hit[2]]
             avg_corr = corr_hit[3]
+            volatility_xray = _clone_volatility_xray(corr_hit[4])
         else:
             bars_by_code = wb._parallel_day_charts(corr_codes, feed=feed, allow_fetch=True, max_fetch=10)
             ret_maps: dict[str, dict[str, float]] = {}
@@ -440,34 +593,42 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
                 ret_maps[c] = rmap
 
             ordered_dates = sorted(all_dates_set)
-            pair_vals: list[float] = []
-            n_c = len(corr_codes)
-            corr_matrix = [[1.0 if i == j else None for j in range(n_c)] for i in range(n_c)]
-            for i in range(n_c):
-                ca = corr_codes[i]
-                ma = ret_maps.get(ca, {})
-                for j in range(i + 1, n_c):
-                    cb = corr_codes[j]
-                    mb = ret_maps.get(cb, {})
-                    common = [d for d in ordered_dates if d in ma and d in mb][-60:]
-                    c_val = _pearson_corr([ma[d] for d in common], [mb[d] for d in common])
-                    corr_matrix[i][j] = c_val
-                    corr_matrix[j][i] = c_val
-                    if c_val is not None:
-                        pair_vals.append(c_val)
-                        if c_val >= 0.70:
-                            high_corr_pairs.append(
-                                {
-                                    "a_code": ca,
-                                    "a_name": corr_names[i],
-                                    "b_code": cb,
-                                    "b_name": corr_names[j],
-                                    "corr": c_val,
-                                }
-                            )
-            high_corr_pairs.sort(key=lambda x: x["corr"], reverse=True)
-            if pair_vals:
-                avg_corr = round(sum(pair_vals) / len(pair_vals), 2)
+            if len(corr_codes) >= 2:
+                pair_vals: list[float] = []
+                n_c = len(corr_codes)
+                corr_matrix = [[1.0 if i == j else None for j in range(n_c)] for i in range(n_c)]
+                for i in range(n_c):
+                    ca = corr_codes[i]
+                    ma = ret_maps.get(ca, {})
+                    for j in range(i + 1, n_c):
+                        cb = corr_codes[j]
+                        mb = ret_maps.get(cb, {})
+                        common = [d for d in ordered_dates if d in ma and d in mb][-60:]
+                        c_val = _pearson_corr([ma[d] for d in common], [mb[d] for d in common])
+                        corr_matrix[i][j] = c_val
+                        corr_matrix[j][i] = c_val
+                        if c_val is not None:
+                            pair_vals.append(c_val)
+                            if c_val >= 0.70:
+                                high_corr_pairs.append(
+                                    {
+                                        "a_code": ca,
+                                        "a_name": corr_names[i],
+                                        "b_code": cb,
+                                        "b_name": corr_names[j],
+                                        "corr": c_val,
+                                    }
+                                )
+                high_corr_pairs.sort(key=lambda x: x["corr"], reverse=True)
+                if pair_vals:
+                    avg_corr = round(sum(pair_vals) / len(pair_vals), 2)
+            volatility_xray = _compute_volatility_xray(
+                top_holdings,
+                ret_maps,
+                ordered_dates,
+                total_assets=total_assets,
+                valuation_degraded=valuation_degraded,
+            )
             try:
                 feed_ref: weakref.ReferenceType | None = weakref.ref(feed)
             except TypeError:
@@ -481,6 +642,7 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
                         [list(row_c) for row_c in corr_matrix],
                         [dict(hp) for hp in high_corr_pairs],
                         avg_corr,
+                        _clone_volatility_xray(volatility_xray),
                     )
 
     risk_warnings: list[str] = []
@@ -496,6 +658,12 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
         risk_warnings.append(
             f"高同涨同跌暴露：{p0['a_name']} 与 {p0['b_name']} 近 60 日收益相关系数达 {p0['corr']:.2f}，分散度有限。"
         )
+    if volatility_xray["status"] == "ready" and len(volatility_xray["items"]) >= 2:
+        top_r = volatility_xray["items"][0]
+        if top_r["risk_share_pct"] >= 50.0 and (top_r["risk_share_pct"] - top_r["basket_weight_pct"]) >= 12.0:
+            risk_warnings.append(
+                f"波动来源集中：{top_r['name']} 占持仓 {top_r['basket_weight_pct']:.1f}%，但贡献了组合 {top_r['risk_share_pct']:.1f}% 的波动风险（个股年化波动 {top_r['stock_vol_pct']:.1f}%）。"
+            )
     for p in positions:
         if p["configured_qty"] > p["protected_qty"]:
             risk_warnings.append(f"{p['name']} 的在途卖单占用了部分或全部保护股数，请查看委托。")
@@ -539,6 +707,7 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
                 "avg_pairwise_corr": avg_corr,
                 "high_corr_pairs": high_corr_pairs,
             },
+            "volatility_xray": volatility_xray,
             "risk_warnings": risk_warnings,
         },
     }
