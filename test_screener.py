@@ -41,6 +41,37 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(sum(self.read(q='寒武')['counts'].values()), 1)
         self.assertEqual(sum(self.read(q='无此股票')['counts'].values()), 0)
 
+    def test_screen_pool_returns_authoritative_session_and_trade_date(self):
+        result = self.read()
+        self.assertEqual(result['trade_date'], '2026-12-04')
+        self.assertEqual(result['session']['today'], '2026-12-04')
+        self.assertEqual(result['session']['state'], 'closed')
+        self.assertFalse(result['session']['is_trading_hours'])
+        self.assertIn('now', result['session'])
+
+        # 快照缺少 trade_date 时回退到会话当天；旧交易日则识别为休市日
+        rows = self.feed.pool_snapshot()
+        stripped = [{k: v for k, v in row.items() if k != 'trade_date'} for row in rows]
+        with patch.object(self.feed, 'pool_snapshot', return_value=market_feed.PoolSnapshot(stripped, expected=len(stripped))):
+            fallback = self.read()
+        self.assertEqual(fallback['trade_date'], '2026-12-04')
+        self.assertEqual(fallback['session']['today'], '2026-12-04')
+        self.assertEqual(fallback['session']['state'], 'closed')
+        stale = [dict(row, trade_date='2026-12-03') for row in stripped]
+        with patch.object(self.feed, 'pool_snapshot', return_value=market_feed.PoolSnapshot(stale, expected=len(stale))):
+            holiday = self.read()
+        self.assertEqual(holiday['trade_date'], '2026-12-03')
+        self.assertEqual(holiday['session']['state'], 'holiday')
+        self.assertFalse(holiday['session']['is_trading_hours'])
+
+        # scan_id 续扫分页同样携带权威 session 与 trade_date
+        token = self.api(interactive='1', enrich_bars='1', limit='5')['scan_id']
+        first = self.api(scan_id=token, advance='0')
+        self.assertEqual(first['trade_date'], '2026-12-04')
+        self.assertEqual(first['session']['today'], '2026-12-04')
+        self.assertEqual(first['session']['state'], 'closed')
+        self.assertFalse(first['session']['is_trading_hours'])
+
     def test_ma20_no_truncation(self):
         sample = self.feed.quotes['sh.600519']
         self.feed.quotes = {f'sh.{601000+i}':dict(sample, code=f'sh.{601000+i}') for i in range(300)}

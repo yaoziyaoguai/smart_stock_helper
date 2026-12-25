@@ -9,8 +9,6 @@ from unittest.mock import patch
 import guanshi
 import live_http
 import llm_provider
-import local_planner
-from test_guanshi import snapshot
 
 
 class LlmProviderTests(unittest.TestCase):
@@ -125,9 +123,7 @@ class LlmProviderTests(unittest.TestCase):
                 {"id": "bad-ollama", "type": "ollama", "model": "qwen2.5:7b", "base_url": "https://remote.example.com"},
             )
 
-    def test_gemini_adapter_preserves_thought_signature_and_enforces_date_lock(self):
-        data = snapshot("2026-12-02", "2026-12-01")
-        report = guanshi.persist(self.db, data, mode="backfill", at=guanshi.now(), membership=None)
+    def test_gemini_adapter_multi_turn_tool_session_preserves_thought_signature(self):
         cfg = llm_provider.ProviderConfig(
             id="gemini-ultra",
             label="Gemini Ultra",
@@ -154,54 +150,68 @@ class LlmProviderTests(unittest.TestCase):
                                             "args": {
                                                 "topic": "backtest",
                                                 "horizon": 20,
-                                                "method": "momentum",
-                                                "as_of": "2026-12-01",
-                                                "code": None,
-                                                "codes": [],
+                                                "as_of": "2024-06-28",
                                             },
                                         },
                                     }
                                 ],
                             }
                         }
-                    ]
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 420,
+                        "candidatesTokenCount": 35,
+                        "thoughtsTokenCount": 120,
+                    },
                 }
-            return {"candidates": [{"content": {"role": "model", "parts": [{"text": "完成"}]}}]}
-
-        summary_calls = []
-
-        def fake_sum(db, horizon, through=None, method="momentum", start=None):
-            summary_calls.append((horizon, through, method, start))
             return {
-                "horizon": horizon,
-                "periods": 6,
-                "completed": 6,
-                "net_return": -0.2119,
-                "max_drawdown": 0.2376,
-                "description": "测试",
-                "records": [],
-                "comparison": {
-                    "status": "ready",
-                    "start": "2023-12-01",
-                    "end": through,
-                    "completed": 6,
-                    "strategy_return": -0.2119,
-                    "benchmark_return": 0.0015,
-                    "excess_return": -0.2134,
-                    "max_drawdown": 0.2376,
-                    "benchmark_drawdown": 0.08,
-                    "benchmark_name": "510300",
-                    "reason": "",
-                    "rankings": [],
-                    "rankings_date": through,
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "内部草稿不应混入最终回答", "thought": True},
+                                {"text": "截至 2024-06-28 区间净收益 -21.19%，已核对。"},
+                            ],
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 680,
+                    "candidatesTokenCount": 60,
+                    "thoughtsTokenCount": 90,
                 },
             }
 
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_evidence",
+                    "description": "读取只读研究证据",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "topic": {"type": "string"},
+                            "horizon": {"type": "integer"},
+                            "as_of": {"type": "string"},
+                        },
+                        "required": ["topic"],
+                    },
+                },
+            }
+        ]
         adapter = llm_provider.GeminiAdapter(cfg, http_post=fake_post)
-        with patch("guanshi.summary", side_effect=fake_sum):
-            res = local_planner.provider_answer(
-                self.db, cfg, report, 20, "截至 2024-06-28 价格动量收益多少？", None, None, adapter=adapter
-            )
+        sess = adapter.start_session("你是只读研究助手。", "截至 2024-06-28 价格动量收益多少？", tools)
+        calls1 = sess.step()
+        self.assertEqual(len(calls1), 1)
+        self.assertEqual(calls1[0].name, "read_evidence")
+        self.assertEqual(calls1[0].arguments, {"topic": "backtest", "horizon": 20, "as_of": "2024-06-28"})
+
+        tool_payload = {"status": "ready", "as_of": "2024-06-28", "strategy_return": -0.2119}
+        sess.add_tool_results([(calls1[0], tool_payload)])
+        calls2 = sess.step()
+        self.assertEqual(calls2, [])
 
         self.assertEqual(len(requests_seen), 2)
         url1, payload1, headers1 = requests_seen[0]
@@ -214,18 +224,17 @@ class LlmProviderTests(unittest.TestCase):
         self.assertEqual(contents2[1]["role"], "model")
         self.assertEqual(contents2[1]["parts"][0]["thoughtSignature"], "sig-opaque-12345")
         self.assertEqual(contents2[2]["role"], "user")
-        self.assertIn("functionResponse", contents2[2]["parts"][0])
+        self.assertEqual(
+            contents2[2]["parts"][0]["functionResponse"],
+            {"name": "read_evidence", "response": tool_payload},
+        )
+        self.assertEqual(sess.last_text, "截至 2024-06-28 区间净收益 -21.19%，已核对。")
+        self.assertEqual(len(sess.step_usages), 2)
+        self.assertEqual(sess.total_usage.prompt_tokens, 1100)
+        self.assertEqual(sess.total_usage.output_tokens, 95)
+        self.assertEqual(sess.total_usage.thought_tokens, 210)
 
-        # 即便模型尝试传 2026-12-01 及 code=None / codes=[]，仍严格锁定 2024-06-28。
-        self.assertEqual(summary_calls, [(20, "2024-06-28", "momentum", None)])
-        self.assertEqual(res["date"], "2024-06-28")
-        self.assertIn("-21.19%", res["answer"])
-        self.assertIn("Gemini Ultra", res["source"])
-
-    def test_openai_compat_adapter_and_http_test_and_ask_routing(self):
-        data = snapshot("2026-12-02", "2026-12-01")
-        guanshi.persist(self.db, data, mode="backfill", at=guanshi.now(), membership=None)
-
+    def test_openai_compat_adapter_multi_turn_tool_session_and_http_test(self):
         live_http.dispatch(
             self.db,
             "POST",
@@ -254,10 +263,12 @@ class LlmProviderTests(unittest.TestCase):
         self.assertEqual(ping["model"], "deepseek-chat")
         self.assertEqual(ping["reply"], "OK")
 
-        # POST /api/ask 在未传 CLI --local-model 时自动走网页激活的 Provider。
+        # OpenAICompatAdapter.start_session 多轮 tool_calls -> role="tool" 往返验证。
         turns = []
 
         def fake_chat(url, payload, headers, timeout=90):
+            self.assertEqual(url, "https://api.deepseek.com/v1/chat/completions")
+            self.assertEqual(headers["Authorization"], "Bearer sk-deepseek-unit-test-9999")
             turns.append(payload)
             if len(turns) == 1:
                 return {
@@ -272,29 +283,55 @@ class LlmProviderTests(unittest.TestCase):
                                         "type": "function",
                                         "function": {
                                             "name": "read_evidence",
-                                            "arguments": json.dumps({"topic": "digest", "horizon": 20, "code": None}),
+                                            "arguments": json.dumps({"topic": "digest", "horizon": 20}),
                                         },
                                     }
                                 ],
                             }
                         }
-                    ]
+                    ],
+                    "usage": {"prompt_tokens": 320, "completion_tokens": 28},
                 }
-            return {"choices": [{"message": {"role": "assistant", "content": "完成"}}]}
+            return {
+                "choices": [{"message": {"role": "assistant", "content": "个人账户可买核对已完成。"}}],
+                "usage": {"prompt_tokens": 510, "completion_tokens": 42},
+            }
 
-        with patch.object(llm_provider, "_http_json", side_effect=fake_chat):
-            ans = live_http.dispatch(
-                self.db,
-                "POST",
-                "/api/ask",
-                {},
-                {"date": "2026-12-02", "horizon": 20, "question": "今天10万元谁买不起？"},
-            )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_evidence",
+                    "description": "读取只读摘要",
+                    "parameters": {"type": "object", "properties": {"topic": {"type": "string"}}},
+                },
+            }
+        ]
+        cfg = llm_provider.get_active_provider(self.cfg_path)
+        adapter = llm_provider.OpenAICompatAdapter(cfg, http_post=fake_chat)
+        sess = adapter.start_session("你是只读助手。", "今天10万元谁买不起？", tools)
+        calls1 = sess.step()
+        self.assertEqual(len(calls1), 1)
+        self.assertEqual(calls1[0].call_id, "call_ds_1")
+        self.assertEqual(calls1[0].name, "read_evidence")
+        self.assertEqual(calls1[0].arguments, {"topic": "digest", "horizon": 20})
+
+        tool_res = {"affordable": ["sh.688183"], "blocked": ["sh.688256"]}
+        sess.add_tool_results([(calls1[0], tool_res)])
+        calls2 = sess.step()
+        self.assertEqual(calls2, [])
+
         self.assertEqual(len(turns), 2)
+        self.assertEqual(turns[1]["messages"][-2]["role"], "assistant")
+        self.assertEqual(turns[1]["messages"][-2]["content"], "")
+        self.assertEqual(turns[1]["messages"][-2]["tool_calls"][0]["id"], "call_ds_1")
         self.assertEqual(turns[1]["messages"][-1]["role"], "tool")
         self.assertEqual(turns[1]["messages"][-1]["tool_call_id"], "call_ds_1")
-        self.assertIn("个人账户可买核对", ans["answer"])
-        self.assertIn("DeepSeek", ans["source"])
+        self.assertEqual(json.loads(turns[1]["messages"][-1]["content"]), tool_res)
+        self.assertEqual(sess.last_text, "个人账户可买核对已完成。")
+        self.assertEqual(len(sess.step_usages), 2)
+        self.assertEqual(sess.total_usage.prompt_tokens, 830)
+        self.assertEqual(sess.total_usage.output_tokens, 70)
 
     def test_public_origin_validation_and_host_origin_isolation(self):
         self.assertIsNone(live_http.parse_public_origin(None))

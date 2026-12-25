@@ -753,50 +753,41 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
             code_a = snap1["stocks"][0]["code"]
             code_b = snap1["stocks"][1]["code"]
 
-            # 两位用户分别加入不同的自选股。
+            # 两位用户分别通过真实 HTTP 接口在各自 Schema 创建独立个人账户并验证互不可见。
             st, _, _, _ = _http(
-                port, "POST", "/api/watchlist",
-                body={"code": code_a, "date": "2026-12-03", "horizon": 20},
+                port, "POST", "/api/v2/personal/accounts",
+                body={"alias": "管理员实盘"},
                 headers={"Cookie": u1_cookie, "X-CSRF-Token": u1_csrf},
             )
             self.assertEqual(st, 200)
             st, _, _, _ = _http(
-                port, "POST", "/api/watchlist",
-                body={"code": code_b, "date": "2026-12-03", "horizon": 20},
+                port, "POST", "/api/v2/personal/accounts",
+                body={"alias": "好友实盘"},
                 headers={"Cookie": u2_cookie, "X-CSRF-Token": u2_csrf},
             )
             self.assertEqual(st, 200)
 
-            _, _, _, w1 = _http(port, "GET", "/api/watchlist", headers={"Cookie": u1_cookie})
-            _, _, _, w2 = _http(port, "GET", "/api/watchlist", headers={"Cookie": u2_cookie})
-            self.assertEqual([i["code"] for i in w1["items"]], [code_a])
-            self.assertEqual([i["code"] for i in w2["items"]], [code_b])
+            _, _, _, pa1 = _http(port, "GET", "/api/v2/personal/accounts", headers={"Cookie": u1_cookie})
+            _, _, _, pa2 = _http(port, "GET", "/api/v2/personal/accounts", headers={"Cookie": u2_cookie})
+            self.assertEqual([i["alias"] for i in pa1["accounts"]], ["管理员实盘"])
+            self.assertEqual([i["alias"] for i in pa2["accounts"]], ["好友实盘"])
 
-            # 两位用户在各自空间下不同的手动买单（模拟 12-03 晚 21:00）。
-            orig_now = app.now
-            app.now = lambda: datetime.fromisoformat("2026-12-03T21:00:00+08:00")
-            try:
-                st, _, _, _ = _http(
-                    port, "POST", "/api/orders",
-                    body={"code": code_a, "side": "buy", "quantity": 100, "report_date": "2026-12-03"},
-                    headers={"Cookie": u1_cookie, "X-CSRF-Token": u1_csrf},
-                )
-                self.assertEqual(st, 200)
-                st, _, _, _ = _http(
-                    port, "POST", "/api/orders",
-                    body={"code": code_b, "side": "buy", "quantity": 200, "report_date": "2026-12-03"},
-                    headers={"Cookie": u2_cookie, "X-CSRF-Token": u2_csrf},
-                )
-                self.assertEqual(st, 200)
-            finally:
-                app.now = orig_now
+            # 两位用户在各自空间下提交不同的手动买单（模拟 12-03 晚 21:00），Day 2 归档原子推进各自手动账本。
+            import live_ledger
+            sub_ts = "2026-12-03T21:00:00+08:00"
+            with closing(app.connect(self.dsn, user_schema="user_1")) as u1_db, app.transaction(u1_db):
+                live_ledger.place_order(u1_db, app.get_blob(u1_db, "2026-12-03", "snapshot"), code_a, "buy", 100, submitted_at=sub_ts)
+            with closing(app.connect(self.dsn, user_schema="user_2")) as u2_db, app.transaction(u2_db):
+                live_ledger.place_order(u2_db, app.get_blob(u2_db, "2026-12-03", "snapshot"), code_b, "buy", 200, submitted_at=sub_ts)
 
             # Day 2 归档：同一事务原子推进 public 自动账本 + user_1 / user_2 独立手动账本。
             with closing(app.connect(self.dsn)) as db:
                 app.persist(db, snap2, mode="forward", membership={"source": "test"}, at=at2)
 
-            _, _, _, acc1 = _http(port, "GET", "/api/account", headers={"Cookie": u1_cookie})
-            _, _, _, acc2 = _http(port, "GET", "/api/account", headers={"Cookie": u2_cookie})
+            with closing(app.connect(self.dsn, user_schema="user_1")) as u1_db:
+                acc1 = live_ledger.account(u1_db, app.get_blob(u1_db, "2026-12-04", "snapshot"))
+            with closing(app.connect(self.dsn, user_schema="user_2")) as u2_db:
+                acc2 = live_ledger.account(u2_db, app.get_blob(u2_db, "2026-12-04", "snapshot"))
             self.assertEqual([(h["code"], h["quantity"]) for h in acc1["positions"]], [(code_a, 100)])
             self.assertEqual([(h["code"], h["quantity"]) for h in acc2["positions"]], [(code_b, 200)])
             self.assertLess(acc1["cash"], 100_000.0)

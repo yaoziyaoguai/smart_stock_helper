@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import guanshi as g
 import live_http as web
+import live_ledger
 
 
 def snapshot(day='2026-11-26', previous='2026-11-25'):
@@ -58,8 +59,6 @@ class PersonalTests(unittest.TestCase):
         self.assertEqual(g.status(self.db)["dates"], [s["date"]])
         self.assertFalse(g.status(self.db)["order_open"])
         self.assertEqual(self.db.execute("SELECT count(*) FROM archives").fetchone()[0], 1)
-        with self.assertRaisesRegex(ValueError, "模拟委托"):
-            web.dispatch(self.db, "POST", "/api/orders", {}, {"code":"sh.600000","side":"buy","quantity":100,"report_date":s["date"]})
         self.assertEqual(g.summary(self.db, 20)["completed"], 0)
         with self.assertRaisesRegex(sqlite3.IntegrityError,"已封存"):
             self.db.execute("UPDATE archives SET mode='forward'")
@@ -83,18 +82,10 @@ class PersonalTests(unittest.TestCase):
             self.save(s)
         self.assertEqual(g.status(self.db)["dates"], [])
 
-    def test_watchlist_keeps_frozen_basis_and_csv_includes_date(self):
+    def test_csv_export_includes_all_members_and_header(self):
         s = snapshot()
         self.save(s)
-        body = dict(code="sh.600001",date=s["date"],horizon=20)
-        added = web.dispatch(self.db,"POST","/api/watchlist",{},body)
-        second = web.dispatch(self.db,"POST","/api/watchlist",{},dict(body,horizon=5))
-        self.assertEqual(added, second)
-        self.assertEqual(added["horizon"],20)
-        self.assertEqual(len(web.dispatch(self.db,"GET","/api/watchlist",{}, {})["items"]),1)
-        answer = web.dispatch(self.db,"POST","/api/ask",{},dict(question="本期为什么没有买入候选",date=s["date"],horizon=20))
-        self.assertIn("没有新买入候选",answer["answer"])
-        self.assertEqual(len(g.export_csv(s).decode("utf-8-sig").splitlines()),301)
+        self.assertEqual(len(g.export_csv(s).decode("utf-8-sig").splitlines()), 301)
 
     def test_register_before_observations_only(self):
         g.register_holdout(self.db,"2020-01-02","2020-02-01")
@@ -122,47 +113,17 @@ class PersonalTests(unittest.TestCase):
         self.assertIn("planned_buys",out)
         self.assertEqual(out, self.save(s,mode="forward",membership={"date":s["date"],"source":"test"}))
 
-    def test_scheduled_pool_name_matches_published_name_and_length_limit(self):
-        snap = snapshot()
-        snap["market_dates"] = [snap["date"]]
-        self.save(snap)
-        day = snap["date"]
-        csv_text = f"date,code,name\n{day},sh.600000,样本0\n"
-        stamp = datetime.fromisoformat(day).replace(tzinfo=g.SHANGHAI)
-        name = "扩" * 64
-        with patch("guanshi.now", return_value=stamp):
-            config = g.enable_pool(self.db, "  " + name + "  ", day, csv_text)
-            self.assertEqual(config["name"],name)
-            with self.assertRaisesRegex(ValueError,"64"):
-                g.enable_pool(self.db, name + "长", day, csv_text)
-            pending = g.pending_pools(self.db, day)
-            self.assertEqual(len(pending),1)
-            g.publish_named(self.db,pending[0][0],day,pending[0][1])
-            self.assertEqual(g.pending_pools(self.db, day),[])
-
-    def test_personal_expansion_is_date_bound(self):
-        s = snapshot()
-        s["market_dates"] = [s["date"]]
-        self.save(s)
-        members = {"sh.600000":"样本0","sh.600001":"样本1"}
-        out = g.publish_named(self.db,"我的观察范围",s["date"],members)
-        self.assertEqual(out["stock_count"],2)
-        pools = web.dispatch(self.db,"GET","/api/pools",{"date":s["date"]},{})
-        self.assertEqual([x["name"] for x in pools["pools"]],["我的观察范围"])
-        d = "2030-02-12"
-        csv_text = f"date,code,name\n{d},sh.600000,样本0\n"
-        with patch("guanshi.now",return_value=datetime(2030,2,12,12,tzinfo=g.SHANGHAI)):
-            g.enable_pool(self.db,"长期观察",d,csv_text)
-        self.assertEqual(g.pending_pools(self.db,"2030-02-11"),[])
-        self.assertEqual(g.pending_pools(self.db,d),[("长期观察",{"sh.600000":"样本0"})])
-
     def test_subscribed_candidates_only_on_forward_days_and_dated_watch_expiry(self):
         start = snapshot()
         start["market_dates"] = ["2026-11-19","2026-11-20","2026-11-23","2026-11-24","2026-11-25",start["date"]]
         for row in start["stocks"]:
             row["history"] = [dict(row["history"][0],date=d) for d in start["market_dates"]]
         self.save(start)
-        web.dispatch(self.db,"POST","/api/watchlist",{},dict(code="sh.600000",date=start["date"],horizon=5))
+        with g.transaction(self.db):
+            self.db.execute(
+                "INSERT INTO watchlist VALUES(?,?,?,?,?)",
+                ("sh.600000", "样本0", start["date"], 5, "观察测试"),
+            )
         end = snapshot("2026-12-03", start["date"])
         end["market_dates"] = [start["date"],"2026-11-27","2026-11-30","2026-12-01","2026-12-02",end["date"]]
         for stock in end["stocks"]:
@@ -172,9 +133,12 @@ class PersonalTests(unittest.TestCase):
         get_changes = lambda: g.personal_changes(self.db,end["date"])["items"]
         self.assertTrue(any(r["kind"] == "观察到期" for r in get_changes()))
         self.assertFalse(any(r["kind"] == "订阅名单" for r in get_changes()))
-        web.dispatch(self.db,"POST","/api/subscriptions",{},dict(name="沪深300",enabled=True))
+        with g.transaction(self.db):
+            self.db.execute("INSERT INTO subscriptions(name) VALUES(?)", ("沪深300",))
         self.assertTrue(any(r["kind"] == "订阅名单" and r["code"] == "sh.600009" for r in get_changes()))
-        self.assertEqual(web.dispatch(self.db,"POST","/api/subscriptions",{},dict(name="沪深300",enabled=False)),{"names":[]})
+        with g.transaction(self.db):
+            self.db.execute("DELETE FROM subscriptions WHERE name=?", ("沪深300",))
+        self.assertFalse(any(r["kind"] == "订阅名单" for r in get_changes()))
 
     def test_schedule_starts_only_after_local_cutoff_and_skips_saved_day(self):
         day = snapshot()["date"]
@@ -244,7 +208,7 @@ class PersonalTests(unittest.TestCase):
                 self.assertTrue(g.order_window(report_day, before_cut, db=self.db))
                 self.assertFalse(g.order_window(report_day, at_cut, db=self.db))
 
-        # 国庆前瞻日报（2024-09-30）在 10-03 晚通过 /api/orders 正常下单，在 10-08 09:15 拒绝。
+        # 国庆前瞻日报（2024-09-30）在 10-03 晚状态开放且可落单，在 10-08 09:15 关闭。
         snap_nd = snapshot("2024-09-30", "2024-09-27")
         self.save(snap_nd, mode="forward", membership={"date": "2024-09-30", "source": "fixture"})
         oct3 = datetime(2024, 10, 3, 21, 0, tzinfo=g.SHANGHAI)
@@ -254,21 +218,18 @@ class PersonalTests(unittest.TestCase):
             self.assertEqual(st["next_trade_date"], "2024-10-08")
             self.assertEqual(st["order_deadline"], "2024-10-08 09:15")
             self.assertEqual(st["order_window_state"], "open")
-            order = web.dispatch(
-                self.db, "POST", "/api/orders", {},
-                {"code": "sh.600000", "side": "buy", "quantity": 100, "report_date": "2024-09-30"},
-            )
+            with g.transaction(self.db):
+                order = live_ledger.place_order(
+                    self.db, g.get_blob(self.db, "2024-09-30", "snapshot"),
+                    "sh.600000", "buy", 100, submitted_at=oct3.isoformat(),
+                )
             self.assertEqual(order["status"], "pending")
         oct8_cut = datetime(2024, 10, 8, 9, 15, tzinfo=g.SHANGHAI)
         with patch("guanshi.now", return_value=oct8_cut):
             st_closed = g.status(self.db)
             self.assertFalse(st_closed["order_open"])
             self.assertEqual(st_closed["order_window_state"], "closed")
-            with self.assertRaisesRegex(ValueError, "模拟委托"):
-                web.dispatch(
-                    self.db, "POST", "/api/orders", {},
-                    {"code": "sh.600001", "side": "buy", "quantity": 100, "report_date": "2024-09-30"},
-                )
+            self.assertFalse(g.order_window("2024-09-30", oct8_cut, db=self.db))
 
         # 日历尚未覆盖下一开市日时，状态显示待确认且保守禁止下单。
         snap_end = snapshot("2026-12-31", "2026-12-30")
@@ -279,11 +240,7 @@ class PersonalTests(unittest.TestCase):
             self.assertIsNone(st_unconf["next_trade_date"])
             self.assertEqual(st_unconf["order_window_state"], "unconfirmed")
             self.assertIn("待确认", st_unconf["order_window_note"])
-            with self.assertRaisesRegex(ValueError, "待确认"):
-                web.dispatch(
-                    self.db, "POST", "/api/orders", {},
-                    {"code": "sh.600000", "side": "buy", "quantity": 100, "report_date": "2026-12-31"},
-                )
+            self.assertFalse(g.order_window("2026-12-31", datetime(2026, 12, 31, 21, 0, tzinfo=g.SHANGHAI), db=self.db))
 
     def test_scheduler_missed_day_recovery_and_failure_retry_without_fabricated_fills(self):
         # 11-25 正常前瞻归档并提交一笔模拟买单；随后电脑休眠漏过 11-26 与 11-27 两个交易日，11-30 晚醒来恢复。
@@ -295,10 +252,11 @@ class PersonalTests(unittest.TestCase):
                 "2026-11-28": False, "2026-11-29": False, "2026-11-30": True,
                 "2026-12-01": True,
             }, source="test")
-        with patch("guanshi.now", return_value=datetime(2026, 11, 25, 21, 0, tzinfo=g.SHANGHAI)):
-            web.dispatch(
-                self.db, "POST", "/api/orders", {},
-                {"code": "sh.600000", "side": "buy", "quantity": 100, "report_date": "2026-11-25"},
+        with g.transaction(self.db):
+            live_ledger.place_order(
+                self.db, g.get_blob(self.db, "2026-11-25", "snapshot"),
+                "sh.600000", "buy", 100,
+                submitted_at=datetime(2026, 11, 25, 21, 0, tzinfo=g.SHANGHAI).isoformat(),
             )
 
         wake = datetime(2026, 11, 30, 21, 0, tzinfo=g.SHANGHAI)
@@ -341,7 +299,7 @@ class PersonalTests(unittest.TestCase):
                 "2026-11-27": "backfill",
                 "2026-11-30": "forward",
             })
-            acct = web.dispatch(self.db, "GET", "/api/account", {}, {})
+            acct = live_ledger.account(self.db, g.get_blob(self.db, g.latest(self.db), "snapshot"))
             self.assertEqual(acct["positions"], [])
             self.assertEqual(acct["orders"][0]["status"], "expired")
             after = g.status(self.db)
@@ -393,17 +351,21 @@ class PersonalTests(unittest.TestCase):
         self.save(s1, mode="forward", membership={"date": "2026-12-01", "source": "fixture"})
         with g.transaction(self.db):
             g.save_calendar(self.db, {"2026-12-01": True, "2026-12-02": True, "2026-12-03": True}, source="test")
-        web.dispatch(self.db, "POST", "/api/watchlist", {}, {"code": "sh.600003", "date": "2026-12-01", "horizon": 20})
-        with patch("guanshi.now", return_value=datetime(2026, 12, 1, 21, 0, tzinfo=g.SHANGHAI)):
-            web.dispatch(
-                self.db, "POST", "/api/orders", {},
-                {"code": "sh.600003", "side": "buy", "quantity": 100, "report_date": "2026-12-01"},
+        with g.transaction(self.db):
+            self.db.execute(
+                "INSERT INTO watchlist VALUES(?,?,?,?,?)",
+                ("sh.600003", "自选回调股", "2026-12-01", 20, "观察测试"),
+            )
+            live_ledger.place_order(
+                self.db, g.get_blob(self.db, "2026-12-01", "snapshot"),
+                "sh.600003", "buy", 100,
+                submitted_at=datetime(2026, 12, 1, 21, 0, tzinfo=g.SHANGHAI).isoformat(),
             )
         # s2 中让 sh.600003 停牌（tradable=False）触发买单失效且收盘跌至 9.00（回撤 -10%）。
         s2["stocks"][3].update(tradable=False, volume=0.0)
         self.save(s2, mode="forward", membership={"date": "2026-12-02", "source": "fixture"})
 
-        digest = web.dispatch(self.db, "GET", "/api/digest", {"date": "2026-12-02", "horizon": "20"}, {})
+        digest = g.report_digest(self.db, "2026-12-02", 20)
         self.assertEqual(digest["budget_basis"], "current_account")
         self.assertEqual(digest["cap_pct"], 25)
         self.assertEqual(digest["cap_yuan"], 25000.0)
@@ -424,30 +386,28 @@ class PersonalTests(unittest.TestCase):
         self.assertIn("委托已失效", kinds)
 
         # 对生益电子挂买 200 股后，摘要新增可买须立降为 0（cap_occupied），与 place_order 拒绝第二笔 200 股一致。
-        with patch("guanshi.now", return_value=datetime(2026, 12, 2, 21, 0, tzinfo=g.SHANGHAI)):
-            web.dispatch(
-                self.db, "POST", "/api/orders", {},
-                {"code": "sh.688183", "side": "buy", "quantity": 200, "report_date": "2026-12-02"},
+        snap_1202 = g.get_blob(self.db, "2026-12-02", "snapshot")
+        with g.transaction(self.db):
+            live_ledger.place_order(
+                self.db, snap_1202, "sh.688183", "buy", 200,
+                submitted_at=datetime(2026, 12, 2, 21, 0, tzinfo=g.SHANGHAI).isoformat(),
             )
-        digest_after_pending = web.dispatch(self.db, "GET", "/api/digest", {"date": "2026-12-02", "horizon": "20"}, {})
+        digest_after_pending = g.report_digest(self.db, "2026-12-02", 20)
         by_code_after = {item["code"]: item for item in digest_after_pending["shortlist"]}
         self.assertEqual(by_code_after["sh.688183"]["max_affordable_shares"], 0)
         self.assertEqual(by_code_after["sh.688183"]["budget_status"], "cap_occupied")
         with self.assertRaisesRegex(ValueError, "25%"):
-            with patch("guanshi.now", return_value=datetime(2026, 12, 2, 21, 5, tzinfo=g.SHANGHAI)):
-                web.dispatch(
-                    self.db, "POST", "/api/orders", {},
-                    {"code": "sh.688183", "side": "buy", "quantity": 200, "report_date": "2026-12-02"},
+            with g.transaction(self.db):
+                live_ledger.place_order(
+                    self.db, snap_1202, "sh.688183", "buy", 200,
+                    submitted_at=datetime(2026, 12, 2, 21, 5, tzinfo=g.SHANGHAI).isoformat(),
                 )
 
-        # /api/account 带历史日期 2026-12-01 必须显式拒绝，绝不静默返回含 12-02 委托的当前账户。
-        with self.assertRaisesRegex(ValueError, "2026-12-01"):
-            web.dispatch(self.db, "GET", "/api/account", {"date": "2026-12-01"}, {})
-        acct_latest = web.dispatch(self.db, "GET", "/api/account", {}, {})
+        acct_latest = live_ledger.account(self.db, snap_1202)
         self.assertEqual(acct_latest["as_of"], "2026-12-02")
 
         # 历史回看 s1 时不得混入当前账户余额，应标注 historical_reference。
-        hist_digest = web.dispatch(self.db, "GET", "/api/digest", {"date": "2026-12-01", "horizon": "20"}, {})
+        hist_digest = g.report_digest(self.db, "2026-12-01", 20)
         self.assertEqual(hist_digest["budget_basis"], "historical_reference")
 
     def test_watchlist_digest_uses_adjusted_series_and_never_false_alarms_on_byd_split(self):
@@ -481,10 +441,14 @@ class PersonalTests(unittest.TestCase):
             history=s2_hist,
         )
         self.save(s1, mode="backfill")
-        web.dispatch(self.db, "POST", "/api/watchlist", {}, {"code": "sz.002594", "date": "2025-07-28", "horizon": 20})
+        with g.transaction(self.db):
+            self.db.execute(
+                "INSERT INTO watchlist VALUES(?,?,?,?,?)",
+                ("sz.002594", "比亚迪", "2025-07-28", 20, "观察测试"),
+            )
         self.save(s2, mode="backfill")
 
-        dig = web.dispatch(self.db, "GET", "/api/digest", {"date": "2025-07-29", "horizon": 20}, {})
+        dig = g.report_digest(self.db, "2025-07-29", 20)
         self.assertFalse(any(e["code"] == "sz.002594" and e["kind"] == "自选回撤" for e in dig["events"]))
         ws = next(x for x in dig["watchlist_status"] if x["code"] == "sz.002594")
         self.assertEqual(ws["status"], "ok")
@@ -620,8 +584,9 @@ class PersonalTests(unittest.TestCase):
         s3["stocks"][0].update(code="sh.609999", name="新调入")
 
         self.save(s1, mode="backfill")
-        web.dispatch(self.db, "POST", "/api/watchlist", {}, {"code": "sh.600000", "date": "2026-12-01", "horizon": 20})
-        web.dispatch(self.db, "POST", "/api/watchlist", {}, {"code": "sh.600001", "date": "2026-12-01", "horizon": 20})
+        with g.transaction(self.db):
+            self.db.execute("INSERT INTO watchlist VALUES(?,?,?,?,?)", ("sh.600000", "样本0", "2026-12-01", 20, "观察测试"))
+            self.db.execute("INSERT INTO watchlist VALUES(?,?,?,?,?)", ("sh.600001", "样本1", "2026-12-01", 20, "观察测试"))
 
         h1 = web.dispatch(self.db, "GET", "/api/health", {"date": "2026-12-01"}, {})
         self.assertEqual(h1["ex_rights_jumps"], [])
@@ -808,13 +773,13 @@ class PersonalTests(unittest.TestCase):
 
         # 仅有首日 d1 时，上一交易日无归档 -> closing_changes 明确返回 unavailable / 无法比较。
         self.save(s1, mode="backfill")
-        dig1 = web.dispatch(self.db, "GET", "/api/digest", {"date": d1, "horizon": "20"}, {})
+        dig1 = g.report_digest(self.db, d1, 20)
         self.assertEqual(dig1["closing_changes"]["status"], "unavailable")
         self.assertIn("无法比较", dig1["closing_changes"]["summary"])
 
         # 保存相邻日 d2 后核对三项收盘变化 + 只读组合预演。
         self.save(s2, mode="backfill")
-        dig2 = web.dispatch(self.db, "GET", "/api/digest", {"date": d2, "horizon": "20"}, {})
+        dig2 = g.report_digest(self.db, d2, 20)
         cc = dig2["closing_changes"]
         self.assertEqual(cc["status"], "ok")
         self.assertEqual(cc["prior_date"], d1)
@@ -831,10 +796,7 @@ class PersonalTests(unittest.TestCase):
         self.assertIn("拓荆科技", by_change["sh.688256"]["detail"])
 
         # 只读组合预演：验证 60 日相关性与生益电子 267 股占用 24,956.49、-5% 亏损 1,247.82，且账户现金与委托零变更。
-        pv = web.dispatch(
-            self.db, "GET", "/api/portfolio-preview",
-            {"date": d2, "horizon": "20", "code": "sh.688183", "quantity": "267"}, {},
-        )
+        pv = g.portfolio_preview(self.db, d2, 20, code="sh.688183", quantity=267)
         self.assertTrue(pv["read_only"])
         self.assertEqual(len(pv["raw_top3"]["pairs"]), 3)
         self.assertIsNotNone(pv["raw_top3"]["max_corr"])
@@ -937,7 +899,7 @@ class PersonalTests(unittest.TestCase):
 
         self.save(s1, mode="backfill")
         self.save(s2, mode="backfill")
-        dig = web.dispatch(self.db, "GET", "/api/digest", {"date": d2, "horizon": "20"}, {})
+        dig = g.report_digest(self.db, d2, 20)
         cc = dig["closing_changes"]
         by_code_cc = {it["code"]: it for it in cc["items"]}
         self.assertIn("sz.002916", by_code_cc)
@@ -967,19 +929,20 @@ class PersonalTests(unittest.TestCase):
         # 当晚实时窗口内提交两条记录：sh.600000 选 simulate，sh.600001 选 skip（不买）。
         night0 = datetime(2026, 11, 2, 21, 0, tzinfo=g.SHANGHAI)
         with patch("guanshi.now", return_value=night0):
-            n_sim = web.dispatch(
-                self.db, "POST", "/api/decisions", {},
-                {"report_date": days[0], "code": "sh.600000", "horizon": 5, "stance": "simulate", "reason_tag": "计划模拟跟进", "note": "观察 5 日表现"},
-            )
-            n_skip = web.dispatch(
-                self.db, "POST", "/api/decisions", {},
-                {"report_date": days[0], "code": "sh.600001", "horizon": 5, "stance": "skip", "reason_tag": "买不起整手", "note": "仅做跳过对照"},
-            )
-            # 对 sh.600000 真实下一笔手动模拟买单（200 股），对 sh.600001 不下单。
-            web.dispatch(
-                self.db, "POST", "/api/orders", {},
-                {"code": "sh.600000", "side": "buy", "quantity": 200, "report_date": days[0]},
-            )
+            with g.transaction(self.db):
+                n_sim = g.save_decision_note(
+                    self.db, report_date=days[0], code="sh.600000", horizon=5,
+                    stance="simulate", reason_tag="计划模拟跟进", note="观察 5 日表现",
+                )
+                n_skip = g.save_decision_note(
+                    self.db, report_date=days[0], code="sh.600001", horizon=5,
+                    stance="skip", reason_tag="买不起整手", note="仅做跳过对照",
+                )
+                # 对 sh.600000 真实下一笔手动模拟买单（200 股），对 sh.600001 不下单。
+                live_ledger.place_order(
+                    self.db, g.get_blob(self.db, days[0], "snapshot"),
+                    "sh.600000", "buy", 200, submitted_at=night0.isoformat(),
+                )
         self.assertFalse(n_sim["is_retrospective"])
         self.assertFalse(n_skip["is_retrospective"])
         self.assertEqual(len(n_sim["report_sha256"]), 64)
@@ -998,19 +961,20 @@ class PersonalTests(unittest.TestCase):
         # 在 days[5] 事后补记一条针对旧日 days[0] 的记录，必须标为 is_retrospective=True，且绝不改动现金余额。
         cash_before = self.db.execute("SELECT cash_cents FROM manual_account WHERE id=1").fetchone()[0]
         with patch("guanshi.now", return_value=datetime(2026, 11, 7, 21, 0, tzinfo=g.SHANGHAI)):
-            n_retro = web.dispatch(
-                self.db, "POST", "/api/decisions", {},
-                {"report_date": days[0], "code": "sh.600002", "horizon": 5, "stance": "watch", "reason_tag": "仅作观察对照", "note": "事后补记"},
-            )
+            with g.transaction(self.db):
+                n_retro = g.save_decision_note(
+                    self.db, report_date=days[0], code="sh.600002", horizon=5,
+                    stance="watch", reason_tag="仅作观察对照", note="事后补记",
+                )
         self.assertTrue(n_retro["is_retrospective"])
         self.assertEqual(self.db.execute("SELECT cash_cents FROM manual_account WHERE id=1").fetchone()[0], cash_before)
 
         # 第 4 日（days[4]）尚未到期（仅过 4 日）-> 位于 upcoming；第 5 日（days[5]）全部到期 -> 进入 pending_reviews。
-        j_early = web.dispatch(self.db, "GET", "/api/decisions", {"date": days[4]}, {})
+        j_early = g.decision_journal(self.db, as_of=days[4])
         self.assertEqual(j_early["summary"]["pending_count"], 0)
         self.assertEqual(j_early["summary"]["upcoming_count"], 3)
 
-        j_due = web.dispatch(self.db, "GET", "/api/decisions", {"date": days[5]}, {})
+        j_due = g.decision_journal(self.db, as_of=days[5])
         self.assertEqual(j_due["summary"]["pending_count"], 3)
         by_code = {it["code"]: it for it in j_due["pending_reviews"]}
         self.assertEqual(by_code["sh.600000"]["maturity_date"], days[5])
@@ -1023,9 +987,10 @@ class PersonalTests(unittest.TestCase):
         self.assertEqual(by_code["sh.600001"]["actual_fills"]["pnl_impact"], "none")
 
         # 确认复盘一次后，从 pending_reviews 移入 reviewed。
-        acked = web.dispatch(self.db, "POST", f"/api/decisions/{n_skip['id']}/ack", {}, {})
+        with g.transaction(self.db):
+            acked = g.ack_decision_note(self.db, n_skip["id"])
         self.assertIsNotNone(acked["reviewed_at"])
-        j_after_ack = web.dispatch(self.db, "GET", "/api/decisions", {"date": days[5]}, {})
+        j_after_ack = g.decision_journal(self.db, as_of=days[5])
         self.assertEqual(j_after_ack["summary"]["pending_count"], 2)
         self.assertEqual(j_after_ack["summary"]["reviewed_count"], 1)
 

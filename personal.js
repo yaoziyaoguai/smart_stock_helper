@@ -8,11 +8,20 @@ const PersonalRecords = (() => {
   const classifications = {new:'新增', duplicate:'重复', conflict:'冲突', unidentified:'未带券商成交号，请确认是否重复'};
   const fields = {date:'业务日期', time:'时间', direction:'业务类型', code:'证券代码', market:'市场', order_ref:'委托编号',
     trade_ref:'成交编号', quantity:'股数', price:'成交价', amount:'成交额', ...fees, fee:'费用合计', net:'净发生额', avg_cost:'成本价'};
-  const sample = `日期,时间,方向,市场,证券代码,委托编号,成交编号,股数,成交价,成交额,佣金,过户费,印花税,其他费用,费用合计,净发生额
-2026-12-09,10:01:00,买入,沪A,600036,A01,F01,100,10.00,1000.00,,,,,,
-2026-12-09,10:01:02,买入,沪A,600036,A01,F02,200,10.10,2020.00,,,,,,
-2026-12-09,,合计,沪A,600036,A01,,300,,3020.00,5.00,0.01,0,0,5.01,-3025.01
-2026-12-10,10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,0,6.60,3143.40`;
+  function buildSample(asOf) {
+    // 锚定到不晚于当前系统时点的相邻两日，保证在历史回放与实盘任意日期下都不会误触发“未来日期”拦截
+    const base = typeof asOf === 'string' && /^\d{4}-\d{2}-\d{2}/.test(asOf) ? asOf.slice(0, 10) : '2025-12-10';
+    const hm = typeof asOf === 'string' && asOf.length >= 19 ? asOf.slice(11, 19) : '23:59:59';
+    const shift = hm < '10:03:01' ? 86400000 : 0;
+    const sellMs = new Date(base + 'T00:00:00Z').getTime() - shift;
+    const sellDay = new Date(sellMs).toISOString().slice(0, 10);
+    const buyDay = new Date(sellMs - 86400000).toISOString().slice(0, 10);
+    return `日期,时间,方向,市场,证券代码,委托编号,成交编号,股数,成交价,成交额,佣金,过户费,印花税,其他费用,费用合计,净发生额
+${buyDay},10:01:00,买入,沪A,600036,A01,F01,100,10.00,1000.00,,,,,,
+${buyDay},10:01:02,买入,沪A,600036,A01,F02,200,10.10,2020.00,,,,,,
+${buyDay},,合计,沪A,600036,A01,,300,,3020.00,5.00,0.01,0,0,5.01,-3025.01
+${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,0,6.60,3143.40`;
+  }
   let handoff = null;
   function fromAction(item) {
     handoff = {owner:currentUser?.id, id:item.id, receipt:item.receipt_only && item.kind === 'price' ? item : null};
@@ -147,7 +156,7 @@ const PersonalRecords = (() => {
           <small>${escapeHtml(r.recorded_at)} 登记 · ${matches.length ? `已关联 ${matches.length} 笔凭证` : '未关联凭证'}</small>
         </article>`;
       }).join('')}
-      ${!missing.length && !data.reports.length ? '<p>尚无随手记。可从<a href="#actions">今日行动</a>选择「我已在券商操作」。</p>' : ''}
+      ${!missing.length && !data.reports.length ? '<p>尚无随手记。可从<a href="#actions">今日待办</a>选择「我已在券商操作」。</p>' : ''}
     </section>`;
   }
 
@@ -283,7 +292,7 @@ const PersonalRecords = (() => {
     };
     byId('pr-example').onclick = () => {
       invalidate();
-      raw.value = kind.value === 'snapshot' ? '000001 300 10.03' : sample;
+      raw.value = kind.value === 'snapshot' ? '000001 300 10.03' : buildSample(data.as_of);
       status.textContent = '合成示例（非真实凭证）';
     };
     file.onchange = () => {
@@ -484,7 +493,7 @@ const PersonalRecords = (() => {
         ${checklist(data,history)}
         <details id="pr-coverage" class="v2-card ac-panel">
           <summary>个人持仓站内检查 · ${data.coverage.enabled ? (data.coverage.allow_query ? '已开启代码查询' : '已开启，仅缓存') : '未开启'}</summary>
-          <p>只检查这个账户已核对的持仓。按今日行动设置的交易日晨间、收盘和盘后窗口检查已有到价记录、公告、权益与解禁。资料不全会标明待核。</p>
+          <p>只检查这个账户已核对的持仓。按今日待办设置的交易日晨间、收盘和盘后窗口检查已有到价记录、公告、权益与解禁。资料不全会标明待核。</p>
           <p>默认只用已有缓存。另行同意后，可向公开行情源查询证券代码，不提供账户、数量、成本或凭证。不会自动外发，随时可在这里撤销。</p>
           ${history?'':`<label class="ac-check"><input type="checkbox" id="pr-query" ${data.coverage.allow_query?'checked':''}>允许向行情源查询证券代码</label>
           <div class="ac-buttons"><button type="button" class="v2-btn primary" id="pr-enable">${data.coverage.enabled?'保存查询范围':'把这个账户已核对的持仓纳入站内检查'}</button>

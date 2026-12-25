@@ -53,8 +53,9 @@ jobs:
           TEST_DATABASE_URL: postgresql://guanshi_test:guanshi_test_pw@127.0.0.1:5432/guanshi_test
         run: |
           python -m unittest discover -v
-          node --check live.js
-          node --check auth.js
+          for f in live.js auth.js navigation.js actions.js personal.js periodic.js selection.js guide.js onboarding.js hithink_view.js hithink_portfolio.js hithink_research.js; do
+            node --check "$f"
+          done
           node --test
           bash -n scripts/deploy-guanshi.sh
 
@@ -90,7 +91,7 @@ jobs:
             serve --host 0.0.0.0 --port 8765 --no-schedule
           docker exec -i guanshi-ci-smoke python - <<'PY'
           import json, time, urllib.error, urllib.request
-          import hithink_daily, hithink_index, pyarrow.parquet
+          import hithink_daily, hithink_index, wb_analytics, pyarrow.parquet
           # 健康探针不访问登录后才加载的复盘与实验接口。
           from periodic_review import simulation, report, answer, parameters
           from workday_experiment import report as experiment_report

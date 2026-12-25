@@ -173,8 +173,6 @@ def initialize(path):
         auth_service.bootstrap_from_env(path)
         return
     import live_ledger
-    import live_model
-    import live_pools
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(connect(path)) as db:
@@ -245,8 +243,6 @@ def initialize(path):
                 UNIQUE(report_date, code, horizon));
         """)
         live_ledger.init_ledger(db)
-        live_model.init_model(db)
-        live_pools.init_pools(db)
         import auth_service
         auth_service.ensure_auth_schema(db)
     auth_service.bootstrap_from_env(path)
@@ -795,11 +791,8 @@ def summary(db, horizon, through=None, method="momentum", start=None):
         through = max(dates) if dates else None
     else:
         through = iso_day(through)
-    if start is not None:
-        start = iso_day(start)
-    comparison = live_research.comparison(path, info, through, horizon, method, start)
     end = db.execute("SELECT MAX(day) FROM archives WHERE day<=?", (through,)).fetchone()[0]
-    shared = dict(horizon=horizon, asof=through, archive_through=end, comparison=comparison)
+    shared = dict(horizon=horizon, asof=through, archive_through=end, comparison=None)
     empty = dict(shared, periods=0, completed=0, net_return=None, max_drawdown=None, records=[])
     if end is None:
         return dict(empty, description="尚无真实归档")
@@ -899,17 +892,11 @@ def personal_changes(db, day, *, _report=None, _snap=None, _prior_report=_UNSET,
     if current["mode"] == "forward":
         subscribed = {r[0] for r in db.execute("SELECT name FROM subscriptions")}
         if subscribed:
-            import live_pools
-            today_pools = [current, *live_pools._pool_summary_readonly(db,day)["pools"]]
-            prior_pools = [old, *live_pools._pool_summary_readonly(db,previous)["pools"]]
-            by_name = {(p["name"] if "name" in p else p["universe"]):p for p in prior_pools}
-            for pool in today_pools:
-                name = pool["name"] if "name" in pool else pool["universe"]
-                if name not in subscribed or name not in by_name:
-                    continue
+            name = current["universe"]
+            if name in subscribed and old.get("universe") == name:
                 for h in live_quant.HORIZONS:
-                    prior = {r["code"] for r in by_name[name]["rankings"][str(h)][:3]}
-                    for r in pool["rankings"][str(h)][:3]:
+                    prior = {r["code"] for r in old["rankings"][str(h)][:3]}
+                    for r in current["rankings"][str(h)][:3]:
                         if r["code"] not in prior:
                             answer["items"].append(dict(code=r["code"],name=r["name"],horizon=h,kind="订阅名单",detail=f"{name}本期新进入前三"))
     return answer
@@ -2547,50 +2534,6 @@ def finance_info(db, code, day):
     return decoded(db.execute("SELECT result FROM fundamentals WHERE code=? AND day=?", (code, day)).fetchone()[0])
 
 
-def enable_pool(db, name, starts, source):
-    import live_pools
-    day = iso_day(starts)
-    if day < now().date().isoformat():
-        raise ValueError("新启用的持续名单须从今天或未来生效，历史单日名单请用 publish-pool")
-    name = live_pools.normalize_pool_name(name)
-    members = live_pools.read_pool_csv(source, day)
-    with transaction(db):
-        saved = db.execute("SELECT members FROM list_versions WHERE name=? AND starts=?", (name,day)).fetchone()
-        if saved and json.loads(saved[0]) != members:
-            raise ValueError("本期名单定义已冻结，变更请另选新生效日")
-        if saved is None:
-            db.execute("INSERT INTO list_versions VALUES(?,?,?)",(name,day,json.dumps(members,ensure_ascii=False)))
-    return {"name":name,"starts":day,"stock_count":len(members)}
-
-
-def publish_named(db, name, day, members, extra=None):
-    import live_pools
-    name = live_pools.normalize_pool_name(name)
-    arch_row = db.execute("SELECT snapshot FROM archives WHERE day=?", (day,)).fetchone()
-    if arch_row is None:
-        raise NotFound("该日没有完整归档")
-    snapshot, _, _ = _decode_readonly_snapshot(arch_row["snapshot"])
-    if extra is None:
-        known = {row["code"] for row in snapshot["stocks"]}
-        missing = {k:v for k,v in members.items() if k not in known}
-        if missing:
-            from provider_baostock import collect_extra_quotes
-            extra = collect_extra_quotes(day, missing)
-        else:
-            extra = ()
-    with transaction(db):
-        dated = [dict(date=day,code=code,name=label) for code,label in members.items()]
-        return live_pools.publish_pool(db, name, snapshot, dated, extra_quotes=extra)
-
-
-def pending_pools(db, day):
-    rows = db.execute("""SELECT v.name,v.members FROM list_versions v WHERE v.starts=(
-        SELECT MAX(w.starts) FROM list_versions w WHERE w.name=v.name AND w.starts<=?)""", (day,))
-    import live_pools
-    archived = {pool["name"] for pool in live_pools._pool_summary_readonly(db,day)["pools"]}
-    return [(r["name"],json.loads(r["members"])) for r in rows if r["name"] not in archived]
-
-
 def latest_for_day(path, day):
     with closing(connect(path)) as db:
         return db.execute("SELECT 1 FROM archives WHERE day=?", (day,)).fetchone() is not None
@@ -2777,22 +2720,8 @@ def _scheduled_tick(path, after, state):
         )
         return 1800
 
-    # 3. 当日归档就绪后，刷新扩展名单与历史研究库。
+    # 3. 当日归档就绪后，刷新历史研究库。
     if done:
-        with closing(connect(path)) as db:
-            pending = pending_pools(db, day)
-        if pending:
-            _record_runtime(path, stage="refresh_pools", day=day, state="running",
-                            message=f"正在更新 {day} 的 {len(pending)} 份扩展名单")
-            try:
-                subprocess.run([sys.executable, str(Path(__file__).resolve()), "--db", db_backend.cli_db_arg(path),
-                                "refresh-pools", "--date", day], check=True, timeout=1800)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-                retry_at = (now() + timedelta(seconds=1800)).isoformat(timespec="seconds")
-                _record_runtime(path, stage="refresh_pools", day=day, state="failed",
-                                message=f"扩展名单更新失败：{exc}", next_retry_at=retry_at)
-                log.error("扩展名单更新失败 %s", exc)
-                return 1800
         if state["research_checked"] != day and time.monotonic() >= state["research_retry_at"]:
             state["research_retry_at"] = time.monotonic() + 1800
             try:
@@ -2856,7 +2785,6 @@ def cli():
     server.add_argument("--hithink-limit", type=int, help="盘后任务每日请求上限，默认 60 次")
     server.add_argument("--hithink-auto", action="store_true", help="交易日 17:15 后更新盘后资料，20:30 后留存二筛对照")
     server.add_argument("--hithink-follow", help="明确查询公告的 1 至 10 只股票，逗号分隔")
-    server.add_argument("--local-model", metavar="MODEL", help="用本机已安装且支持工具调用的 Ollama 模型查研究证据")
     for name in ("run", "_collect"):
         run = commands.add_parser(name)
         run.add_argument("--date", default=now().date().isoformat())
@@ -2875,15 +2803,6 @@ def cli():
     lock = commands.add_parser("register-holdout", help="在采集之前登记独立历史验证期")
     lock.add_argument("--start", required=True)
     lock.add_argument("--end", required=True)
-    for name in ("enable-pool","publish-pool"):
-        cfg = commands.add_parser(name)
-        cfg.add_argument("--name", required=True)
-        cfg.add_argument("--date", required=True)
-        cfg.add_argument("--members", required=True, type=Path)
-        if name == "publish-pool":
-            cfg.add_argument("--extra-quotes", type=Path)
-    refresh = commands.add_parser("refresh-pools")
-    refresh.add_argument("--date", required=True)
     setting = commands.add_parser("configure-auto", help="在首份前瞻日报前配置每期总资金比例")
     setting.add_argument("--budget", required=True,type=float)
     finance = commands.add_parser("_finance")
@@ -2968,7 +2887,6 @@ def cli():
     initialize(path)
     if args.command == "serve":
         from live_http import serve, parse_public_origin
-        from local_planner import configure_model
         after = day_time.fromisoformat(args.after)
         if after < day_time(15):
             parser.error("自动采集时间应在 15:00 收盘以后")
@@ -2977,10 +2895,9 @@ def cli():
         if parse_public_origin(args.public_origin) is not None:
             os.environ["GUANSHI_PUBLIC_ORIGIN"] = args.public_origin
         try:
-            model = configure_model(args.local_model) if args.local_model is not None else None
             if not args.no_schedule:
                 threading.Thread(target=scheduled, args=(path, after), daemon=True).start()
-            serve(path, args.port, model=model, host=args.host, public_origin=args.public_origin,
+            serve(path, args.port, host=args.host, public_origin=args.public_origin,
                   schedule_enabled=not args.no_schedule, hithink=research_config)
         finally:
             if previous is None:
@@ -3003,18 +2920,6 @@ def cli():
                 raise ValueError("已有前瞻日报；新预算请用于独立策略数据库")
             db.execute("INSERT INTO strategy_settings VALUES(1,?) ON CONFLICT(id) DO UPDATE SET budget=excluded.budget", (args.budget,))
             print("已设置每期总资金比例",args.budget)
-    elif args.command in {"enable-pool", "publish-pool", "refresh-pools"}:
-        import live_pools
-        day = iso_day(args.date)
-        with closing(connect(path)) as db:
-            if args.command == "enable-pool":
-                result = enable_pool(db,args.name,day,args.members)
-            elif args.command == "publish-pool":
-                members = live_pools.read_pool_csv(args.members,day)
-                result = publish_named(db,args.name,day,members,args.extra_quotes)
-            else:
-                result = [publish_named(db,name,day,members)["name"] for name,members in pending_pools(db,day)]
-            print(json.dumps(result,ensure_ascii=False))
     elif args.command == "backfill":
         from provider_baostock import trading_days
         start, end = iso_day(args.start), iso_day(args.end)

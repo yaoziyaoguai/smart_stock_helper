@@ -388,6 +388,23 @@ class PersonalCases:
                 feed=self.feed,
             )
 
+    def test_repo_example_statement_valid_on_2026_12_02_clock(self):
+        """官方脱敏样例交割单须使用已过去的真实历史交易日，确保 2026-12-02 离线试用环境下预览零报错。"""
+        example_path = Path(__file__).resolve().parent / "docs" / "examples" / "personal-statement.csv"
+        raw = example_path.read_text(encoding="utf-8")
+        early_feed = FakeMarketFeed(datetime(2026, 12, 2, 15, 30, tzinfo=SHANGHAI), "2026-12-02")
+        res = live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/v2/personal/preview",
+            {},
+            dict(account_id=self.account_id, kind="statement", raw_text=raw),
+            feed=early_feed,
+        )
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(len(res["items"]), 3)
+        self.assertTrue(all(it["classification"] == "new" for it in res["items"]))
+
 
 class SQLitePersonal(PersonalCases, unittest.TestCase):
     def setup_target(self):

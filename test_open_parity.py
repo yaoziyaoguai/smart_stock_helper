@@ -2,9 +2,11 @@
 from contextlib import closing
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import guanshi
 import market_feed
@@ -19,7 +21,7 @@ class OpeningParity(unittest.TestCase):
         qa.invalidate_quant_caches()
         self.addCleanup(qa.invalidate_quant_caches)
 
-    def compare_first_open(self, strategy, *, shock=False, opening_scale=1):
+    def compare_first_open(self, strategy, *, shock=False, opening_scale=1, params=None, initial=100000, expected_orders=None):
         previous, opening = QuantFakeFeed(), QuantFakeFeed(extra_day=True)
         previous.now_dt = datetime.fromisoformat('2026-11-16T20:30:00+08:00')
         opening.now_dt = datetime.fromisoformat('2026-11-17T09:35:00+08:00')
@@ -45,11 +47,14 @@ class OpeningParity(unittest.TestCase):
             for day in replay.days[-38:]:
                 bars.append(dict(first, date=day, open=px, close=px, previous_close=px, volume=500))
         qa.invalidate_quant_caches()
-        initial = 100000
-        bot = qa.create_bot(self.db, dict(strategy_id=strategy, initial_cash=initial), feed=previous)
+        payload = dict(strategy_id=strategy, initial_cash=initial)
+        if params is not None:
+            payload['params'] = params
+        bot = qa.create_bot(self.db, payload, feed=previous)
         result = qa.sync_bot(self.db, bot['id'], feed=opening)
         self.assertEqual(result['benchmark_code'], 'sh.000300')
-        self.assertEqual(len(result['orders']), 2 if strategy == 'etf_rotation' else 5)
+        want_orders = expected_orders if expected_orders is not None else (2 if strategy == 'etf_rotation' else 5)
+        self.assertEqual(len(result['orders']), want_orders)
         history = qa.run_portfolio_backtest(self.db, strategy, params=result['params'], initial_cash=initial,
                                             lookback_days=40, slippage_bps=0, feed=replay)
         self.assertEqual(history['period_start'], previous.trade_date)
@@ -74,12 +79,414 @@ class OpeningParity(unittest.TestCase):
         return same_day
 
     def test_public_backtest_and_simulator_compare_like_for_like(self):
-        for strategy in ('etf_rotation', 'low_vol_value'):
-            with self.subTest(strategy=strategy):
-                initial = self.compare_first_open(strategy)
-                self.assertEqual(initial, self.compare_first_open(strategy, shock=True))
-                repriced = self.compare_first_open(strategy, opening_scale=1.01)
-                self.assertNotEqual([t['amount'] for t in initial], [t['amount'] for t in repriced])
+        # 20 万 / 50 万主流本金：adaptive_alpha 纯化后不再做微本金顺位递补，排名前 5 中买不起的
+        # 高价龙头（贵州茅台）不再用后排标的凑席位，故成交数为 4 / 4。
+        cases = (
+            ('etf_rotation', None, 100000, 2),
+            ('low_vol_value', None, 100000, 5),
+            ('adaptive_alpha', {'market_filter': False}, 200000, 4),
+            ('adaptive_alpha', {'market_filter': False}, 500000, 4),
+        )
+        for strategy, params, initial, want_orders in cases:
+            with self.subTest(strategy=strategy, initial=initial):
+                initial_fills = self.compare_first_open(
+                    strategy, params=params, initial=initial, expected_orders=want_orders
+                )
+                self.assertEqual(
+                    initial_fills,
+                    self.compare_first_open(
+                        strategy, shock=True, params=params, initial=initial, expected_orders=want_orders
+                    ),
+                )
+                repriced = self.compare_first_open(
+                    strategy, opening_scale=1.01, params=params, initial=initial, expected_orders=want_orders
+                )
+                self.assertNotEqual([t['amount'] for t in initial_fills], [t['amount'] for t in repriced])
+
+    def test_adaptive_alpha_chandelier_trailing_exit_matches_backtest_to_the_cent(self):
+        """adaptive_alpha 的 2.8×ATR 吊灯锁利在自动模拟舱与零滑点回测间保持逐笔分精度一致（20万/50万主流本金）。"""
+        for initial in (200_000, 500_000):
+            with self.subTest(initial=initial):
+                qa.invalidate_quant_caches()
+                self._assert_chandelier_trailing_exit_parity(initial)
+
+    def _assert_chandelier_trailing_exit_parity(self, initial: int):
+        base = QuantFakeFeed()
+        days = _weekdays(base.trade_date, 45)
+        params = {'market_filter': False, 'max_positions': 5, 'rebalance_days': 20}
+
+        def _clone_feed_at(day_str: str, hms: str, bars_map: dict[str, list[dict]]) -> QuantFakeFeed:
+            f = QuantFakeFeed()
+            f.days = [b['date'] for b in bars_map[qa.BENCHMARK_CODE]]
+            f.trade_date = day_str
+            f.now_dt = datetime.fromisoformat(f'{day_str}T{hms}+08:00')
+            f.bars_by_code = {c: [dict(b) for b in bs] for c, bs in bars_map.items()}
+            for code, bs in f.bars_by_code.items():
+                last = bs[-1]
+                prev = bs[-2]
+                lo, hi = market_feed.calc_price_limits(code, prev['close'], day=day_str)
+                f.quotes[code].update(
+                    trade_date=day_str,
+                    quote_at=f'{day_str} {hms}',
+                    open=last['open'],
+                    high=last['high'],
+                    low=last['low'],
+                    price=last['close'],
+                    prev_close=prev['close'],
+                    limit_down=lo,
+                    limit_up=hi,
+                    volume_lots=last['volume'],
+                    turnover_rate=last['turnover_rate'],
+                    tradable=True,
+                )
+            return f
+
+        # 第 0 天（base.trade_date）收盘建仓冻结信号；第 1 天开盘成交；第 2-3 天连涨 +7%/+7%（浮盈超 +12% 创高点）；第 4-5 天回撤触发 2.8×ATR 吊灯锁利；第 6 天开盘锁利成交。
+        bars_t0 = {c: [dict(b) for b in bs] for c, bs in base.bars_by_code.items()}
+        for c, bs in bars_t0.items():
+            q0 = base.quotes[c]
+            bs[-1].update(pe_ttm=q0['pe_dynamic'], pb=q0['pb'], roe=q0['roe'])
+
+        day1, day2, day3, day4, day5, day6 = days[1], days[2], days[3], days[4], days[5], days[6]
+        feed_t0 = _clone_feed_at(base.trade_date, '20:30:00', bars_t0)
+        bot = qa.create_bot(self.db, dict(strategy_id='adaptive_alpha', params=params, initial_cash=initial), feed=feed_t0)
+        target_code = bot['pending_signals'][0]['code']
+
+        bars_seq = {c: [dict(b) for b in bs] for c, bs in bars_t0.items()}
+
+        def _append_day(day_str: str, scale_target: float, scale_other: float = 1.0):
+            for c, bs in bars_seq.items():
+                prev_c = bs[-1]['close']
+                digits = 3 if market_feed.is_etf_code(c) else 2
+                sc = scale_target if c == target_code else scale_other
+                op = round(prev_c, digits)
+                cl = round(prev_c * sc, digits)
+                hi = round(max(op, cl) * 1.005, digits)
+                lo = round(min(op, cl) * 0.995, digits)
+                bs.append(dict(
+                    date=day_str, open=op, high=hi, low=lo, close=cl,
+                    previous_close=prev_c, volume=150_000.0, amount=cl * 150_000.0 * 100.0,
+                    turnover_rate=1.6, tradable=True, price_basis='raw',
+                    pe_ttm=base.quotes[c]['pe_dynamic'], pb=base.quotes[c]['pb'], roe=base.quotes[c]['roe'],
+                ))
+
+        _append_day(day1, 1.01)
+        qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day1, '15:30:00', bars_seq))
+
+        _append_day(day2, 1.07)
+        qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day2, '15:30:00', bars_seq))
+
+        _append_day(day3, 1.07)
+        qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day3, '15:30:00', bars_seq))
+
+        _append_day(day4, 0.91)
+        qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day4, '15:30:00', bars_seq))
+
+        _append_day(day5, 0.94)
+        after_t5 = qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day5, '15:30:00', bars_seq))
+        sell_sigs = [s for s in after_t5['pending_signals'] if s['code'] == target_code and s['side'] == 'sell']
+        self.assertEqual(len(sell_sigs), 1)
+        self.assertIn('移动锁利', sell_sigs[0]['reason'])
+
+        _append_day(day6, 1.00)
+        after_t6 = qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day6, '09:35:00', bars_seq))
+
+        # 构造相同前 6 天 + 后续平盘观测日用于回测同口径核对
+        for extra_d in days[7:]:
+            _append_day(extra_d, 1.00)
+        replay_feed = _clone_feed_at(days[-1], '16:00:00', bars_seq)
+        qa.invalidate_quant_caches()
+        bt = qa.run_portfolio_backtest(
+            self.db, 'adaptive_alpha', params=after_t6['params'],
+            initial_cash=initial, lookback_days=len(days), slippage_bps=0, feed=replay_feed,
+        )
+        bt_sells = [t for t in bt['recent_trades'] if t['trade_date'] == day6 and t['side'] == 'sell']
+        bot_sells = [o for o in after_t6['orders'] if o['trade_date'] == day6 and o['side'] == 'sell']
+        self.assertEqual(len(bt_sells), 1)
+        self.assertEqual(len(bot_sells), 1)
+        self.assertIn('移动锁利', bt_sells[0]['reason'])
+        for key in ('signal_date', 'trade_date', 'code', 'side', 'quantity', 'amount', 'fee'):
+            self.assertEqual(bt_sells[0][key], bot_sells[0][key])
+        self.assertEqual(bt_sells[0]['price'], bot_sells[0]['exec_price'])
+        self.assertEqual(bt_sells[0]['cash_after_fen'], round(after_t6['cash'] * 100))
+
+    def test_adaptive_alpha_default_market_filter_parity_on_long_history_and_60pct_regime(self):
+        """阻塞问题 1B 回归：>180 日行情下使用默认 market_filter=True，回测与 open-v2 在 100%/60%/0% 敞口下均保持 RSRS 与成交分精度一致（含 shock/scale 检验，20万/50万主流本金）。"""
+        # 选用 2026-02-23 起 190 个工作日，避开国庆法定休市日，末日落在 2026-11-13（正常 A 股交易日），总回测序列 229 日 > 160
+        base_days = _weekdays('2026-02-23', 190)
+        future_days = _weekdays(base_days[-1], 40)[1:]
+
+        def _make_long_feed(day_list: list[str], bench_tail_mode: str) -> QuantFakeFeed:
+            f = QuantFakeFeed()
+            f.days = list(day_list)
+            f.trade_date = day_list[-1]
+            f.now_dt = datetime.fromisoformat(f'{f.trade_date}T20:30:00+08:00')
+            new_bars: dict[str, list[dict]] = {}
+            for code, old_bars in f.bars_by_code.items():
+                is_etf = market_feed.is_etf_code(code)
+                digits = 3 if is_etf else 2
+                q_meta = f.quotes[code]
+                price = old_bars[0]['close']
+                rows: list[dict] = []
+                for idx, d in enumerate(day_list):
+                    prev = price
+                    if code == qa.BENCHMARK_CODE:
+                        if idx < 155:
+                            ret = 0.0004 + (0.004 if idx % 3 != 0 else -0.0025)
+                            hi_m, lo_m = 1.010 + (0.003 if idx % 4 == 0 else 0.0), 0.990
+                        elif bench_tail_mode == 'bull':
+                            # 末段多头抬升且上影斜率扩大，确保 RSRS > 0 且站上 MA20 -> 100% 满额敞口
+                            ret = 0.0045
+                            step_k = max(0, idx - 170)
+                            hi_m, lo_m = 1.012 + step_k * 0.0012, 0.995
+                        elif bench_tail_mode == 'bear':
+                            # 末段弱势下探且下影逐步走弱，令 RSRS < -0.70 -> 0% 尾部熔断空仓
+                            ret = -0.0038
+                            step_k = max(0, idx - 172)
+                            hi_m, lo_m = 1.007, 0.990 - step_k * 0.0003
+                        else:
+                            # 末段跌破 MA60*0.95 与 MA20 且 -0.70 <= RSRS < -0.35 -> 60% 深度弱势震荡控仓
+                            ret = -0.0038
+                            step_k = max(0, idx - 172)
+                            hi_m, lo_m = 1.007, 0.990 - step_k * 0.00003
+                    else:
+                        ret = 0.0012 + (0.003 if idx % 4 != 2 else -0.002)
+                        hi_m, lo_m = 1.012, 0.988
+                    op = round(max(1.0, prev * (1.0 + ret * 0.3)), digits)
+                    cl = round(max(1.0, prev * (1.0 + ret)), digits)
+                    hi = round(max(op, cl) * hi_m, digits)
+                    lo = round(min(op, cl) * lo_m, digits)
+                    rows.append(dict(
+                        date=d, open=op, high=hi, low=lo, close=cl,
+                        previous_close=prev, volume=180_000.0, amount=round(cl * 180_000.0 * 100.0, 2),
+                        turnover_rate=1.6, tradable=True, price_basis='raw',
+                        pe_ttm=q_meta['pe_dynamic'], pb=q_meta['pb'], roe=q_meta['roe'],
+                    ))
+                    price = cl
+                new_bars[code] = rows
+                last, prev = rows[-1], rows[-2]
+                lim_lo, lim_hi = market_feed.calc_price_limits(code, prev['close'], day=f.trade_date)
+                f.quotes[code].update(
+                    trade_date=f.trade_date, quote_at=f'{f.trade_date} 15:00:00',
+                    open=last['open'], high=last['high'], low=last['low'], price=last['close'],
+                    prev_close=prev['close'], limit_down=lim_lo, limit_up=lim_hi,
+                    volume_lots=last['volume'], turnover_rate=last['turnover_rate'], tradable=True,
+                )
+            f.bars_by_code = new_bars
+            f.pool_rows = [f.quotes[c] for c in f.quotes if not market_feed.is_etf_code(c)]
+            return f
+
+        def _run_one(mode: str, want_scale: float, init_cash: int, *, shock: bool = False, opening_scale: float = 1.0):
+            qa.invalidate_quant_caches()
+            prev = _make_long_feed(base_days, mode)
+            p_check = qa._load_live_stock_panel(prev, 'hs300')
+            self.assertEqual(
+                qa._regime_exposure_scale(p_check, len(p_check.dates) - 1, 'adaptive_alpha', qa.normalize_strategy_params('adaptive_alpha')),
+                want_scale,
+            )
+            opening = _make_long_feed(base_days + [future_days[0]], mode)
+            opening.now_dt = datetime.fromisoformat(f'{future_days[0]}T09:35:00+08:00')
+            for c, q in opening.quotes.items():
+                digits = 3 if market_feed.is_etf_code(c) else 2
+                px = round(q['open'] * opening_scale, digits)
+                lo, hi = market_feed.calc_price_limits(c, prev.quotes[c]['price'], day=future_days[0])
+                q.update(open=px, prev_close=prev.quotes[c]['price'], limit_down=lo, limit_up=hi,
+                         quote_at=f'{future_days[0]} 09:35:00')
+                if shock:
+                    q.update(high=px * 3, low=px / 2, price=px * 2, volume_lots=0)
+
+            replay = _make_long_feed(base_days, mode)
+            replay.days = base_days + future_days
+            replay.trade_date = replay.days[-1]
+            replay.now_dt = datetime.fromisoformat(f'{replay.trade_date}T16:00:00+08:00')
+            for c, bars in replay.bars_by_code.items():
+                q_op = opening.quotes[c]
+                first = dict(
+                    date=future_days[0], previous_close=prev.quotes[c]['price'], open=q_op['open'],
+                    tradable=True, price_basis='raw', high=q_op['high'], low=q_op['low'], close=q_op['price'],
+                    volume=q_op['volume_lots'], turnover_rate=q_op['turnover_rate'],
+                    pe_ttm=prev.quotes[c]['pe_dynamic'], pb=prev.quotes[c]['pb'], roe=prev.quotes[c]['roe'],
+                )
+                bars.append(first)
+                for d_extra in future_days[1:]:
+                    bars.append(dict(first, date=d_extra, open=q_op['open'], close=q_op['open'], previous_close=q_op['open'], volume=500.0))
+
+            # 严格使用默认参数（market_filter=True）
+            bot = qa.create_bot(self.db, dict(strategy_id='adaptive_alpha', initial_cash=init_cash), feed=prev)
+            self.assertTrue(bot['params']['market_filter'])
+            res = qa.sync_bot(self.db, bot['id'], feed=opening)
+            if want_scale == 0.0:
+                # 0% 敞口：收盘不得冻结任何买入信号，开盘也不得有成交。
+                self.assertEqual(res['orders'], [])
+                self.assertEqual([s for s in res['signals'] if s['side'] == 'buy'], [])
+            else:
+                self.assertGreater(len(res['orders']), 0)
+
+            qa.invalidate_quant_caches()
+            bt = qa.run_portfolio_backtest(
+                self.db, 'adaptive_alpha', params=res['params'], initial_cash=init_cash,
+                lookback_days=len(future_days) + 1, slippage_bps=0, feed=replay,
+            )
+            same_day = [t for t in reversed(bt['recent_trades']) if t['trade_date'] == future_days[0]]
+            self.assertEqual(len(same_day), len(res['orders']))
+            fields = ('signal_date', 'trade_date', 'code', 'side', 'quantity', 'amount', 'fee')
+            for trade, order in zip(same_day, reversed(res['orders']), strict=True):
+                self.assertEqual([trade[k] for k in fields], [order[k] for k in fields])
+                self.assertEqual(trade['price'], order['exec_price'])
+                sig = next(s for s in res['signals'] if s['order_id'] == order['id'])
+                self.assertEqual(trade['budget_fen'], sig['budget_fen'])
+            if same_day:
+                self.assertEqual(same_day[-1]['cash_after_fen'], round(res['cash'] * 100))
+            # 释放活跃策略舱名额，避免同一用例内超过 12 个上限。
+            qa.delete_bot(self.db, bot['id'], feed=opening)
+            return same_day
+
+        for mode, want_scale, init_cash in (
+            ('bull', 1.0, 200_000),
+            ('range60', 0.60, 200_000),
+            ('bull', 1.0, 500_000),
+            ('range60', 0.60, 500_000),
+            ('bear', 0.0, 200_000),
+            ('bear', 0.0, 500_000),
+        ):
+            with self.subTest(mode=mode, initial=init_cash):
+                base_fills = _run_one(mode, want_scale, init_cash)
+                self.assertEqual(base_fills, _run_one(mode, want_scale, init_cash, shock=True))
+                repriced = _run_one(mode, want_scale, init_cash, opening_scale=1.01)
+                if want_scale > 0.0:
+                    self.assertNotEqual([t['amount'] for t in base_fills], [t['amount'] for t in repriced])
+                else:
+                    self.assertEqual(base_fills, [])
+                    self.assertEqual(repriced, [])
+
+    def test_adaptive_alpha_fee_inclusive_cost_boundary_parity_for_chandelier_and_stoploss(self):
+        """阻塞问题 1A 回归：20万/50万主流本金下按实际成交含买费单位成本动态取 tick 边界（+12% 吊灯激活线与 -9.5% 硬止损线），open-v2 与零滑点回测逐笔 100% 一致。"""
+        base = QuantFakeFeed()
+        days = _weekdays(base.trade_date, 48)
+        params = {'market_filter': False, 'max_positions': 5, 'rebalance_days': 25, 'stop_loss_pct': 9.5}
+
+        def _clone_feed_at(day_str: str, hms: str, bars_map: dict[str, list[dict]]) -> QuantFakeFeed:
+            f = QuantFakeFeed()
+            f.days = [b['date'] for b in bars_map[qa.BENCHMARK_CODE]]
+            f.trade_date = day_str
+            f.now_dt = datetime.fromisoformat(f'{day_str}T{hms}+08:00')
+            f.bars_by_code = {c: [dict(b) for b in bs] for c, bs in bars_map.items()}
+            for code, bs in f.bars_by_code.items():
+                last, prev = bs[-1], bs[-2]
+                lo, hi = market_feed.calc_price_limits(code, prev['close'], day=day_str)
+                f.quotes[code].update(
+                    trade_date=day_str, quote_at=f'{day_str} {hms}',
+                    open=last['open'], high=last['high'], low=last['low'], price=last['close'],
+                    prev_close=prev['close'], limit_down=lo, limit_up=hi,
+                    volume_lots=last['volume'], turnover_rate=last['turnover_rate'], tradable=True,
+                )
+            return f
+
+        # 按实际成交后的含买费单位成本 avg_cost 动态取分价位边界（A 股 10% 涨跌停约束内分两日推升至 +12% 激活线）：
+        # 1) below：d3 收盘取严格低于 avg_cost*1.12 的最高分价 -> 不得激活吊灯，d4 回撤也不得卖出；
+        # 2) above：d3 收盘取不低于 avg_cost*1.12 的最低分价 -> 激活吊灯，d4 回撤触发 2.8×ATR 移动锁利卖出；
+        # 3) stop：d4 收盘取不高于 avg_cost*0.905 的最高分价 -> 触发 9.5% 硬止损卖出。
+        for initial in (200_000, 500_000):
+            for label in ('below_fee_chandelier', 'above_fee_chandelier', 'fee_inclusive_stoploss'):
+                with self.subTest(initial=initial, scenario=label):
+                    qa.invalidate_quant_caches()
+                    bars_t0 = {c: [dict(b) for b in bs] for c, bs in base.bars_by_code.items()}
+                    for c, bs in bars_t0.items():
+                        q0 = base.quotes[c]
+                        bs[-1].update(pe_ttm=q0['pe_dynamic'], pb=q0['pb'], roe=q0['roe'])
+
+                    feed_t0 = _clone_feed_at(base.trade_date, '20:30:00', bars_t0)
+                    bot = qa.create_bot(self.db, dict(strategy_id='adaptive_alpha', params=params, initial_cash=initial), feed=feed_t0)
+                    target_code = bot['pending_signals'][0]['code']
+                    self.assertEqual(target_code, 'sh.600036')
+
+                    bars_seq = {c: [dict(b) for b in bs] for c, bs in bars_t0.items()}
+
+                    def _push_day(day_str: str, target_open: float | None = None, target_close: float | None = None):
+                        for c, bs in bars_seq.items():
+                            prev_c = bs[-1]['close']
+                            digits = 3 if market_feed.is_etf_code(c) else 2
+                            if c == target_code and target_open is not None and target_close is not None:
+                                op, cl = round(target_open, digits), round(target_close, digits)
+                            else:
+                                op, cl = round(prev_c, digits), round(prev_c, digits)
+                            hi = round(max(op, cl) * 1.002, digits)
+                            lo = round(min(op, cl) * 0.998, digits)
+                            bs.append(dict(
+                                date=day_str, open=op, high=hi, low=lo, close=cl,
+                                previous_close=prev_c, volume=150_000.0, amount=round(cl * 150_000.0 * 100.0, 2),
+                                turnover_rate=1.6, tradable=True, price_basis='raw',
+                                pe_ttm=base.quotes[c]['pe_dynamic'], pb=base.quotes[c]['pb'], roe=base.quotes[c]['roe'],
+                            ))
+
+                    entry_px = round(bars_t0[target_code][-1]['close'], 2)
+                    _push_day(days[1], entry_px, entry_px)
+                    qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(days[1], '15:30:00', bars_seq))
+                    pos_row = self.db.execute(
+                        'SELECT avg_cost FROM v2_quant_positions WHERE bot_id=? AND code=?',
+                        (bot['id'], target_code),
+                    ).fetchone()
+                    self.assertIsNotNone(pos_row)
+                    avg_cost = float(pos_row[0])
+                    line = avg_cost * 1.12
+                    stop_line = avg_cost * 0.905
+                    below = math.floor(line * 100) / 100.0
+                    while below >= line:
+                        below = round(below - 0.01, 2)
+                    above = math.ceil(line * 100) / 100.0
+                    while above < line:
+                        above = round(above + 0.01, 2)
+                    stop_px = math.floor(stop_line * 100) / 100.0
+                    while stop_px > stop_line:
+                        stop_px = round(stop_px - 0.01, 2)
+                    mid_up = round(avg_cost * 1.07, 2)
+                    pullback_px = round(avg_cost * 0.96, 2)
+                    if label == 'below_fee_chandelier':
+                        d2_close, d3_close, d4_close, expect_sell, reason_kw = mid_up, below, pullback_px, False, ''
+                        self.assertLess(d3_close, line)
+                        self.assertGreater(d4_close, stop_line)
+                    elif label == 'above_fee_chandelier':
+                        d2_close, d3_close, d4_close, expect_sell, reason_kw = mid_up, above, pullback_px, True, '移动锁利'
+                        self.assertGreaterEqual(d3_close, line)
+                        self.assertGreater(d4_close, stop_line)
+                    else:
+                        d2_close, d3_close, d4_close, expect_sell, reason_kw = entry_px, round(avg_cost * 0.96, 2), stop_px, True, '硬止损'
+                        self.assertLess(d3_close, line)
+                        self.assertLessEqual(d4_close, stop_line)
+
+                    _push_day(days[2], entry_px, d2_close)
+                    qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(days[2], '15:30:00', bars_seq))
+                    _push_day(days[3], d2_close, d3_close)
+                    qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(days[3], '15:30:00', bars_seq))
+                    _push_day(days[4], d3_close, d4_close)
+                    qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(days[4], '15:30:00', bars_seq))
+                    _push_day(days[5], d4_close, d4_close)
+                    after_d5 = qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(days[5], '09:35:00', bars_seq))
+
+                    for extra_d in days[6:]:
+                        _push_day(extra_d)
+                    replay_feed = _clone_feed_at(days[-1], '16:00:00', bars_seq)
+                    qa.invalidate_quant_caches()
+                    bt = qa.run_portfolio_backtest(
+                        self.db, 'adaptive_alpha', params=after_d5['params'],
+                        initial_cash=initial, lookback_days=len(days), slippage_bps=0, feed=replay_feed,
+                    )
+                    bot_sells = [o for o in after_d5['orders'] if o['trade_date'] == days[5] and o['side'] == 'sell']
+                    bt_sells = [t for t in bt['recent_trades'] if t['trade_date'] == days[5] and t['side'] == 'sell']
+
+                    if not expect_sell:
+                        self.assertEqual(bot_sells, [])
+                        self.assertEqual(bt_sells, [])
+                    else:
+                        self.assertEqual(len(bot_sells), 1)
+                        self.assertEqual(len(bt_sells), 1)
+                        self.assertIn(reason_kw, bot_sells[0]['reason'])
+                        self.assertIn(reason_kw, bt_sells[0]['reason'])
+                        for key in ('signal_date', 'trade_date', 'code', 'side', 'quantity', 'amount', 'fee'):
+                            self.assertEqual(bt_sells[0][key], bot_sells[0][key])
+                        self.assertEqual(bt_sells[0]['price'], bot_sells[0]['exec_price'])
+                        self.assertEqual(bt_sells[0]['pnl'], bot_sells[0]['realized_pnl'])
+                        self.assertEqual(bt_sells[0]['cash_after_fen'], round(after_d5['cash'] * 100))
 
     def test_rotation_uses_held_opening_values_and_does_not_borrow_close(self):
         prior = QuantFakeFeed()
@@ -173,3 +580,109 @@ class OpeningParity(unittest.TestCase):
         self.assertFalse(observe('sell', open=90))
         self.assertFalse(observe('buy', open=105, is_st=True))
         self.assertFalse(observe('buy', open=55, previous_close=50))
+
+    def test_risk_off_day_does_not_advance_rebalance_schedule(self):
+        """大盘处于 risk_off 时不得消耗定期调仓周期，恢复 risk_on 后 open-v2 应与零滑点回测同步建仓。"""
+        qa.invalidate_quant_caches()
+        base = QuantFakeFeed()
+        days = _weekdays(base.trade_date, 10)
+        d0, d1, d2 = base.trade_date, days[1], days[2]
+        params = {'market_filter': True, 'max_positions': 4, 'rebalance_days': 10, 'stop_loss_pct': 9.5}
+
+        def _make_bars_with_bench(bench_closes: list[float], extra_days: list[str]) -> dict[str, list[dict]]:
+            bars_map = {c: [dict(b) for b in bs] for c, bs in base.bars_by_code.items()}
+            # 基准先在 d0 跌破 MA60（触发 steady_momentum 的 risk_off），d1 重返 MA60 之上恢复 risk_on
+            for idx, (day_str, b_cl) in enumerate(zip([d0, *extra_days], bench_closes)):
+                for c, bs in bars_map.items():
+                    if idx == 0:
+                        if c == qa.BENCHMARK_CODE:
+                            bs[-1]['close'] = b_cl
+                            bs[-1]['open'] = b_cl
+                            bs[-1]['high'] = round(b_cl * 1.005, 3)
+                            bs[-1]['low'] = round(b_cl * 0.995, 3)
+                        continue
+                    prev_c = bs[-1]['close']
+                    digits = 3 if market_feed.is_etf_code(c) else 2
+                    cl = round(b_cl if c == qa.BENCHMARK_CODE else prev_c, digits)
+                    op = cl
+                    bs.append(dict(
+                        date=day_str, open=op, high=round(cl * 1.005, digits), low=round(cl * 0.995, digits),
+                        close=cl, previous_close=prev_c, volume=150_000.0,
+                        amount=round(cl * 150_000.0 * 100.0, 2), turnover_rate=1.5,
+                        tradable=True, price_basis='raw',
+                        pe_ttm=base.quotes[c]['pe_dynamic'], pb=base.quotes[c]['pb'], roe=base.quotes[c]['roe'],
+                    ))
+            return bars_map
+
+        def _feed_at(day_str: str, hms: str, bars_map: dict[str, list[dict]]) -> QuantFakeFeed:
+            f = QuantFakeFeed()
+            f.days = [b['date'] for b in bars_map[qa.BENCHMARK_CODE]]
+            f.trade_date = day_str
+            f.now_dt = datetime.fromisoformat(f'{day_str}T{hms}+08:00')
+            f.bars_by_code = {c: [dict(b) for b in bs] for c, bs in bars_map.items()}
+            for c, bs in f.bars_by_code.items():
+                last, prev = bs[-1], bs[-2]
+                lo, hi = market_feed.calc_price_limits(c, prev['close'], day=day_str)
+                f.quotes[c].update(
+                    trade_date=day_str, quote_at=f'{day_str} {hms}',
+                    open=last['open'], high=last['high'], low=last['low'], price=last['close'],
+                    prev_close=prev['close'], limit_down=lo, limit_up=hi,
+                    volume_lots=last['volume'], turnover_rate=last['turnover_rate'], tradable=True,
+                )
+            return f
+
+        bench_tail = [b['close'] for b in base.bars_by_code[qa.BENCHMARK_CODE][-60:]]
+        ma60_ref = sum(bench_tail) / len(bench_tail)
+        # d0 基准收于 MA60 下方 15%（稳态触发 risk_off），d1 收于 MA60 上方 15%（恢复 risk_on），d2 正常开盘成交
+        low_b = round(ma60_ref * 0.85, 3)
+        high_b = round(ma60_ref * 1.15, 3)
+
+        bars_d0 = _make_bars_with_bench([low_b], [])
+        bars_d1 = _make_bars_with_bench([low_b, high_b], [d1])
+        bars_d2 = _make_bars_with_bench([low_b, high_b, high_b], [d1, d2])
+
+        def _regime_seq(panel, t, strategy_id, _params, *, prev_regime='risk_on'):
+            if panel.dates[t] <= d0:
+                return 'risk_off', '大盘风控避险（测试）'
+            return 'risk_on', '沪深300位于MA60之上（风控放行）'
+
+        with mock.patch.object(qa, '_evaluate_regime_at', side_effect=_regime_seq):
+            # 先在 d0 收盘后创建自动模拟舱（当日处于 risk_off，无待执行买单）
+            bot = qa.create_bot(
+                self.db,
+                dict(strategy_id='steady_momentum', params=params, initial_cash=500_000),
+                feed=_feed_at(d0, '20:30:00', bars_d0),
+            )
+            self.assertEqual(bot['regime_state'], 'risk_off')
+            self.assertEqual(bot['pending_signals'], [])
+            rebal_d0 = self.db.execute(
+                'SELECT last_rebalance_date FROM v2_quant_bots WHERE id=?', (bot['id'],)
+            ).fetchone()[0]
+            self.assertIsNone(rebal_d0)
+
+            # d1 收盘大盘转强（risk_on），距离 d0 仅 1 个交易日（远小于 rebalance_days=10）
+            bot_d1 = qa.sync_bot(self.db, bot['id'], feed=_feed_at(d1, '15:30:00', bars_d1))
+            self.assertEqual(bot_d1['regime_state'], 'risk_on')
+            self.assertGreater(len(bot_d1['pending_signals']), 0)
+            rebal_d1 = self.db.execute(
+                'SELECT last_rebalance_date FROM v2_quant_bots WHERE id=?', (bot['id'],)
+            ).fetchone()[0]
+            self.assertEqual(rebal_d1, d1)
+
+            # d2 开盘执行并核对与零滑点回测完全一致
+            bot_d2 = qa.sync_bot(self.db, bot['id'], feed=_feed_at(d2, '09:35:00', bars_d2))
+            bt = qa.run_portfolio_backtest(
+                self.db,
+                'steady_momentum',
+                params=params,
+                initial_cash=500_000,
+                slippage_bps=0,
+                lookback_days=40,
+                feed=_feed_at(d2, '15:30:00', bars_d2),
+            )
+        bt_fills = [t for t in reversed(bt['recent_trades']) if t['trade_date'] == d2]
+        bot_fills = [o for o in reversed(bot_d2['orders']) if o['trade_date'] == d2]
+        self.assertGreater(len(bt_fills), 0)
+        self.assertEqual(len(bot_fills), len(bt_fills))
+        self.assertEqual([t['code'] for t in bt_fills], [o['code'] for o in bot_fills])
+        self.assertEqual(bt_fills[-1]['cash_after_fen'], round(bot_d2['cash'] * 100))

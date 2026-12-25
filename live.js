@@ -479,8 +479,16 @@ function watchRenderSignature(boot, stockWs, user, routeCtx, archive) {
   return JSON.stringify([user, core, stock, routeCtx?.requestedDate, archive]);
 }
 
+function normalizeSessionForSignature(session) {
+  if (!session || typeof session !== 'object') return session;
+  // 去掉秒级跳动的 now，仅保留开盘前状态，避免后台刷新因时间戳变化触发整页重绘。
+  const {now, ...rest} = session;
+  return {...rest, beforeOpen: rest.state === 'closed' && String(now || '').slice(11, 16) < '09:30'};
+}
+
 function screenerRenderSignature({rows, generated_at, fetched_at, scan_id, ...rest}, user) {
-  return JSON.stringify([user, rest, rows.map(withoutFetchTime)]);
+  const normalized = rest.session ? {...rest, session: normalizeSessionForSignature(rest.session)} : rest;
+  return JSON.stringify([user, normalized, rows.map(withoutFetchTime)]);
 }
 
 function reviewRenderSignature({checkup, overview, generated_at, fetched_at, ...rest}, user) {
@@ -517,6 +525,57 @@ function hasDirtyScreenForm(screen) {
     if (isControlDirty(el)) return true;
   }
   return false;
+}
+
+// 关键价位相对现价的涨跌空间；价位或现价缺失、非正数时返回空串，避免 NaN/Infinity 文案。
+function levelDistancePct(levelPrice, currentPrice) {
+  const rawLv = typeof levelPrice === 'string' ? levelPrice.trim() : levelPrice;
+  const rawPx = typeof currentPrice === 'string' ? currentPrice.trim() : currentPrice;
+  if (rawLv === null || rawLv === undefined || rawLv === '') return '';
+  if (rawPx === null || rawPx === undefined || rawPx === '') return '';
+  const lv = Number(rawLv);
+  const px = Number(rawPx);
+  if (!Number.isFinite(lv) || !Number.isFinite(px) || lv <= 0 || px <= 0) return '';
+  const pct = Math.round((lv / px - 1) * 1000) / 10;
+  if (pct === 0) return '0.0%';
+  return `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`;
+}
+
+// 键盘快捷键门控：输入态、组合键、模态框/原生 dialog 打开时一律不拦截；Enter 命中原生可交互元素时交还浏览器。
+function shortcutKeyAllowed(ev, state) {
+  if (!ev || ev.defaultPrevented) return false;
+  if (ev.isComposing || ev.keyCode === 229) return false;
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+  const s = state || {};
+  const tag = String(s.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return false;
+  if (s.isContentEditable) return false;
+  if (s.modalOpen || s.dialogOpen) return false;
+  if (s.guideOpen) return false;
+  if (ev.key === 'Enter' && s.interactive) return false;
+  return true;
+}
+
+function resolveKeyboardShortcut(ev, state) {
+  if (!shortcutKeyAllowed(ev, state)) return null;
+  const s = state || {};
+  const key = ev.key;
+  let action = null;
+  if (key === '?') action = 'help.open';
+  else if (s.route === 'screener') {
+    if (key === 'j' || key === 'ArrowDown') action = 'screener.next';
+    else if (key === 'k' || key === 'ArrowUp') action = 'screener.prev';
+    else if (key === 'Enter') action = 'screener.open';
+    else if (key === 'f') action = 'screener.watch';
+    else if (key === 'c') action = 'screener.compare';
+    else if (key === 'p') action = 'screener.plan';
+  } else if (s.route === 'watch') {
+    if (key === '[') action = 'watch.prev';
+    else if (key === ']') action = 'watch.next';
+    else if (key === 'f') action = 'watch.watch';
+  }
+  if (action && ev.repeat && !['screener.next', 'screener.prev', 'watch.prev', 'watch.next'].includes(action)) return null;
+  return action;
 }
 
 // 客户端内存 SWR 缓存（6s 内新鲜直出，6s–60s 秒开直出并静默后台刷新，写操作立即失效）
@@ -1046,7 +1105,7 @@ function initThemeToggle() {
   };
 }
 
-const MODAL_IDS = ['guide-modal', 'onboard-modal', 'bt-modal', 'plan-modal', 'quant-bt-modal', 'quant-bot-modal', 'import-choice', 'import-pos-modal', 'price-alert-modal', 'adjust-pos-modal', 'pk-modal'];
+const MODAL_IDS = ['guide-modal', 'onboard-modal', 'bt-modal', 'plan-modal', 'quant-bt-modal', 'quant-bot-modal', 'import-choice', 'import-pos-modal', 'price-alert-modal', 'adjust-pos-modal', 'pk-modal', 'kb-help-modal'];
 const modalReturnFocus = new WeakMap();
 const modalCloseHooks = new WeakMap();
 
@@ -1060,6 +1119,117 @@ function getTopOpenModal() {
 
 function hasOpenModal() {
   return getTopOpenModal() !== null || Boolean(byId('quick-dialog')?.open);
+}
+
+function isInteractiveKeyTarget(el) {
+  return Boolean(el && el.nodeType === 1 && el.closest && el.closest('a, button, summary, [role="button"]'));
+}
+
+function visibleScreenerRows() {
+  return Array.from(document.querySelectorAll('#screener-tbody tr.gs-candidate'));
+}
+
+// j/k 切行后高亮股票代码；后台刷新重绘时据此恢复 .kb-active，避免 Enter/f/c/p 丢失目标。
+let screenerKbActiveCode = '';
+
+function setScreenerKbRow(row) {
+  // 切行时主动释放旧按钮焦点，避免随后按 Enter 误触上一行的原生按钮或弹窗。
+  const active = document.activeElement;
+  if (active && isInteractiveKeyTarget(active) && typeof active.blur === 'function') active.blur();
+  for (const r of visibleScreenerRows()) {
+    const on = r === row;
+    r.classList.toggle('kb-active', on);
+    if (on) r.setAttribute('data-kb-active', '1');
+    else r.removeAttribute('data-kb-active');
+  }
+  if (row) {
+    const codeEl = row.querySelector('[data-pk-toggle], [data-watch-toggle], a[href^="#watch?code="]');
+    const code = row.dataset.code
+      || (codeEl && (codeEl.dataset.pkToggle || codeEl.dataset.watchToggle
+        || (codeEl.getAttribute('href') || '').replace(/^#watch\?code=/, ''))) || '';
+    if (code) screenerKbActiveCode = decodeURIComponent(code);
+  }
+  if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({block: 'nearest'});
+}
+
+function openKbHelpModal() {
+  const modal = byId('kb-help-modal');
+  if (!modal) return;
+  openModalEl(modal, byId('kb-help-close'));
+}
+
+function handleKeyboardShortcut(ev) {
+  const active = document.activeElement;
+  const target = ev.target && ev.target.nodeType === 1 ? ev.target : active;
+  const editableSel = '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+  const tagName = (active && active.tagName) || (target && target.tagName) || '';
+  const isContentEditable = Boolean(
+    (active && active.isContentEditable) || (target && target.isContentEditable)
+    || (active && active.closest && active.closest(editableSel))
+    || (target && target.closest && target.closest(editableSel))
+  );
+  const state = {
+    tagName,
+    isContentEditable,
+    modalOpen: hasOpenModal(),
+    dialogOpen: Boolean(document.querySelector('dialog[open]')),
+    guideOpen: (typeof Guide !== 'undefined' && Boolean(Guide && typeof Guide.active === 'function' && Guide.active()))
+      || Boolean(byId('term-explanation')),
+    interactive: isInteractiveKeyTarget(active) || isInteractiveKeyTarget(target),
+    route: parseRoute().route,
+  };
+  const action = resolveKeyboardShortcut(ev, state);
+  if (!action) return;
+  if (action === 'help.open') {
+    ev.preventDefault();
+    openKbHelpModal();
+    return;
+  }
+  if (action === 'screener.next' || action === 'screener.prev') {
+    const rows = visibleScreenerRows();
+    if (!rows.length) return;
+    ev.preventDefault();
+    const cur = rows.findIndex(r => r.classList.contains('kb-active'));
+    const delta = action === 'screener.next' ? 1 : -1;
+    const next = cur < 0 ? (delta > 0 ? 0 : rows.length - 1) : (cur + delta + rows.length) % rows.length;
+    setScreenerKbRow(rows[next]);
+    return;
+  }
+  if (action === 'screener.open') {
+    const row = document.querySelector('#screener-tbody tr.gs-candidate.kb-active');
+    const link = row && row.querySelector('a[href^="#watch"]');
+    if (!link) return;
+    ev.preventDefault();
+    link.click();
+    return;
+  }
+  if (action === 'screener.watch' || action === 'screener.compare' || action === 'screener.plan') {
+    const row = document.querySelector('#screener-tbody tr.gs-candidate.kb-active');
+    if (!row) return;
+    const sel = action === 'screener.watch' ? '[data-watch-toggle]' : (action === 'screener.compare' ? '[data-pk-toggle]' : '[data-sc-plan]');
+    const btn = row.querySelector(sel);
+    if (!btn) return;
+    ev.preventDefault();
+    btn.click();
+    return;
+  }
+  if (action === 'watch.prev' || action === 'watch.next') {
+    const items = Array.from(document.querySelectorAll('#watch-rail-list [data-pick-code]')).filter(el => el.offsetParent !== null);
+    if (!items.length) return;
+    ev.preventDefault();
+    const curCode = normalizeCodeClient(currentCode || '');
+    const curIdx = items.findIndex(el => normalizeCodeClient(el.dataset.pickCode || '') === curCode);
+    const delta = action === 'watch.next' ? 1 : -1;
+    const next = curIdx < 0 ? (delta > 0 ? 0 : items.length - 1) : (curIdx + delta + items.length) % items.length;
+    items[next].click();
+    return;
+  }
+  if (action === 'watch.watch') {
+    const btn = byId('toggle-watch-btn');
+    if (!btn || btn.disabled) return;
+    ev.preventDefault();
+    btn.click();
+  }
 }
 
 function openModalEl(modal, focusTarget = null) {
@@ -1138,10 +1308,21 @@ const FIXED_CN_CLOSED_MMDD = new Set([
 ]);
 
 function nextWeekdayStr(isoDay) {
-  const parts = String(isoDay || '').split('-').map(Number);
-  const d = (parts.length === 3 && parts.every(Number.isFinite))
-    ? new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]))
-    : new Date();
+  let parts = String(isoDay || '').trim().split('-').map(Number);
+  let valid = parts.length === 3 && parts.every(Number.isInteger);
+  if (valid) {
+    const probe = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    valid = probe.getUTCFullYear() === parts[0] && probe.getUTCMonth() === parts[1] - 1 && probe.getUTCDate() === parts[2];
+  }
+  if (!valid) {
+    // 空值或非法日期按 Asia/Shanghai 当天起算，避免北京时间凌晨按 UTC 退回前一天。
+    const map = {};
+    for (const p of new Intl.DateTimeFormat('en-US', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).formatToParts(new Date())) {
+      map[p.type] = p.value;
+    }
+    parts = [Number(map.year), Number(map.month), Number(map.day)];
+  }
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
   d.setUTCDate(d.getUTCDate() + 1);
   while (d.getUTCDay() === 0 || d.getUTCDay() === 6 || FIXED_CN_CLOSED_MMDD.has(d.toISOString().slice(5, 10))) {
     d.setUTCDate(d.getUTCDate() + 1);
@@ -1177,6 +1358,7 @@ function closeActionModals() {
   closeModalEl(byId('price-alert-modal'));
   closeModalEl(byId('adjust-pos-modal'));
   closeModalEl(byId('pk-modal'));
+  closeModalEl(byId('kb-help-modal'));
 }
 
 function initActionModals() {
@@ -1188,6 +1370,7 @@ function initActionModals() {
   const pAlertModal = byId('price-alert-modal');
   const adjPosModal = byId('adjust-pos-modal');
   const pkModal = byId('pk-modal');
+  const kbHelpModal = byId('kb-help-modal');
   const btClose = byId('bt-modal-close');
   const planClose = byId('plan-modal-close');
   const qBtClose = byId('quant-bt-close');
@@ -1196,6 +1379,7 @@ function initActionModals() {
   const pAlertClose = byId('price-alert-close');
   const adjPosClose = byId('adjust-pos-close');
   const pkClose = byId('pk-modal-close');
+  const kbHelpClose = byId('kb-help-close');
   const alertsCenterBtn = byId('alerts-center-btn');
   if (alertsCenterBtn) alertsCenterBtn.onclick = openGlobalPriceAlertsModal;
   if (btClose) btClose.onclick = closeBacktestModal;
@@ -1206,6 +1390,7 @@ function initActionModals() {
   if (pAlertClose) pAlertClose.onclick = () => closeModalEl(pAlertModal);
   if (adjPosClose) adjPosClose.onclick = () => closeModalEl(adjPosModal);
   if (pkClose) pkClose.onclick = () => closeModalEl(pkModal);
+  if (kbHelpClose) kbHelpClose.onclick = () => closeModalEl(kbHelpModal);
   for (const [mEl, closeFn] of [
     [btModal, closeBacktestModal],
     [planModal, closeQuickPlanModal],
@@ -1215,6 +1400,7 @@ function initActionModals() {
     [pAlertModal, () => closeModalEl(pAlertModal)],
     [adjPosModal, () => closeModalEl(adjPosModal)],
     [pkModal, () => closeModalEl(pkModal)],
+    [kbHelpModal, () => closeModalEl(kbHelpModal)],
   ]) {
     if (mEl) {
       mEl.addEventListener('click', ev => {
@@ -1241,9 +1427,12 @@ function initActionModals() {
       }
       return;
     }
-    if (ev.key !== 'Escape') return;
-    const topM = getTopOpenModal();
-    if (topM) closeModalEl(topM);
+    if (ev.key === 'Escape') {
+      const topM = getTopOpenModal();
+      if (topM) closeModalEl(topM);
+      return;
+    }
+    handleKeyboardShortcut(ev);
   });
 }
 
@@ -1679,8 +1868,9 @@ function openPkCompareModal() {
 
   body.innerHTML = `
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px">同组表现较好的指标会高亮，不消耗 AI 次数${mixedScoreBasis ? '；<span style="color:var(--watch-c);font-weight:650">提示：评分依据不同，请先看各分项，总分不排高低</span>' : ''}：</div>
+    <div class="pk-scroll-hint" aria-hidden="true">← 左右滑动查看全部对比标的 →</div>
     <div class="v2-table-wrap">
-      <table class="v2-table">
+      <table class="v2-table pk-table">
         <thead><tr><th>对比维度</th>${colsHead}</tr></thead>
         <tbody>
           ${rowBuilder('量化总分 / 评级', r => `<td><strong style="font-size:17px;color:var(--brand-c)">${escapeHtml(r.total_score)}</strong> <span class="pill ${escapeHtml(r.rating_tone)}">${escapeHtml(r.rating_label)}</span> ${r.bar_scored ? '<span class="board-tag">K线深评</span>' : '<span class="board-tag subtle">盘口快评</span>'}${tagBest(!mixedScoreBasis && maxScore !== null && Number(r.total_score) === maxScore)}</td>`)}
@@ -1849,6 +2039,7 @@ function openQuickPlanModal(detail, score, position, minLot) {
     : String(minLot);
 
   titleEl.textContent = `记入明日计划 · ${detail.name}（${detail.code}）`;
+  const rationaleHint = (detail && (detail.rationale || detail.action_guide)) || (score && score.action_guide) || '例如：缩量回踩支撑位分批低吸，有效跌破止损位无条件离场';
   bodyEl.innerHTML = `
     <div class="plan-ctx-strip">
       <div class="plan-ctx-nums">
@@ -1896,7 +2087,7 @@ function openQuickPlanModal(detail, score, position, minLot) {
       </div>
       <label class="v2-field">
         <span>计划依据与纪律</span>
-        <textarea id="qp-rationale" rows="2" maxlength="220" placeholder="例如：缩量回踩支撑位分批低吸，有效跌破止损位无条件离场"></textarea>
+        <textarea id="qp-rationale" rows="2" maxlength="220" placeholder="${escapeHtml(rationaleHint)}"></textarea>
       </label>
       <div class="v2-modal-foot">
         <a href="#review?plan_code=${encodeURIComponent(detail.code)}" class="v2-btn sm" id="qp-goto-review">查看全部计划 →</a>
@@ -2700,22 +2891,36 @@ function mountStockChart(container, hudEl, chartData, levels, subInd, chartMarke
         {price: levels.resistance_price, label: '压力', color: pal.res},
         {price: levels.support_price, label: '支撑', color: pal.sup},
         {price: levels.stop_loss_price, label: '止损', color: pal.stop},
-      ];
+      ].filter(ov => ov.price !== null && ov.price !== undefined && ov.price > 0 && ov.price >= yMin && ov.price <= yMax)
+        .map(ov => ({...ov, y: yBottom - (ov.price - yMin) * yScale}));
+      // 价位接近时保持虚线精确落点，右侧文字标签按纵坐标避让防止重叠
+      const minGap = 13;
+      const topLim = padT + 10;
+      const botLim = yBottom - 3;
+      const sortedOv = [...overlays].sort((a, b) => a.y - b.y);
+      let prevLabelY = topLim - minGap;
+      for (const ov of sortedOv) {
+        ov.labelY = Math.min(botLim, Math.max(ov.y + 3.5, prevLabelY + minGap));
+        prevLabelY = ov.labelY;
+      }
+      for (let i = sortedOv.length - 2; i >= 0; i--) {
+        if (sortedOv[i + 1].labelY - sortedOv[i].labelY < minGap) {
+          sortedOv[i].labelY = Math.max(topLim, sortedOv[i + 1].labelY - minGap);
+        }
+      }
       for (const ov of overlays) {
-        if (ov.price === null || ov.price === undefined || ov.price <= 0 || ov.price < yMin || ov.price > yMax) continue;
-        const y = yBottom - (ov.price - yMin) * yScale;
         baseCtx.save();
         baseCtx.setLineDash([5, 4]);
         baseCtx.strokeStyle = ov.color;
         baseCtx.lineWidth = 1.15;
         baseCtx.beginPath();
-        baseCtx.moveTo(padL, y);
-        baseCtx.lineTo(W - padR, y);
+        baseCtx.moveTo(padL, ov.y);
+        baseCtx.lineTo(W - padR, ov.y);
         baseCtx.stroke();
         baseCtx.fillStyle = ov.color;
         baseCtx.font = '600 10.5px Inter, sans-serif';
         baseCtx.textAlign = 'left';
-        baseCtx.fillText(`${ov.label} ${ov.price.toFixed(pxDigits)}`, W - padR + 4, y + 3.5);
+        baseCtx.fillText(`${ov.label} ${ov.price.toFixed(pxDigits)}`, W - padR + 4, ov.labelY);
         baseCtx.restore();
       }
     }
@@ -3896,6 +4101,17 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   const score = stockWs.score;
   const lv = score.levels;
   const dims = score.dimensions;
+  const supportRef = lv.support_price ?? lv.entry_low;
+  const supportPct = levelDistancePct(supportRef, detail.price);
+  const resistPct = levelDistancePct(lv.resistance_price, detail.price);
+  const stopPct = levelDistancePct(lv.stop_loss_price, detail.price);
+  const diagnosisTag = score.setup_tag || detail.setup_tag || '';
+  const diagnosisGuide = score.action_guide || detail.action_guide || '';
+  const diagnosisHtml = (diagnosisTag || diagnosisGuide) ? `
+          <div class="stock-diagnosis" data-stock-diagnosis>
+            ${diagnosisTag ? `<span class="gs-setup-tag" data-setup-tag="${escapeHtml(diagnosisTag)}">${escapeHtml(diagnosisTag)}</span>` : ''}
+            ${diagnosisGuide ? `<p class="gs-action-guide">${escapeHtml(diagnosisGuide)}</p>` : ''}
+          </div>` : '';
   const accSummary = boot.account.summary;
   const starStock = isStarCode(detail.code);
   const bseStock = isBseCode(detail.code);
@@ -4022,6 +4238,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
             </div>
             <span class="pill ${score.rating_tone}" style="font-size:13px;padding:4px 11px">${escapeHtml(score.rating_label)}</span>
           </div>
+          ${diagnosisHtml}
 
           <details id="score-reading" class="start-example">
             <summary>如何读这份评分？</summary>
@@ -4039,9 +4256,9 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
           </div>
 
           <div class="levels-grid">
-            <div class="level-box"><span>关注支撑带</span><strong>${fmtNum(lv.entry_low)}–${fmtNum(lv.entry_high)}</strong></div>
-            <div class="level-box"><span>目标压力位</span><strong class="up">${fmtNum(lv.resistance_price)}</strong></div>
-            <div class="level-box"><span>破位止损线</span><strong class="down">${fmtNum(lv.stop_loss_price)}</strong></div>
+            <div class="level-box"><span>关注支撑带</span><strong>${fmtNum(lv.entry_low)}–${fmtNum(lv.entry_high)}</strong>${supportPct ? `<small class="level-dist" data-level-dist="support">距下沿 ${supportPct}</small>` : ''}</div>
+            <div class="level-box"><span>目标压力位</span><strong class="up">${fmtNum(lv.resistance_price)}${resistPct ? ` <small class="level-dist" data-level-dist="resistance">(${resistPct})</small>` : ''}</strong></div>
+            <div class="level-box"><span>破位止损线</span><strong class="down">${fmtNum(lv.stop_loss_price)}${stopPct ? ` <small class="level-dist" data-level-dist="stop">(${stopPct})</small>` : ''}</strong></div>
           </div></div>
 
           <ul class="bullet-list">
@@ -4981,7 +5198,7 @@ function resetScreener() {
   restoreScreenerFocus = false;
 }
 
-function screenerChips(tabs) {
+function screenerChips(tabs, poolLabel = '') {
   const labels = {
     industry:'行业 ', min_score:'评分 ≥ ', min_roe:'ROE ≥ ', max_pe:'0 < PE ≤ ',
     min_mv:'市值下限 ', max_mv:'市值上限 ', min_turnover:'换手 ≥ ', max_turnover:'换手 ≤ ',
@@ -4989,6 +5206,7 @@ function screenerChips(tabs) {
     exclude_bse:'剔除北交所', exclude_event_risk:'排除解禁风险', enrich_bars:'K 线深评',
   };
   const chips = [];
+  if (screenerPool.startsWith('sector:')) chips.push(['sector', '板块 ' + (poolLabel || screenerPool)]);
   if (screenerQuery) chips.push(['q', '搜索 '+screenerQuery]);
   if (screenerRating !== 'all') chips.push(['rating',tabs.find(t=>t.id===screenerRating).label]);
   for (const [key,label] of Object.entries(labels)) {
@@ -5034,7 +5252,7 @@ function radarSummary(data, tabs) {
   const unknownRisk = Object.keys(data.risk_coverage.unknown).length;
   if (unknownRisk) details.push(`${unknownRisk} 只风险未核实`);
   const active = tabs.find(t=>t.id===screenerRating).label;
-  const chips = screenerChips(tabs);
+  const chips = screenerChips(tabs, data.pool_label);
   const incomplete = details.length > 0;
   const waiting = scan.pending;
   const unavailable = scan.unavailable + scan.insufficient;
@@ -5176,6 +5394,10 @@ function mountScreenerDom(screen, seq, data) {
   cancelScreenerChunkRender();
   screen._watchShell = null;
   screenerPool = data.pool || screenerPool;
+  // 选股行内一键计划/提醒优先沿用本次响应自带的会话与交易日（直达 #screener 或缓存失效时 cachedBootstrap 可能为空）。
+  const screenerToday = data.trade_date || data.session?.today || cachedBootstrap?.overview?.session?.today || '';
+  const screenerSession = data.session || cachedBootstrap?.overview?.session || {is_trading_hours: false};
+  const screenerPositions = Array.isArray(cachedBootstrap?.account?.positions) ? cachedBootstrap.account.positions : [];
   const activeSortBy = data.sort_by || screenerSortBy;
   const activeSortDir = data.sort_dir || screenerSortDir;
   const activeFilterCnt = countActiveScreenerFilters(screenerFilters);
@@ -5231,8 +5453,9 @@ function mountScreenerDom(screen, seq, data) {
     }
   };
   const initialRows = data.rows;
+  if (screenerKbActiveCode && !initialRows.some(r => r.code === screenerKbActiveCode)) screenerKbActiveCode = '';
   syncRowsState(initialRows);
-  const renderRow = (r, idx, expanded = false) => {
+  const renderRow = (r, idx, expanded = false, kbActive = Boolean(screenerKbActiveCode) && r.code === screenerKbActiveCode) => {
     const d = r.dimensions;
     const lv = r.levels;
     const riskBadges = Array.isArray(r.event_risks) && r.event_risks.length
@@ -5240,13 +5463,14 @@ function mountScreenerDom(screen, seq, data) {
       : '';
     const inPk = pkCompareMap.has(r.code);
     return `
-      <tr class="gs-candidate${expanded ? ' expanded' : ''}">
+      <tr class="gs-candidate${expanded ? ' expanded' : ''}${kbActive ? ' kb-active' : ''}"${kbActive ? ' data-kb-active="1"' : ''}>
         <td><b>${idx + 1}</b></td>
         <td>
           <a href="#watch?code=${encodeURIComponent(r.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(r.name)}</a>
           ${r.bar_scored
             ? '<span class="board-tag" title="已结合复权均线、MACD 与 RSI 重算">K线深评</span>'
             : '<span class="board-tag subtle" title="行情和财报快速筛选，个股页加入历史走势后分数可能变化">盘口快评</span>'}
+          ${r.setup_tag ? `<span class="gs-setup-tag" data-setup-tag="${escapeHtml(r.setup_tag)}">${escapeHtml(r.setup_tag)}</span>` : ''}
           <div style="font-size:11.5px;color:var(--text-sub)">${escapeHtml(r.code)} · ${escapeHtml(r.industry)}</div>
           ${riskBadges}
         </td>
@@ -5280,7 +5504,11 @@ function mountScreenerDom(screen, seq, data) {
           <div><b>${fmtNum(lv.entry_low)}–${fmtNum(lv.entry_high)}</b></div>
           <div style="font-size:11.5px"><span class="up">压 ${fmtNum(lv.resistance_price)}</span> · <span class="down">损 ${fmtNum(lv.stop_loss_price)}</span></div>
         </td>
-        <td class="gs-reason"><span>${escapeHtml(r.highlight)}</span>
+        <td class="gs-reason">
+          <div class="gs-reason-body">
+            <span>${escapeHtml(r.highlight)}</span>
+            ${r.action_guide ? `<div class="gs-action-guide">${escapeHtml(r.action_guide)}</div>` : ''}
+          </div>
           <button type="button" class="gs-expand" aria-expanded="${expanded}" aria-label="${expanded ? '收起' : '展开'}${escapeHtml(r.name)}的数据">${expanded ? '收起数据' : '更多数据'}</button>
         </td>
         <td>
@@ -5288,6 +5516,10 @@ function mountScreenerDom(screen, seq, data) {
             <a class="v2-btn sm" href="#watch?code=${encodeURIComponent(r.code)}">看K线</a>
             <button type="button" class="v2-btn sm${inPk ? ' primary' : ''}" data-pk-toggle="${escapeHtml(r.code)}" title="选 2 到 4 只股票并排对比">${inPk ? '✓对比中' : '⚖对比'}</button>
             <button type="button" class="v2-btn sm" data-watch-toggle="${escapeHtml(r.code)}" data-in="${r.in_watchlist ? '1' : '0'}">${r.in_watchlist ? '★已自选' : '☆自选'}</button>
+          </div>
+          <div class="gs-sc-actions">
+            <button type="button" class="v2-btn sm" data-sc-plan="${escapeHtml(r.code)}" title="就地记下触发价与止损纪律，次日自动核验">+计划</button>
+            <button type="button" class="v2-btn sm" data-sc-alert="${escapeHtml(r.code)}" title="一步设置到价与涨跌提醒">🔔提醒</button>
           </div>
         </td>
       </tr>
@@ -5318,6 +5550,7 @@ function mountScreenerDom(screen, seq, data) {
           <button type="button" class="v2-btn sm${isAdvOpen || activeFilterCnt > 0 ? ' primary' : ''}" id="sc-toggle-adv">
             多因子筛选${activeFilterCnt > 0 ? ` (${activeFilterCnt})` : ''}
           </button>
+          <button type="button" class="v2-btn sm" id="sc-kb-help-btn" title="查看键盘快捷键速查">⌨ 快捷键</button>
           <span style="font-size:12px;color:var(--text-sub)"><b>${escapeHtml(data.mode_label)}</b></span>
         </div>
       </div>
@@ -5483,6 +5716,13 @@ function mountScreenerDom(screen, seq, data) {
     if (panel) panel.hidden = !nextOpen;
     byId('sc-toggle-adv')?.classList.toggle('primary', nextOpen || activeFilterCnt > 0);
   };
+  const kbHelpBtn = byId('sc-kb-help-btn');
+  if (kbHelpBtn) {
+    kbHelpBtn.onclick = () => {
+      kbHelpBtn.focus({preventScroll:true});
+      openKbHelpModal();
+    };
+  }
 
   for (const prBtn of screen.querySelectorAll('[data-sc-preset]')) {
     prBtn.onclick = () => {
@@ -5541,7 +5781,14 @@ function mountScreenerDom(screen, seq, data) {
     renderRoute(true,{newScan:true});
   };
   byId('sc-refresh').onclick=apply;
-  byId('scf-reset').onclick=()=>{ resetScreener(); apply(); };
+  byId('scf-reset').onclick=()=>{
+    resetScreener();
+    if (screenerPool.startsWith('sector:')) {
+      selectPool('hs300');
+      window.history.replaceState(null, '', '#screener?pool=hs300');
+    }
+    apply();
+  };
   for (const b of screen.querySelectorAll('[data-stop-scan]')) b.onclick=()=>{
     screenerFilters.above_ma20=false;
     screenerFilters.enrich_bars=false;
@@ -5549,6 +5796,7 @@ function mountScreenerDom(screen, seq, data) {
   };
   for (const b of screen.querySelectorAll('[data-remove-filter]')) b.onclick=()=>{
     const key=b.dataset.removeFilter;
+    if (key==='sector') return switchPool('hs300');
     if (key==='rating') return byId('screen').querySelector('[data-rating=all]').click();
     if (key==='q') screenerQuery='';
     else screenerFilters[key]=defaultScreenerFilters()[key];
@@ -5648,6 +5896,46 @@ function mountScreenerDom(screen, seq, data) {
         return;
       }
       if (!target) return;
+      const planBtn = target.closest('[data-sc-plan]');
+      if (planBtn && scTbody.contains(planBtn)) {
+        const item = rowMapByCode.get(planBtn.dataset.scPlan);
+        if (!item) return;
+        const detailObj = {
+          code: item.code,
+          name: item.name,
+          price: item.price,
+          pct_change: item.pct_change,
+          trade_date: item.trade_date || data.trade_date || screenerToday,
+          quote_at: item.quote_at || '',
+          rationale: item.rationale || item.action_guide || item.highlight || '',
+        };
+        const posObj = screenerPositions.find(p => p.code === item.code) || null;
+        const minLot = isStarCode(item.code) ? 200 : 100;
+        planBtn.focus({preventScroll:true});
+        openQuickPlanModal(detailObj, {levels: item.levels || {}}, posObj, minLot);
+        return;
+      }
+      const alertBtn = target.closest('[data-sc-alert]');
+      if (alertBtn && scTbody.contains(alertBtn)) {
+        const item = rowMapByCode.get(alertBtn.dataset.scAlert);
+        if (!item) return;
+        const detailObj = {
+          code: item.code,
+          name: item.name,
+          price: item.price,
+          pct_change: item.pct_change,
+          trade_date: item.trade_date || data.trade_date || screenerToday,
+          quote_at: item.quote_at || '',
+          rationale: item.rationale || item.action_guide || item.highlight || '',
+        };
+        const existing = (Array.isArray(cachedPriceAlerts) ? cachedPriceAlerts : []).filter(a => a.code === item.code);
+        alertBtn.focus({preventScroll:true});
+        openPriceAlertModal(detailObj, {levels: item.levels || {}}, screenerSession, existing, nextAlerts => {
+          const rowObj = rowMapByCode.get(item.code);
+          if (rowObj) rowObj.price_alerts = nextAlerts;
+        });
+        return;
+      }
       const pkb = target.closest('[data-pk-toggle]');
       if (pkb && scTbody.contains(pkb)) {
         const c = pkb.dataset.pkToggle;
@@ -5762,7 +6050,9 @@ function mountScreenerDom(screen, seq, data) {
     for (let i = 0; i < mountedCandidates.length; i++) {
       const row = nextRows[i];
       if (JSON.stringify(withoutFetchTime(row)) !== JSON.stringify(withoutFetchTime(prevRows[i]))) {
-        mountedCandidates[i].outerHTML = renderRow(row, i, mountedCandidates[i].classList.contains('expanded'));
+        const keepKb = mountedCandidates[i].classList.contains('kb-active')
+          || (Boolean(screenerKbActiveCode) && row.code === screenerKbActiveCode);
+        mountedCandidates[i].outerHTML = renderRow(row, i, mountedCandidates[i].classList.contains('expanded'), keepKb);
       }
     }
     data = fresh;
@@ -6333,6 +6623,17 @@ function mountReviewDom(screen, seq, rev, params) {
   screen.innerHTML = `
     ${renderMarketStripHtml(rev.overview)}
 
+    <nav class="review-steps" data-review-steps aria-label="三步晚间复盘">
+      <span class="review-steps-title">三步晚间复盘</span>
+      <div class="review-steps-links">
+        <button type="button" data-review-jump="wrap-section">① 今日盘面</button>
+        <span class="review-steps-sep" aria-hidden="true">·</span>
+        <button type="button" data-review-jump="checkup-section">② 持仓与自选异动</button>
+        <span class="review-steps-sep" aria-hidden="true">·</span>
+        <button type="button" data-review-jump="plan-section">③ 明日计划与档案</button>
+      </div>
+    </nav>
+
     <div class="review-stack">
       <!-- 第一步：大盘总结与复盘日期切换 -->
       <section class="v2-card review-step-card" id="wrap-section">
@@ -6359,7 +6660,8 @@ function mountReviewDom(screen, seq, rev, params) {
       <section class="v2-card review-step-card" id="checkup-section">
         <div class="step-kicker">STEP 2 · 我的模拟持仓与自选异动体检</div>
         <h2 class="section-h2">
-          <span>持仓与自选的关键价位（共 ${rev.checkup.length} 只 · 日线 ${rev.checkup.length-unavailableCount-quickCount} · 快评 ${quickCount} · 待核实 ${unavailableCount}）</span>
+          <span>持仓与自选的关键价位</span>
+          <small class="section-h2-sub">共 ${rev.checkup.length} 只 · 日线 ${rev.checkup.length-unavailableCount-quickCount} · 快评 ${quickCount} · 待核实 ${unavailableCount}</small>
         </h2>
         <div class="v2-table-wrap">
           <table class="v2-table">
@@ -6516,6 +6818,14 @@ function mountReviewDom(screen, seq, rev, params) {
 
   bindSectorJumps(screen);
   bindReviewOrderLinks(screen, rev.trade_date);
+  for (const stepBtn of screen.querySelectorAll('[data-review-jump]')) {
+    stepBtn.onclick = () => {
+      const target = byId(stepBtn.dataset.reviewJump);
+      if (!target) return;
+      const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({behavior: reduce ? 'auto' : 'smooth', block: 'start'});
+    };
+  }
   const checks = byId('scorecard-checks');
   if (checks) checks.ontoggle = () => {
     if (!checks.open || checks.querySelector('tbody').childElementCount) return;
@@ -6891,7 +7201,7 @@ async function fetchTradeAnalytics(force = false) {
   return fetchCached('trade_analytics', '/api/v2/analytics');
 }
 
-function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = false) {
+function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = false, prefillCash = null) {
   const modal = byId('quant-bt-modal');
   const titleEl = byId('quant-bt-title');
   const bodyEl = byId('quant-bt-body');
@@ -6943,7 +7253,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       </label>
       <label class="v2-field">
         <span>硬止损线 (%)</span>
-        <input type="number" id="qbt-stop" min="3" max="35" step="1" value="${dp.stop_loss_pct}">
+        <input type="number" id="qbt-stop" min="3" max="35" step="0.5" value="${dp.stop_loss_pct}">
       </label>
       ${strategyCard.id === 'steady_momentum' ? `
         <label class="v2-field">
@@ -6970,7 +7280,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       </label>
       <div class="qbt-budget">
         <span>试算本金</span>
-        ${[3,5,10].map(n => `<button type="button" class="v2-btn sm" data-qbt-cash="${n}">${n} 万</button>`).join('')}
+        ${[20,50,100].map(n => `<button type="button" class="v2-btn sm" data-qbt-cash="${n}">${n} 万</button>`).join('')}
         <small id="qbt-budget-origin"></small>
         <small id="qbt-scope-hint"></small>
       </div>
@@ -6991,8 +7301,10 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   const scope = byId('qbt-scope');
   const pool = byId('qbt-pool');
   if (useBudget) {
-    cashField.value = (Tonight.amount() ?? 100000) / 10000;
+    cashField.value = (Tonight.amount() ?? 500000) / 10000;
     if (scope && hasHistory && pool.value === 'hs300') scope.value = 'active36';
+  } else if (prefillCash !== null && Number.isFinite(Number(prefillCash)) && Number(prefillCash) > 0) {
+    cashField.value = Number(prefillCash) / 10000;
   }
   for (const field of qbtForm.querySelectorAll('input[type=number]')) field.required = true;
   function syncBudget() {
@@ -7131,7 +7443,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           ${bt.universe_mode === 'pit_weekly' ? `<span>${range === 'weekly' ? '有效名单起算' : '策略卡原区间'}</span>` : ''}
           <span class="pill ${['pit_weekly','pit_active36'].includes(bt.universe_mode) ? 'bull' : (bt.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(bt.universe_label || (bt.universe_mode === 'pit_weekly' ? '沪深300历史周名单' : '当前活跃股近似回看'))}</span>
           ${bt.covered_symbol_count ? `<span>行情库覆盖 <b>${escapeHtml(bt.covered_symbol_count)}</b> 只</span>` : ''}
-          <span>数据源 <code>${escapeHtml(bt.data_source || '')}</code></span>
+          <span>数据源 <code>${escapeHtml(bt.data_source === 'research_sqlite' ? '本地三年历史库' : (bt.data_source || ''))}</code></span>
         </div>
         <div class="q-regime-note" style="margin-bottom:10px">
           ${escapeHtml(bt.trading_days)} 个交易日 · ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}% · 当前状态：${escapeHtml(bt.regime_note)}
@@ -7297,9 +7609,17 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
   ++quantCopyDialogSeq;
   let submitting = false;
   let currentPreview = null;
+  let previewTimer = null;
+  const clearPreviewTimer = () => {
+    if (previewTimer !== null) {
+      clearInterval(previewTimer);
+      previewTimer = null;
+    }
+  };
 
   const closeDialog = () => {
     ++quantCopyDialogSeq;
+    clearPreviewTimer();
     submitting = false;
     currentPreview = null;
     if (dlg.open) dlg.close();
@@ -7329,6 +7649,7 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
 
   async function loadPreview(staleNotice = '') {
     const reqSeq = ++quantCopyDialogSeq;
+    clearPreviewTimer();
     currentPreview = null;
     submitting = false;
     dlg.dataset.state = 'loading';
@@ -7392,6 +7713,13 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
         ? `可用现金 ${fmtMoney(ta.available_cash)}${pv.can_submit && isFiniteQuantNum(pv.frozen_cash_required) ? ` · 本次冻结 ${fmtMoney(pv.frozen_cash_required)} → 剩余 ${fmtMoney(pv.available_cash_after)}` : ''}`
         : `当前可卖 ${fmtNum(ex.sellable_qty || 0, 0)} 股`;
 
+      const ttlSec = pv.can_submit && isFiniteQuantNum(pv.expires_in_seconds)
+        ? Math.max(1, Math.round(Number(pv.expires_in_seconds)))
+        : 0;
+      const ttlHtml = ttlSec > 0
+        ? `<div class="q-copy-ttl" id="qcopy-ttl" data-ttl="${ttlSec}">⏱ 本次试算 <b>${ttlSec}</b> 秒内有效（剩余 <span id="qcopy-ttl-rem">${ttlSec}</span> 秒），超时请点「重新试算」</div>`
+        : '';
+
       bodyEl.innerHTML = `
         <div data-qcopy-ready="1">
           ${staleNotice ? `<div class="q-regime-note" role="alert" data-qcopy-stale="1" style="margin-bottom:10px;border-left:3px solid var(--watch-c, #d97706)"><b>需复核：</b>${escapeHtml(staleNotice)}</div>` : ''}
@@ -7409,6 +7737,7 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
             <div class="q-kpi-cell"><span>预计金额 / 费用</span><strong>${amountCell}</strong></div>
           </div>
           ${warnHtml}
+          ${ttlHtml}
           <div class="v2-modal-foot">
             <button type="button" class="v2-btn sm" id="qcopy-refresh">重新试算</button>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -7422,11 +7751,38 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
       const cancelBtn = byId('qcopy-cancel');
       const refreshBtn = byId('qcopy-refresh');
       const confirmBtn = byId('qcopy-confirm');
+      if (ttlSec > 0) {
+        let rem = ttlSec;
+        previewTimer = setInterval(() => {
+          if (reqSeq !== quantCopyDialogSeq || !dlg.open || submitting) {
+            clearPreviewTimer();
+            return;
+          }
+          rem -= 1;
+          const ttlBox = byId('qcopy-ttl');
+          const remEl = byId('qcopy-ttl-rem');
+          if (rem > 0) {
+            if (remEl) remEl.textContent = String(rem);
+          } else {
+            clearPreviewTimer();
+            currentPreview = null;
+            if (ttlBox) {
+              ttlBox.classList.add('expired');
+              ttlBox.textContent = `⚠️ 本次试算已满 ${ttlSec} 秒过期，请点击「重新试算」刷新最新盘口与资金`;
+            }
+            if (confirmBtn && confirmBtn.isConnected) {
+              confirmBtn.disabled = true;
+              confirmBtn.textContent = '请先重新试算';
+            }
+          }
+        }, 1000);
+      }
       if (cancelBtn) cancelBtn.onclick = closeDialog;
       if (refreshBtn) refreshBtn.onclick = () => loadPreview('');
       if (confirmBtn) {
         confirmBtn.onclick = async () => {
           if (submitting || !currentPreview?.can_submit || !currentPreview?.confirm_token) return;
+          clearPreviewTimer();
           submitting = true;
           confirmBtn.disabled = true;
           confirmBtn.textContent = '提交中…';
@@ -7529,7 +7885,7 @@ function botExecutionLabel(bot) {
   const next = bot.pending_signals[0];
   const target = next ? (next.target_date === null ? ' · 交易日待核验' : ` · 目标日 ${next.target_date}`) : '';
   const waiting = bot.pending_close_date ? ` · ${bot.pending_close_date} 收盘待结算` : '';
-  return `新版开盘模拟 · 待执行 ${bot.pending_signals.length} 条${target} · 已成交 ${bot.total_trades} 笔${waiting}`;
+  return `T+1 开盘模拟 · 待执行 ${bot.pending_signals.length} 条${target} · 已成交 ${bot.total_trades} 笔${waiting}`;
 }
 
 function renderBotSignals(bot) {
@@ -7580,27 +7936,28 @@ function fmtQuantShortDay(iso) {
 
 function renderBotReturnExplain(bot, arenaRow = null) {
   const parts = [];
+  let stepNo = 1;
   if (arenaRow && arenaRow.period_start_date && arenaRow.period_end_date && isFiniteQuantNum(arenaRow.period_return_pct)) {
     const startVal = isFiniteQuantNum(arenaRow.period_start_value) ? fmtMoney(arenaRow.period_start_value) : '—';
     const endVal = isFiniteQuantNum(arenaRow.period_end_value) ? fmtMoney(arenaRow.period_end_value) : '—';
     const benchTxt = isFiniteQuantNum(arenaRow.benchmark_return_pct) ? `，同期沪深300指数（000300）${fmtQuantPct(arenaRow.benchmark_return_pct)}` : '';
-    parts.push(`<div><b>1. 共同区间收益（${escapeHtml(fmtQuantShortDay(arenaRow.period_start_date))}–${escapeHtml(fmtQuantShortDay(arenaRow.period_end_date))}）：</b>${fmtQuantPct(arenaRow.period_return_pct)}。按多账户共同首日净值起算（${startVal} → ${endVal}${benchTxt}），不重复计入共同首日之前的历史建仓费用。</div>`);
+    parts.push(`<div><b>${stepNo++}. 共同区间收益（${escapeHtml(fmtQuantShortDay(arenaRow.period_start_date))}–${escapeHtml(fmtQuantShortDay(arenaRow.period_end_date))}）：</b>${fmtQuantPct(arenaRow.period_return_pct)}。按多账户共同首日净值起算（${startVal} → ${endVal}${benchTxt}），不重复计入共同首日之前的历史建仓费用。</div>`);
   }
   if (bot.settled_date && isFiniteQuantNum(bot.settled_return_pct)) {
     const feeTxt = isFiniteQuantNum(bot.total_fees)
       ? `；累计成交费 ${fmtMoney(bot.total_fees)}${bot.first_trade_date && isFiniteQuantNum(bot.first_day_fee) && Number(bot.first_day_fee) > 0 ? `（含首日 ${escapeHtml(bot.first_trade_date)} 建仓费 ${fmtMoney(bot.first_day_fee)}）` : ''}`
       : '';
-    parts.push(`<div><b>2. 已结算累计收益（截至 ${escapeHtml(bot.settled_date)}）：</b>${fmtQuantPct(bot.settled_return_pct)}。相对初始本金 ${fmtMoney(bot.initial_cash)}，收盘已结算净值 ${fmtMoney(bot.settled_equity)}${feeTxt}。</div>`);
+    parts.push(`<div><b>${stepNo++}. 已结算累计收益（截至 ${escapeHtml(bot.settled_date)}）：</b>${fmtQuantPct(bot.settled_return_pct)}。相对初始本金 ${fmtMoney(bot.initial_cash)}，收盘已结算净值 ${fmtMoney(bot.settled_equity)}${feeTxt}。</div>`);
   } else {
-    parts.push(`<div><b>2. 已结算累计收益：</b>暂无已结算收盘净值（初始本金 ${fmtMoney(bot.initial_cash)}）。</div>`);
+    parts.push(`<div><b>${stepNo++}. 已结算累计收益：</b>暂无已结算收盘净值（初始本金 ${fmtMoney(bot.initial_cash)}）。</div>`);
   }
   if (!bot.valuation_degraded && isFiniteQuantNum(bot.total_return_pct)) {
     const qDay = bot.live_quote_date ? `报价日期 ${escapeHtml(bot.live_quote_date)}` : '实时盘口';
-    parts.push(`<div><b>3. 最新报价估算：</b>${fmtQuantPct(bot.total_return_pct)}（${qDay}，估算资产 ${fmtMoney(bot.equity)}）。报价时点可晚于最后结算日，刷新报价不会改写历史已结算净值或既往收益。</div>`);
+    parts.push(`<div><b>${stepNo++}. 最新报价估算：</b>${fmtQuantPct(bot.total_return_pct)}（${qDay}，估算资产 ${fmtMoney(bot.equity)}）。报价时点可晚于最后结算日，刷新报价不会改写历史已结算净值或既往收益。</div>`);
   } else if (bot.confirmed_valuation) {
-    parts.push(`<div><b>3. 最新报价估算：</b>实时报价暂缺，当前展示 ${escapeHtml(bot.confirmed_valuation.date)} 收盘已确认估值（${fmtQuantPct(bot.confirmed_valuation.return_pct)}），未用成本价估算。</div>`);
+    parts.push(`<div><b>${stepNo++}. 最新报价估算：</b>实时报价暂缺，当前展示 ${escapeHtml(bot.confirmed_valuation.date)} 收盘已确认估值（${fmtQuantPct(bot.confirmed_valuation.return_pct)}），未用成本价估算。</div>`);
   } else {
-    parts.push('<div><b>3. 最新报价估算：</b>实时报价暂缺，且无对应当前持仓的收盘确认估值，未用成本价估算。</div>');
+    parts.push(`<div><b>${stepNo++}. 最新报价估算：</b>实时报价暂缺，且无对应当前持仓的收盘确认估值，未用成本价估算。</div>`);
   }
   if (bot.execution_version === 'legacy-v1') {
     parts.push(`<div><b>旧舱说明：</b>该旧版只读舱已停止自动调仓（运行于 ${escapeHtml(bot.started_date)} 至 ${escapeHtml(bot.settled_date || bot.last_run_date || bot.started_date)}），历史净值曲线保持只读，但持仓按最新报价动态估算。</div>`);
@@ -7743,6 +8100,7 @@ function openQuantBotModal(bot, onChanged, arenaRow = null) {
       <div>${escapeHtml(bot.strategy_name)} · 启动日 ${escapeHtml(bot.started_date)} · 最近同步 ${escapeHtml(bot.last_synced_at)}${bot.settled_date ? ` · 已结算至 ${escapeHtml(bot.settled_date)}` : ''}</div>
       ${bot.predecessor_id === null ? '' : `<div>沿用旧舱 #${bot.predecessor_id} 的策略参数，收益独立计算。</div>`}
       <div>${escapeHtml(bot.regime_note)}</div>
+      <div style="font-size:11.5px;color:var(--text-sub);margin-top:2px">注：自动模拟舱按近 260 日实时行情池动态计算信号与 RSRS，与三年历史库（727 日窗口）回测单日读数可能略有差异。</div>
       <div style="margin-top:6px">${tradeDisclosure('qbm-return-explain-' + bot.id, '为什么不同（估值 / 结算 / 共同区间）', renderBotReturnExplain(bot, arenaRow))}</div>
     </div>
     ${renderBotSignals(bot)}
@@ -7865,6 +8223,37 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   cachedActiveBotCount = activeCount;
   const strategies = quantData.strategies || [];
   const arena = quantData.arena;
+  // 今日大盘温度与主力策略推荐由后端按行情与风险收益比生成，前端仅做极简导览。
+  const rec = quantData.recommendations && typeof quantData.recommendations === 'object' ? quantData.recommendations : null;
+  const weather = rec && rec.market_weather ? rec.market_weather : null;
+  const featured = Array.isArray(rec?.featured) ? rec.featured : [];
+  const recIdSet = new Set(featured.map(f => String(f.strategy_id)));
+  const weatherTone = weather?.code === 'bull_attack' ? 'bull' : (weather?.code === 'bear_defensive' ? 'bear' : 'watch');
+  const recBarHtml = (weather || featured.length) ? `
+      <section class="v2-card q-rec-bar" data-quant-recommender>
+        <div class="q-rec-weather">
+          <span class="q-rec-kicker">今日大盘温度</span>
+          <div class="q-rec-weather-head">
+            <span class="pill ${weatherTone}" data-weather-code="${escapeHtml(weather?.code || '')}">${escapeHtml(weather?.label || '数据待刷新')}</span>
+          </div>
+          ${weather?.summary ? `<p class="q-rec-summary">${escapeHtml(weather.summary)}</p>` : ''}
+        </div>
+        <div class="q-rec-picks">
+          ${featured.length ? featured.map(f => {
+            const st = strategies.find(x => x.id === f.strategy_id);
+            const ready = Boolean(st) && st.status !== 'unavailable' && st.available !== false && Boolean(st.metrics);
+            return `<div class="q-rec-item" data-qrec-id="${escapeHtml(f.strategy_id)}">
+              <div class="q-rec-item-head">
+                <span class="pill bull">${escapeHtml(f.badge || '当前行情推荐')}</span>
+                <b>${escapeHtml(f.name || (st && st.name) || f.strategy_id)}</b>
+              </div>
+              ${f.reason ? `<p class="q-rec-reason">${escapeHtml(f.reason)}</p>` : ''}
+              <button type="button" class="v2-btn sm primary" data-qrec-try="${escapeHtml(f.strategy_id)}"${ready ? '' : ' disabled'}>50 万试跑 →</button>
+            </div>`;
+          }).join('') : '<div class="q-rec-empty">当前暂无适配策略推荐，可先查看下方经典策略。</div>'}
+        </div>
+      </section>
+  ` : '';
 
   // 弹窗保持开启时就地刷新底层策略舱与竞技榜，避免调用 renderRoute() 误关闭当前详情弹窗。
   const refreshQuantInPlace = () => {
@@ -8023,11 +8412,13 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         <div class="q-card-head">
           <div class="q-card-title">
             <span>${escapeHtml(st.name)}</span>
+            ${recIdSet.has(st.id) ? `<span class="pill bull" data-qstrat-rec-badge="${escapeHtml(st.id)}">★ 当前行情推荐</span>` : ''}
             <span class="pill ${escapeHtml(st.category_tone)}">${escapeHtml(st.category)}</span>
             <span class="board-tag">${escapeHtml(st.default_pool_label)}</span>
           </div>
         </div>
         <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
+        ${recIdSet.has(st.id) && st.plain_guide?.suitable_for ? `<p class="q-card-suitable">适合：${escapeHtml(st.plain_guide.suitable_for)}</p>` : ''}
         <div class="q-kpi-4">
           <div class="q-kpi-cell"><span>历史年化</span><strong class="${signClass(m.annual_return_pct)}">${fmtQuantPct(m.annual_return_pct)}</strong></div>
           <div class="q-kpi-cell"><span>区间累计超额（较 510300）</span><strong class="${signClass(m.excess_return_pct)}">${excessHtml}</strong></div>
@@ -8059,6 +8450,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     )}
 
     <div class="quant-stack">
+      ${recBarHtml}
       <section class="quant-arena-grid">
         <div class="v2-card side-card">
           <h2><span>同场竞技 · 手动 vs 量化收益曲线</span>${commonRangeShort ? `<span class="board-tag">共同区间 ${escapeHtml(commonRangeShort)}</span>` : ''}</h2>
@@ -8087,7 +8479,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
 
       <section class="v2-card side-card">
         <h2>
-          <span>经典策略 · 7 套模拟规则</span>
+          <span>经典策略 · ${strategies.length} 套模拟规则</span>
           <a class="v2-btn sm" href="#screener?view=selection">按本金比较选股策略 →</a>
           <span style="font-size:12px;color:var(--text-sub);font-weight:500">下方按 100 万元回测，已计税费和滑点。按自己的本金试算后，可另行确认启动模拟。</span>
         </h2>
@@ -8250,6 +8642,16 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       if (!st || st.status === 'unavailable' || st.available === false) return;
       b.focus({preventScroll:true});
       openQuantBacktestModal(st, quantData.pools || [], refreshQuantInPlace, true);
+    };
+  }
+
+  for (const b of screen.querySelectorAll('[data-qrec-try]')) {
+    b.onclick = () => {
+      if (b.disabled) return;
+      const st = strategies.find(x => x.id === b.dataset.qrecTry);
+      if (!st || st.status === 'unavailable' || st.available === false) return;
+      b.focus({preventScroll:true});
+      openQuantBacktestModal(st, quantData.pools || [], refreshQuantInPlace, false, 500000);
     };
   }
 }
@@ -10800,6 +11202,7 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
   if (toolsReady) Guide.paint(view);
   else byId('workspace-tools').replaceChildren();
   if (route !== 'watch' && route !== 'screener') screenerReturn=null;
+  if (route !== 'screener') screenerKbActiveCode = '';
   const restoreScan = route==='screener' && !selection && prevRoute==='watch' &&
     screenerReturn?.pool===screenerPool && screenerReturn.mode===currentMode;
   const scanId=opts.scanId || (restoreScan ? screenerReturn.token : null);

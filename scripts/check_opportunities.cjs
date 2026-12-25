@@ -101,10 +101,10 @@ async function run() {
     await find('#qbt-cash').fill('');
     await click('#qbt-run-btn');
     assert.equal(requests.length,2,'清空本金禁止默认代填');
-    await click('[data-qbt-cash="5"]');
+    await click('[data-qbt-cash="50"]');
     await click('#qbt-run-btn');
     await find(ready).waitFor();
-    assert.equal(requests.at(-1).initial_cash,50000);
+    assert.equal(requests.at(-1).initial_cash,500000);
     assert.equal(await find('.qbt-pair').count(),0,'换本金不能沿用之前的比较');
     await snapshot('weekly');
     await click('#quant-bt-close');

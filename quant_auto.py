@@ -30,6 +30,8 @@ SIMULATION_INDEX = "sh.000300"
 SAFE_HAVEN_ETF = "sh.511010"
 MAX_BOTS_PER_USER = 12
 SLIPPAGE_BPS = 5.0  # 回测单边滑点 0.05%（万5），避免理想成交价虚高
+# 统一实时股票面板在组合回测与自动模拟舱之间的历史 K 线窗口，避免 RSRS 滚动窗口起点漂移
+LIVE_STOCK_CHART_LIMIT = 320
 
 CORE_ETFS: tuple[tuple[str, str, str], ...] = (
     ("sh.510300", "沪深300ETF", "大盘核心"),
@@ -50,6 +52,23 @@ POOL_LABELS = {
 }
 
 STRATEGY_SPECS: tuple[dict, ...] = (
+    {
+        "id": "adaptive_alpha",
+        "name": "全天候自适应阿尔法",
+        "category": "旗舰全天候",
+        "category_tone": "bull",
+        "asset_class": "stock",
+        "default_pool": "hs300",
+        "tagline": "平滑动量 + 低波换手 + 估值质量攻守自适应 + 2.8×ATR 吊灯锁利 + 迟滞带风控。",
+        "rules_summary": "剔除极端高波股后，按大盘环境自适应切换进攻/防守权重合成平滑动量、低波换手、价值与盈利质量因子，波动率倒数配权并保留1.8×排名缓冲带；大盘尾部崩盘(RSRS<-0.70)带迟滞带熔断空仓，浮盈达+12%启用2.8×ATR吊灯移动锁利。",
+        "default_params": {
+            "max_positions": 5,
+            "rebalance_days": 15,
+            "single_cap_pct": 24.0,
+            "stop_loss_pct": 9.5,
+            "market_filter": True,
+        },
+    },
     {
         "id": "rsrs_timing",
         "name": "RSRS 右偏修正择时",
@@ -174,6 +193,49 @@ STRATEGY_SPECS: tuple[dict, ...] = (
     },
 )
 STRATEGY_BY_ID = {s["id"]: s for s in STRATEGY_SPECS}
+
+STRATEGY_PLAIN_GUIDES: dict[str, dict[str, str]] = {
+    "adaptive_alpha": {
+        "suitable_for": "希望省心穿越牛熊、资金 20 万元以上并认可分散配置的上班族与稳健投资者",
+        "market_fit": "全天候（常态与多头满仓进攻、深度弱势震荡控仓60%、尾部崩盘带迟滞带空仓防守）",
+        "risk_level": "中低风险（迟滞带大盘熔断 + 2.8×ATR 吊灯移动锁利）",
+    },
+    "etf_rotation": {
+        "suitable_for": "新手及不想研究个股踩雷风险、偏好低门槛分散配置的稳健投资者",
+        "market_fit": "全天候跨资产轮动，弱市自动切入国债ETF避险且免印花税",
+        "risk_level": "低风险（跨宽基/红利/黄金/国债分散，无个股黑天鹅）",
+    },
+    "low_vol_value": {
+        "suitable_for": "偏爱低波动、少盯盘、月度低换手调仓的稳健型投资者",
+        "market_fit": "震荡市、慢牛与弱市末期的防御抗跌阶段",
+        "risk_level": "中低风险（低波低估值筛选 + 1.8×持仓缓冲带）",
+    },
+    "multifactor_core": {
+        "suitable_for": "20 万元以上、认可机构均衡分散配置的中长期投资者",
+        "market_fit": "常态轮动与结构性行情，四维低相关因子平滑单一风格波动",
+        "risk_level": "中等风险（四维多因子均衡，不设大盘空仓开关）",
+    },
+    "rsrs_timing": {
+        "suitable_for": "看重大盘右侧择时、愿意在弱市果断空仓观望的趋势投资者",
+        "market_fit": "单边牛市与明显熊市（趋势分明时择时优势显著）",
+        "risk_level": "中等风险（大盘走弱强制空仓，强势期轮动弹性龙头）",
+    },
+    "steady_momentum": {
+        "suitable_for": "希望顺势参与主升浪、同时排斥暴涨暴跌题材股的进阶投资者",
+        "market_fit": "中期多头趋势与主线清晰的行情（配大盘风控过滤）",
+        "risk_level": "中高风险（偏右侧趋势进攻，急跌切换期需承受一定回撤）",
+    },
+    "short_reversal": {
+        "suitable_for": "能接受较高换手、擅长在震荡行情中做急跌反弹的交易者",
+        "market_fit": "箱体震荡与短期超卖修复行情（单边下跌浪依赖硬止损）",
+        "risk_level": "中高风险（短线低吸高频轮换，靠 7% 硬止损防接飞刀）",
+    },
+    "turtle_breakout": {
+        "suitable_for": "偏好经典 CTA 突破法则、追求高盈亏比波段的纪律型投资者",
+        "market_fit": "大级别单边趋势行情（窄幅震荡期易出现小幅试错磨损）",
+        "risk_level": "中高风险（ATR 等风险定仓 + 2×ATR 移动止损）",
+    },
+}
 
 class _PanelFlight:
     __slots__ = ("event", "value", "error")
@@ -608,17 +670,35 @@ def _compute_benchmark_regime(bench: _Series | None, n_days: int) -> tuple[list[
     return rsrs_mod, ma20, ma60
 
 
+def _clean_finite(value: object) -> float | None:
+    """将上游标量安全清洗为有限浮点；拒绝 bool、None、NaN、Inf 与非法文本。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _zscore_map(raw: dict[str, float]) -> dict[str, float]:
-    """截面 MAD 去极值 + Z-Score 标准化（单次排序直取中位数，消除中间 clipped 字典与二次排序分配）。"""
-    n = len(raw)
+    """截面 MAD 去极值 + Z-Score 标准化（过滤非有限值，防止单股脏数据污染全截面）。"""
+    isfinite = math.isfinite
+    finite_items = [
+        (k, float(v))
+        for k, v in raw.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and isfinite(v)
+    ]
+    n = len(finite_items)
     if n < 3:
         return {k: 0.0 for k in raw}
-    vals = sorted(raw.values())
+    vals = sorted(v for _, v in finite_items)
     mid = n >> 1
     med = vals[mid] if (n & 1) else 0.5 * (vals[mid - 1] + vals[mid])
     devs = sorted(abs(v - med) for v in vals)
     mad = devs[mid] if (n & 1) else 0.5 * (devs[mid - 1] + devs[mid])
     scale = 1.4826 * mad
+    out = {k: 0.0 for k in raw} if n < len(raw) else {}
     if scale > 1e-12:
         lo = med - 3.5 * scale
         hi = med + 3.5 * scale
@@ -632,10 +712,13 @@ def _zscore_map(raw: dict[str, float]) -> dict[str, float]:
             dv = cv - mean_v
             s_var += dv * dv
         std_v = math.sqrt(s_var / n)
-        if std_v <= 1e-12:
+        if std_v <= 1e-12 or not isfinite(std_v):
             return {k: 0.0 for k in raw}
         inv_std = 1.0 / std_v
-        return {k: ((lo if v < lo else (hi if v > hi else v)) - mean_v) * inv_std for k, v in raw.items()}
+        for k, v in finite_items:
+            cv = lo if v < lo else (hi if v > hi else v)
+            out[k] = (cv - mean_v) * inv_std
+        return out
 
     mean_v = sum(vals) / n
     s_var = 0.0
@@ -643,10 +726,12 @@ def _zscore_map(raw: dict[str, float]) -> dict[str, float]:
         dv = v - mean_v
         s_var += dv * dv
     std_v = math.sqrt(s_var / n)
-    if std_v <= 1e-12:
+    if std_v <= 1e-12 or not isfinite(std_v):
         return {k: 0.0 for k in raw}
     inv_std = 1.0 / std_v
-    return {k: (v - mean_v) * inv_std for k, v in raw.items()}
+    for k, v in finite_items:
+        out[k] = (v - mean_v) * inv_std
+    return out
 
 
 def _series_return(s: _Series, t: int, lookback: int) -> float | None:
@@ -712,7 +797,7 @@ def _series_max_dd(s: _Series, t: int, window: int) -> float | None:
     count = 0
     for i in range(t - window, t + 1):
         c = ac[i]
-        if c is None or c <= 0.0:
+        if c is None or not math.isfinite(c) or c <= 0.0:
             continue
         count += 1
         if c > peak:
@@ -791,6 +876,68 @@ def _series_avg_turnover(s: _Series, t: int, window: int = 20) -> float | None:
     if cnt < max(5, window // 2):
         return None
     return (s._p_turn_sum[r_idx] - s._p_turn_sum[l_idx]) / cnt
+
+
+def _series_efficiency(s: _Series, t: int, window: int = 20) -> float | None:
+    """严格因果计算截至第 t 日的 Kaufman 趋势效率系数（净位移 / 路径总波动）。"""
+    if t < window:
+        return None
+    ac = s.adj_close
+    closes: list[float] = []
+    for i in range(t - window, t + 1):
+        c = ac[i]
+        if c is not None and math.isfinite(c) and c > 0.0:
+            closes.append(c)
+    if len(closes) < max(6, int(window * 0.7)):
+        return None
+    path = 0.0
+    for i in range(1, len(closes)):
+        path += abs(closes[i] - closes[i - 1])
+    if path <= 1e-12:
+        return 0.5
+    return min(1.0, abs(closes[-1] - closes[0]) / path)
+
+
+def _regime_exposure_scale(panel: _MarketPanel, t: int, strategy_id: str, params: dict) -> float:
+    """按大盘 RSRS 与均线位置返回目标风险敞口系数（adaptive_alpha 专属分级控仓：0.0 / 0.60 / 1.00）。"""
+    if strategy_id != "adaptive_alpha" or not params.get("market_filter"):
+        return 1.0
+    bench = panel.series.get(panel.bench_code)
+    rsrs_val = panel.rsrs_mod[t]
+    b_close = bench.adj_close[t] if bench is not None else None
+    b_ma60 = panel.bench_ma60[t]
+    b_ma20 = panel.bench_ma20[t]
+    if rsrs_val is not None and rsrs_val < -0.70:
+        return 0.0
+    if (
+        b_close is not None
+        and b_ma60 is not None
+        and b_ma20 is not None
+        and b_close < b_ma60 * 0.95
+        and b_close < b_ma20
+        and rsrs_val is not None
+        and rsrs_val < -0.35
+    ):
+        return 0.60
+    return 1.0
+
+
+def _adaptive_chandelier_exit_reason(
+    price: float,
+    avg_cost: float,
+    highest: float,
+    atr14: float | None,
+) -> str | None:
+    """adaptive_alpha 专属 2.8×ATR 吊灯移动锁利判定（浮盈达 +12% 激活，回测与实盘冻结共用同一纯函数）。"""
+    if avg_cost <= 0.0 or highest < avg_cost * 1.12:
+        return None
+    if atr14 is not None and math.isfinite(atr14) and atr14 > 0.0:
+        threshold = highest - 2.8 * atr14
+    else:
+        threshold = highest * 0.915
+    if price < threshold:
+        return "移动锁利：高点回撤触及 2.8×ATR 吊灯止盈"
+    return None
 
 
 def _probe_research_store(db) -> tuple[bool, str, str, Path | None] | None:
@@ -965,21 +1112,27 @@ def _stream_research_panel_from_cursor(
                     amount=[None] * n_days,
                 )
                 series_map[code] = s
-            op = float(r[2]) if r[2] is not None else None
-            hi = float(r[3]) if r[3] is not None else None
-            lo = float(r[4]) if r[4] is not None else None
-            cl = float(r[5]) if r[5] is not None else None
-            pc = float(r[6]) if r[6] is not None else None
-            ac = float(r[7]) if r[7] is not None else None
-            vol = float(r[8]) if r[8] is not None else 0.0
-            turn = float(r[9]) if r[9] is not None else None
-            pe = float(r[10]) if r[10] is not None else None
-            pb = float(r[11]) if r[11] is not None else None
-            trad = r[12] == 1 and r[13] in (0, 1)
+            op = _clean_finite(r[2])
+            hi = _clean_finite(r[3])
+            lo = _clean_finite(r[4])
+            cl = _clean_finite(r[5])
+            pc = _clean_finite(r[6])
+            ac = _clean_finite(r[7])
+            vol_raw = _clean_finite(r[8])
+            vol = vol_raw if (vol_raw is not None and vol_raw > 0.0) else 0.0
+            vol_finite_ok = (r[8] is None) or (vol_raw is not None)
+            turn = _clean_finite(r[9])
+            pe = _clean_finite(r[10])
+            pb = _clean_finite(r[11])
+            trad = (
+                r[12] == 1
+                and r[13] in (0, 1)
+                and cl is not None
+                and cl > 0.0
+                and vol_finite_ok
+            )
             st = r[13] == 1
-            amt = float(r[15]) if (has_amount and len(r) > 15 and r[15] is not None) else None
-            if amt is not None and not math.isfinite(amt):
-                amt = None
+            amt = _clean_finite(r[15]) if (has_amount and len(r) > 15) else None
 
             s.open[idx] = op
             s.high[idx] = hi
@@ -988,17 +1141,22 @@ def _stream_research_panel_from_cursor(
             s.prev_close[idx] = pc
             s.adj_close[idx] = ac
             # 用生效日因子换算持仓份额，禁止用当日收盘反推开盘时的复权因子。
-            if r[14] is not None and r[14] > 0:
-                ratio = float(r[14])
-                s.adj_open[idx] = op * ratio if op is not None else None
-                s.adj_high[idx] = hi * ratio if hi is not None else None
-                s.adj_low[idx] = lo * ratio if lo is not None else None
+            ratio = _clean_finite(r[14])
+            if ratio is not None and ratio > 0.0:
+                ao = op * ratio if op is not None else None
+                ah = hi * ratio if hi is not None else None
+                al = lo * ratio if lo is not None else None
+                s.adj_open[idx] = ao if (ao is not None and math.isfinite(ao)) else None
+                s.adj_high[idx] = ah if (ah is not None and math.isfinite(ah)) else None
+                s.adj_low[idx] = al if (al is not None and math.isfinite(al)) else None
             s.volume[idx] = vol
             s.turnover[idx] = turn
             s.pe[idx] = pe
             s.pb[idx] = pb
             if pe is not None and pe > 0.0 and pb is not None and pb > 0.0:
-                s.roe[idx] = (pb / pe) * 100.0
+                roe_calc = (pb / pe) * 100.0
+                if math.isfinite(roe_calc):
+                    s.roe[idx] = roe_calc
             s.tradable[idx] = trad
             s.is_st[idx] = st
             if s.amount is not None:
@@ -1205,12 +1363,14 @@ def _build_panel_from_charts(
             open_tradable=[False] * n_days,
         )
         # 静态快照估值/ST 仅对最新交易日有效，严禁向历史日期回填造成未来基本面泄露。
-        snap_pe = float(meta["pe_dynamic"]) if meta.get("pe_dynamic") is not None else None
-        snap_pb = float(meta["pb"]) if meta.get("pb") is not None else None
-        snap_roe = float(meta["roe"]) if meta.get("roe") is not None else None
+        snap_pe = _clean_finite(meta.get("pe_dynamic"))
+        snap_pb = _clean_finite(meta.get("pb"))
+        snap_roe = _clean_finite(meta.get("roe"))
         if snap_roe is None and snap_pe is not None and snap_pe > 0.0 and snap_pb is not None and snap_pb > 0.0:
-            snap_roe = (snap_pb / snap_pe) * 100.0
-        snap_turn = float(meta["turnover_rate"]) if meta.get("turnover_rate") is not None else None
+            roe_calc = (snap_pb / snap_pe) * 100.0
+            if math.isfinite(roe_calc):
+                snap_roe = roe_calc
+        snap_turn = _clean_finite(meta.get("turnover_rate"))
         snap_st = bool(meta.get("is_st", False))
 
         prev_c: float | None = None
@@ -1219,24 +1379,30 @@ def _build_panel_from_charts(
             if idx is None:
                 continue
             is_latest = idx == n_days - 1
-            op = float(b["open"]) if b.get("open") is not None else None
-            hi = float(b["high"]) if b.get("high") is not None else None
-            lo = float(b["low"]) if b.get("low") is not None else None
-            cl = float(b["close"]) if b.get("close") is not None else None
-            vol = float(b["volume"]) if b.get("volume") is not None else 0.0
-            turn = (
-                float(b["turnover_rate"])
-                if b.get("turnover_rate") is not None
-                else (snap_turn if is_latest else None)
-            )
-            bar_pe = b.get("pe_ttm") if b.get("pe_ttm") is not None else b.get("pe")
-            bar_pb = b.get("pb")
-            bar_roe = b.get("roe")
-            pe_v = float(bar_pe) if bar_pe is not None else (snap_pe if is_latest else None)
-            pb_v = float(bar_pb) if bar_pb is not None else (snap_pb if is_latest else None)
-            roe_v = float(bar_roe) if bar_roe is not None else (
-                (pb_v / pe_v) * 100.0 if (pe_v is not None and pe_v > 0.0 and pb_v is not None and pb_v > 0.0) else (snap_roe if is_latest else None)
-            )
+            op = _clean_finite(b.get("open"))
+            hi = _clean_finite(b.get("high"))
+            lo = _clean_finite(b.get("low"))
+            cl = _clean_finite(b.get("close"))
+            vol_raw = _clean_finite(b.get("volume"))
+            vol = vol_raw if (vol_raw is not None and vol_raw > 0.0) else 0.0
+            turn_bar = _clean_finite(b.get("turnover_rate"))
+            turn = turn_bar if turn_bar is not None else (snap_turn if is_latest else None)
+            bar_pe = _clean_finite(b.get("pe_ttm"))
+            if bar_pe is None:
+                bar_pe = _clean_finite(b.get("pe"))
+            bar_pb = _clean_finite(b.get("pb"))
+            bar_roe = _clean_finite(b.get("roe"))
+            pe_v = bar_pe if bar_pe is not None else (snap_pe if is_latest else None)
+            pb_v = bar_pb if bar_pb is not None else (snap_pb if is_latest else None)
+            if bar_roe is not None:
+                roe_v: float | None = bar_roe
+            elif is_latest and snap_roe is not None:
+                roe_v = snap_roe
+            elif pe_v is not None and pe_v > 0.0 and pb_v is not None and pb_v > 0.0:
+                roe_calc = (pb_v / pe_v) * 100.0
+                roe_v = roe_calc if math.isfinite(roe_calc) else None
+            else:
+                roe_v = None
             s.open[idx] = op
             s.high[idx] = hi
             s.low[idx] = lo
@@ -1245,7 +1411,8 @@ def _build_panel_from_charts(
             s.adj_open[idx] = op
             s.adj_high[idx] = hi
             s.adj_low[idx] = lo
-            s.prev_close[idx] = float(b["previous_close"]) if b.get("previous_close") is not None else prev_c
+            prev_raw = _clean_finite(b.get("previous_close"))
+            s.prev_close[idx] = prev_raw if prev_raw is not None else prev_c
             s.volume[idx] = vol
             s.turnover[idx] = turn
             s.pe[idx] = pe_v
@@ -1253,14 +1420,14 @@ def _build_panel_from_charts(
             s.roe[idx] = roe_v
             s.is_st[idx] = bool(b["is_st"]) if "is_st" in b else (snap_st if is_latest else False)
             # 收盘筛选仍要求有成交量；开盘只读独立状态和开盘印记。普通日线仅能作图表回测。
-            s.tradable[idx] = cl is not None and cl > 0 and vol > 0 and ("tradable" not in b or b["tradable"] in (True, 1))
+            s.tradable[idx] = cl is not None and cl > 0.0 and vol > 0.0 and ("tradable" not in b or b["tradable"] in (True, 1))
             if "open_tradable" in b or "tradable" in b:
                 state = b["open_tradable"] if "open_tradable" in b else b["tradable"]
                 s.open_tradable[idx] = state in (True, 1)
                 if b.get("price_basis") == "raw":
                     s.open_evidence[idx] = "raw"
             else:
-                s.open_tradable[idx] = op is not None and op > 0 and not b.get("suspended", False)
+                s.open_tradable[idx] = op is not None and op > 0.0 and not b.get("suspended", False)
             if b.get("price_basis") == "qfq":
                 s.open_evidence[idx] = "adjusted_chart"
             if cl is not None and cl > 0.0:
@@ -1380,7 +1547,7 @@ def _load_live_stock_panel(
     *,
     extra_codes: list[str] | None = None,
     max_stocks: int = 36,
-    limit: int = 160,
+    limit: int = LIVE_STOCK_CHART_LIMIT,
 ) -> _MarketPanel:
     """当未挂载 research.bars 或用户选择了中证500/创业板时，按流动性和持仓并行拉取实时池日线面板。"""
     extra_sorted = tuple(sorted(set(extra_codes or ())))
@@ -1513,6 +1680,26 @@ def _evaluate_regime_at(
 
     regime = prev_regime
     regime_note = "多头常态运行"
+    if strategy_id == "adaptive_alpha":
+        if not params.get("market_filter"):
+            return "risk_on", "全天候常态运行（目标总仓位 100%）"
+        if prev_regime == "risk_off":
+            recovered = (rsrs_val is not None and rsrs_val >= -0.05) or (
+                b_close is not None
+                and b_ma20 is not None
+                and b_close >= b_ma20
+                and (rsrs_val is None or rsrs_val > -0.40)
+            )
+            if not recovered:
+                rsrs_txt = f"RSRS={rsrs_val:+.2f} · " if rsrs_val is not None else ""
+                return "risk_off", f"{rsrs_txt}大盘迟滞带未企稳，延续空仓防守"
+        elif rsrs_val is not None and rsrs_val < -0.70:
+            return "risk_off", f"大盘尾部风控避险（RSRS={rsrs_val:+.2f} < -0.70，空仓防守）"
+        scale = _regime_exposure_scale(panel, t, strategy_id, params)
+        rsrs_txt = f"RSRS={rsrs_val:+.2f} · " if rsrs_val is not None else ""
+        if scale < 0.99:
+            return "risk_on", f"{rsrs_txt}深度弱势震荡控仓（新开仓位系数 60%）"
+        return "risk_on", f"{rsrs_txt}多头与常态趋势共振（目标总仓位 100%）"
     if strategy_id == "rsrs_timing":
         buy_th = float(params.get("buy_threshold", 0.7))
         sell_th = float(params.get("sell_threshold", -0.7))
@@ -1623,7 +1810,10 @@ def _score_universe_at(
             if code == SAFE_HAVEN_ETF:
                 continue
             s = panel.series.get(code)
-            if s is None or not s.tradable[t] or s.adj_close[t] is None:
+            if s is None or not s.tradable[t]:
+                continue
+            adj_c = _clean_finite(s.adj_close[t])
+            if adj_c is None or adj_c <= 0.0:
                 continue
             r20 = _series_return(s, t, 20)
             r60 = _series_return(s, t, 60)
@@ -1631,7 +1821,9 @@ def _score_universe_at(
             if r20 is None:
                 continue
             mom = 0.55 * r20 + 0.45 * (r60 if r60 is not None else r20)
-            above_ma = ma20 is None or float(s.adj_close[t]) >= ma20
+            if not math.isfinite(mom):
+                continue
+            above_ma = ma20 is None or adj_c >= ma20
             if mom > 0.0 and above_ma:
                 risk_candidates.append(
                     {
@@ -1663,10 +1855,14 @@ def _score_universe_at(
             regime_note = "跨资产多头动量轮动（满仓风险强势ETF）"
         return "risk_on", regime_note, picks
 
-    # 3. 股票策略通用候选池过滤（剔除基准ETF、非当时成分股、停牌、ST、无量）
+    # 3. 股票策略通用候选池过滤（剔除基准ETF、非当时成分股、停牌、ST、无量与非有限价量）
     tradable_stocks: list[_Series] = []
     for code, s in panel.series.items():
-        if s.is_etf or not s.tradable[t] or s.is_st[t] or s.adj_close[t] is None or s.volume[t] <= 0.0:
+        if s.is_etf or not s.tradable[t] or s.is_st[t]:
+            continue
+        adj_c = _clean_finite(s.adj_close[t])
+        vol_t = _clean_finite(s.volume[t])
+        if adj_c is None or adj_c <= 0.0 or vol_t is None or vol_t <= 0.0:
             continue
         if allowed_codes is None:
             if not s.in_universe[t]:
@@ -1677,6 +1873,106 @@ def _score_universe_at(
 
     if not tradable_stocks:
         return regime, regime_note, []
+
+    if strategy_id == "adaptive_alpha":
+        bench = panel.series.get(panel.bench_code)
+        rsrs_val = panel.rsrs_mod[t]
+        b_close = bench.adj_close[t] if bench is not None else None
+        b_ma60 = panel.bench_ma60[t]
+        is_defensive = (
+            (b_close is not None and b_ma60 is not None and b_close < b_ma60)
+            or (rsrs_val is not None and rsrs_val < -0.15)
+        )
+        has_pit_val = any(
+            (pe_c := _clean_finite(s.pe[t])) is not None
+            and (pb_c := _clean_finite(s.pb[t])) is not None
+            and 0.0 < pe_c < 80.0
+            and 0.0 < pb_c < 20.0
+            for s in tradable_stocks
+        )
+        f_mom: dict[str, float] = {}
+        f_lowvol: dict[str, float] = {}
+        f_val: dict[str, float] = {}
+        f_qual: dict[str, float] = {}
+        aa_meta: dict[str, tuple[_Series, float, float, float, float, float | None, float | None, float | None]] = {}
+        for s in tradable_stocks:
+            cl = float(s.adj_close[t])
+            vol20 = _series_vol(s, t, 20)
+            vol60 = _series_vol(s, t, 60)
+            if vol60 is None:
+                vol60 = vol20
+            if vol20 is None:
+                vol20 = vol60
+            # 仅过滤极端妖股高波（>5.2% 日波），保留连续截面供 1.8× 排名缓冲带稳定降换手
+            if vol20 is None or vol60 is None or vol20 > 0.052:
+                continue
+            r20 = _series_return(s, t, 20)
+            dd20 = _series_max_dd(s, t, 20)
+            ma20 = _series_ma(s, t, 20)
+            er20 = _series_efficiency(s, t, 20)
+            if r20 is None or dd20 is None or ma20 is None or ma20 <= 0.0 or er20 is None:
+                continue
+            turn20 = _series_avg_turnover(s, t, 20)
+            turn_eff = turn20 if (turn20 is not None and math.isfinite(turn20)) else 1.5
+            above_bonus = 0.03 if cl >= ma20 else -0.06
+            bias_pen = max(0.0, cl / ma20 - 1.13) * 0.8
+            mom_raw = (r20 - 0.85 * dd20 - 0.45 * vol20 + above_bonus - bias_pen) * (0.6 + 0.4 * er20)
+            lv_raw = -(0.70 * vol60 + 0.30 * math.log(max(turn_eff, 0.10)))
+            if not (math.isfinite(mom_raw) and math.isfinite(lv_raw)):
+                continue
+            atr14 = _series_atr(s, t, 14)
+
+            if has_pit_val:
+                pe = _clean_finite(s.pe[t])
+                pb = _clean_finite(s.pb[t])
+                if pe is None or pb is None or not (0.0 < pe < 80.0 and 0.0 < pb < 20.0):
+                    continue
+                roe_raw = _clean_finite(s.roe[t])
+                roe = roe_raw if roe_raw is not None else (pb / pe) * 100.0
+                val_raw = -(0.60 * math.log(pe) + 0.40 * math.log(pb))
+                qual_raw = roe
+                if not (math.isfinite(roe) and math.isfinite(val_raw) and math.isfinite(qual_raw)):
+                    continue
+                f_val[s.code] = val_raw
+                f_qual[s.code] = qual_raw
+                f_mom[s.code] = mom_raw
+                f_lowvol[s.code] = lv_raw
+                aa_meta[s.code] = (s, vol20, r20, er20, dd20, atr14, pe, roe)
+            else:
+                f_mom[s.code] = mom_raw
+                f_lowvol[s.code] = lv_raw
+                aa_meta[s.code] = (s, vol20, r20, er20, dd20, atr14, None, None)
+
+        zm = _zscore_map(f_mom)
+        zl = _zscore_map(f_lowvol)
+        zv = _zscore_map(f_val) if has_pit_val else {}
+        zq = _zscore_map(f_qual) if has_pit_val else {}
+        scored = []
+        for code, (s, vol20, r20, er20, dd20, atr14, pe, roe) in aa_meta.items():
+            if has_pit_val and pe is not None and roe is not None:
+                if is_defensive:
+                    comp = 0.30 * zm[code] + 0.30 * zl[code] + 0.25 * zv[code] + 0.15 * zq[code]
+                else:
+                    comp = 0.55 * zm[code] + 0.18 * zv[code] + 0.15 * zq[code] + 0.12 * zl[code]
+                reason = f"自适应四维（20日{r20*100:+.1f}% · 效率{er20:.2f} · PE {pe:.1f} · ROE {roe:.1f}% · 日波{vol20*100:.1f}%）"
+            else:
+                if is_defensive:
+                    comp = 0.45 * zm[code] + 0.55 * zl[code]
+                else:
+                    comp = 0.70 * zm[code] + 0.30 * zl[code]
+                reason = f"自适应价量（20日{r20*100:+.1f}% · 效率{er20:.2f} · 回撤{dd20*100:.1f}% · 日波{vol20*100:.1f}%）"
+            scored.append(
+                {
+                    "code": code,
+                    "name": s.name,
+                    "score": comp,
+                    "weight_hint": 1.0 / max(vol20, 0.012),
+                    "atr": atr14,
+                    "reason": reason,
+                }
+            )
+        scored.sort(key=lambda x: (-x["score"], x["code"]))
+        return regime, regime_note, scored
 
     if strategy_id == "rsrs_timing":
         scored = []
@@ -1702,7 +1998,10 @@ def _score_universe_at(
         return regime, regime_note, scored
 
     if strategy_id == "low_vol_value":
-        has_pit_val = any(s.pe[t] is not None and s.pb[t] is not None for s in tradable_stocks)
+        has_pit_val = any(
+            _clean_finite(s.pe[t]) is not None and _clean_finite(s.pb[t]) is not None
+            for s in tradable_stocks
+        )
         if has_pit_val:
             f_vol: dict[str, float] = {}
             f_pe: dict[str, float] = {}
@@ -1713,13 +2012,16 @@ def _score_universe_at(
                 vol60 = _series_vol(s, t, 60)
                 if vol60 is None:
                     vol60 = _series_vol(s, t, 20)
-                pe = s.pe[t]
-                pb = s.pb[t]
+                pe = _clean_finite(s.pe[t])
+                pb = _clean_finite(s.pb[t])
                 if vol60 is None or pe is None or pb is None:
                     continue
                 if not (0.0 < pe < 60.0 and 0.0 < pb < 15.0):
                     continue
-                roe = s.roe[t] if s.roe[t] is not None else (pb / pe) * 100.0
+                roe_raw = _clean_finite(s.roe[t])
+                roe = roe_raw if roe_raw is not None else (pb / pe) * 100.0
+                if not (math.isfinite(vol60) and math.isfinite(roe)):
+                    continue
                 f_vol[s.code] = -vol60
                 f_pe[s.code] = -math.log(pe)
                 f_pb[s.code] = -math.log(pb)
@@ -1808,7 +2110,7 @@ def _score_universe_at(
         scored = []
         for s in tradable_stocks:
             # 先做 O(1) 廉价前置门控（PE>0 与 5日跌幅 < -3.5%），90%+ 非超跌股无需计算 RSI/均线/均量。
-            pe = s.pe[t]
+            pe = _clean_finite(s.pe[t])
             if pe is not None and pe <= 0.0:
                 continue
             r5 = _series_return(s, t, 5)
@@ -1846,10 +2148,10 @@ def _score_universe_at(
                 continue
             cl = float(s.adj_close[t])
             # 先快速校验收盘高于昨日最高价，直接过滤 90%+ 未创新高标的。
-            prev_hi = s.adj_high[t - 1]
+            prev_hi = _clean_finite(s.adj_high[t - 1])
             if prev_hi is not None and cl <= prev_hi:
                 continue
-            highs20 = [s.adj_high[i] for i in range(t - 20, t) if s.adj_high[i] is not None]
+            highs20 = [h for i in range(t - 20, t) if (h := _clean_finite(s.adj_high[i])) is not None and h > 0.0]
             if len(highs20) < 16:
                 continue
             donchian_hi = max(highs20)
@@ -1882,7 +2184,10 @@ def _score_universe_at(
         return regime, regime_note, scored
 
     # 6. multifactor_core：价值 + 质量 + 低波低换手 + 中期动量/短期反转四维截面合成
-    has_pit_val = any(s.pe[t] is not None and s.pb[t] is not None for s in tradable_stocks)
+    has_pit_val = any(
+        _clean_finite(s.pe[t]) is not None and _clean_finite(s.pb[t]) is not None
+        for s in tradable_stocks
+    )
     f_val: dict[str, float] = {}
     f_qual: dict[str, float] = {}
     f_lowvol: dict[str, float] = {}
@@ -1899,23 +2204,31 @@ def _score_universe_at(
         if vol60 is None or r60 is None or r5 is None:
             continue
         turn20 = _series_avg_turnover(s, t, 20)
-        turn_eff = turn20 if turn20 is not None else 1.5
+        turn_eff = turn20 if (turn20 is not None and math.isfinite(turn20)) else 1.5
+        lowvol_raw = -(0.65 * vol60 + 0.35 * math.log(max(turn_eff, 0.05)))
+        momrev_raw = 0.65 * (r60 - r5) - 0.35 * r5
+        if not (math.isfinite(lowvol_raw) and math.isfinite(momrev_raw)):
+            continue
         if has_pit_val:
-            pe = s.pe[t]
-            pb = s.pb[t]
+            pe = _clean_finite(s.pe[t])
+            pb = _clean_finite(s.pb[t])
             if pe is None or pb is None:
                 continue
             if not (0.0 < pe < 120.0 and 0.0 < pb < 30.0):
                 continue
-            roe = s.roe[t] if s.roe[t] is not None else (pb / pe) * 100.0
-            f_val[s.code] = -(0.6 * math.log(pe) + 0.4 * math.log(pb))
+            roe_raw = _clean_finite(s.roe[t])
+            roe = roe_raw if roe_raw is not None else (pb / pe) * 100.0
+            val_raw = -(0.6 * math.log(pe) + 0.4 * math.log(pb))
+            if not (math.isfinite(roe) and math.isfinite(val_raw)):
+                continue
+            f_val[s.code] = val_raw
             f_qual[s.code] = roe
-            f_lowvol[s.code] = -(0.65 * vol60 + 0.35 * math.log(max(turn_eff, 0.05)))
-            f_momrev[s.code] = 0.65 * (r60 - r5) - 0.35 * r5
+            f_lowvol[s.code] = lowvol_raw
+            f_momrev[s.code] = momrev_raw
             mf_meta[s.code] = (s, pe, roe, vol60)
         else:
-            f_lowvol[s.code] = -(0.65 * vol60 + 0.35 * math.log(max(turn_eff, 0.05)))
-            f_momrev[s.code] = 0.65 * (r60 - r5) - 0.35 * r5
+            f_lowvol[s.code] = lowvol_raw
+            f_momrev[s.code] = momrev_raw
             mf_meta[s.code] = (s, None, None, vol60)
     zv = _zscore_map(f_val) if has_pit_val else {}
     zq = _zscore_map(f_qual) if has_pit_val else {}
@@ -2092,7 +2405,11 @@ def run_portfolio_backtest(
     rebal_days = int(clean_params["rebalance_days"])
     single_cap = float(clean_params["single_cap_pct"]) / 100.0
     stop_loss_ratio = float(clean_params["stop_loss_pct"]) / 100.0
-    rank_buffer = int(round(max_pos * 1.8)) if strategy_id in ("low_vol_value", "multifactor_core") else max_pos
+    rank_buffer = (
+        int(round(max_pos * 1.8))
+        if strategy_id in ("low_vol_value", "multifactor_core", "adaptive_alpha")
+        else max_pos
+    )
 
     bench_s = panel.series.get(panel.bench_code)
     bench_base = None
@@ -2236,6 +2553,7 @@ def run_portfolio_backtest(
                 cash += sell_amount - fee
                 pos["adj_units"] *= 1.0 - frac
                 pos["cost_basis"] -= cost_part
+                pos["avg_adj_cost"] = pos["cost_basis"] / pos["adj_units"] if pos["adj_units"] > 0.0 else pos["avg_adj_cost"]
                 pos["qty"] = max(1, int(round((pos["adj_units"] * adj_sell_p) / raw_sell_p)))
                 total_traded_notional += sell_amount
                 total_closed += 1
@@ -2318,22 +2636,24 @@ def run_portfolio_backtest(
                 total_traded_notional += amount
                 if code in positions:
                     old = positions[code]
-                    prev_units = old["adj_units"]
-                    new_units = prev_units + adj_units
-                    old["avg_adj_cost"] = (old["avg_adj_cost"] * prev_units + adj_exec_p * adj_units) / new_units
+                    new_units = old["adj_units"] + adj_units
                     old["adj_units"] = new_units
                     old["qty"] += qty
                     old["cost_basis"] += amount + fee
+                    # 与 open-v2 quant_open.py 保持一致：持仓单位成本包含买入手续费
+                    old["avg_adj_cost"] = old["cost_basis"] / new_units
                     old["acquired_t"] = t
                 else:
-                    stop_p = adj_exec_p * (1.0 - stop_loss_ratio)
+                    cost_basis = amount + fee
+                    unit_adj_cost = cost_basis / adj_units
+                    stop_p = unit_adj_cost * (1.0 - stop_loss_ratio)
                     if atr_opt is not None and atr_opt > 0.0:
                         stop_p = max(stop_p, adj_exec_p - 2.0 * atr_opt)
                     positions[code] = {
                         "qty": qty,
                         "adj_units": adj_units,
-                        "avg_adj_cost": adj_exec_p,
-                        "cost_basis": amount + fee,
+                        "avg_adj_cost": unit_adj_cost,
+                        "cost_basis": cost_basis,
                         "acquired_t": t,
                         "opened_t": t,
                         "highest": adj_exec_p,
@@ -2415,7 +2735,7 @@ def run_portfolio_backtest(
         next_regime, next_note = _evaluate_regime_at(panel, t, strategy_id, clean_params, prev_regime=regime)
         regime = next_regime
         regime_note = next_note
-        regime_reentry = strategy_id == "rsrs_timing" and prev_regime == "risk_off" and regime == "risk_on"
+        regime_reentry = strategy_id in ("rsrs_timing", "adaptive_alpha") and prev_regime == "risk_off" and regime == "risk_on"
         if regime == "risk_off" and strategy_id != "etf_rotation":
             for code in list(positions.keys()):
                 if code not in pending_sells:
@@ -2433,9 +2753,18 @@ def run_portfolio_backtest(
             cl_f = float(cl)
             held_days = t - pos["opened_t"]
             if code != SAFE_HAVEN_ETF and cl_f <= pos["avg_adj_cost"] * (1.0 - stop_loss_ratio):
-                pending_sells[code] = f"触及 {clean_params['stop_loss_pct']:.0f}% 硬止损离场"
+                pending_sells[code] = f"触及 {clean_params['stop_loss_pct']:g}% 硬止损离场"
                 continue
-            if strategy_id == "turtle_breakout":
+            if strategy_id == "adaptive_alpha":
+                trail_why = _adaptive_chandelier_exit_reason(
+                    cl_f,
+                    pos["avg_adj_cost"],
+                    pos["highest"],
+                    _series_atr(s, t, 14),
+                )
+                if trail_why is not None:
+                    pending_sells[code] = trail_why
+            elif strategy_id == "turtle_breakout":
                 lows10 = [s.adj_low[i] for i in range(max(0, t - 10), t) if s.adj_low[i] is not None]
                 atr_val = pos.get("atr")
                 if atr_val is None:
@@ -2511,10 +2840,16 @@ def run_portfolio_backtest(
                 if _study:
                     available = _study.entries(available, t, equity, max_pos, single_cap)
                 picks = available[:open_slots]
-                weight_sum = sum(it["weight_hint"] for it in picks)
+                weight_sum = sum(it["weight_hint"] for it in picks) or 1.0
+                # adaptive_alpha 按波动率倒数配权，并乘以大盘三级控仓系数；其余截面策略恒为 1.0。
+                exposure_scale = (
+                    _regime_exposure_scale(panel, t, strategy_id, clean_params)
+                    if strategy_id == "adaptive_alpha"
+                    else 1.0
+                )
                 for item in picks:
-                    weight = item["weight_hint"] / weight_sum * (open_slots / max_pos)
-                    queue_buy(item["code"], weight, f"排名第 {rank_pos[item['code']]} · {item['reason']}", None)
+                    weight = item["weight_hint"] / weight_sum * (open_slots / max_pos) * exposure_scale
+                    queue_buy(item["code"], weight, f"排名第 {rank_pos[item['code']]} · {item['reason']}", item.get("atr"))
 
     # 计算综合绩效指标
     trading_days = len(curve)
@@ -2544,15 +2879,20 @@ def run_portfolio_backtest(
 
     # 格式化最新一期候选信号（便于前端一键跟单或预览）
     top_n = int(clean_params["max_positions"])
-    latest_picks = latest_ranked[:top_n]
-    w_sum = sum(float(it.get("weight_hint", 1.0)) for it in latest_picks) or 1.0
     last_idx = eff_n_days - 1
     current_signals = []
+    latest_picks = latest_ranked[:top_n]
+    w_sum = sum(float(it.get("weight_hint", 1.0)) for it in latest_picks) or 1.0
+    last_scale = (
+        _regime_exposure_scale(panel, last_idx, strategy_id, clean_params)
+        if strategy_id == "adaptive_alpha"
+        else 1.0
+    )
     for it in latest_picks:
         s = panel.series.get(it["code"])
         px = float(s.close[last_idx]) if (s is not None and 0 <= last_idx < len(s.close) and s.close[last_idx] is not None) else 0.0
         cap_pct = 100.0 if (strategy_id == "etf_rotation" and it["code"] == SAFE_HAVEN_ETF) else float(clean_params["single_cap_pct"])
-        target_w = min(cap_pct, (float(it.get("weight_hint", 1.0)) / w_sum) * 100.0)
+        target_w = min(cap_pct, (float(it.get("weight_hint", 1.0)) / w_sum) * last_scale * 100.0)
         current_signals.append(
             {
                 "code": it["code"],
@@ -2628,8 +2968,158 @@ def run_portfolio_backtest(
     return bt_result
 
 
-def _showcase_card_ready(spec: dict, bt: dict) -> dict:
+def _plain_guide_for(strategy_id: str) -> dict[str, str]:
+    guide = STRATEGY_PLAIN_GUIDES.get(strategy_id)
+    if guide is not None:
+        return dict(guide)
     return {
+        "suitable_for": "偏好规则化纪律执行的投资者",
+        "market_fit": "常态市场环境",
+        "risk_level": "中等风险",
+    }
+
+
+def _finite_metric(val: object, default: float = 0.0) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return default
+
+
+def build_quant_recommendations(strategies: list[dict], *, reference_capital: float = 500_000.0) -> dict:
+    """面向 20 万+ 主流资金：提炼当前大盘温度，并按行情适配与风险收益比直推前 2 套主力策略。"""
+    ref_cap = float(reference_capital)
+    if not math.isfinite(ref_cap) or ref_cap <= 0.0:
+        raise ValueError("参考本金须为正的有限数字")
+
+    ready_cards = [c for c in strategies if isinstance(c, dict) and c.get("available") and isinstance(c.get("metrics"), dict)]
+    by_id = {str(c["id"]): c for c in ready_cards}
+
+    # 1. 提炼当前市场温度
+    timing_ids = ("adaptive_alpha", "rsrs_timing", "steady_momentum")
+    timing_cards = [by_id[sid] for sid in timing_ids if sid in by_id]
+    off_count = sum(1 for c in timing_cards if c["metrics"].get("regime") == "risk_off")
+    aa_card = by_id.get("adaptive_alpha")
+    aa_note = str(aa_card["metrics"].get("regime_note") or "") if aa_card is not None else ""
+    aa_defensive_60 = aa_card is not None and aa_card["metrics"].get("regime") == "risk_on" and (
+        "60%" in aa_note or "震荡防守" in aa_note
+    )
+    etf_card = by_id.get("etf_rotation")
+    etf_in_bonds = bool(
+        etf_card is not None
+        and isinstance(etf_card.get("current_signals"), list)
+        and any(s.get("code") == SAFE_HAVEN_ETF for s in etf_card["current_signals"])
+    )
+
+    if not ready_cards:
+        weather_code = "range_selective"
+        weather_label = "数据待刷新"
+        weather_summary = "历史回测行情暂未就绪，请先刷新后再查看当前行情主力策略。"
+    elif (aa_card is not None and aa_card["metrics"].get("regime") == "risk_off") or (
+        timing_cards and off_count >= (len(timing_cards) + 1) // 2
+    ):
+        weather_code = "bear_defensive"
+        weather_label = "弱市防守"
+        weather_summary = "大盘择时信号偏弱，优先配置带空仓风控或跨资产国债/黄金避险的防守型策略，严控回撤。"
+    elif aa_defensive_60 or etf_in_bonds or off_count > 0:
+        weather_code = "range_selective"
+        weather_label = "震荡精选"
+        weather_summary = "大盘处于震荡整固区间，建议控仓精选全天候自适应、低波价值或跨资产 ETF 轮动策略，切忌追高。"
+    else:
+        weather_code = "bull_attack"
+        weather_label = "多头进攻"
+        weather_summary = "大盘趋势共振向好，可顺势配置全天候自适应阿尔法、机构多因子或动量趋势策略把握主升行情。"
+
+    weather_bonus_map: dict[str, dict[str, float]] = {
+        "bear_defensive": {
+            "etf_rotation": 2.3,
+            "adaptive_alpha": 2.1,
+            "low_vol_value": 1.3,
+            "rsrs_timing": 0.9,
+            "multifactor_core": 0.4,
+            "steady_momentum": -0.5,
+            "short_reversal": -0.8,
+            "turtle_breakout": -0.2,
+        },
+        "range_selective": {
+            "adaptive_alpha": 2.3,
+            "etf_rotation": 1.7,
+            "low_vol_value": 1.6,
+            "multifactor_core": 1.3,
+            "short_reversal": 0.7,
+            "rsrs_timing": 0.4,
+            "steady_momentum": 0.2,
+            "turtle_breakout": -0.3,
+        },
+        "bull_attack": {
+            "adaptive_alpha": 2.3,
+            "multifactor_core": 1.6,
+            "steady_momentum": 1.4,
+            "rsrs_timing": 1.2,
+            "etf_rotation": 1.0,
+            "low_vol_value": 0.8,
+            "turtle_breakout": 0.7,
+            "short_reversal": 0.2,
+        },
+    }
+    spec_order = {spec["id"]: idx for idx, spec in enumerate(STRATEGY_SPECS)}
+
+    # 2. 按当前大盘温度 + 风险收益比（夏普/卡玛/回撤控制）直推前 2 套主力策略
+    scored: list[tuple[float, int, dict, float, float, float]] = []
+    for card in ready_cards:
+        sid = str(card["id"])
+        w_score = weather_bonus_map[weather_code].get(sid, 0.0)
+        m = card["metrics"]
+        sharpe = _finite_metric(m.get("sharpe_ratio"), 0.0)
+        calmar = _finite_metric(m.get("calmar_ratio"), 0.0)
+        mdd = max(0.0, _finite_metric(m.get("max_drawdown_pct"), 0.0))
+        perf_score = (
+            max(-2.0, min(3.0, sharpe)) * 0.8
+            + max(-1.5, min(2.5, calmar)) * 0.5
+            - min(40.0, mdd) * 0.04
+        )
+        scored.append((w_score + perf_score, -spec_order.get(sid, 99), card, sharpe, calmar, mdd))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    badges = ("当前行情首选", "稳健底仓搭配")
+    featured: list[dict] = []
+    for idx, (_, _, card, sharpe, calmar, mdd) in enumerate(scored[:2]):
+        sid = str(card["id"])
+        guide = _plain_guide_for(sid)
+        featured.append(
+            {
+                "strategy_id": sid,
+                "name": str(card["name"]),
+                "badge": badges[idx],
+                "reason": f"{weather_label}阶段风险收益比居前（夏普 {sharpe:.2f} / 回撤 {mdd:.1f}%），{guide['market_fit']}。",
+                "sharpe_ratio": round(sharpe, 2),
+                "calmar_ratio": round(calmar, 2),
+                "max_drawdown_pct": round(mdd, 2),
+            }
+        )
+
+    tiers = [200_000, 500_000, 1_000_000]
+    if ref_cap <= 200_000.0:
+        ref_tier = "200000"
+    elif ref_cap <= 500_000.0:
+        ref_tier = "500000"
+    else:
+        ref_tier = "1000000"
+
+    return {
+        "reference_capital": round(ref_cap, 2),
+        "reference_tier": ref_tier,
+        "tiers": tiers,
+        "market_weather": {
+            "code": weather_code,
+            "label": weather_label,
+            "summary": weather_summary,
+        },
+        "featured": featured,
+    }
+
+
+def _showcase_card_ready(spec: dict, bt: dict) -> dict:
+    card = {
         "id": spec["id"],
         "name": spec["name"],
         "category": spec["category"],
@@ -2640,6 +3130,7 @@ def _showcase_card_ready(spec: dict, bt: dict) -> dict:
         "tagline": spec["tagline"],
         "rules_summary": spec["rules_summary"],
         "default_params": dict(spec["default_params"]),
+        "plain_guide": _plain_guide_for(spec["id"]),
         "status": "ready",
         "available": True,
         "unavailable_reason": None,
@@ -2658,6 +3149,7 @@ def _showcase_card_ready(spec: dict, bt: dict) -> dict:
             "excess_return_pct": bt["excess_return_pct"],
             "max_drawdown_pct": bt["max_drawdown_pct"],
             "sharpe_ratio": bt["sharpe_ratio"],
+            "calmar_ratio": bt["calmar_ratio"],
             "win_rate_pct": bt["win_rate_pct"],
             "trade_count": bt["trade_count"],
             "regime": bt["regime"],
@@ -2665,6 +3157,7 @@ def _showcase_card_ready(spec: dict, bt: dict) -> dict:
         },
         "current_signals": bt["current_signals"],
     }
+    return card
 
 
 def _showcase_card_unavailable(spec: dict, reason: str) -> dict:
@@ -2679,6 +3172,7 @@ def _showcase_card_unavailable(spec: dict, reason: str) -> dict:
         "tagline": spec["tagline"],
         "rules_summary": spec["rules_summary"],
         "default_params": dict(spec["default_params"]),
+        "plain_guide": _plain_guide_for(spec["id"]),
         "status": "unavailable",
         "available": False,
         "unavailable_reason": reason or "历史行情暂不可用",
@@ -2691,6 +3185,7 @@ def _clone_showcase_card(card: dict) -> dict:
     return {
         **card,
         "default_params": dict(card["default_params"]),
+        "plain_guide": dict(card["plain_guide"]) if isinstance(card.get("plain_guide"), dict) else _plain_guide_for(str(card["id"])),
         "metrics": dict(card["metrics"]) if isinstance(card.get("metrics"), dict) else None,
         "current_signals": (
             [dict(s) for s in card["current_signals"]]
@@ -2820,15 +3315,16 @@ def _live_signals_for_bot(
     if spec["asset_class"] == "etf" or pool == "etf_core":
         panel = _load_etf_panel(feed, limit=250)
     else:
-        panel = _load_live_stock_panel(feed, pool, extra_codes=held_codes, max_stocks=36, limit=250)
+        panel = _load_live_stock_panel(feed, pool, extra_codes=held_codes, max_stocks=36, limit=LIVE_STOCK_CHART_LIMIT)
 
     t = len(panel.dates) - 1
     latest_date = panel.dates[t]
     regime, regime_note, ranked = _score_universe_at(panel, t, strategy_id, params, prev_regime=prev_regime)
 
     # 补充持仓与候选目标的实时最新盘口价
+    quote_limit = max(12, int(params["max_positions"]) * 2)
     need_quotes = list(
-        dict.fromkeys([BENCHMARK_CODE, *held_codes, *(it["code"] for it in ranked[: max(12, int(params["max_positions"]) * 2)])])
+        dict.fromkeys([BENCHMARK_CODE, *held_codes, *(it["code"] for it in ranked[:quote_limit])])
     )
     quotes = feed.batch_quotes(need_quotes)
     bench_q = quotes.get(BENCHMARK_CODE)
@@ -3021,12 +3517,16 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
     strategy_id = bot['strategy_id']
     max_pos = int(params['max_positions'])
     rebal_days = int(params['rebalance_days'])
-    rank_buffer = int(round(max_pos * 1.8)) if strategy_id in ('low_vol_value', 'multifactor_core') else max_pos
+    rank_buffer = (
+        int(round(max_pos * 1.8))
+        if strategy_id in ('low_vol_value', 'multifactor_core', 'adaptive_alpha')
+        else max_pos
+    )
     stop_ratio = params['stop_loss_pct'] / 100
     t_latest = len(panel.dates) - 1
     rebal_due = (bot['force_rebalance_date'] == day or bot['last_rebalance_date'] is None
                  or strategy_id in ('turtle_breakout', 'short_reversal')
-                 or strategy_id == 'rsrs_timing' and bot['regime_state'] == 'risk_off' and regime == 'risk_on'
+                 or strategy_id in ('rsrs_timing', 'adaptive_alpha') and bot['regime_state'] == 'risk_off' and regime == 'risk_on'
                  or _trading_sessions_between(panel.dates, bot['last_rebalance_date'], day) >= rebal_days)
     rank_pos = {it['code']: i for i, it in enumerate(ranked, start=1)}
     sells = {}
@@ -3039,7 +3539,7 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
         if regime == 'risk_off' and strategy_id != 'etf_rotation':
             sells[code] = note
         elif code != SAFE_HAVEN_ETF and px <= pos['avg_cost'] * (1 - stop_ratio):
-            sells[code] = f"触及 {params['stop_loss_pct']:.0f}% 硬止损离场"
+            sells[code] = f"触及 {params['stop_loss_pct']:g}% 硬止损离场"
         elif strategy_id == 'short_reversal':
             sessions = _trading_sessions_between(panel.dates, pos['opened_date'], day)
             ma10 = _series_ma(s_hist, t_latest, 10) if s_hist is not None else None
@@ -3058,8 +3558,21 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
                 sells[code] = '触及 2×ATR 移动止损'
             elif atr is None and px <= pos['highest_price'] * (1 - min(0.12, stop_ratio)):
                 sells[code] = '高点回撤触及移动止损'
-        elif rebal_due and (code not in rank_pos or strategy_id != 'etf_rotation' and rank_pos[code] > rank_buffer):
-            sells[code] = '定期调仓：不再属于保留区间'
+        else:
+            trail_why = (
+                _adaptive_chandelier_exit_reason(
+                    px,
+                    pos['avg_cost'],
+                    pos['highest_price'],
+                    _series_atr(s_hist, t_latest, 14) if s_hist is not None else None,
+                )
+                if strategy_id == 'adaptive_alpha'
+                else None
+            )
+            if trail_why is not None:
+                sells[code] = trail_why
+            elif rebal_due and (code not in rank_pos or strategy_id != 'etf_rotation' and rank_pos[code] > rank_buffer):
+                sells[code] = '定期调仓：不再属于保留区间'
 
     signals = [(c, positions[c]['name'], 'sell', 0, why) for c, why in sells.items()]
     if rebal_due and (regime != 'risk_off' or strategy_id == 'etf_rotation'):
@@ -3068,19 +3581,23 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
         etf = strategy_id == 'etf_rotation'
         weights = ranked if etf else candidates
         total = sum(it['weight_hint'] for it in weights)
+        # adaptive_alpha 与回测同口径：波动率倒数配权后乘以大盘三级控仓系数。
+        exposure_scale = (
+            _regime_exposure_scale(panel, t_latest, strategy_id, params)
+            if strategy_id == 'adaptive_alpha'
+            else 1.0
+        )
         for item in weights:
             code = item['code']
-            weight = item['weight_hint'] / total
+            weight = (item['weight_hint'] / total) * (1.0 if etf else slots / max_pos) * exposure_scale
             side, why = 'buy', item['reason']
-            if not etf:
-                weight *= slots / max_pos
-            elif code == SAFE_HAVEN_ETF and code in positions:
+            if etf and code == SAFE_HAVEN_ETF and code in positions:
                 diff = weight - positions[code]['quantity'] * quotes[code]['price'] / equity
                 if abs(diff) <= 0.08:
                     continue
                 if diff < 0:
                     side, why = 'sell', '国债 ETF 避险减仓'
-            elif item not in candidates:
+            elif etf and item not in candidates:
                 continue
             if code != SAFE_HAVEN_ETF:
                 weight = min(weight, params['single_cap_pct'] / 100)
@@ -3098,7 +3615,7 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
                    (bot['id'], bot['execution_version'], day, stamp, target, code, name, side, seq,
                     rank_pos.get(code), weight, bot['params_json'], why, status, explanation,
                     stamp if status == 'rejected' else None))
-    return rebal_due
+    return bool(rebal_due and (regime != 'risk_off' or strategy_id == 'etf_rotation'))
 
 
 def _can_sync_day(bot, day: str) -> bool:
@@ -3640,15 +4157,21 @@ def get_bot_detail(db, bot_id: int, *, feed: market_feed.MarketFeed | None = Non
     return _read_bots(db, feed, _index_closes(feed), int(bot_id))[0]
 
 
-def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dict:
-    """返回量化自动模拟总览：7 套成熟策略体检卡、用户所有策略舱实盘态与手动账户同场 PK 榜。
+def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None, capital: float | None = None) -> dict:
+    """返回量化自动模拟总览：成熟策略体检卡、市场温度×本金推荐、用户所有策略舱实盘态与手动账户同场 PK 榜。
 
     一次快照按舱批量读取，信号和订单各取最近 60 条。
     """
     feed = feed or market_feed.default_feed()
     workbench_v2.ensure_v2_schema(db, feed=feed)
+    ref_capital = 500_000.0 if capital is None else float(capital)
+    if not math.isfinite(ref_capital) or ref_capital <= 0.0:
+        raise ValueError("参考本金须为正的有限数字")
 
     strategies = _strategy_showcase_metrics(db, feed=feed)
+    for card in strategies:
+        card["plain_guide"] = _plain_guide_for(str(card["id"]))
+    recommendations = build_quant_recommendations(strategies, reference_capital=ref_capital)
     index_closes = _index_closes(feed)
     bots = _read_bots(db, feed, index_closes)
 
@@ -3793,6 +4316,7 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None) -> dic
         "session": manual["session"],
         "pools": [{"id": k, "label": v} for k, v in POOL_LABELS.items() if k != "etf_core"],
         "strategies": strategies,
+        "recommendations": recommendations,
         "bots": bots,
         "arena": {
             "benchmark_code": SIMULATION_INDEX,

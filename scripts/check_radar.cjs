@@ -34,7 +34,7 @@ async function check(browser) {
       assert.ok(await loc(etf+' [data-qstrat-start]').isDisabled());
       assert.ok(await loc(etf+' [data-qstrat-bt]').isDisabled());
       assert.ok(await loc('[data-qstrat-id=low_vol_value] [data-qstrat-bt]').isEnabled());
-      assert.equal(await loc('[data-qstrat-id]').count(),7);
+      assert.equal(await loc('[data-qstrat-id]').count(),8);
       await click('[data-qbot-detail="1"]');
       await loc('#quant-bot-body [data-bot-valuation-alert]').waitFor();
       assert.match(await loc('#quant-bot-body').innerText(),/2026-11-16/);

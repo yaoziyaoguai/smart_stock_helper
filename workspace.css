@@ -652,3 +652,93 @@ html[data-theme="dark"] {--series-benchmark:#eab36b;--series-base:#bd9ae8;}
   .ht-table th,.ht-table td {font-size:12px;padding:7px 3px}
   .ht-pair {gap:4px 6px}
 }
+
+/* 阶段三：极简导览、专业快交互与关键价位空间 */
+.gs-setup-tag {
+  display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;
+  background:var(--brand-soft);color:var(--brand-c);font-size:11px;font-weight:700;
+  line-height:1.6;white-space:nowrap;vertical-align:middle;
+}
+.gs-action-guide {margin-top:2px;font-size:11.5px;line-height:1.55;color:var(--text-sub);overflow-wrap:anywhere;}
+.gs-reason-body {min-width:0;display:grid;gap:2px;}
+.gs-sc-actions {display:flex;gap:5px;flex-wrap:wrap;margin-top:5px;}
+.gs-candidate.kb-active,.gs-candidates tr.gs-candidate[data-kb-active="1"] {
+  background:var(--brand-soft);box-shadow:inset 3px 0 0 var(--brand-c);
+}
+.gs-candidate.kb-active:hover,.gs-candidates tr.gs-candidate[data-kb-active="1"]:hover {background:var(--brand-soft);}
+
+/* 看盘页个股诊断与关键价位空间 */
+.stock-diagnosis {
+  display:grid;gap:4px;margin:-4px 0 10px;padding:8px 10px;border-radius:9px;
+  background:var(--surface-2);border:1px solid var(--border);min-width:0;
+}
+.stock-diagnosis .gs-setup-tag {justify-self:start;}
+.stock-diagnosis .gs-action-guide {margin:0;font-size:12.5px;color:var(--text);}
+.level-dist {font-size:10.5px;font-weight:650;color:var(--text-sub);white-space:nowrap;}
+.level-box strong .level-dist {font-weight:650;}
+
+/* 量化页今日大盘温度与推荐策略导览条 */
+.q-rec-bar {
+  display:grid;grid-template-columns:minmax(0,0.9fr) minmax(0,1.6fr);gap:12px 16px;
+  padding:14px 16px;align-items:stretch;
+}
+.q-rec-weather {display:grid;gap:4px;align-content:start;min-width:0;}
+.q-rec-kicker {font-size:11px;font-weight:750;letter-spacing:.04em;color:var(--text-sub);}
+.q-rec-weather-head {display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.q-rec-weather-head .pill {font-size:14px;padding:4px 12px;border-radius:9px;}
+.q-rec-summary {margin:0;font-size:12.5px;line-height:1.55;color:var(--text-sub);overflow-wrap:anywhere;}
+.q-rec-picks {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;min-width:0;}
+.q-rec-item {
+  display:grid;gap:6px;align-content:start;padding:10px 12px;border-radius:10px;
+  background:var(--surface-2);border:1px solid var(--border);min-width:0;
+}
+.q-rec-item-head {display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13.5px;min-width:0;}
+.q-rec-item-head b {overflow-wrap:anywhere;}
+.q-rec-reason {margin:0;font-size:12px;line-height:1.5;color:var(--text-sub);overflow-wrap:anywhere;}
+.q-rec-item .v2-btn {justify-self:start;}
+.q-rec-empty {grid-column:1/-1;align-self:center;font-size:12.5px;color:var(--text-sub);}
+.q-card-suitable {margin:0;font-size:12px;line-height:1.5;color:var(--brand-c);overflow-wrap:anywhere;}
+
+/* 复盘页三步锚点条 */
+.review-steps {
+  display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;margin:0 0 12px;padding:8px 12px;
+  border-radius:10px;background:var(--surface);border:1px solid var(--border);box-shadow:var(--shadow-sm);
+}
+.review-steps-title {font-size:12px;font-weight:750;color:var(--text-sub);white-space:nowrap;}
+.review-steps-links {display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;min-width:0;}
+.review-steps-links button {
+  border:0;background:transparent;color:var(--brand-c);font:inherit;font-size:12.5px;font-weight:650;
+  padding:4px 6px;border-radius:7px;line-height:1.4;text-align:left;
+}
+.review-steps-links button:hover {background:var(--brand-soft);}
+.review-steps-sep {color:var(--text-faint);font-size:12px;}
+
+/* 快捷键速查弹窗 */
+.kb-help-body {display:grid;gap:12px;min-width:0;}
+.kb-help-group {display:grid;gap:6px;min-width:0;}
+.kb-help-group h3 {margin:0;font-size:12.5px;font-weight:750;color:var(--brand-c);}
+.kb-help-list {margin:0;display:grid;gap:4px;min-width:0;}
+.kb-help-list > div {
+  display:grid;grid-template-columns:118px minmax(0,1fr);gap:8px;align-items:center;
+  font-size:12.5px;padding:5px 0;border-bottom:1px solid var(--border);
+}
+.kb-help-list dt {margin:0;display:flex;align-items:center;gap:4px;flex-wrap:wrap;color:var(--text-sub);font-size:11.5px;}
+.kb-help-list dd {margin:0;color:var(--text);min-width:0;overflow-wrap:anywhere;}
+.kb-help-list kbd {
+  display:inline-block;min-width:22px;padding:1px 6px;border-radius:6px;border:1px solid var(--border-strong);
+  background:var(--surface-2);color:var(--text);font:600 11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;text-align:center;
+}
+.kb-help-note {margin:0;font-size:11.5px;line-height:1.5;color:var(--text-sub);}
+@media (max-width:760px) {
+  .gs-candidate td:nth-child(11)>div.gs-sc-actions {display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:6px;}
+  .gs-candidates .gs-reason {align-items:flex-start;}
+  .q-rec-bar {grid-template-columns:minmax(0,1fr);padding:12px;}
+  .q-rec-picks {grid-template-columns:minmax(0,1fr);}
+  .q-rec-item .v2-btn {justify-self:stretch;min-height:38px;}
+  .review-steps {padding:8px 10px;gap:4px 8px;}
+  .review-steps-title {flex-basis:100%;}
+  .review-steps-links {display:grid;grid-template-columns:minmax(0,1fr);gap:2px;width:100%;}
+  .review-steps-links button {padding:6px 6px;font-size:12.5px;}
+  .review-steps-sep {display:none;}
+  .kb-help-list > div {grid-template-columns:104px minmax(0,1fr);}
+}

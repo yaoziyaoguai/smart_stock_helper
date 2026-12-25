@@ -1,0 +1,1294 @@
+"""阶段二选股因子升级、adaptive_alpha 旗舰策略与 20 万+ 市场温度推荐实证回归测试。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import guanshi
+import live_http
+import market_feed
+import quant_auto as qa
+import quant_v2
+from test_quant_auto import QuantFakeFeed, _weekdays
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _build_bars_from_closes(
+    closes: list[float],
+    *,
+    start_day: str = "2026-01-05",
+    volumes: list[float] | None = None,
+    spread_pct: float = 0.012,
+    turnover: float = 2.5,
+) -> list[dict]:
+    days = _weekdays(start_day, len(closes))
+    bars: list[dict] = []
+    for i, (day, cl) in enumerate(zip(days, closes, strict=True)):
+        prev = closes[i - 1] if i > 0 else cl
+        op = round((prev + cl) * 0.5, 2)
+        hi = round(max(op, cl) * (1.0 + spread_pct), 2)
+        lo = round(min(op, cl) * (1.0 - spread_pct), 2)
+        vol = float(volumes[i]) if volumes is not None else 150_000.0
+        bars.append(
+            {
+                "date": day,
+                "open": op,
+                "high": hi,
+                "low": lo,
+                "close": round(cl, 2),
+                "volume": vol,
+                "amount": round(vol * cl * 100.0, 2),
+                "pct_change": round((cl / prev - 1.0) * 100.0, 2) if prev > 0 else 0.0,
+                "turnover_rate": turnover,
+                "price_basis": "raw",
+                "tradable": True,
+            }
+        )
+    return quant_v2.enrich_bars(bars)
+
+
+def _detail_from_bars(
+    code: str,
+    name: str,
+    bars: list[dict],
+    *,
+    pe: float = 22.0,
+    pb: float = 3.0,
+    roe: float = 15.0,
+    revenue_yoy: float = 15.0,
+    profit_yoy: float = 18.0,
+    volume_ratio: float = 1.25,
+    turnover_rate: float = 2.5,
+) -> dict:
+    last = bars[-1]
+    prev = bars[-2]
+    return {
+        "code": code,
+        "name": name,
+        "price": last["close"],
+        "open": last["open"],
+        "high": last["high"],
+        "low": last["low"],
+        "prev_close": prev["close"],
+        "pct_change": round((last["close"] / prev["close"] - 1.0) * 100.0, 2),
+        "volume_ratio": volume_ratio,
+        "turnover_rate": turnover_rate,
+        "pe_dynamic": pe,
+        "pb": pb,
+        "roe": roe,
+        "revenue_yoy": revenue_yoy,
+        "net_profit_yoy": profit_yoy,
+        "total_mv_yi": 800.0,
+        "is_st": False,
+        "tradable": True,
+        "trade_date": last["date"],
+    }
+
+
+def _build_multi_regime_panel(n_days: int = 190) -> qa._MarketPanel:
+    """构造确定性三阶段市场面板（>=160日）：
+    - 阶段 1 (day 0..114)：多头主升行情（大盘稳健上行）
+    - 阶段 2 (day 115..144)：牛转熊急跌行情（大盘与多数股票快速回撤，触发吊灯锁利与空仓避险）
+    - 阶段 3 (day 145..189)：震荡分化行情（大盘弱势震荡，含高价千元股与中低价稳健股）
+    """
+    days = _weekdays("2025-11-03", n_days)
+
+    def _gen_series(
+        code: str,
+        name: str,
+        start_price: float,
+        phase_rets: tuple[float, float, float],
+        *,
+        amp: tuple[float, float, float],
+        phase: float,
+        pe: float,
+        pb: float,
+        roe: float,
+        turnover: float = 1.8,
+        is_etf: bool = False,
+    ) -> qa._Series:
+        op_l, hi_l, lo_l, cl_l, pc_l = [], [], [], [], []
+        vol_l, turn_l, pe_l, pb_l, roe_l = [], [], [], [], []
+        price = start_price
+        digits = 3 if is_etf else 2
+        for i in range(n_days):
+            prev = price
+            if i < 115:
+                drift, a = phase_rets[0], amp[0]
+            elif i < 145:
+                drift, a = phase_rets[1], amp[1]
+            else:
+                drift, a = phase_rets[2], amp[2]
+            wave = math.sin(i * 0.45 + phase) * a
+            ret = max(-0.085, min(0.085, drift + wave))
+            op = round(max(1.0, prev * (1.0 + ret * 0.25)), digits)
+            cl = round(max(1.0, prev * (1.0 + ret)), digits)
+            # 在牛市拉高与熊市急跌期间让盘中波幅贴近趋势方向，使 RSRS 斜率清晰反映强弱切换
+            if is_etf and i < 115:
+                hi = round(max(op, cl) * 1.014, digits)
+                lo = round(min(op, cl) * 0.994, digits)
+            elif is_etf and 115 <= i < 145:
+                hi = round(max(op, cl) * 1.004, digits)
+                lo = round(min(op, cl) * (0.988 - (i - 115) * 0.0005), digits)
+            else:
+                hi = round(max(op, cl) * (1.008 + a * 0.4), digits)
+                lo = round(min(op, cl) * (1.0 - (0.008 + a * 0.4)), digits)
+            op_l.append(op)
+            hi_l.append(hi)
+            lo_l.append(lo)
+            cl_l.append(cl)
+            pc_l.append(prev)
+            vol_l.append(180_000.0)
+            turn_l.append(turnover)
+            pe_l.append(None if is_etf else pe)
+            pb_l.append(None if is_etf else pb)
+            roe_l.append(None if is_etf else roe)
+            price = cl
+
+        s = qa._Series(
+            code=code,
+            name=name,
+            is_etf=is_etf,
+            open=op_l,
+            high=hi_l,
+            low=lo_l,
+            close=cl_l,
+            adj_close=list(cl_l),
+            adj_open=list(op_l),
+            adj_high=list(hi_l),
+            adj_low=list(lo_l),
+            prev_close=pc_l,
+            volume=vol_l,
+            turnover=turn_l,
+            pe=pe_l,
+            pb=pb_l,
+            roe=roe_l,
+            tradable=[True] * n_days,
+            is_st=[False] * n_days,
+            in_universe=[True] * n_days,
+            open_evidence=["raw"] * n_days,
+            open_tradable=[True] * n_days,
+        )
+        qa._build_series_prefixes(s)
+        return s
+
+    series: dict[str, qa._Series] = {}
+    # 基准沪深300ETF：牛市温和上涨 → 顶部急跌 -25% → 震荡筑底
+    series[qa.BENCHMARK_CODE] = _gen_series(
+        qa.BENCHMARK_CODE,
+        "沪深300ETF",
+        4.00,
+        (0.0032, -0.0110, 0.0004),
+        amp=(0.004, 0.006, 0.008),
+        phase=0.0,
+        pe=0.0,
+        pb=0.0,
+        roe=0.0,
+        is_etf=True,
+    )
+
+    # 3 只千元/数百元高价股（因子极具吸引力，用于验证 20 万+ 纯化选股不因价格跳过核心龙头）
+    high_price_specs = [
+        ("sh.600519", "高价龙头甲", 1600.0, (0.0042, -0.0095, 0.0022), (0.005, 0.010, 0.006), 0.3, 18.0, 4.5, 29.0, 0.9),
+        ("sh.688256", "科创高价乙", 560.0, (0.0045, -0.0125, 0.0020), (0.007, 0.014, 0.008), 0.9, 26.0, 5.2, 24.0, 1.4),
+        ("sz.300750", "创业高价丙", 280.0, (0.0038, -0.0115, 0.0018), (0.006, 0.012, 0.007), 1.5, 19.0, 4.0, 23.0, 1.5),
+    ]
+    # 6 只 14–42 元中低价稳健优质股（与高价龙头一起构成五维截面可选池）
+    affordable_specs = [
+        ("sh.601899", "稳健低价甲", 16.0, (0.0040, -0.0090, 0.0025), (0.006, 0.011, 0.006), 0.5, 12.5, 2.2, 21.0, 1.3),
+        ("sh.600900", "公用现金牛", 24.0, (0.0032, -0.0065, 0.0022), (0.004, 0.008, 0.005), 1.1, 14.5, 2.5, 18.5, 1.0),
+        ("sh.600036", "蓝筹银行甲", 32.0, (0.0034, -0.0075, 0.0020), (0.005, 0.009, 0.005), 1.8, 7.2, 0.95, 15.5, 1.1),
+        ("sz.000001", "稳健中价丁", 14.5, (0.0036, -0.0085, 0.0018), (0.006, 0.010, 0.006), 2.3, 8.8, 1.05, 14.2, 1.2),
+        ("sh.601318", "保险蓝筹戊", 40.0, (0.0030, -0.0080, 0.0016), (0.006, 0.011, 0.006), 2.8, 9.5, 1.20, 14.8, 1.3),
+        ("sz.002415", "稳健制造己", 28.0, (0.0035, -0.0095, 0.0021), (0.007, 0.012, 0.007), 3.4, 15.0, 2.80, 19.5, 1.5),
+    ]
+    # 2 只高波震荡题材股（干扰项：应被低波/趋势效率因子自然压低排名）
+    noisy_specs = [
+        ("sz.002001", "高波题材甲", 22.0, (0.0025, -0.0160, -0.0010), (0.032, 0.035, 0.030), 0.7, 58.0, 9.5, 6.5, 14.0),
+        ("sz.300001", "高波题材乙", 19.0, (0.0020, -0.0150, -0.0015), (0.030, 0.034, 0.028), 2.1, 65.0, 11.0, 5.2, 16.5),
+    ]
+    for spec in (*high_price_specs, *affordable_specs, *noisy_specs):
+        s = _gen_series(
+            spec[0], spec[1], spec[2], spec[3],
+            amp=spec[4], phase=spec[5], pe=spec[6], pb=spec[7], roe=spec[8], turnover=spec[9],
+        )
+        series[spec[0]] = s
+
+    rsrs_mod, ma20, ma60 = qa._compute_benchmark_regime(series[qa.BENCHMARK_CODE], n_days)
+    return qa._MarketPanel(
+        dates=days,
+        date_idx={d: i for i, d in enumerate(days)},
+        series=series,
+        bench_code=qa.BENCHMARK_CODE,
+        data_source="unit_multi_regime",
+        rsrs_mod=rsrs_mod,
+        bench_ma20=ma20,
+        bench_ma60=ma60,
+    )
+
+
+class QuantV2FactorUpgradeTests(unittest.TestCase):
+    """选股因子升级实证：趋势平滑度、防追高乖离抑制、基本面价值陷阱排雷与 GARP 识别、技术回测升级。"""
+
+    def test_smooth_trend_beats_rollercoaster_with_identical_20d_return(self):
+        # 前 60 天围绕箱体温和震荡筑底（避免无回踩单边拉高导致 RSI=99 与趋势分饱和），最近 20 天均累计涨 +12.0%：
+        # 稳步碎步推升（健康回踩、高趋势效率）vs 剧烈宽幅过山车（低趋势效率）
+        base = [round(108.0 - 0.12 * i + math.sin(i * 0.5) * 1.4, 2) for i in range(60)]
+        start20 = base[-1]
+        end20 = round(start20 * 1.12, 2)
+
+        # 平滑机构趋势：每 4 天进三退一（带温和回踩使 RSI 处于健康 58-68 区间，且 ER20 > 0.50）
+        smooth_tail = []
+        p_sm = start20
+        step_deltas = [1.2, 1.1, -0.7, 1.1, 1.2, 1.0, -0.6, 1.1, 1.2, 1.0,
+                       -0.6, 1.1, 1.1, 1.0, -0.6, 1.0, 1.1, 0.9, -0.5, 0.0]
+        raw_sum = sum(step_deltas[:-1])
+        target_delta = end20 - start20
+        scale_f = (target_delta - 0.8) / raw_sum
+        for k in range(19):
+            p_sm = round(p_sm + step_deltas[k] * scale_f, 2)
+            smooth_tail.append(p_sm)
+        smooth_tail.append(end20)
+
+        choppy_offsets = [6.0, -5.5, 6.5, -6.0, 7.0, -6.5, 6.2, -5.8, 6.6, -6.2,
+                          6.0, -5.5, 6.5, -6.0, 6.2, -5.5, 6.6, -6.0, 5.2, 0.0]
+        choppy_tail = [
+            round(start20 + (end20 - start20) * (k / 20.0) + choppy_offsets[k - 1], 2)
+            for k in range(1, 21)
+        ]
+        choppy_tail[-1] = end20  # 严格同 20 日收盘涨幅
+
+        smooth_bars = _build_bars_from_closes(base + smooth_tail)
+        choppy_bars = _build_bars_from_closes(base + choppy_tail)
+        smooth_detail = _detail_from_bars("sh.600101", "稳健机构趋势股", smooth_bars)
+        choppy_detail = _detail_from_bars("sh.600102", "宽幅震荡过山车", choppy_bars)
+        choppy_detail["pct_change"] = smooth_detail["pct_change"]
+
+        s_smooth = quant_v2.score_stock_with_bars(smooth_detail, smooth_bars, mode="swing")
+        s_choppy = quant_v2.score_stock_with_bars(choppy_detail, choppy_bars, mode="swing")
+
+        self.assertAlmostEqual(s_smooth["chg_20d"], s_choppy["chg_20d"], places=1)
+        self.assertGreaterEqual(s_smooth["metrics_ext"]["efficiency_20d"], 0.42)
+        self.assertLess(s_choppy["metrics_ext"]["efficiency_20d"], 0.18)
+        self.assertGreater(s_smooth["dimensions"]["trend"], s_choppy["dimensions"]["trend"])
+        self.assertGreater(s_smooth["total_score"], s_choppy["total_score"])
+        self.assertTrue(any("趋势效率" in h for h in s_smooth["highlights"]))
+        self.assertIn(s_smooth["setup_tag"], ("主升顺势", "缩量回踩", "超跌企稳", "乖离过热", "箱体观望", "破位防守"))
+        self.assertTrue(s_smooth["action_guide"])
+
+    def test_ma20_overheat_bias_penalized_and_warns_not_to_chase(self):
+        # 股票 A：贴近 MA20 (+2%~+5% 乖离) 且 RSI 处于健康多头区（进三退一）；股票 B：连续急拉偏离 MA20 > +18% 短线严重过热
+        base = [round(100.0 + i * 0.12 + math.sin(i * 0.9) * 1.1, 2) for i in range(65)]
+        healthy_tail = []
+        p = base[-1]
+        for k in range(1, 16):
+            p = round(p * (0.992 if k % 3 == 0 else 1.009), 2)
+            healthy_tail.append(p)
+        overheat_tail = [round(base[-1] + math.sin(k) * 0.8, 2) for k in range(1, 11)] + [
+            round(base[-1] * m, 2) for m in (1.06, 1.12, 1.19, 1.26, 1.34)
+        ]
+        healthy_bars = _build_bars_from_closes(base + healthy_tail)
+        overheat_bars = _build_bars_from_closes(base + overheat_tail)
+
+        d_healthy = _detail_from_bars("sh.600201", "贴线起涨股", healthy_bars, volume_ratio=1.35)
+        d_overheat = _detail_from_bars("sh.600202", "暴涨乖离股", overheat_bars, volume_ratio=1.35)
+
+        s_healthy = quant_v2.score_stock_with_bars(d_healthy, healthy_bars, mode="swing")
+        s_overheat = quant_v2.score_stock_with_bars(d_overheat, overheat_bars, mode="swing")
+
+        self.assertGreaterEqual(s_healthy["metrics_ext"]["bias20_pct"], 0.0)
+        self.assertLessEqual(s_healthy["metrics_ext"]["bias20_pct"], 6.5)
+        self.assertGreater(s_overheat["metrics_ext"]["bias20_pct"], 18.0)
+        self.assertGreater(s_healthy["dimensions"]["momentum"], s_overheat["dimensions"]["momentum"])
+        self.assertGreater(s_healthy["total_score"], s_overheat["total_score"])
+        self.assertNotEqual(s_overheat["rating"], "strong_bull")
+        self.assertEqual(s_overheat["setup_tag"], "乖离过热")
+        self.assertTrue(any("偏离20日均线" in r and "切勿追高" in r for r in s_overheat["risks"]))
+        self.assertIn("切勿追高", s_overheat["action_guide"])
+
+        # 快照打分（_score_pool_item_uncached）：弱势急拉反抽降分 vs 中期多头缩量回踩奖励
+        weak_spike = quant_v2.score_pool_item(
+            {
+                "code": "sz.000101", "name": "弱势反抽", "price": 15.0, "pct_change": 4.5,
+                "chg_5d": 18.0, "chg_60d": -18.0, "volume_ratio": 1.6, "turnover_rate": 8.0,
+            },
+            mode="swing",
+        )
+        bull_pullback = quant_v2.score_pool_item(
+            {
+                "code": "sz.000102", "name": "多头缩量回踩", "price": 25.0, "pct_change": -0.8,
+                "chg_5d": -2.0, "chg_60d": 22.0, "volume_ratio": 0.72, "turnover_rate": 2.1,
+            },
+            mode="swing",
+        )
+        self.assertEqual(weak_spike["setup_tag"], "乖离过热")
+        self.assertEqual(bull_pullback["setup_tag"], "缩量回踩")
+        self.assertGreater(bull_pullback["dimensions"]["trend"], weak_spike["dimensions"]["trend"])
+        self.assertGreater(bull_pullback["total_score"], weak_spike["total_score"])
+
+    def test_value_trap_rejected_and_garp_growth_rewarded(self):
+        bars = _build_bars_from_closes([50.0 + i * 0.2 for i in range(80)])
+        trap_detail = _detail_from_bars(
+            "sh.600301", "低PE价值陷阱", bars, pe=10.0, pb=1.2, roe=8.0, revenue_yoy=-18.0, profit_yoy=-30.0
+        )
+        garp_detail = _detail_from_bars(
+            "sh.600302", "GARP高成长", bars, pe=25.0, pb=4.0, roe=18.0, revenue_yoy=26.0, profit_yoy=32.0
+        )
+
+        s_trap = quant_v2.score_stock_with_bars(trap_detail, bars, mode="trend")
+        s_garp = quant_v2.score_stock_with_bars(garp_detail, bars, mode="trend")
+
+        self.assertGreater(s_garp["dimensions"]["fundamental"] - s_trap["dimensions"]["fundamental"], 35)
+        self.assertGreater(s_garp["total_score"], s_trap["total_score"])
+        self.assertTrue(any("PEG" in h for h in s_garp["highlights"]))
+        self.assertTrue(any("价值陷阱" in r for r in s_trap["risks"]))
+        self.assertFalse(any("安全边际" in h for h in s_trap["highlights"]))
+
+    def test_backtest_stock_signal_anti_chase_chandelier_and_institutional_metrics(self):
+        # 构造自然震荡走多（第 22 日前后 RSI 处于 52-68 触发入场）、随后 12 个交易日稳步大涨（超过 2.2*ATR 激活吊灯）、
+        # 在 20 日持有期内快速回落（触发吊灯移动止盈锁利）的确定性序列
+        closes: list[float] = []
+        p = 100.0
+        for i in range(25):
+            p = round(p * (0.992 if i % 3 == 0 else 1.007), 2)
+            closes.append(p)
+        for i in range(11):
+            p = round(p * (0.996 if i % 4 == 3 else 1.020), 2)
+            closes.append(p)
+        for mult in (0.955, 0.955, 0.96, 0.97, 0.98, 0.99):
+            p = round(p * mult, 2)
+            closes.append(p)
+        for i in range(14):
+            p = round(p * (0.995 if i % 3 == 0 else 1.006), 2)
+            closes.append(p)
+
+        bars = _build_bars_from_closes(closes, spread_pct=0.008)
+        bench = _build_bars_from_closes([3800.0 + i * 2.0 for i in range(len(closes))], spread_pct=0.005)
+
+        bt = quant_v2.backtest_stock_signal(bars, bench, mode="trend")
+        self.assertTrue(bt["ready"])
+        self.assertGreater(bt["trade_count"], 0)
+        self.assertTrue(any(t["reason"] == "移动止盈锁利" for t in bt["trades"]))
+        for k in ("sharpe_ratio", "calmar_ratio", "avg_trade_return_pct"):
+            self.assertIn(k, bt)
+            self.assertTrue(math.isfinite(bt[k]))
+        self.assertIn("profit_factor", bt)
+        if bt["profit_factor"] is not None:
+            self.assertTrue(math.isfinite(bt["profit_factor"]))
+
+        # 防追高验证：构造长期横盘后突然暴涨 +30%（远超 MA20 上方 12%/16%），验证不会在暴涨尖峰次日高位接盘
+        spike_closes = [100.0 + (0.6 if i % 2 == 0 else -0.6) for i in range(35)] + [
+            108.0, 118.0, 128.0, 138.0, 125.0, 115.0, 105.0, 98.0, 95.0, 94.0
+        ]
+        spike_bars = _build_bars_from_closes(spike_closes, spread_pct=0.005)
+        bt_spike = quant_v2.backtest_stock_signal(spike_bars, None, mode="swing")
+        self.assertTrue(bt_spike["ready"])
+        peak_dates = {spike_bars[38]["date"], spike_bars[39]["date"]}
+        self.assertFalse(any(t["entry_date"] in peak_dates for t in bt_spike["trades"]))
+
+    def test_quant_v2_no_duplicate_dead_def_and_full_nan_inf_resilience(self):
+        """阻塞问题 4 回归：无重复死函数定义，且 NaN/Inf 盘口快照与历史坏 K 线全链路不抛错、JSON 严格无 NaN/Inf。"""
+        src_text = Path(quant_v2.__file__).read_text(encoding="utf-8")
+        self.assertEqual(src_text.count("def _enrich_bars_nonfinite("), 1)
+
+        # 反例 1：pct_change = nan
+        res_nan_pct = quant_v2.score_pool_item(
+            {"code": "sh.600036", "name": "招商银行", "price": 35.0, "pct_change": float("nan")},
+            mode="swing",
+        )
+        self.assertTrue(json.dumps(res_nan_pct, ensure_ascii=False, allow_nan=False))
+        self.assertIsNone(res_nan_pct["pct_change"])
+
+        # 反例 2：price = nan, high = inf, low = nan, pe = nan
+        res_nan_px = quant_v2.score_pool_item(
+            {
+                "code": "sh.600036",
+                "name": "招商银行",
+                "price": float("nan"),
+                "pct_change": 1.2,
+                "high": float("inf"),
+                "low": float("nan"),
+                "volume_ratio": float("nan"),
+                "turnover_rate": float("inf"),
+                "pe_dynamic": float("nan"),
+                "roe": float("inf"),
+            },
+            mode="trend",
+        )
+        self.assertTrue(json.dumps(res_nan_px, ensure_ascii=False, allow_nan=False))
+        self.assertIsNone(res_nan_px["price"])
+        self.assertTrue(all(v is None for v in res_nan_px["levels"].values()))
+        self.assertNotIn("None", res_nan_px["action_guide"])
+
+        # 反例 3：历史单根 close=nan（含首根与中段）经 enrich_bars 后进入 score_stock_with_bars 与 backtest_stock_signal
+        closes = [50.0 + i * 0.25 + (0.4 if i % 2 == 0 else -0.3) for i in range(60)]
+        raw_bars = _build_bars_from_closes(closes)
+        for bad_idx in (0, 12, 35):
+            raw_copy = [dict(b) for b in raw_bars]
+            raw_copy[bad_idx]["close"] = float("nan")
+            enriched = quant_v2.enrich_bars(raw_copy)
+            self.assertIsNone(enriched[bad_idx]["close"])
+            self.assertIsNotNone(enriched[-1]["macd_dif"])
+            self.assertIsNotNone(enriched[-1]["rsi14"])
+            self.assertIsNotNone(enriched[-1]["kdj_k"])
+            detail = _detail_from_bars("sh.600036", "招商银行", enriched)
+            detail["pct_change"] = float("nan")
+            scored = quant_v2.score_stock_with_bars(detail, enriched, mode="swing")
+            bt = quant_v2.backtest_stock_signal(enriched, None, mode="swing")
+            self.assertTrue(json.dumps(scored, ensure_ascii=False, allow_nan=False))
+            self.assertTrue(json.dumps(bt, ensure_ascii=False, allow_nan=False))
+
+    def test_quant_v2_preserves_legitimate_zero_rsi_and_kdj(self):
+        """二轮复审阻塞 1 回归：合法 0.0 的 rsi14 / kdj_k / kdj_d 严禁被 `or 50.0` 篡改为 50.0。"""
+        src_text = Path(quant_v2.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(src_text, r"_finite_or\([^)]*\)\s+or\b")
+        self.assertEqual(quant_v2._finite_default(0.0, 50.0), 0.0)
+        self.assertEqual(quant_v2._finite_default(None, 50.0), 50.0)
+        self.assertEqual(quant_v2._finite_default(float("nan"), 50.0), 50.0)
+        self.assertEqual(quant_v2._finite_default(float("inf"), 50.0), 50.0)
+        self.assertEqual(quant_v2._finite_default(False, 50.0), 50.0)
+
+        # 场景 1：真实连续阴跌序列产生合法 rsi14 == 0.0，应按 <28 扣分而非被篡改为 50.0 加分
+        falling_closes = [round(100.0 * (0.985 ** i), 2) for i in range(40)]
+        falling_bars = _build_bars_from_closes(falling_closes, spread_pct=0.0)
+        self.assertEqual(falling_bars[-1]["rsi14"], 0.0)
+        detail_fall = _detail_from_bars("sh.600036", "连续阴跌股", falling_bars)
+        s_fall = quant_v2.score_stock_with_bars(detail_fall, falling_bars, mode="swing")
+
+        bars_rsi_tiny = [dict(b) for b in falling_bars]
+        bars_rsi_tiny[-1]["rsi14"] = 0.01
+        s_fall_tiny = quant_v2.score_stock_with_bars(detail_fall, bars_rsi_tiny, mode="swing")
+        self.assertEqual(s_fall["dimensions"]["momentum"], s_fall_tiny["dimensions"]["momentum"])
+
+        bars_rsi_50 = [dict(b) for b in falling_bars]
+        bars_rsi_50[-1]["rsi14"] = 50.0
+        s_fall_50 = quant_v2.score_stock_with_bars(detail_fall, bars_rsi_50, mode="swing")
+        self.assertLess(s_fall["dimensions"]["momentum"], s_fall_50["dimensions"]["momentum"])
+
+        # 场景 2：在未触顶/未触底的中性横盘基线上精确核验 rsi14=0.0 且 kdj_k=0.0 < kdj_d=0.5 的动量分差值（-10 vs +12+5 = 27 分）
+        flat_closes = [50.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(40)]
+        base_bars = _build_bars_from_closes(flat_closes, spread_pct=0.005)
+        base_detail = _detail_from_bars("sh.600036", "中性基准股", base_bars)
+
+        def _score_with(rsi_val, k_val, d_val) -> dict:
+            bars_copy = [dict(b) for b in base_bars]
+            bars_copy[-1]["rsi14"] = rsi_val
+            bars_copy[-1]["kdj_k"] = k_val
+            bars_copy[-1]["kdj_d"] = d_val
+            return quant_v2.score_stock_with_bars(base_detail, bars_copy, mode="swing")
+
+        s_zero = _score_with(0.0, 0.0, 0.5)
+        s_tiny = _score_with(0.01, 0.01, 0.5)
+        s_mutated_50 = _score_with(50.0, 50.0, 0.5)
+        self.assertEqual(s_zero["dimensions"]["momentum"], s_tiny["dimensions"]["momentum"])
+        self.assertEqual(s_mutated_50["dimensions"]["momentum"] - s_zero["dimensions"]["momentum"], 27)
+
+        # kdj_d == 0.0 同样须原样保留（kdj_k=0.5 > kdj_d=0.0 应获得 +5 分，而非把 kdj_d 篡改为 50.0 丢失金叉分）
+        s_d_zero = _score_with(45.0, 0.5, 0.0)
+        s_d_above = _score_with(45.0, 0.5, 1.0)
+        self.assertEqual(s_d_zero["dimensions"]["momentum"] - s_d_above["dimensions"]["momentum"], 5)
+
+        # 缺失值 None 仍正常回退到 50.0
+        s_none = _score_with(None, None, None)
+        s_mid50 = _score_with(50.0, 50.0, 50.0)
+        self.assertEqual(s_none["dimensions"]["momentum"], s_mid50["dimensions"]["momentum"])
+
+    def test_quant_v2_dirty_bars_and_benchmark_inf_nan_none_full_pipeline(self):
+        """二轮复审阻塞 2 回归：benchmark_bars 含 Inf/NaN/None 及 raw_bars 含 open=None/附加字段 NaN/Inf 全链路安全。"""
+        closes = [50.0 + i * 0.25 + (0.45 if i % 2 == 0 else -0.3) for i in range(60)]
+        clean_raw = [
+            {
+                "date": day,
+                "open": round(cl * 0.995, 2),
+                "high": round(cl * 1.015, 2),
+                "low": round(cl * 0.985, 2),
+                "close": round(cl, 2),
+                "volume": 150_000.0,
+                "amount": round(150_000.0 * cl * 100.0, 2),
+                "pct_change": 0.5,
+                "turnover_rate": 2.4,
+            }
+            for day, cl in zip(_weekdays("2026-01-05", len(closes)), closes, strict=True)
+        ]
+        bench_clean = [
+            {"date": b["date"], "close": round(3800.0 + i * 3.0, 2)}
+            for i, b in enumerate(clean_raw)
+        ]
+
+        # 反例 1：benchmark_bars 在起点 start_idx=22 与中段分别混入 +Inf / NaN / None / -Inf
+        bench_dirty = [dict(b) for b in bench_clean]
+        bench_dirty[22]["close"] = float("inf")
+        bench_dirty[28]["close"] = float("nan")
+        bench_dirty[34]["close"] = None
+        bench_dirty[42]["close"] = float("-inf")
+
+        enriched_clean = quant_v2.enrich_bars(clean_raw)
+        bt_dirty_bench = quant_v2.backtest_stock_signal(enriched_clean, bench_dirty, mode="swing")
+        self.assertTrue(bt_dirty_bench["ready"])
+        self.assertTrue(json.dumps(bt_dirty_bench, ensure_ascii=False, allow_nan=False))
+        self.assertTrue(all(math.isfinite(pt["benchmark_nav"]) and pt["benchmark_nav"] > 0.0 for pt in bt_dirty_bench["curve"]))
+        self.assertNotEqual(bt_dirty_bench["benchmark_return_pct"], 0.0)
+
+        # 全量坏 benchmark（全部为 inf/nan/None）亦须平稳返回有限 JSON
+        bench_all_bad = [
+            {"date": b["date"], "close": (float("inf") if i % 3 == 0 else (float("nan") if i % 3 == 1 else None))}
+            for i, b in enumerate(clean_raw)
+        ]
+        bt_all_bad = quant_v2.backtest_stock_signal(enriched_clean, bench_all_bad, mode="swing")
+        self.assertTrue(json.dumps(bt_all_bad, ensure_ascii=False, allow_nan=False))
+        self.assertEqual(bt_all_bad["benchmark_return_pct"], 0.0)
+
+        # 反例 2：raw_bars 单根 open=None / high=None / close=None 且携带 volume=NaN / pct_change=Inf / turnover_rate=-Inf
+        dirty_ohlc = [dict(b) for b in clean_raw]
+        dirty_ohlc[10]["open"] = None
+        dirty_ohlc[10]["volume"] = float("nan")
+        dirty_ohlc[14]["high"] = None
+        dirty_ohlc[18]["close"] = None
+        dirty_ohlc[18]["pct_change"] = float("inf")
+        dirty_ohlc[25]["turnover_rate"] = float("-inf")
+
+        enriched_dirty_ohlc = quant_v2.enrich_bars(dirty_ohlc)
+        self.assertIsNone(enriched_dirty_ohlc[10]["open"])
+        self.assertIsNone(enriched_dirty_ohlc[10]["volume"])
+        self.assertIsNone(enriched_dirty_ohlc[14]["high"])
+        self.assertIsNone(enriched_dirty_ohlc[18]["close"])
+        self.assertIsNone(enriched_dirty_ohlc[18]["pct_change"])
+        self.assertIsNone(enriched_dirty_ohlc[25]["turnover_rate"])
+        # 不篡改调用方入参字典
+        self.assertTrue(math.isnan(dirty_ohlc[10]["volume"]))
+        self.assertTrue(json.dumps(enriched_dirty_ohlc, ensure_ascii=False, allow_nan=False))
+
+        detail_dirty = _detail_from_bars("sh.600036", "脏K线标的", enriched_dirty_ohlc)
+        scored_dirty = quant_v2.score_stock_with_bars(detail_dirty, enriched_dirty_ohlc, mode="swing")
+        bt_dirty = quant_v2.backtest_stock_signal(enriched_dirty_ohlc, bench_dirty, mode="swing")
+        self.assertTrue(json.dumps(scored_dirty, ensure_ascii=False, allow_nan=False))
+        self.assertTrue(json.dumps(bt_dirty, ensure_ascii=False, allow_nan=False))
+
+        # 反例 3：OHLC 全部有限，但附加字段含 volume=NaN / pct_change=Inf / 自定义字段 NaN（同时覆盖热路径前缀缓存命中与冷路径）
+        quant_v2.enrich_bars(clean_raw)  # 预热前缀缓存
+        dirty_extra = [dict(b) for b in clean_raw]
+        dirty_extra[8]["volume"] = float("nan")
+        dirty_extra[12]["pct_change"] = float("inf")
+        dirty_extra[15]["turnover_rate"] = float("-inf")
+        dirty_extra[-1]["custom_float"] = float("nan")
+
+        enriched_extra_warm = quant_v2.enrich_bars(dirty_extra)
+        with quant_v2._ENRICH_PREFIX_LOCK:
+            quant_v2._ENRICH_PREFIX_CACHE.clear()
+        enriched_extra_cold = quant_v2.enrich_bars(dirty_extra)
+        self.assertEqual(enriched_extra_warm, enriched_extra_cold)
+        self.assertIsNone(enriched_extra_warm[8]["volume"])
+        self.assertIsNone(enriched_extra_warm[12]["pct_change"])
+        self.assertIsNone(enriched_extra_warm[15]["turnover_rate"])
+        self.assertIsNone(enriched_extra_warm[-1]["custom_float"])
+        self.assertTrue(math.isnan(dirty_extra[8]["volume"]))
+        self.assertTrue(json.dumps(enriched_extra_warm, ensure_ascii=False, allow_nan=False))
+
+        detail_extra = _detail_from_bars("sh.600036", "附加脏字段标的", enriched_extra_warm)
+        scored_extra = quant_v2.score_stock_with_bars(detail_extra, enriched_extra_warm, mode="trend")
+        bt_extra = quant_v2.backtest_stock_signal(enriched_extra_warm, bench_dirty, mode="trend")
+        self.assertTrue(json.dumps(scored_extra, ensure_ascii=False, allow_nan=False))
+        self.assertTrue(json.dumps(bt_extra, ensure_ascii=False, allow_nan=False))
+
+    def test_quant_v2_fuzz_all_fields_and_isomorphic_fallback_contract(self):
+        """三轮复审阻塞 1 & 2 回归：全字段 19×9 脏值模糊测试、空 K 线/末根坏价同构回退与 /api/v2/stock + /api/v2/ai/stock 端到端零 KeyError。"""
+        base_bars = _build_bars_from_closes([30.0 + i * 0.2 for i in range(45)])
+        base_detail = _detail_from_bars("sh.600036", "招商银行", base_bars)
+        base_detail["industry"] = "银行"
+        base_detail["chg_5d"] = 2.5
+        base_detail["chg_60d"] = 12.0
+
+        ref_bar_score = quant_v2.score_stock_with_bars(base_detail, base_bars, mode="swing")
+        expected_bar_keys = set(ref_bar_score.keys())
+        self.assertEqual(
+            expected_bar_keys,
+            {
+                "mode", "mode_label", "total_score", "rating", "rating_label",
+                "rating_tone", "setup_tag", "action_guide", "metrics_ext",
+                "dimensions", "levels", "chg_5d", "chg_20d", "highlights",
+                "risks", "verdict",
+            },
+        )
+        expected_dim_keys = {"trend", "volume", "momentum", "fundamental"}
+        expected_level_keys = {"entry_low", "entry_high", "support_price", "resistance_price", "stop_loss_price", "risk_reward"}
+        expected_ext_keys = {"bias20_pct", "efficiency_20d", "drawdown_60d_pct"}
+
+        fuzz_fields = (
+            "code", "name", "industry", "is_st", "tradable", "price", "pct_change",
+            "chg_5d", "chg_60d", "volume_ratio", "turnover_rate", "high", "low",
+            "pe_dynamic", "pb", "roe", "revenue_yoy", "net_profit_yoy", "total_mv_yi",
+        )
+        dirty_values = (None, float("nan"), float("inf"), float("-inf"), 0.0, -0.0, -10.0, True, False)
+
+        # 1. score_pool_item 全字段 19×9 脏值模糊测试（含 industry=nan 专项）
+        for field in fuzz_fields:
+            for dv in dirty_values:
+                item = dict(base_detail)
+                item[field] = dv
+                for mode in ("swing", "trend"):
+                    ps = quant_v2.score_pool_item(item, mode=mode)
+                    self.assertTrue(json.dumps(ps, ensure_ascii=False, allow_nan=False))
+                    self.assertIsInstance(ps["industry"], str)
+                    self.assertTrue(ps["industry"])
+                    self.assertIsInstance(ps["code"], str)
+                    self.assertIsInstance(ps["name"], str)
+                    if field == "industry" and not isinstance(dv, str):
+                        self.assertEqual(ps["industry"], "—")
+
+        # 空字典 {} 直接调用 score_pool_item 与 score_stock_with_bars 均不抛 KeyError
+        ps_empty = quant_v2.score_pool_item({}, mode="swing")
+        self.assertTrue(json.dumps(ps_empty, ensure_ascii=False, allow_nan=False))
+        self.assertEqual(ps_empty["industry"], "—")
+
+        # 2. score_stock_with_bars 空 K 线 / 末根坏价 / 全坏价 / 缺省 detail={} 同构契约与模糊测试
+        bars_last_bad = [dict(b) for b in base_bars]
+        bars_last_bad[-1]["close"] = float("nan")
+        enriched_last_bad = quant_v2.enrich_bars(bars_last_bad)
+        self.assertIsNone(enriched_last_bad[-1]["close"])
+
+        bars_all_bad = [dict(b, close=None, open=None, high=None, low=None) for b in base_bars]
+        enriched_all_bad = quant_v2.enrich_bars(bars_all_bad)
+
+        def _assert_bar_contract(res: dict) -> None:
+            self.assertEqual(set(res.keys()), expected_bar_keys)
+            self.assertEqual(set(res["dimensions"].keys()), expected_dim_keys)
+            self.assertEqual(set(res["levels"].keys()), expected_level_keys)
+            self.assertEqual(set(res["metrics_ext"].keys()), expected_ext_keys)
+            self.assertIsInstance(res["highlights"], list)
+            self.assertIsInstance(res["risks"], list)
+            self.assertIsInstance(res["verdict"], str)
+            self.assertTrue(res["verdict"])
+            self.assertNotIn("None", res["verdict"])
+            self.assertNotIn("None", res["action_guide"])
+            self.assertTrue(json.dumps(res, ensure_ascii=False, allow_nan=False))
+
+        for mode in ("swing", "trend"):
+            # 空 K 线回退
+            _assert_bar_contract(quant_v2.score_stock_with_bars({}, [], mode=mode))
+            _assert_bar_contract(quant_v2.score_stock_with_bars(base_detail, [], mode=mode))
+            # 缺省 detail={} + 有效 K 线
+            _assert_bar_contract(quant_v2.score_stock_with_bars({}, base_bars, mode=mode))
+            # 末根坏价 + 无效实时价：应逆序找到前一根有效收盘价继续走完整 K 线评分
+            for bad_px in (0.0, None, float("nan"), float("inf")):
+                det_bad = dict(base_detail, price=bad_px, prev_close=None)
+                res_recover = quant_v2.score_stock_with_bars(det_bad, enriched_last_bad, mode=mode)
+                _assert_bar_contract(res_recover)
+                self.assertIsNotNone(res_recover["levels"]["support_price"])
+                self.assertIsNotNone(res_recover["metrics_ext"]["efficiency_20d"])
+                # 全 K 线坏价 + 有效 prev_close：回退 prev_close 走完整评分
+                det_prev = dict(base_detail, price=bad_px, prev_close=35.0)
+                res_prev = quant_v2.score_stock_with_bars(det_prev, enriched_all_bad, mode=mode)
+                _assert_bar_contract(res_prev)
+                self.assertIsNotNone(res_prev["levels"]["support_price"])
+                # 全 K 线坏价 + 无 prev_close：走同构快照回退
+                det_none = dict(base_detail, price=bad_px, prev_close=None)
+                res_fb = quant_v2.score_stock_with_bars(det_none, enriched_all_bad, mode=mode)
+                _assert_bar_contract(res_fb)
+
+        # 全字段 19×9 注入 score_stock_with_bars（空 K 线 + 末根坏价）
+        for field in fuzz_fields:
+            for dv in dirty_values:
+                det_fuzz = dict(base_detail)
+                det_fuzz[field] = dv
+                _assert_bar_contract(quant_v2.score_stock_with_bars(det_fuzz, [], mode="swing"))
+                _assert_bar_contract(quant_v2.score_stock_with_bars(det_fuzz, enriched_last_bad, mode="trend"))
+
+        # 3. 端到端 HTTP 验证：GET /api/v2/stock 与 POST /api/v2/ai/stock 在末根坏价与全坏价 + price=0.0 + 事件排雷下零 KeyError
+        class _DirtyStockFeed(QuantFakeFeed):
+            def __init__(self, all_bad_bars: bool = False):
+                super().__init__()
+                self._all_bad_bars = all_bad_bars
+
+            def stock_detail(self, code: str) -> dict:
+                d = dict(super().stock_detail(code))
+                d["price"] = 0.0
+                d["prev_close"] = None if self._all_bad_bars else d.get("prev_close")
+                return d
+
+            def stock_chart(self, code: str, period: str = "day", limit: int = 160) -> dict:
+                ch = dict(super().stock_chart(code, period=period, limit=limit))
+                if self._all_bad_bars:
+                    raw_b = [dict(b, close=float("nan"), open=None, high=None, low=None) for b in ch["bars"]]
+                    ch["bars"] = quant_v2.enrich_bars(raw_b)
+                    return ch
+                raw_b = [dict(b) for b in ch["bars"]]
+                raw_b[-1]["close"] = float("nan")
+                ch["bars"] = quant_v2.enrich_bars(raw_b)
+                return ch
+
+            def stock_events(self, code: str) -> dict:
+                ev = dict(super().stock_events(code))
+                ev["risk_flags"] = ["业绩预告风险测试"]
+                return ev
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            db_path = Path(tmp.name) / "stock_dirty.sqlite3"
+            guanshi.initialize(db_path)
+            db = guanshi.connect(db_path)
+            try:
+                for all_bad_flag in (False, True):
+                    dirty_feed = _DirtyStockFeed(all_bad_bars=all_bad_flag)
+                    ws_resp = live_http.dispatch(
+                        db, "GET", "/api/v2/stock", {"code": "sh.600036", "mode": "swing"}, {}, feed=dirty_feed
+                    )
+                    _assert_bar_contract(ws_resp["score"])
+                    self.assertTrue(any("业绩预告风险测试" in r for r in ws_resp["score"]["risks"]))
+                    self.assertTrue(json.dumps(ws_resp, ensure_ascii=False, allow_nan=False))
+
+                    ai_resp = live_http.dispatch(
+                        db, "POST", "/api/v2/ai/stock", {}, {"code": "sh.600036", "mode": "swing", "force": True}, feed=dirty_feed
+                    )
+                    self.assertTrue(ai_resp["content"])
+                    self.assertTrue(json.dumps(ai_resp, ensure_ascii=False, allow_nan=False))
+            finally:
+                db.close()
+        finally:
+            tmp.cleanup()
+
+
+class QuantAutoMultiRegimeAndRecommendationTests(unittest.TestCase):
+    """adaptive_alpha 多市场状态实证、50 万主流本金纯化选股与 20 万+ 推荐导览验证。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "upgrade.sqlite3"
+        guanshi.initialize(self.db_path)
+        self.db = guanshi.connect(self.db_path)
+        qa.invalidate_quant_caches()
+        self.panel = _build_multi_regime_panel(190)
+
+    def tearDown(self):
+        self.db.close()
+        qa.invalidate_quant_caches()
+        self.tmp.cleanup()
+
+    def test_500k_mainstream_capital_pure_selection_beats_static_baselines(self):
+        """50 万主流本金多阶段实证：adaptive_alpha 按五维排名直接取前 open_slots（不再因买不起而跳过或顺位递补高价龙头），显著跑赢静态基线并大幅压低最大回撤。"""
+        with patch.object(qa, "_resolve_panel", return_value=self.panel):
+            aa_bt = qa.run_portfolio_backtest(self.db, "adaptive_alpha", pool="hs300", initial_cash=500_000.0)
+            mom_bt = qa.run_portfolio_backtest(
+                self.db,
+                "steady_momentum",
+                pool="hs300",
+                params={"market_filter": False},
+                initial_cash=500_000.0,
+            )
+            mf_bt = qa.run_portfolio_backtest(self.db, "multifactor_core", pool="hs300", initial_cash=500_000.0)
+            lv_bt = qa.run_portfolio_backtest(self.db, "low_vol_value", pool="hs300", initial_cash=500_000.0)
+
+        # 首个调仓日：排名前 5 含两只高价核心龙头（sh.600519、sh.688256），纯化选股不因价格跳过它们。
+        params_aa = qa.normalize_strategy_params("adaptive_alpha")
+        first_signal_idx = self.panel.date_idx[aa_bt["equity_curve"][0]["date"]]
+        first_trade_day = aa_bt["equity_curve"][1]["date"]
+        _, _, ranked = qa._score_universe_at(self.panel, first_signal_idx, "adaptive_alpha", params_aa)
+        top5 = [item["code"] for item in ranked[:5]]
+        self.assertIn("sh.600519", top5)
+        self.assertIn("sh.688256", top5)
+        first_buys = {
+            t["code"] for t in aa_bt["recent_trades"]
+            if t["trade_date"] == first_trade_day and t["side"] == "buy"
+        }
+        # 排名前 5 中受单席 24% 上限约束买不起的高价龙头直接保留空席，不再用第 6 名及以后标的递补凑满 5 席。
+        self.assertEqual(first_buys, set(top5) - {"sh.600519", "sh.688256"})
+        # 50 万本金能从容买入的标的在多头阶段实际成交，且不触发无序微本金递补。
+        bought_codes = {t["code"] for t in aa_bt["recent_trades"] if t["side"] == "buy"}
+        self.assertGreaterEqual(len(bought_codes), 4)
+
+        # 分级控仓触发 0% 空仓避险离场（牛转熊急跌段），而非静态硬扛回撤。
+        sell_reasons = [t["reason"] for t in aa_bt["recent_trades"] if t["side"] == "sell"]
+        self.assertTrue(any(("空仓防守" in r) or ("风控避险" in r) for r in sell_reasons))
+
+        # 收益、夏普与回撤控制全面优于静态基线。
+        self.assertGreater(aa_bt["total_return_pct"], mom_bt["total_return_pct"])
+        self.assertGreater(aa_bt["total_return_pct"], mf_bt["total_return_pct"])
+        self.assertGreater(aa_bt["total_return_pct"], lv_bt["total_return_pct"])
+        self.assertGreater(aa_bt["sharpe_ratio"], mom_bt["sharpe_ratio"])
+        self.assertGreater(aa_bt["sharpe_ratio"], mf_bt["sharpe_ratio"])
+        self.assertLess(aa_bt["max_drawdown_pct"], mom_bt["max_drawdown_pct"])
+        self.assertLess(aa_bt["max_drawdown_pct"], mf_bt["max_drawdown_pct"])
+        self.assertLess(aa_bt["max_drawdown_pct"], lv_bt["max_drawdown_pct"])
+        worst_base_mdd = max(mom_bt["max_drawdown_pct"], mf_bt["max_drawdown_pct"], lv_bt["max_drawdown_pct"])
+        self.assertEqual(aa_bt["max_drawdown_pct"] < worst_base_mdd * 0.6, True)
+
+    def test_adaptive_alpha_hysteresis_and_quant_v2_trend_period_alignment(self):
+        """阶段四校准回归：adaptive_alpha 迟滞带防止频繁熔断锯齿；quant_v2 trend 模式降低 5 日噪音并放宽中线乖离阈值。"""
+        params = qa.normalize_strategy_params("adaptive_alpha")
+        self.assertEqual(params["rebalance_days"], 15)
+        self.assertEqual(params["stop_loss_pct"], 9.5)
+
+        # 构造最小面板验证迟滞带状态机：risk_on 仅在 RSRS < -0.70 触发熔断；risk_off 须企稳才切回 risk_on
+        days = _weekdays("2026-01-05", 5)
+        bench = qa._Series(
+            code=qa.BENCHMARK_CODE, name="沪深300ETF", is_etf=True,
+            open=[4.0]*5, high=[4.1]*5, low=[3.9]*5, close=[3.8, 3.7, 3.85, 4.05, 4.10],
+            adj_close=[3.8, 3.7, 3.85, 4.05, 4.10], adj_open=[4.0]*5, adj_high=[4.1]*5, adj_low=[3.9]*5,
+            prev_close=[4.0]*5, volume=[1000.0]*5, turnover=[1.0]*5, pe=[None]*5, pb=[None]*5, roe=[None]*5,
+            tradable=[True]*5, is_st=[False]*5, in_universe=[True]*5,
+        )
+        p = qa._MarketPanel(
+            dates=days, date_idx={d: i for i, d in enumerate(days)}, series={qa.BENCHMARK_CODE: bench},
+            bench_code=qa.BENCHMARK_CODE, data_source="unit_hyst",
+            rsrs_mod=[-0.75, -0.50, -0.25, -0.30, -0.02],
+            bench_ma20=[4.0, 4.0, 4.0, 4.0, 4.2],
+            bench_ma60=[4.1, 4.1, 4.1, 4.1, 4.2],
+        )
+        # t=0: RSRS=-0.75 < -0.70 -> 进入 risk_off
+        r0, _ = qa._evaluate_regime_at(p, 0, "adaptive_alpha", params, prev_regime="risk_on")
+        self.assertEqual(r0, "risk_off")
+        # t=1: RSRS=-0.50 且低于 MA20 -> 保持 risk_off（不锯齿追回），但若此前为 risk_on 则按 60% 震荡控仓而非空仓
+        r1_off, _ = qa._evaluate_regime_at(p, 1, "adaptive_alpha", params, prev_regime="risk_off")
+        r1_on, _ = qa._evaluate_regime_at(p, 1, "adaptive_alpha", params, prev_regime="risk_on")
+        self.assertEqual(r1_off, "risk_off")
+        self.assertEqual(r1_on, "risk_on")
+        self.assertEqual(qa._regime_exposure_scale(p, 1, "adaptive_alpha", params), 0.60)
+        # t=2: RSRS=-0.25 < -0.05 且低于 MA20 -> 仍在迟滞带内保持 risk_off
+        r2, _ = qa._evaluate_regime_at(p, 2, "adaptive_alpha", params, prev_regime="risk_off")
+        self.assertEqual(r2, "risk_off")
+        # t=3: 站上 MA20 且 RSRS=-0.30 > -0.40 -> 企稳恢复 risk_on
+        r3, _ = qa._evaluate_regime_at(p, 3, "adaptive_alpha", params, prev_regime="risk_off")
+        self.assertEqual(r3, "risk_on")
+        # t=4: RSRS=-0.02 >= -0.05 -> 亦恢复 risk_on
+        r4, _ = qa._evaluate_regime_at(p, 4, "adaptive_alpha", params, prev_regime="risk_off")
+        self.assertEqual(r4, "risk_on")
+
+        # quant_v2 trend 模式：中线 60 日稳步趋势股（即使近 5 日轻微回踩）应领先于 60 日弱势+5 日脉冲股
+        steady_60 = [round(50.0 * (1.0045 ** i), 2) for i in range(65)]
+        steady_60[-3:] = [round(steady_60[-4] * m, 2) for m in (0.995, 0.992, 0.994)]
+        weak_spike = [round(70.0 * (0.996 ** i), 2) for i in range(60)] + [
+            round(70.0 * (0.996 ** 59) * m, 2) for m in (1.01, 1.03, 1.05, 1.07, 1.09)
+        ]
+        b_steady = _build_bars_from_closes(steady_60, spread_pct=0.008)
+        b_spike = _build_bars_from_closes(weak_spike, spread_pct=0.008)
+        s_steady_tr = quant_v2.score_stock_with_bars(_detail_from_bars("sh.600401", "中线稳健股", b_steady), b_steady, mode="trend")
+        s_spike_tr = quant_v2.score_stock_with_bars(_detail_from_bars("sh.600402", "弱势急拉股", b_spike), b_spike, mode="trend")
+        self.assertGreater(s_steady_tr["total_score"], s_spike_tr["total_score"])
+
+        # 中线乖离 ~14.5%（介于 13% 与 16% 之间）且 RSI=72：swing 判为乖离过热，trend 保留趋势主升不误判过热
+        base_seq = [round(100.0 + i * 0.15, 2) for i in range(55)]
+        tail_seq = [round(base_seq[-1] * (1.018 ** k), 2) for k in range(1, 13)]
+        b_mid = _build_bars_from_closes(base_seq + tail_seq, spread_pct=0.006)
+        b_mid[-1]["rsi14"] = 72.0
+        d_mid = _detail_from_bars("sh.600403", "中线强势股", b_mid)
+        sc_sw = quant_v2.score_stock_with_bars(d_mid, b_mid, mode="swing")
+        sc_tr = quant_v2.score_stock_with_bars(d_mid, b_mid, mode="trend")
+        self.assertGreater(sc_sw["metrics_ext"]["bias20_pct"], 13.0)
+        self.assertLess(sc_sw["metrics_ext"]["bias20_pct"], 16.0)
+        self.assertEqual(sc_sw["setup_tag"], "乖离过热")
+        self.assertNotEqual(sc_tr["setup_tag"], "乖离过热")
+        self.assertGreater(sc_tr["dimensions"]["momentum"], sc_sw["dimensions"]["momentum"])
+
+    def test_bull_to_bear_chandelier_and_graded_regime_suppress_drawdown(self):
+        """牛转熊急跌 + 震荡分化三阶段实证（50 万主流本金）：adaptive_alpha 吊灯锁利与分级风控显著压低最大回撤并保持零未来函数。"""
+        with patch.object(qa, "_resolve_panel", return_value=self.panel):
+            aa_bt = qa.run_portfolio_backtest(
+                self.db, "adaptive_alpha", pool="hs300", initial_cash=500_000.0
+            )
+            # 对照组：关闭大盘风控的简单动量（steady_momentum market_filter=False）与多因子静态持有（multifactor_core）
+            mom_no_filter = qa.run_portfolio_backtest(
+                self.db,
+                "steady_momentum",
+                pool="hs300",
+                params={"market_filter": False},
+                initial_cash=500_000.0,
+            )
+            mf_bt = qa.run_portfolio_backtest(
+                self.db, "multifactor_core", pool="hs300", initial_cash=500_000.0
+            )
+
+        # 验证三阶段确实触发了分级控仓（0.0 空仓避险 与 0.60 震荡防守）
+        params_aa = qa.normalize_strategy_params("adaptive_alpha")
+        scales = {
+            qa._regime_exposure_scale(self.panel, t, "adaptive_alpha", params_aa)
+            for t in range(62, len(self.panel.dates))
+        }
+        self.assertIn(1.0, scales)
+        self.assertIn(0.60, scales)
+        self.assertIn(0.0, scales)
+
+        # adaptive_alpha 在牛转熊急跌段有效控制回撤，显著优于无风控动量与静态多因子
+        self.assertLess(aa_bt["max_drawdown_pct"], mom_no_filter["max_drawdown_pct"])
+        self.assertLess(aa_bt["max_drawdown_pct"], mf_bt["max_drawdown_pct"])
+        self.assertGreater(aa_bt["sharpe_ratio"], mom_no_filter["sharpe_ratio"])
+        self.assertGreater(aa_bt["total_return_pct"], mom_no_filter["total_return_pct"])
+
+        # 严格零未来函数校验：扰动最后 20 个交易日后，截断日前所有历史收益曲线逐日完全一致
+        shocked_panel = _build_multi_regime_panel(190)
+        for s in shocked_panel.series.values():
+            for i in range(170, 190):
+                s.open[i] = round(s.open[i] * 0.62, 2)
+                s.high[i] = round(s.high[i] * 0.62, 2)
+                s.low[i] = round(s.low[i] * 0.62, 2)
+                s.close[i] = round(s.close[i] * 0.62, 2)
+                s.adj_open[i] = s.open[i]
+                s.adj_high[i] = s.high[i]
+                s.adj_low[i] = s.low[i]
+                s.adj_close[i] = s.close[i]
+            qa._build_series_prefixes(s)
+        shocked_panel.rsrs_mod, shocked_panel.bench_ma20, shocked_panel.bench_ma60 = qa._compute_benchmark_regime(
+            shocked_panel.series[qa.BENCHMARK_CODE], 190
+        )
+        qa.invalidate_quant_caches()
+        with patch.object(qa, "_resolve_panel", return_value=shocked_panel):
+            aa_shock = qa.run_portfolio_backtest(
+                self.db, "adaptive_alpha", pool="hs300", initial_cash=500_000.0
+            )
+        cutoff = self.panel.dates[168]
+        self.assertEqual(
+            [p for p in aa_bt["equity_curve"] if p["date"] <= cutoff],
+            [p for p in aa_shock["equity_curve"] if p["date"] <= cutoff],
+        )
+
+    def test_quant_overview_recommendations_and_capital_query_param(self):
+        """get_quant_overview 与 HTTP /api/v2/quant/overview?capital=... 面向 20 万+ 输出大盘温度与前 2 主力策略，无微本金席位字段、无 NaN/Inf。"""
+        feed = QuantFakeFeed()
+        ov_200k = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {"capital": "200000"}, {}, feed=feed)
+        ov_500k = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {"capital": "500000"}, {}, feed=feed)
+        ov_1m = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {"capital": "1000000"}, {}, feed=feed)
+        ov_default = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=feed)
+
+        # 严格 JSON 无 NaN/Inf 验证
+        for payload in (ov_200k, ov_500k, ov_1m, ov_default):
+            serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            self.assertTrue(serialized)
+
+        self.assertEqual(len(ov_500k["strategies"]), 8)
+        self.assertEqual(ov_500k["strategies"][0]["id"], "adaptive_alpha")
+
+        # 默认参考本金 50 万，档位收敛为 20万 / 50万 / 100万
+        rec_default = ov_default["recommendations"]
+        self.assertEqual(rec_default["reference_capital"], 500_000.0)
+        self.assertEqual(rec_default["reference_tier"], "500000")
+        self.assertEqual(rec_default["tiers"], [200_000, 500_000, 1_000_000])
+        self.assertEqual(ov_200k["recommendations"]["reference_capital"], 200_000.0)
+        self.assertEqual(ov_200k["recommendations"]["reference_tier"], "200000")
+        self.assertEqual(ov_500k["recommendations"]["reference_tier"], "500000")
+        self.assertEqual(ov_1m["recommendations"]["reference_tier"], "1000000")
+
+        featured_ids_by_capital = []
+        for payload in (ov_200k, ov_500k, ov_1m, ov_default):
+            rec = payload["recommendations"]
+            self.assertNotIn("by_capital", rec)
+            self.assertNotIn("top_picks", rec)
+            self.assertNotIn("capital_fit", rec)
+            weather = rec["market_weather"]
+            self.assertIn(weather["code"], ("bull_attack", "range_selective", "bear_defensive"))
+            self.assertTrue(weather["label"])
+            self.assertTrue(weather["summary"])
+            self.assertEqual(len(rec["featured"]), 2)
+            self.assertEqual([f["badge"] for f in rec["featured"]], ["当前行情首选", "稳健底仓搭配"])
+            strategy_ids = {c["id"] for c in payload["strategies"]}
+            for item in rec["featured"]:
+                self.assertIn(item["strategy_id"], strategy_ids)
+                self.assertTrue(item["name"])
+                self.assertTrue(item["reason"])
+                self.assertIn("夏普", item["reason"])
+                for metric_key in ("sharpe_ratio", "calmar_ratio", "max_drawdown_pct"):
+                    self.assertIsInstance(item[metric_key], (int, float))
+                    self.assertTrue(math.isfinite(item[metric_key]))
+            featured_ids_by_capital.append([f["strategy_id"] for f in rec["featured"]])
+        # 20万+ 导览不再按本金凑手数分档，不同参考本金给出的主力策略一致
+        for ids in featured_ids_by_capital[1:]:
+            self.assertEqual(ids, featured_ids_by_capital[0])
+
+        # 每张策略卡保留简洁 plain_guide，不再暴露一手门槛/不可买席位等微本金字段
+        for card in ov_500k["strategies"]:
+            self.assertIn("plain_guide", card)
+            self.assertEqual(set(card["plain_guide"]), {"suitable_for", "market_fit", "risk_level"})
+            for k in ("suitable_for", "market_fit", "risk_level"):
+                self.assertTrue(card["plain_guide"][k])
+            self.assertNotIn("capital_fit", card)
+            self.assertNotIn("_refill_tier_slots", card)
+        dumped = json.dumps(ov_500k, ensure_ascii=False, allow_nan=False)
+        for legacy in ("capital_fit", "_refill_tier_slots", "min_lot_floor", "executable_slots", "by_capital"):
+            self.assertNotIn(legacy, dumped)
+        for removed in (
+            "_compute_strategy_capital_fit",
+            "_allocate_affordable_candidates",
+            "_select_affordable_candidates",
+            "_refill_tier_slots",
+        ):
+            self.assertFalse(hasattr(qa, removed), removed)
+
+        # 合成策略卡：验证大盘温度三种状态与 featured 排序/徽章/白话理由
+        synthetic_cards = [
+            {
+                "id": "multifactor_core",
+                "name": "多因子截面合成（机构均衡）",
+                "category": "全天候多因子",
+                "asset_class": "stock",
+                "available": True,
+                "default_params": {"max_positions": 5, "single_cap_pct": 20.0},
+                "metrics": {"sharpe_ratio": 1.1, "calmar_ratio": 0.9, "max_drawdown_pct": 12.0, "regime": "risk_on", "regime_note": "多头常态运行"},
+                "current_signals": [],
+            },
+            {
+                "id": "adaptive_alpha",
+                "name": "全天候自适应阿尔法",
+                "category": "旗舰全天候",
+                "asset_class": "stock",
+                "available": True,
+                "default_params": {"max_positions": 5, "single_cap_pct": 24.0},
+                "metrics": {"sharpe_ratio": 1.4, "calmar_ratio": 1.3, "max_drawdown_pct": 8.0, "regime": "risk_on", "regime_note": "多头趋势共振（目标总仓位 100%）"},
+                "current_signals": [],
+            },
+        ]
+        synth_rec = qa.build_quant_recommendations(synthetic_cards)
+        self.assertEqual(synth_rec["reference_capital"], 500_000.0)
+        self.assertEqual(synth_rec["reference_tier"], "500000")
+        self.assertEqual(synth_rec["tiers"], [200_000, 500_000, 1_000_000])
+        self.assertEqual(synth_rec["market_weather"]["code"], "bull_attack")
+        self.assertEqual([f["strategy_id"] for f in synth_rec["featured"]], ["adaptive_alpha", "multifactor_core"])
+        self.assertEqual([f["badge"] for f in synth_rec["featured"]], ["当前行情首选", "稳健底仓搭配"])
+        self.assertTrue(all("多头进攻" in f["reason"] for f in synth_rec["featured"]))
+        self.assertNotIn("by_capital", synth_rec)
+
+        cards_60 = [dict(c) for c in synthetic_cards]
+        cards_60[1] = dict(
+            cards_60[1],
+            metrics=dict(cards_60[1]["metrics"], regime_note="RSRS=+0.10 · 震荡防守控仓（目标总仓位 60%）"),
+        )
+        rec_60 = qa.build_quant_recommendations(cards_60, reference_capital=200_000.0)
+        self.assertEqual(rec_60["market_weather"]["code"], "range_selective")
+        self.assertEqual(rec_60["reference_tier"], "200000")
+
+        cards_bear = [dict(c) for c in synthetic_cards]
+        cards_bear[1] = dict(
+            cards_bear[1],
+            metrics=dict(cards_bear[1]["metrics"], regime="risk_off", regime_note="大盘风控避险（RSRS=-0.80 < -0.60，空仓防守）"),
+        )
+        rec_bear = qa.build_quant_recommendations(cards_bear, reference_capital=1_000_000.0)
+        self.assertEqual(rec_bear["market_weather"]["code"], "bear_defensive")
+        self.assertEqual(rec_bear["reference_tier"], "1000000")
+
+        empty_rec = qa.build_quant_recommendations([])
+        self.assertEqual(empty_rec["market_weather"]["code"], "range_selective")
+        self.assertEqual(empty_rec["featured"], [])
+
+        with self.assertRaises(ValueError):
+            qa.build_quant_recommendations(synthetic_cards, reference_capital=0.0)
+
+        # HTTP 外部入参校验：非法 capital 拒绝
+        for bad_cap in ("abc", "0", "-100", "nan", "inf", "500"):
+            with self.subTest(bad_cap=bad_cap), self.assertRaises(ValueError):
+                live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {"capital": bad_cap}, {}, feed=feed)
+
+    def test_featured_ranking_uses_risk_adjusted_metrics_not_affordability(self):
+        """旧“席位完整度”反超路径已删除：低夏普高回撤策略不得凭信号数量或可买性反超优质策略。"""
+        bad_aa = {
+            "id": "adaptive_alpha",
+            "name": "全天候自适应阿尔法",
+            "category": "旗舰全天候",
+            "asset_class": "stock",
+            "available": True,
+            "default_params": {"max_positions": 5, "single_cap_pct": 24.0},
+            "metrics": {
+                "sharpe_ratio": -0.60,
+                "calmar_ratio": -0.50,
+                "max_drawdown_pct": 28.0,
+                "regime": "risk_on",
+                "regime_note": "多头趋势共振（目标总仓位 100%）",
+            },
+            "current_signals": [
+                {"code": "sh.601899", "name": "紫金矿业", "price": 20.0, "target_weight_pct": 20.0},
+            ],
+        }
+        strong_mf = {
+            "id": "multifactor_core",
+            "name": "多因子截面合成（机构均衡）",
+            "category": "全天候多因子",
+            "asset_class": "stock",
+            "available": True,
+            "default_params": {"max_positions": 5, "single_cap_pct": 20.0},
+            "metrics": {
+                "sharpe_ratio": 1.60,
+                "calmar_ratio": 1.40,
+                "max_drawdown_pct": 7.0,
+                "regime": "risk_on",
+                "regime_note": "多头常态运行",
+            },
+            "current_signals": [
+                {"code": f"sh.60030{i}", "name": f"稳健股{i}", "price": 25.0 + i * 2.0, "target_weight_pct": 20.0}
+                for i in range(1, 6)
+            ],
+        }
+
+        rec = qa.build_quant_recommendations([bad_aa, strong_mf], reference_capital=500_000.0)
+        self.assertEqual(rec["market_weather"]["code"], "bull_attack")
+        self.assertEqual([f["strategy_id"] for f in rec["featured"]], ["multifactor_core", "adaptive_alpha"])
+        self.assertEqual(rec["featured"][0]["badge"], "当前行情首选")
+        self.assertEqual(rec["featured"][1]["badge"], "稳健底仓搭配")
+        for legacy in ("by_capital", "top_picks", "capital_fit"):
+            self.assertNotIn(legacy, rec)
+
+    def test_quant_auto_single_stock_nan_inf_never_poisons_cross_section(self):
+        """三轮复审阻塞 3 回归：单股 roe/pe/close/volume=NaN/Inf 不得污染 _zscore_map 截面、面板构建或策略排名。"""
+        # 1. _zscore_map 直接防毒校验：混入 nan / +inf / -inf 不改变其余有效股票的 Z-Score
+        clean_raw = {f"sh.6000{i:02d}": float(i * i + 2 * i) for i in range(1, 11)}
+        z_clean = qa._zscore_map(clean_raw)
+        poisoned_raw = dict(
+            clean_raw,
+            **{"sh.600091": float("nan"), "sh.600092": float("inf"), "sh.600093": float("-inf")},
+        )
+        z_poisoned = qa._zscore_map(poisoned_raw)
+        for k, v in z_clean.items():
+            self.assertAlmostEqual(z_poisoned[k], v, places=12)
+        for bad_k in ("sh.600091", "sh.600092", "sh.600093"):
+            self.assertEqual(z_poisoned[bad_k], 0.0)
+
+        # 2. _build_panel_from_charts + _score_universe_at + run_portfolio_backtest 防毒测试
+        n_days = 95
+        days = _weekdays("2026-01-05", n_days)
+
+        def _make_chart(start_px: float, drift: float, pe: float, pb: float, roe: float) -> list[dict]:
+            rows = []
+            px = start_px
+            for i, d in enumerate(days):
+                prev = px
+                px = round(max(2.0, prev * (1.0 + drift + math.sin(i * 0.4) * 0.006)), 2)
+                rows.append(
+                    {
+                        "date": d,
+                        "open": round((prev + px) * 0.5, 2),
+                        "high": round(max(prev, px) * 1.012, 2),
+                        "low": round(min(prev, px) * 0.988, 2),
+                        "close": px,
+                        "previous_close": prev,
+                        "volume": 200_000.0,
+                        "turnover_rate": 1.8,
+                        "pe_ttm": pe,
+                        "pb": pb,
+                        "roe": roe,
+                        "tradable": True,
+                        "price_basis": "raw",
+                    }
+                )
+            return rows
+
+        charts_clean: dict[str, tuple[str, list[dict], dict]] = {
+            qa.BENCHMARK_CODE: ("沪深300ETF", _make_chart(4.0, 0.0025, 0.0, 0.0, 0.0), {}),
+        }
+        for idx in range(1, 7):
+            code = f"sh.6001{idx:02d}"
+            charts_clean[code] = (
+                f"优质股{idx}",
+                _make_chart(18.0 + idx * 3.0, 0.002 + idx * 0.0004, 12.0 + idx * 2.0, 1.8 + idx * 0.25, 14.0 + idx * 2.0),
+                {"pe_dynamic": 12.0 + idx * 2.0, "pb": 1.8 + idx * 0.25, "roe": 14.0 + idx * 2.0},
+            )
+
+        # 注入 3 类脏数据股：单股 roe=nan（须回退 pb/pe*100）、单股 pe=nan+roe=inf、单股 close=inf+volume=nan
+        charts_dirty = {k: (nm, [dict(b) for b in bars], dict(meta)) for k, (nm, bars, meta) in charts_clean.items()}
+        # 股 1：最新一日 roe=nan（有合法 pe/pb，应平稳回退 (pb/pe)*100 而非污染截面）
+        charts_dirty["sh.600101"][1][-1]["roe"] = float("nan")
+        charts_dirty["sh.600101"][2]["roe"] = float("nan")
+        # 额外脏股 A：pe=nan, roe=inf
+        dirty_a_bars = _make_chart(22.0, 0.003, 15.0, 2.0, 18.0)
+        dirty_a_bars[-1]["pe_ttm"] = float("nan")
+        dirty_a_bars[-1]["roe"] = float("inf")
+        charts_dirty["sh.600901"] = ("坏PE股", dirty_a_bars, {"pe_dynamic": float("nan"), "pb": 2.0, "roe": float("inf")})
+        # 额外脏股 B：close=inf, volume=nan（不可判为 tradable=True）
+        dirty_b_bars = _make_chart(25.0, 0.003, 14.0, 2.1, 16.0)
+        dirty_b_bars[-1]["close"] = float("inf")
+        dirty_b_bars[-1]["volume"] = float("nan")
+        charts_dirty["sh.600902"] = ("坏价量股", dirty_b_bars, {"pe_dynamic": 14.0, "pb": 2.1, "roe": 16.0})
+
+        panel_dirty = qa._build_panel_from_charts(charts_dirty, bench_code=qa.BENCHMARK_CODE, data_source="unit_dirty")
+        last_t = n_days - 1
+        # 验证 roe=nan 成功回退 (pb/pe)*100 且坏价量股被判为不可交易
+        s101 = panel_dirty.series["sh.600101"]
+        self.assertIsNotNone(s101.roe[last_t])
+        self.assertTrue(math.isfinite(s101.roe[last_t]))
+        self.assertAlmostEqual(s101.roe[last_t], (s101.pb[last_t] / s101.pe[last_t]) * 100.0, places=6)
+        self.assertFalse(panel_dirty.series["sh.600902"].tradable[last_t])
+
+        for strat_id in ("adaptive_alpha", "multifactor_core", "low_vol_value"):
+            params = qa.normalize_strategy_params(strat_id)
+            _, _, scored = qa._score_universe_at(panel_dirty, last_t, strat_id, params)
+            self.assertGreaterEqual(len(scored), 5)
+            scored_codes = {item["code"] for item in scored}
+            self.assertNotIn("sh.600901", scored_codes)
+            self.assertNotIn("sh.600902", scored_codes)
+            for item in scored:
+                self.assertTrue(math.isfinite(item["score"]))
+                self.assertNotIn("nan", item["reason"].lower())
+                self.assertNotIn("inf", item["reason"].lower())
+
+        with patch.object(qa, "_resolve_panel", return_value=panel_dirty):
+            for strat_id in ("adaptive_alpha", "multifactor_core"):
+                bt = qa.run_portfolio_backtest(self.db, strat_id, pool="hs300", initial_cash=500_000.0)
+                self.assertTrue(json.dumps(bt, ensure_ascii=False, allow_nan=False))
+
+        # 3. 直接在内存面板注入单股 roe=nan / pe=nan / adj_close=inf，校验 _score_universe_at 仍零污染
+        mem_panel = _build_multi_regime_panel(190)
+        t_check = 100
+        mem_panel.series["sh.601899"].roe[t_check] = float("nan")
+        mem_panel.series["sh.600900"].pe[t_check] = float("nan")
+        mem_panel.series["sh.600036"].adj_close[t_check] = float("inf")
+        for strat_id in ("adaptive_alpha", "multifactor_core", "low_vol_value", "rsrs_timing", "steady_momentum"):
+            params = qa.normalize_strategy_params(strat_id)
+            _, _, ranked = qa._score_universe_at(mem_panel, t_check, strat_id, params)
+            self.assertTrue(all(math.isfinite(x["score"]) for x in ranked))
+            self.assertTrue(all("nan" not in x["reason"].lower() for x in ranked))
+            self.assertNotIn("sh.600036", {x["code"] for x in ranked})
+
+        # 4. _stream_research_panel_from_cursor 游标含 Python NaN/Inf 时清洗为 None 且不置 tradable=True
+        class _FakeCursor:
+            def __init__(self, rows):
+                self._rows = list(rows)
+
+            def __iter__(self):
+                return iter(self._rows)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def close(self):
+                pass
+
+        stream_days = _weekdays("2026-01-05", 65)
+        bar_rows = []
+        for i, d in enumerate(stream_days):
+            px = round(10.0 + i * 0.1, 2)
+            bar_rows.append((qa.BENCHMARK_CODE, d, px, px + 0.1, px - 0.1, px, px, px, 100000.0, 1.0, None, None, 1, 0, 1.0, 1e6))
+            if i == 64:
+                # 末日注入 close=inf、pe=nan、volume=nan、back_adjust_factor=inf
+                bar_rows.append(("sh.600036", d, 20.0, 21.0, 19.0, float("inf"), 20.0, float("nan"), float("nan"), float("inf"), float("nan"), 2.0, 1, 0, float("inf"), float("nan")))
+            else:
+                bar_rows.append(("sh.600036", d, 20.0, 21.0, 19.0, 20.5, 20.0, 20.5, 100000.0, 1.5, 12.0, 1.8, 1, 0, 1.0, 2e6))
+
+        def _exec_raw(sql: str):
+            if "SELECT DISTINCT date" in sql:
+                return _FakeCursor([(d,) for d in stream_days])
+            return _FakeCursor(bar_rows)
+
+        streamed = qa._stream_research_panel_from_cursor(
+            _exec_raw,
+            table_prefix="",
+            has_securities=False,
+            has_member_tables=False,
+            has_amount=True,
+            data_source="unit_stream",
+            revision="rev1",
+        )
+        self.assertIsNotNone(streamed)
+        s36 = streamed.series["sh.600036"]
+        self.assertFalse(s36.tradable[64])
+        self.assertIsNone(s36.close[64])
+        self.assertIsNone(s36.adj_close[64])
+        self.assertIsNone(s36.adj_open[64])
+        self.assertIsNone(s36.pe[64])
+        self.assertIsNone(s36.roe[64])
+        self.assertIsNone(s36.turnover[64])
+        self.assertIsNone(s36.amount[64])
+
+
+if __name__ == "__main__":
+    unittest.main()

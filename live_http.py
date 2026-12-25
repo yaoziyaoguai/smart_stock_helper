@@ -27,24 +27,16 @@ import plan_reminders
 import personal_records
 import db_backend
 import guanshi as app
-import live_ledger
-import live_model
-import live_pools
 import live_research
 import llm_provider
-import local_planner
 import market_feed
 import quant_auto
 import scheduler_health
 import screener
 import workbench_v2
 
-SYMBOL = re.compile(r"(?:sh|sz)\.[0-9]{6}")
 _RE_LLM_PROVIDER_DEL = re.compile(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]{0,39}")
-_RE_DECISION_ACK = re.compile(r"/api/decisions/[0-9]+/ack")
-_RE_WATCHLIST_DEL = re.compile(r"/api/watchlist/(?:sh|sz)\.[0-9]{6}")
-_RE_ORDER_CANCEL = re.compile(r"/api/orders/[0-9]+/cancel")
-ASSETS = frozenset("""index.html app.css app.js challenger.js data.css data.js discover-chart.js lab.css lab.js paper.css paper.js quant.js research.css research.js watch.css watch.js live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js hithink_view.js hithink_portfolio.js hithink_portfolio.css hithink_research.js hithink_research.css selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
+ASSETS = frozenset("""app.css live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js hithink_view.js hithink_portfolio.js hithink_portfolio.css hithink_research.js hithink_research.css selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 GZIP_MIN_BYTES = 512
 _TIMED_READS = frozenset({"/api/v2/bootstrap", "/api/v2/stock", "/api/v2/screener", "/api/v2/review"})
@@ -233,24 +225,11 @@ class _SessionAuthCache:
         return settings
 
 
-def horizon_value(value):
-    if str(value) not in {"5", "20", "120"}:
-        raise ValueError("观察期应为 5、20 或 120 个交易日")
-    return int(value)
-
-
 def string_field(body, key):
     value = body.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"请提供有效的 {key}")
     return value.strip()
-
-
-def find_stock(snapshot, code):
-    result = next((s for s in snapshot["stocks"] if s["code"] == code), None)
-    if result is None:
-        raise app.NotFound("该股票不在这一天的名单内")
-    return result
 
 
 def _require_admin(user, *, require_signed_in: bool = False):
@@ -663,7 +642,10 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         import selection_lab
         return selection_lab.compare(db, body, feed)
     if path == "/api/v2/quant/overview" and method == "GET":
-        return quant_auto.get_quant_overview(db, feed=feed)
+        raw_cap = _opt_float_q(query, "capital")
+        if raw_cap is not None and not (1_000.0 <= raw_cap <= 100_000_000.0):
+            raise ValueError("参考本金 capital 须在 1000 至 1 亿之间")
+        return quant_auto.get_quant_overview(db, feed=feed, capital=raw_cap)
     if path == "/api/v2/quant/backtest" and method == "POST":
         raw_lb = body.get("lookback_days")
         if raw_lb is not None and (type(raw_lb) is not int or raw_lb < 40):
@@ -792,181 +774,6 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None,
         return app.daily_health(db, day)
     if path == "/api/research/status" and method == "GET":
         return live_research.status(live_research.research_path(db))
-    if path == "/api/research/model" and method == "POST":
-        _require_admin(user)
-        return live_research.record_scores(db, body)
-    if path in {"/api/research/model", "/api/research/model-bundle", "/api/research/walk-forward", "/api/research/scorecard"} and method == "GET":
-        day = app.iso_day(query.get("date"))
-        horizon = horizon_value(query.get("horizon", "20"))
-        if path.endswith("-bundle"):
-            return live_research.model_bundle(db, day, horizon)
-        if path.endswith("/walk-forward"):
-            return live_research.walk_forward(db, day, horizon)
-        if path.endswith("/scorecard"):
-            start = app.iso_day(query["start"]) if "start" in query and query["start"] else None
-            return live_research.scorecard(db, day, horizon, start=start)
-        return live_research.model_result(db, day, horizon, query.get("id"))
-    latest = app.latest(db)
-    if path == "/api/subscriptions" and method in {"GET","POST"}:
-        if method == "POST":
-            name = string_field(body,"name")
-            enabled = body.get("enabled")
-            if not isinstance(enabled,bool):
-                raise ValueError("请指定开启或关闭订阅")
-            if enabled:
-                known = name == "沪深300" or db.execute("SELECT 1 FROM list_versions WHERE name=? UNION SELECT 1 FROM pool_archives WHERE name=? LIMIT 1",(name,name)).fetchone()
-                if not known:
-                    raise ValueError("未找到所选名单")
-                db.execute("INSERT INTO subscriptions(name) VALUES(?) ON CONFLICT(name) DO NOTHING",(name,))
-            else:
-                db.execute("DELETE FROM subscriptions WHERE name=?",(name,))
-        return {"names":[r[0] for r in db.execute("SELECT name FROM subscriptions ORDER BY name")]}
-    if path == "/api/pools" and method == "GET":
-        day = query.get("date", latest)
-        result = live_pools.pool_summary(db, app.iso_day(day)) if day is not None else {"pools":[]}
-        result["configured"] = [dict(r) for r in db.execute("SELECT name,MAX(starts) AS effective_date FROM list_versions GROUP BY name ORDER BY name")]
-        return result
-    if path == "/api/pools" and method == "POST":
-        _require_admin(user)
-        return app.enable_pool(db,string_field(body,"name"),string_field(body,"effective_date"),string_field(body,"csv"))
-    if path == "/api/changes" and method == "GET":
-        day = query.get("date", latest)
-        if day is None:
-            return {"date":None,"prior_date":None,"items":[],"description":"等待首份归档"}
-        return app.personal_changes(db, app.iso_day(day))
-    if path == "/api/watchlist" and method == "GET":
-        return {"items": [dict(r) for r in db.execute("SELECT * FROM watchlist ORDER BY added_date DESC,code")]}
-    if path == "/api/decisions" and method == "GET":
-        day = app.iso_day(query["date"]) if "date" in query and query["date"] else None
-        return app.decision_journal(db, as_of=day)
-    if path == "/api/decisions" and method == "POST":
-        if latest is None:
-            raise app.NotFound("还没有已归档的真实日报")
-        day = app.iso_day(body["report_date"] if "report_date" in body and body["report_date"] else latest)
-        code = string_field(body, "code")
-        horizon = horizon_value(body["horizon"] if "horizon" in body else 20)
-        stance = string_field(body, "stance")
-        reason_tag = string_field(body, "reason_tag")
-        note = body["note"] if "note" in body and body["note"] is not None else ""
-        with app.transaction(db):
-            return app.save_decision_note(
-                db, report_date=day, code=code, horizon=horizon,
-                stance=stance, reason_tag=reason_tag, note=note,
-            )
-    if method == "POST" and _RE_DECISION_ACK.fullmatch(path):
-        with app.transaction(db):
-            return app.ack_decision_note(db, int(path.split("/")[3]))
-    if method == "DELETE" and _RE_WATCHLIST_DEL.fullmatch(path):
-        db.execute("DELETE FROM watchlist WHERE code=?", (path.rsplit("/", 1)[1],))
-        return {"removed": True}
-    if path == "/api/allocation" and method == "GET":
-        return app.allocation(db, horizon_value(query.get("horizon","20")), through=query.get("date"))
-    if path == "/api/model" and method == "GET" and latest is not None:
-        return live_model.get_challenger(db, app.iso_day(query.get("date", latest)), horizon_value(query.get("horizon","20")))
-    if path == "/api/model" and method == "POST":
-        _require_admin(user)
-        with app.transaction(db):
-            return live_model.import_challenger(db, body)
-    if path == "/api/training" and method == "GET" and latest is not None:
-        return live_model.training_csv(db, app.iso_day(query.get("date", latest)))
-    if path == "/api/account" and method == "GET":
-        if "date" in query and query["date"]:
-            req_day = app.iso_day(query["date"])
-            if latest is None or req_day != latest:
-                raise ValueError(f"手动模拟账户仅提供最新日状态（当前最新归档为 {latest}），不支持按历史日期 {req_day} 查询以免混入后续委托")
-        return live_ledger.account(db, app.get_blob(db, latest, "snapshot") if latest else None)
-    if path == "/api/corporate-actions" and method == "GET":
-        return {"items": live_ledger.list_corporate_actions(db)}
-    if path == "/api/corporate-actions" and method == "POST":
-        snap = app.get_blob(db, latest, "snapshot") if latest else None
-        with app.transaction(db):
-            return live_ledger.record_corporate_action(db, body, snap)
-    if path in {"/api/backtest","/api/auto"} and method == "GET":
-        horizon = horizon_value(query.get("horizon", "20"))
-        if path.endswith("backtest"):
-            return app.summary(db, horizon, through=query.get("date"),
-                               method=query.get("method", "momentum"), start=query.get("start"))
-        return live_ledger.auto_summary(db, horizon)
-    if method == "POST" and _RE_ORDER_CANCEL.fullmatch(path):
-        with app.transaction(db):
-            return live_ledger.cancel_order(db, int(path.split("/")[3]))
-    if path.startswith("/api/reports/") and method == "GET":
-        return app.get_blob(db, app.iso_day(path.rsplit("/", 1)[1]), "report")
-    if latest is None:
-        raise app.NotFound("还没有已归档的真实日报")
-    if path == "/api/digest" and method == "GET":
-        day = app.iso_day(query.get("date", latest))
-        horizon = horizon_value(query.get("horizon", "20"))
-        return app.report_digest(db, day, horizon)
-    if path == "/api/portfolio-preview" and method == "GET":
-        day = app.iso_day(query.get("date", latest))
-        horizon = horizon_value(query.get("horizon", "20"))
-        code = query["code"].strip() if "code" in query and query["code"].strip() else None
-        if code is not None and not SYMBOL.fullmatch(code):
-            raise ValueError("请提供有效的证券代码")
-        qty = None
-        if "quantity" in query and query["quantity"].strip():
-            raw_qty = query["quantity"].strip()
-            if not raw_qty.isdigit() or int(raw_qty) <= 0:
-                raise ValueError("预演股数须为正整数")
-            qty = int(raw_qty)
-        return app.portfolio_preview(db, day, horizon, code=code, quantity=qty)
-    if path.startswith("/api/finance/") and method == "GET":
-        day = app.iso_day(query.get("date", latest))
-        code = path.rsplit("/", 1)[1]
-        find_stock(app.get_blob(db, day, "snapshot"), code)
-        return app.finance_info(db, code, day)
-    if path.startswith("/api/stocks/") and method == "GET":
-        day = app.iso_day(query.get("date", latest))
-        snapshot = app.get_blob(db, day, "snapshot")
-        stock = find_stock(snapshot, path.rsplit("/", 1)[1])
-        return dict(stock, date=day, market_dates=snapshot["market_dates"])
-    if path == "/api/export" and method == "GET":
-        return app.export_csv(app.get_blob(db, app.iso_day(query.get("date", latest)), "snapshot"))
-    if path == "/api/ask" and method == "POST":
-        question = string_field(body, "question")
-        if len(question) > 500:
-            raise ValueError("研究问题最多 500 个字符")
-        day = app.iso_day(body.get("date", latest))
-        from live_agent import research_answer
-        report = app.get_blob(db, day, "report")
-        term = horizon_value(body.get("horizon", 20))
-        if model is not None:
-            return local_planner.model_answer(
-                db, model, report, term, question, body.get("code"), body.get("context"), user=user
-            )
-        active_provider = llm_provider.get_active_provider(llm_provider.db_config_path(db))
-        if active_provider is not None:
-            return local_planner.provider_answer(
-                db, active_provider, report, term, question, body.get("code"), body.get("context"), user=user
-            )
-        return research_answer(db, report, term, question, body.get("code"), body.get("context"))
-    if path == "/api/watchlist" and method == "POST":
-        code = string_field(body, "code")
-        day = app.iso_day(body.get("date", latest))
-        horizon = horizon_value(body.get("horizon", 20))
-        report = app.get_blob(db, day, "report")
-        row = next((r for r in report["rankings"][str(horizon)] if r["code"] == code), None)
-        if row is None:
-            raise ValueError("该股在所选报告与期限下没有可保存的判断")
-        db.execute("INSERT INTO watchlist VALUES(?,?,?,?,?) ON CONFLICT(code) DO NOTHING",
-                   (code, row["name"], day, horizon, row["reason"]))
-        return dict(db.execute("SELECT * FROM watchlist WHERE code=?", (code,)).fetchone())
-    if path == "/api/orders" and method == "POST":
-        code, side, day = (string_field(body, key) for key in ("code","side","report_date"))
-        quantity = body.get("quantity")
-        if not SYMBOL.fullmatch(code) or side not in {"buy","sell"} or type(quantity) is not int or quantity <= 0:
-            raise ValueError("请核对股票、委托方向和股数")
-        with app.transaction(db):
-            stamp = app.now()
-            current = app.latest(db)
-            if day != current or app.get_blob(db, day, "report")["mode"] != "forward":
-                raise ValueError("模拟委托需基于最新实时归档，在下一交易日开盘前提交；历史回放仅可研究")
-            if app.next_trade_date(db, day) is None:
-                raise ValueError("下一交易日历待确认，暂未开放模拟委托")
-            if not app.order_window(day, stamp, db=db):
-                raise ValueError("模拟委托需基于最新实时归档，在下一交易日开盘前提交；历史回放仅可研究")
-            return live_ledger.place_order(db, app.get_blob(db, day, "snapshot"), code, side, quantity, submitted_at=stamp.isoformat())
     raise app.NotFound("没有这个接口")
 
 
@@ -1411,25 +1218,6 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                     self.log_error("数据库连通性检查失败")
                     self.as_json(503, {"ok": False, "error": "数据库暂不可用"})
                 return
-            if url.path in {"/live_colab.ipynb", "/live_model.py"} and self.command == "GET":
-                cookie_hdr = self.headers.get("Cookie")
-                resolved_dl = session_cache.resolve_get(cookie_hdr)
-                if resolved_dl is not None:
-                    active_dl, user_dl = resolved_dl
-                else:
-                    with closing(app.connect(path)) as db:
-                        active_dl, user_dl = session_cache.query_and_store(db, cookie_hdr)
-                if active_dl and user_dl is None:
-                    self.redirect("/auth.html")
-                    return
-                filename = url.path[1:]
-                target_file = app.ROOT / filename
-                if not target_file.is_file():
-                    self.as_json(404, {"error": "文件不存在"})
-                    return
-                raw = target_file.read_bytes()
-                self.reply(200, raw, "application/octet-stream", download=filename)
-                return
             if not url.path.startswith("/api/"):
                 filename = "live.html" if url.path == "/" else url.path.lstrip("/")
                 if self.command != "GET" or filename not in ASSETS:
@@ -1477,9 +1265,6 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                             raise ValueError("提交内容须为 JSON")
                         size = int(self.headers.get("Content-Length", "0"))
                         max_bytes = {
-                            "/api/model": 512_000,
-                            "/api/pools": 512_000,
-                            "/api/research/model": 4_000_000,
                             "/api/v2/ai/chat": 32_768,
                             "/api/v2/account/import": 655_360,
                             "/api/v2/personal/preview": 655_360,
@@ -1564,16 +1349,11 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                     data = workbench_v2.send_test_alert_detached(
                         path, body, schema_name=alert_detached_schema
                     )
-                if url.path == "/api/research/model-bundle":
-                    self.reply(200, data, "application/zip", download="guanshi-research-model.zip")
-                elif isinstance(data, bytes):
-                    self.reply(200, data, "text/csv; charset=utf-8", download="guanshi-training.csv" if url.path == "/api/training" else "guanshi-prices.csv")
-                else:
-                    if isinstance(data, dict):
-                        gaps = _market_gaps(url.path, data)
-                        if gaps:
-                            log.warning("market_partial path=%s missing=%s", url.path, ",".join(gaps))
-                    self.as_json(200, data, timings=timings)
+                if isinstance(data, dict):
+                    gaps = _market_gaps(url.path, data)
+                    if gaps:
+                        log.warning("market_partial path=%s missing=%s", url.path, ",".join(gaps))
+                self.as_json(200, data, timings=timings)
             except (auth_service.RateLimitError, auth_service.QuotaExceededError) as exc:
                 if not body_consumed:
                     self.close_connection = True
@@ -1608,7 +1388,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 if not body_consumed:
                     self.close_connection = True
                 self.as_json(409, {"error": str(exc) or "数据状态冲突，请刷新后重试"})
-            except (local_planner.LocalModelError, llm_provider.ProviderError, market_feed.MarketDataError, db_backend.TenantWorkspaceError) as exc:
+            except (llm_provider.ProviderError, market_feed.MarketDataError, db_backend.TenantWorkspaceError) as exc:
                 if not body_consumed:
                     self.close_connection = True
                 if isinstance(exc, market_feed.MarketDataError):

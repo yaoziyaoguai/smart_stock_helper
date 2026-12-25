@@ -2877,9 +2877,21 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
             real_mf._cache.get_or_load(f"detail:{sym}", lambda v=qv: v, fresh_ttl=120.0, stale_ttl=300.0)
             ch = feed.stock_chart(sym, "day", 160)
             real_mf._cache.get_or_load(f"chart:{sym}:day:160", lambda v=ch: v, fresh_ttl=120.0, stale_ttl=300.0)
+            ch320 = feed.stock_chart(sym, "day", 320)
+            real_mf._cache.get_or_load(f"chart:{sym}:day:320", lambda v=ch320: v, fresh_ttl=120.0, stale_ttl=300.0)
             ev = market_feed.empty_stock_events(sym, "2026-03-18")
             ev["_all_ok"] = True
             real_mf._funda_cache.get_or_load(f"events:{sym}", lambda v=ev: v, fresh_ttl=1800.0, stale_ttl=3600.0)
+        bench_sym = quant_auto.BENCHMARK_CODE
+        if bench_sym not in feed.quotes:
+            ch_bench = {
+                "code": bench_sym,
+                "period": "day",
+                "trade_date": feed.trade_date,
+                "bars": feed.benchmark_bars(320),
+            }
+            real_mf._cache.get_or_load(f"chart:{bench_sym}:day:160", lambda v=ch_bench: v, fresh_ttl=120.0, stale_ttl=300.0)
+            real_mf._cache.get_or_load(f"chart:{bench_sym}:day:320", lambda v=ch_bench: v, fresh_ttl=120.0, stale_ttl=300.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             db_a_path = Path(tmp) / "tenant_a.db"

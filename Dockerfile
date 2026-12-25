@@ -24,20 +24,17 @@ COPY --chown=guanshi:guanshi \
     db_backend.py \
     auth_service.py \
     live_http.py \
-    live_agent.py \
     live_ledger.py \
-    live_model.py \
-    live_pools.py \
     live_quant.py \
     live_research.py \
     live_universe.py \
     llm_provider.py \
-    local_planner.py \
     screener.py \
     market_feed.py \
     quant_v2.py \
     selection_lab.py \
     quant_auto.py \
+    wb_analytics.py \
     workbench_v2.py \
     action_center.py \
     ai_facts.py \
@@ -68,13 +65,10 @@ COPY --chown=guanshi:guanshi \
     hithink_report.html \
     provider_baostock.py \
     research_history.py \
-    research_model.py \
-    research_strategy.py \
-    live_colab.ipynb \
-    research_colab.ipynb \
     auth.html \
     auth.css \
     auth.js \
+    app.css \
     live.html \
     live.css \
     live.js \
@@ -86,22 +80,6 @@ COPY --chown=guanshi:guanshi \
     workspace.css \
     selection.js \
     periodic.js \
-    index.html \
-    app.css \
-    app.js \
-    challenger.js \
-    data.css \
-    data.js \
-    discover-chart.js \
-    lab.css \
-    lab.js \
-    paper.css \
-    paper.js \
-    quant.js \
-    research.css \
-    research.js \
-    watch.css \
-    watch.js \
     ./
 COPY --chown=guanshi:guanshi scripts/migrate_sqlite_to_pg.py ./scripts/migrate_sqlite_to_pg.py
 

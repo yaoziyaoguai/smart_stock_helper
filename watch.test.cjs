@@ -3,55 +3,6 @@ const assert=require('node:assert/strict');
 const {readFileSync}=require('node:fs');
 const {runInNewContext}=require('node:vm');
 const {join}=require('node:path');
-const source=readFileSync(join(__dirname,'watch.js'),'utf8');
-
-function harness(stances){
-  const records=new Map();
-  const storage={
-    getItem:key=>records.has(key)?records.get(key):null,
-    setItem:(key,value)=>records.set(key,value),
-    key:index=>[...records.keys()][index],
-    get length(){return records.size;}
-  };
-  const dates=stances.map((_,index)=>'2026-11-'+String(index+2).padStart(2,'0'));
-  const quant={
-    stocks:[{id:'A',name:'模拟股'}],horizons:{short:5},dates,
-    bar:()=>({close:10.81}),
-    rank:(_horizon,day,method)=>[{id:'A',stance:stances[day],reason:method+' 当期 '+dates[day],invalid:'当期改判标准'}]
-  };
-  const window={};
-  runInNewContext(source,{window,localStorage:storage,Quant:quant});
-  return {watch:window.Watch,records,quant};
-}
-
-test('新自选保存加入时的依据和失效条件，重加不会覆盖原始观察',()=>{
-  const {watch,records,quant}=harness(['考虑买入','继续等']);
-  assert.equal(watch.add('A','short','model',0),true);
-  assert.equal(watch.add('A','short','model',1),false);
-  const entry=JSON.parse([...records.values()][0]);
-  assert.equal(entry.snapshot.reason,'model 当期 '+quant.dates[0]);
-  assert.equal(entry.snapshot.invalid,'当期改判标准');
-  assert.equal(entry.snapshot.facts,'当日收盘 10.81 元。rule 当期 '+quant.dates[0]);
-  assert.equal(entry.date,quant.dates[0]);
-});
-
-test('隔几天回来，昨日与今日相同仍可看到相比加入时已改变的判断',()=>{
-  const {watch}=harness(['考虑买入','放弃本次','放弃本次']);
-  watch.add('A','short','model',0);
-  const [change]=watch.dailyChanges(2);
-  assert.equal(change.before,'考虑买入');assert.equal(change.after,'放弃本次');
-  assert.equal(change.due,false);assert.equal(change.daysLeft,4);
-});
-
-test('旧自选无需迁移，意见未变也会在正确的到期日出现提醒',()=>{
-  const {watch,records,quant}=harness(Array(8).fill('继续等'));
-  records.set('guanshi.watch.v1.A.short.rule',JSON.stringify({id:'A',horizon:'short',method:'rule',date:quant.dates[0],rank:1,stance:'继续等'}));
-  assert.equal(watch.dailyChanges(5).length,0);
-  const [due]=watch.dailyChanges(6);
-  assert.equal(due.due,true);assert.equal(due.daysLeft,0);
-  assert.equal(due.before,due.after);
-  assert.equal(watch.dailyChanges(7)[0].daysLeft,-1);
-});
 
 test('auth.js safeNextUrl 拦截反斜杠与控制字符开放重定向并保留 hash 深链',()=>{
   const authSrc=readFileSync(join(__dirname,'auth.js'),'utf8');
@@ -1107,4 +1058,263 @@ test('看盘只在同账户、同一快照、同版本和提示不变时局部�
   for (const change of [{boot:{}},{epoch:6},{userId:2},{deepLinkBannerHtml:'历史'},{degradedBannerHtml:'估值保护'}]) {
     assert.equal(ctx.sameWatchSnapshot(snapshot,{...snapshot,...change}),false);
   }
+});
+
+test('阶段三：20/50/100 万快捷本金、大盘温度推荐栏、看盘关键价位空间、选股行内计划闭环与键盘快捷键安全门控',()=>{
+  const liveSrc=readFileSync(join(__dirname,'live.js'),'utf8');
+  const htmlSrc=readFileSync(join(__dirname,'live.html'),'utf8');
+  const cssSrc=readFileSync(join(__dirname,'live.css'),'utf8')+readFileSync(join(__dirname,'workspace.css'),'utf8');
+
+  // 1. 纯函数区在隔离 VM 中执行：关键价位空间与键盘门控不依赖 DOM
+  const start=liveSrc.indexOf('function normalizeCodeClient');
+  const end=liveSrc.indexOf('// 客户端内存 SWR 缓存');
+  assert.ok(start>0&&end>start,'应定位到纯辅助函数定义区');
+  const ctx={URLSearchParams};
+  runInNewContext(liveSrc.slice(start,end)+'\n;this.__api={levelDistancePct,shortcutKeyAllowed,resolveKeyboardShortcut};',ctx);
+  const {levelDistancePct,shortcutKeyAllowed,resolveKeyboardShortcut}=ctx.__api;
+
+  // 现价 1520：支撑 1480 (-2.6%)、压力 1610 (+5.9%)、止损 1445 (-4.9%)、平价 0.0%
+  assert.equal(levelDistancePct(1480,1520),'-2.6%');
+  assert.equal(levelDistancePct(1610,1520),'+5.9%');
+  assert.equal(levelDistancePct(1445,1520),'-4.9%');
+  assert.equal(levelDistancePct('1480','1520'),'-2.6%');
+  assert.equal(levelDistancePct(1520,1520),'0.0%');
+  for (const bad of [null,undefined,'','   ',0,-1,NaN,Infinity,-Infinity,'abc']) {
+    assert.equal(levelDistancePct(bad,1520),'',`价位 ${String(bad)} 不应生成百分比`);
+    assert.equal(levelDistancePct(1480,bad),'',`现价 ${String(bad)} 不应生成百分比`);
+  }
+  assert.equal(levelDistancePct(null,null),'');
+
+  // 键盘门控：输入态、组合键、输入法合成、模态框/dialog 打开时一律不拦截；Enter 落在原生可交互元素上放行
+  const scr={tagName:'BODY',route:'screener'};
+  const act=(key,state=scr,extra={})=>resolveKeyboardShortcut({key,...extra},state);
+  assert.equal(act('j'),'screener.next');
+  assert.equal(act('ArrowDown'),'screener.next');
+  assert.equal(act('k'),'screener.prev');
+  assert.equal(act('ArrowUp'),'screener.prev');
+  assert.equal(act('Enter'),'screener.open');
+  assert.equal(act('f'),'screener.watch');
+  assert.equal(act('c'),'screener.compare');
+  assert.equal(act('p'),'screener.plan');
+  assert.equal(act('?'),'help.open');
+  assert.equal(act('j',scr,{repeat:true}),'screener.next');
+  assert.equal(act('p',scr,{repeat:true}),null);
+  assert.equal(act('?',scr,{repeat:true}),null);
+  assert.equal(act('j',scr,{defaultPrevented:true}),null);
+  for (const tagName of ['INPUT','TEXTAREA','SELECT']) {
+    const st={tagName,route:'screener'};
+    for (const key of ['j','k','ArrowDown','ArrowUp','Enter','f','c','p','?','[',']']) {
+      assert.equal(act(key,st),null,`${tagName} 内敲 ${key} 不得误触`);
+    }
+    assert.equal(shortcutKeyAllowed({key:'j'},st),false);
+  }
+  const ce={tagName:'DIV',isContentEditable:true,route:'screener'};
+  for (const key of ['j','f','p','?']) assert.equal(act(key,ce),null,`contenteditable 内敲 ${key} 不得误触`);
+  for (const mod of ['ctrlKey','metaKey','altKey']) {
+    assert.equal(act('j',scr,{[mod]:true}),null,`${mod} 组合键不得拦截`);
+  }
+  assert.equal(act('j',scr,{isComposing:true}),null,'输入法合成中不得拦截');
+  assert.equal(act('j',{tagName:'BODY',route:'screener',modalOpen:true}),null,'弹窗打开不得拦截');
+  assert.equal(act('j',{tagName:'BODY',route:'screener',dialogOpen:true}),null,'原生 dialog 打开不得拦截');
+  assert.equal(act('?',{tagName:'BODY',route:'screener',modalOpen:true}),null);
+  assert.equal(act('Enter',{tagName:'BODY',route:'screener',interactive:true}),null,'按钮/链接聚焦按 Enter 交还浏览器');
+  assert.equal(shortcutKeyAllowed({key:'Enter'},{tagName:'BODY',route:'screener',interactive:true}),false);
+  assert.equal(act('Enter',{tagName:'BUTTON',route:'screener',interactive:true}),null);
+  assert.equal(act('Enter',{tagName:'A',route:'screener',interactive:true}),null);
+  // 看盘页：[/] 快切、f 自选；选股快捷键在看盘页不生效
+  const wt={tagName:'BODY',route:'watch'};
+  assert.equal(act('[',wt),'watch.prev');
+  assert.equal(act(']',wt),'watch.next');
+  assert.equal(act('f',wt),'watch.watch');
+  assert.equal(act('j',wt),null);
+  assert.equal(act('p',wt),null);
+  assert.equal(act('?',wt),'help.open');
+  // 量化与复盘页仅响应 ?
+  for (const route of ['quant','review']) {
+    assert.equal(act('j',{tagName:'BODY',route}),null);
+    assert.equal(act('?',{tagName:'BODY',route}),'help.open');
+  }
+
+  // 2. 回测弹窗快捷本金升级为 20/50/100 万，Tonight 未设本金默认 50 万，推荐试跑预填 50 万
+  assert.match(liveSrc,/\[20,50,100\]\.map\(n => `<button type="button" class="v2-btn sm" data-qbt-cash="\$\{n\}">\$\{n\} 万<\/button>`\)/);
+  assert.doesNotMatch(liveSrc,/\[3,5,10\]\.map\(/);
+  assert.match(liveSrc,/cashField\.value = \(Tonight\.amount\(\) \?\? 500000\) \/ 10000;/);
+  // 旗舰策略默认止损 8.5% 需与输入框 step 对齐，避免 reportValidity 拦截自动试跑
+  assert.match(liveSrc,/id="qbt-stop" min="3" max="35" step="0\.5" value="\$\{dp\.stop_loss_pct\}"/);
+  assert.equal((8.5-3)/0.5%1,0);
+  assert.match(liveSrc,/function openQuantBacktestModal\(strategyCard, pools, onBotCreated, useBudget = false, prefillCash = null\)/);
+  assert.match(liveSrc,/openQuantBacktestModal\(st, quantData\.pools \|\| \[\], refreshQuantInPlace, false, 500000\);/);
+
+  // 3. 量化页大盘温度推荐栏、推荐徽章、适用说明与动态策略数量
+  assert.match(liveSrc,/data-quant-recommender/);
+  assert.match(liveSrc,/data-qrec-try="\$\{escapeHtml\(f\.strategy_id\)\}"/);
+  assert.match(liveSrc,/data-qstrat-rec-badge="\$\{escapeHtml\(st\.id\)\}">★ 当前行情推荐</);
+  assert.match(liveSrc,/q-card-suitable">适合：\$\{escapeHtml\(st\.plain_guide\.suitable_for\)\}/);
+  assert.match(liveSrc,/经典策略 · \$\{strategies\.length\} 套模拟规则/);
+  // 推荐栏按钮不得复用 data-qstrat-bt，避免抢占首张策略卡回测按钮定位
+  const recStart=liveSrc.indexOf('data-quant-recommender');
+  const recEnd=liveSrc.indexOf('const refreshQuantInPlace',recStart);
+  assert.ok(recStart>0&&recEnd>recStart);
+  assert.doesNotMatch(liveSrc.slice(recStart,recEnd),/data-qstrat-bt/);
+
+  // 4. 看盘页个股诊断与关键价位空间，现价缺失不输出百分比
+  assert.match(liveSrc,/const supportRef = lv\.support_price \?\? lv\.entry_low;/);
+  assert.match(liveSrc,/const supportPct = levelDistancePct\(supportRef, detail\.price\);/);
+  assert.match(liveSrc,/const resistPct = levelDistancePct\(lv\.resistance_price, detail\.price\);/);
+  assert.match(liveSrc,/const stopPct = levelDistancePct\(lv\.stop_loss_price, detail\.price\);/);
+  assert.match(liveSrc,/data-stock-diagnosis/);
+  assert.match(liveSrc,/data-setup-tag="\$\{escapeHtml\(diagnosisTag\)\}"/);
+  assert.match(liveSrc,/data-level-dist="support"/);
+  assert.match(liveSrc,/data-level-dist="resistance"/);
+  assert.match(liveSrc,/data-level-dist="stop"/);
+
+  // 5. 选股行内展示 setup_tag / action_guide 与 +计划 / 🔔提醒 闭环，复用既有弹窗
+  assert.match(liveSrc,/r\.setup_tag \? `<span class="gs-setup-tag" data-setup-tag="\$\{escapeHtml\(r\.setup_tag\)\}"/);
+  assert.match(liveSrc,/r\.action_guide \? `<div class="gs-action-guide">\$\{escapeHtml\(r\.action_guide\)\}<\/div>`/);
+  assert.match(liveSrc,/data-sc-plan="\$\{escapeHtml\(r\.code\)\}"[^>]*>\+计划<\/button>/);
+  assert.match(liveSrc,/data-sc-alert="\$\{escapeHtml\(r\.code\)\}"[^>]*>🔔提醒<\/button>/);
+  assert.match(liveSrc,/planBtn\.focus\(\{preventScroll:true\}\);\s*\n\s*openQuickPlanModal\(detailObj, \{levels: item\.levels \|\| \{\}\}, posObj, minLot\);/);
+  assert.match(liveSrc,/alertBtn\.focus\(\{preventScroll:true\}\);\s*\n\s*openPriceAlertModal\(detailObj, \{levels: item\.levels \|\| \{\}\}, screenerSession, existing, nextAlerts => \{/);
+  assert.match(liveSrc,/const rationaleHint = \(detail && \(detail\.rationale \|\| detail\.action_guide\)\)/);
+  assert.match(liveSrc,/placeholder="\$\{escapeHtml\(rationaleHint\)\}"/);
+  assert.match(liveSrc,/const minLot = isStarCode\(item\.code\) \? 200 : 100;/);
+
+  // 6. 复盘三步锚点条保留既有 DOM 结构
+  assert.match(liveSrc,/<nav class="review-steps" data-review-steps aria-label="三步晚间复盘">/);
+  assert.match(liveSrc,/data-review-jump="wrap-section">① 今日盘面</);
+  assert.match(liveSrc,/data-review-jump="checkup-section">② 持仓与自选异动</);
+  assert.match(liveSrc,/data-review-jump="plan-section">③ 明日计划与档案</);
+  assert.match(liveSrc,/<details id="review-evidence"/);
+  assert.match(liveSrc,/<details class="scorecard-ledger-details" data-ledger-snapshot-id="\$\{s\.snapshot_id\}">/);
+
+  // 7. 快捷键速查弹窗接入 MODAL_IDS 与统一 Escape 体系，不新增第二个 Escape 监听
+  assert.match(liveSrc,/const MODAL_IDS = \[[^\]]*'kb-help-modal'\];/);
+  assert.match(liveSrc,/closeModalEl\(byId\('kb-help-modal'\)\);/);
+  assert.match(htmlSrc,/id="kb-help-modal"[^>]*role="dialog"[^>]*aria-modal="true"/);
+  assert.match(htmlSrc,/id="kb-help-close"/);
+  assert.match(htmlSrc,/id="kb-help-body"/);
+  assert.match(liveSrc,/id="sc-kb-help-btn"/);
+  assert.match(liveSrc,/document\.addEventListener\('keydown', ev => \{\s*\n\s*if \(ev\.key === 'Tab'\)/);
+  const escDocs=(liveSrc.match(/document\.addEventListener\('keydown'/g)||[]).length;
+  assert.equal(escDocs,2,'仅允许统一弹窗监听与全局 / 搜索监听两处 keydown');
+
+  // 8. 新增样式复用设计令牌并覆盖手机端两列操作区，深浅主题与减弱动效沿用既有机制
+  assert.match(cssSrc,/\.q-rec-bar\s*\{/);
+  assert.match(cssSrc,/\.review-steps\s*\{/);
+  assert.match(cssSrc,/\.kb-help-list kbd\s*\{/);
+  assert.match(cssSrc,/\.gs-setup-tag\s*\{/);
+  assert.match(cssSrc,/\.level-dist\s*\{/);
+  assert.match(cssSrc,/\.gs-candidate td:nth-child\(11\)>div\.gs-sc-actions \{display:grid !important;grid-template-columns:repeat\(2,minmax\(0,1fr\)\);margin-top:6px;\}/);
+});
+
+test('阶段三返修 R2：j/k 切行释放旧焦点并保留后台刷新高亮、教学门控、上海时区顺延与 session 签名稳定',()=>{
+  const liveSrc=readFileSync(join(__dirname,'live.js'),'utf8');
+
+  // 1. 纯函数 VM：教学打开（Guide.active 或术语弹窗）时所有快捷键严格门控
+  const start=liveSrc.indexOf('function normalizeCodeClient');
+  const end=liveSrc.indexOf('// 客户端内存 SWR 缓存');
+  assert.ok(start>0&&end>start);
+  const pure={URLSearchParams};
+  runInNewContext(liveSrc.slice(start,end)+'\n;this.__api={shortcutKeyAllowed,resolveKeyboardShortcut,screenerRenderSignature};',pure);
+  const {shortcutKeyAllowed,resolveKeyboardShortcut,screenerRenderSignature}=pure.__api;
+  for (const route of ['screener','watch','review','quant']) {
+    for (const key of ['j','k','ArrowDown','ArrowUp','Enter','f','c','p','?','[',']']) {
+      const st={tagName:'BODY',route,guideOpen:true};
+      assert.equal(shortcutKeyAllowed({key},st),false,`教学激活时 ${route} 的 ${key} 不得放行`);
+      assert.equal(resolveKeyboardShortcut({key},st),null);
+    }
+  }
+  assert.equal(resolveKeyboardShortcut({key:'j'},{tagName:'BODY',route:'screener'}),'screener.next');
+  assert.equal(resolveKeyboardShortcut({key:'j'},{tagName:'BODY',route:'screener',guideOpen:false}),'screener.next');
+  assert.match(liveSrc,/if \(s\.guideOpen\) return false;/);
+  assert.match(liveSrc,/guideOpen: \(typeof Guide !== 'undefined' && Boolean\(Guide && typeof Guide\.active === 'function' && Guide\.active\(\)\)\)\s*\n\s*\|\| Boolean\(byId\('term-explanation'\)\),/);
+
+  // 2. screenerRenderSignature 忽略 session.now 秒级抖动，但保留 state 与开盘前状态变化
+  const sig=(now,state='trading',extra={})=>screenerRenderSignature({
+    rows:[{code:'sh.600519',name:'贵州茅台',fetched_at:'2026-12-24 10:00:01'}],
+    session:{now,today:'2026-12-24',is_trading_hours:state==='trading',state,label:'x'},
+    ...extra,
+  },1);
+  assert.equal(sig('2026-12-24 10:00:01'),sig('2026-12-24 10:00:59'));
+  assert.notEqual(sig('2026-12-24 10:00:01','trading'),sig('2026-12-24 10:00:01','closed'));
+  assert.equal(sig('2026-12-24 09:00:01','closed'),sig('2026-12-24 09:10:59','closed'));
+  assert.notEqual(sig('2026-12-24 09:00:01','closed'),sig('2026-12-24 15:05:01','closed'));
+  assert.equal(sig('2026-12-24 10:00:01','trading',{trade_date:'2026-12-24'}),sig('2026-12-24 10:00:59','trading',{trade_date:'2026-12-24'}));
+  assert.notEqual(sig('2026-12-24 10:00:01','trading',{trade_date:'2026-12-24'}),sig('2026-12-24 10:00:01','trading',{trade_date:'2026-12-23'}));
+
+  // 3. setScreenerKbRow 主动 blur 残留交互焦点并记录高亮代码；未切行时原生按钮 Enter 仍交还浏览器
+  const kbStart=liveSrc.indexOf('function isInteractiveKeyTarget');
+  const kbEnd=liveSrc.indexOf('function openKbHelpModal');
+  assert.ok(kbStart>0&&kbEnd>kbStart);
+  const makeRow=code=>{
+    const attrs={};
+    const classes=new Set();
+    return {
+      dataset:{},
+      attrs,
+      classList:{toggle(n,on){if(on)classes.add(n);else classes.delete(n);},contains:n=>classes.has(n)},
+      setAttribute(n,v){attrs[n]=v;},
+      removeAttribute(n){delete attrs[n];},
+      getAttribute:n=>attrs[n]||null,
+      querySelector(){return {dataset:{},getAttribute:n=>n==='href'?`#watch?code=${encodeURIComponent(code)}`:null};},
+      scrollIntoView(){this.scrolled=true;},
+    };
+  };
+  const rows=[makeRow('sh.600519'),makeRow('sz.300750')];
+  const bodyEl={nodeType:1,tagName:'BODY',isContentEditable:false,closest:()=>null};
+  let blurred=0;
+  const btnEl={nodeType:1,tagName:'BUTTON',isContentEditable:false,closest(){return this;},blur(){blurred++;document.activeElement=bodyEl;}};
+  const document={activeElement:btnEl,querySelectorAll:sel=>sel==='#screener-tbody tr.gs-candidate'?rows:[]};
+  const kbCtx={document};
+  runInNewContext(liveSrc.slice(kbStart,kbEnd)+'\n;this.__kb={setScreenerKbRow,getCode:()=>screenerKbActiveCode};',kbCtx);
+  kbCtx.__kb.setScreenerKbRow(rows[1]);
+  assert.equal(blurred,1,'切行应主动 blur 残留按钮焦点');
+  assert.equal(document.activeElement,bodyEl);
+  assert.equal(rows[1].classList.contains('kb-active'),true);
+  assert.equal(rows[1].attrs['data-kb-active'],'1');
+  assert.equal(rows[0].classList.contains('kb-active'),false);
+  assert.equal(rows[1].scrolled,true);
+  assert.equal(kbCtx.__kb.getCode(),'sz.300750');
+  const btnState={tagName:'BUTTON',route:'screener',interactive:true};
+  assert.equal(shortcutKeyAllowed({key:'Enter'},btnState),false,'未按 j/k 切行时原生按钮 Enter 仍交还浏览器');
+  assert.equal(resolveKeyboardShortcut({key:'Enter'},btnState),null);
+  assert.equal(resolveKeyboardShortcut({key:'Enter'},{tagName:document.activeElement.tagName,route:'screener',interactive:false}),'screener.open');
+  kbCtx.__kb.setScreenerKbRow(rows[0]);
+  assert.equal(blurred,1,'非交互焦点不重复 blur');
+  assert.equal(rows[0].attrs['data-kb-active'],'1');
+  assert.equal(rows[1].attrs['data-kb-active'],undefined);
+  assert.equal(kbCtx.__kb.getCode(),'sh.600519');
+
+  // 4. SWR 就地刷新与重挂载保留 kb-active / data-kb-active="1"，并优先使用响应自带的 session/trade_date
+  assert.match(liveSrc,/let screenerKbActiveCode = '';/);
+  assert.match(liveSrc,/const renderRow = \(r, idx, expanded = false, kbActive = Boolean\(screenerKbActiveCode\) && r\.code === screenerKbActiveCode\) => \{/);
+  assert.match(liveSrc,/<tr class="gs-candidate\$\{expanded \? ' expanded' : ''\}\$\{kbActive \? ' kb-active' : ''\}"\$\{kbActive \? ' data-kb-active="1"' : ''\}>/);
+  assert.match(liveSrc,/if \(screenerKbActiveCode && !initialRows\.some\(r => r\.code === screenerKbActiveCode\)\) screenerKbActiveCode = '';/);
+  assert.match(liveSrc,/if \(route !== 'screener'\) screenerKbActiveCode = '';/);
+  assert.match(liveSrc,/const keepKb = mountedCandidates\[i\]\.classList\.contains\('kb-active'\)\s*\n\s*\|\| \(Boolean\(screenerKbActiveCode\) && row\.code === screenerKbActiveCode\);/);
+  assert.match(liveSrc,/mountedCandidates\[i\]\.outerHTML = renderRow\(row, i, mountedCandidates\[i\]\.classList\.contains\('expanded'\), keepKb\);/);
+  assert.match(liveSrc,/const screenerToday = data\.trade_date \|\| data\.session\?\.today \|\| cachedBootstrap\?\.overview\?\.session\?\.today \|\| '';/);
+  assert.match(liveSrc,/const screenerSession = data\.session \|\| cachedBootstrap\?\.overview\?\.session \|\| \{is_trading_hours: false\};/);
+
+  // 5. nextWeekdayStr('') 与非法日期按 Asia/Shanghai 当天顺延，不因凌晨 UTC 退回当天
+  const wdStart=liveSrc.indexOf('const FIXED_CN_CLOSED_MMDD');
+  const wdEnd=liveSrc.indexOf('let btModalReqSeq',wdStart);
+  assert.ok(wdStart>0&&wdEnd>wdStart);
+  const RealDate=Date;
+  const fixed=new RealDate('2026-12-23T17:30:00Z').getTime(); // 上海 2026-12-24 01:30（周四）
+  class FakeDate extends RealDate {
+    constructor(...args){ if(!args.length) super(fixed); else super(...args); }
+    static now(){ return fixed; }
+  }
+  const wdCtx={Date:FakeDate,Intl};
+  runInNewContext(liveSrc.slice(wdStart,wdEnd)+'\n;this.__next=nextWeekdayStr;',wdCtx);
+  const next=wdCtx.__next;
+  assert.equal(next(''),'2026-12-25','空值应按上海凌晨当天 12-24 顺延至周五，不得按 UTC 12-23 退回 12-24');
+  assert.equal(next(null),'2026-12-25');
+  assert.equal(next('   '),'2026-12-25');
+  assert.equal(next('not-a-date'),'2026-12-25');
+  assert.equal(next('2026-02-30'),'2026-12-25','非法日期同样回退上海当天');
+  assert.equal(next('2026-12-24'),'2026-12-25');
+  assert.equal(next('2026-12-25'),'2026-12-28','周五顺延至下周一');
+  assert.equal(next('2026-09-30'),'2026-10-08','国庆固定休市日顺延');
 });

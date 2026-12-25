@@ -421,14 +421,15 @@ class QuantAutoTests(unittest.TestCase):
                 self.assertGreaterEqual(bt["max_drawdown_pct"], 0.0)
 
         # 零未来函数验证：仅扰动最后 20 个交易日价格，前段历史每日收益曲线必须逐日完全一致。
-        base_bt = quant_auto.run_portfolio_backtest(self.db, "multifactor_core", pool="hs300", feed=self.feed)
         shock_feed = QuantFakeFeed(future_shock=True)
-        shock_bt = quant_auto.run_portfolio_backtest(self.db, "multifactor_core", pool="hs300", feed=shock_feed)
         cutoff_day = self.feed.days[-22]
-        base_prefix = [pt for pt in base_bt["equity_curve"] if pt["date"] <= cutoff_day]
-        shock_prefix = [pt for pt in shock_bt["equity_curve"] if pt["date"] <= cutoff_day]
-        self.assertGreater(len(base_prefix), 30)
-        self.assertEqual(base_prefix, shock_prefix)
+        for sid in ("multifactor_core", "adaptive_alpha"):
+            base_bt = quant_auto.run_portfolio_backtest(self.db, sid, pool="hs300", feed=self.feed)
+            shock_bt = quant_auto.run_portfolio_backtest(self.db, sid, pool="hs300", feed=shock_feed)
+            base_prefix = [pt for pt in base_bt["equity_curve"] if pt["date"] <= cutoff_day]
+            shock_prefix = [pt for pt in shock_bt["equity_curve"] if pt["date"] <= cutoff_day]
+            self.assertGreater(len(base_prefix), 30)
+            self.assertEqual(base_prefix, shock_prefix)
 
     def test_limit_up_buy_blocked_and_t1_sell_respected_in_backtest(self):
         # 核验一字涨停无法买入与一字跌停无法卖出工具函数。
@@ -447,9 +448,12 @@ class QuantAutoTests(unittest.TestCase):
         self.assertTrue(ok_sell)
 
     def test_quant_http_overview_bots_lifecycle_isolation_and_copy_order(self):
-        # 1. GET /api/v2/quant/overview 返回全部 7 套经典策略与初始 PK 榜（含手动账户）。
+        # 1. GET /api/v2/quant/overview 返回全部 8 套成熟策略（含旗舰 adaptive_alpha）与初始 PK 榜（含手动账户）。
         ov = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=self.feed)
-        self.assertEqual(len(ov["strategies"]), 7)
+        self.assertEqual(len(ov["strategies"]), len(quant_auto.STRATEGY_SPECS))
+        self.assertEqual(len(ov["strategies"]), 8)
+        self.assertEqual(ov["strategies"][0]["id"], "adaptive_alpha")
+        self.assertIn("recommendations", ov)
         self.assertEqual(ov["bots"], [])
         self.assertEqual(ov["arena"]["leaderboard"][0]["kind"], "manual")
 
@@ -1240,7 +1244,7 @@ class QuantAutoTests(unittest.TestCase):
             before_bench_changes = self.db.total_changes
             ov_bench = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
             self.assertEqual(self.db.total_changes, before_bench_changes)
-            self.assertEqual(len(ov_bench["strategies"]), 7)
+            self.assertEqual(len(ov_bench["strategies"]), len(quant_auto.STRATEGY_SPECS))
             for st in ov_bench["strategies"]:
                 self.assertEqual(st["status"], "unavailable")
                 self.assertFalse(st["available"])
@@ -1289,7 +1293,7 @@ class QuantAutoTests(unittest.TestCase):
                     before_changes = self.db.total_changes
                     ov = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=next_feed)
                     self.assertEqual(self.db.total_changes, before_changes)
-                    self.assertEqual(len(ov["strategies"]), 7)
+                    self.assertEqual(len(ov["strategies"]), len(quant_auto.STRATEGY_SPECS))
                     by_id = {s["id"]: s for s in ov["strategies"]}
                     etf_card = by_id["etf_rotation"]
                     self.assertEqual(etf_card["status"], "unavailable")
@@ -1308,11 +1312,11 @@ class QuantAutoTests(unittest.TestCase):
                     self.assertEqual(ov["bots"][0]["valuation_status"], "live")
                     self.assertIsNotNone(ov["bots"][0]["equity"])
 
-                    # 确认失败的 ETF 卡未写入 _SHOWCASE_CACHE，6 套成功股票策略正常写入缓存。
+                    # 确认失败的 ETF 卡未写入 _SHOWCASE_CACHE，7 套成功股票策略正常写入缓存。
                     with quant_auto._SHOWCASE_LOCK:
                         cached_sids = {sid for bucket in quant_auto._SHOWCASE_CACHE.values() for sid in bucket}
                     self.assertNotIn("etf_rotation", cached_sids)
-                    self.assertEqual(len(cached_sids), 6)
+                    self.assertEqual(len(cached_sids), len(quant_auto.STRATEGY_SPECS) - 1)
 
                     # 1c) 4 线程真正并发重叠（等到 3 个 follower 全部进入 flight.event.wait 再 release，不用 sleep），合并为 1 次上游失败请求。
                     calls.clear()
@@ -1521,7 +1525,7 @@ class QuantAutoTests(unittest.TestCase):
         with _patch.object(quant_auto, "run_portfolio_backtest", side_effect=_counting_bt):
             recovered = live_http.dispatch(self.db, "GET", "/api/v2/quant/overview", {}, {}, feed=self.feed)
         self.assertEqual(bt_calls["etf_rotation"], 0)
-        self.assertEqual(len(bt_calls), 6)
+        self.assertEqual(len(bt_calls), len(quant_auto.STRATEGY_SPECS) - 1)
         self.assertTrue(all(s["status"] == "ready" and s["available"] for s in recovered["strategies"]))
 
     def test_bot_missing_quotes_all_failed_and_partial_no_cost_fallback_and_arena_consistency(self):
