@@ -182,6 +182,7 @@ class FakeMarketFeed(market_feed.MarketFeed):
         self.advance_clock(now_dt, trade_date)
 
     def advance_clock(self, new_dt: datetime, new_trade_date: str) -> None:
+        new_dt = new_dt.replace(tzinfo=market_feed.SHANGHAI) if new_dt.tzinfo is None else new_dt.astimezone(market_feed.SHANGHAI)
         self.now_dt = new_dt
         self.trade_date = new_trade_date
         # 行情桩与交易所时钟分开：午休和收盘后返回上一时段最后一笔，而非请求时刻。
