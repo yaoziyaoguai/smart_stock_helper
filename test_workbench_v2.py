@@ -1043,6 +1043,419 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 )
                 self.assertEqual(workbench_v2.list_conditional_orders(db, status_filter="active"), [])
 
+    def test_manual_etf_reverse_split_conserves_assets_or_requests_verification(self):
+        """A-03：连续持仓同步折算数量和价格，除权后已有成交时保留原账待核。"""
+        code = "sh.510300"
+        for traded in (False, True):
+            with (self.subTest(traded=traded), tempfile.TemporaryDirectory() as tmp,
+                  guanshi.connect(Path(tmp) / "split.db") as db):
+                feed = FakeMarketFeed(datetime(2026, 12, 4, 10, tzinfo=SHANGHAI), "2026-12-04")
+                feed.quotes[code] = dict(feed.quotes["sh.600519"], code=code, name="沪深300ETF", board="ETF",
+                                         price=10, open=10, high=10, low=10, prev_close=10, limit_up=11, limit_down=9)
+                workbench_v2.ensure_v2_schema(db, feed=feed)
+                db.execute("""
+                    INSERT INTO v2_positions(code, name, quantity, locked_today_qty, locked_date, corp_baseline_date,
+                                             avg_cost, cost_basis_cents, last_price, last_price_date, updated_at)
+                    VALUES (?, '沪深300ETF', 25000, 0, '2026-12-04', '2026-12-04',
+                            10, 25000000, 10, '2026-12-04', '2026-12-04 15:00:00')
+                """, (code,))
+                if traded:
+                    for day, side in ((7, "sell"), (8, "buy")):
+                        feed.advance_clock(datetime(2026, 12, day, 10, tzinfo=SHANGHAI), f"2026-12-{day:02d}")
+                        order = workbench_v2.submit_order(db, dict(
+                            code=code, side=side, quantity=100, order_type="market",
+                        ), feed=feed)["order"]
+                        self.assertEqual(order["status"], "filled")
+                    # 模拟仅有除权前估值的账本，避免新报价日期本身就挡住单独改价。
+                    db.execute("UPDATE v2_positions SET last_price=10, last_price_date='2026-12-04' WHERE code=?", (code,))
+                feed.advance_clock(datetime(2026, 12, 8, 15, tzinfo=SHANGHAI), "2026-12-08")
+                feed.events_by_code[code] = dict(fetch_status="ok", _bonus_ok=True, corporate_actions=[
+                    dict(record_date="2026-12-04", ex_date="2026-12-07", bonus_share_per_10=-5, plan_text="10缩5"),
+                ])
+
+                def balance():
+                    return tuple(db.execute("""
+                        SELECT quantity, avg_cost, last_price, cost_basis_cents, cash, cash + quantity * last_price
+                        FROM v2_positions CROSS JOIN v2_account WHERE code=? AND id=1
+                    """, (code,)).fetchone())
+
+                before = balance()
+                self.assertEqual((before[0], before[2]), (25_000, 10))
+                if not traded:
+                    self.assertEqual(before[:4], (25_000, 10, 10, 25_000_000))
+                for _ in range(2):
+                    workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                    expected = before if traded else (12_500, 20, 20, 25_000_000, *before[4:])
+                    self.assertEqual(balance(), expected)
+                    records = db.execute("""
+                        SELECT pre_qty, post_qty, bonus_status FROM v2_corp_actions_applied
+                        WHERE scope_key='manual' AND code=? AND ex_date='2026-12-07'
+                    """, (code,))
+                    self.assertEqual([tuple(r) for r in records], [
+                        (25_000, 25_000, "pending_verification") if traded else (25_000, 12_500, "credited")
+                    ])
+                    alerts = db.execute("""
+                        SELECT source_id FROM v2_action_events WHERE kind='reconcile' AND code=? AND valid_until IS NULL
+                    """, (code,))
+                    self.assertEqual([r[0] for r in alerts], [f"rights:{code}:2026-12-07"] if traded else [])
+
+    def _set_etf_quote(self, feed, code, day, price, *, hour=10):
+        now = datetime(2026, 12, day, hour, tzinfo=SHANGHAI)
+        feed.advance_clock(now, now.date().isoformat())
+        feed.quotes[code] = dict(
+            feed.quotes["sh.600519"], code=code, name="沪深300ETF", board="ETF",
+            price=price, open=price, high=price, low=price, prev_close=price,
+            limit_up=round(price * 1.1, 3), limit_down=round(price * 0.9, 3),
+        )
+
+    def _split_workspace(self, quantity=1000, *, day=3):
+        db, feed = self._experience_workspace(day)
+        code = "sh.510300"
+        self._set_etf_quote(feed, code, day, 10)
+        if quantity:
+            buy = workbench_v2.submit_order(db, dict(
+                code=code, side="buy", order_type="market", quantity=quantity,
+            ), feed=feed)["order"]
+            self.assertEqual((buy["status"], buy["filled_price"]), ("filled", 10))
+        return db, feed, code
+
+    def _report_split(self, feed, code, **fields):
+        action = dict(record_date="2026-12-04", ex_date="2026-12-07", bonus_share_per_10=-5)
+        feed.events_by_code[code] = dict(fetch_status="ok", _bonus_ok=True, corporate_actions=[action | fields])
+
+    def _pending_split_workspace(self, *, control=False):
+        db, feed, code = self._split_workspace()
+        self._set_etf_quote(feed, code, 4, 10)
+        workbench_v2.create_conditional_order(db, dict(
+            code=code, cond_type="take_profit", trigger_price=12, quantity=1000,
+        ), feed=feed)
+        if control:
+            workbench_v2.submit_order(db, dict(
+                code="sh.600519", side="buy", order_type="market", quantity=100, take_profit_price=1550,
+            ), feed=feed)
+        # 先撮合隔夜限价单，再收到缩股公告，此时不能按旧账上的 900 份继续止盈。
+        sell = workbench_v2.submit_order(db, dict(
+            code=code, side="sell", order_type="limit", limit_price=10.5, quantity=100,
+        ), feed=feed)["order"]
+        self.assertEqual(sell["status"], "pending")
+        self._set_etf_quote(feed, code, 7, 20)
+        self.assertEqual(workbench_v2.match_pending_orders(db, feed), 1)
+        self._report_split(feed, code)
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        row = db.execute("""
+            SELECT bonus_status, pre_qty, post_qty FROM v2_corp_actions_applied
+            WHERE scope_key='manual' AND code=? AND ex_date='2026-12-07'
+        """, (code,)).fetchone()
+        self.assertEqual(tuple(row), ("pending_verification", 1000, 1000))
+        return db, feed, code
+
+    def test_pending_verification_blocks_only_affected_conditional_sells(self):
+        db, feed, code = self._pending_split_workspace(control=True)
+        feed.quotes["sh.600519"].update(price=1560, open=1560, high=1560, low=1560)
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed), 1)
+        states = db.execute("SELECT code, status FROM v2_conditional_orders")
+        self.assertEqual(dict(states), {code: "active", "sh.600519": "triggered"})
+        sells = db.execute("SELECT code, quantity, filled_price FROM v2_orders WHERE side='sell' ORDER BY id")
+        self.assertEqual([tuple(r) for r in sells], [(code, 100, 20), ("sh.600519", 100, 1560)])
+        self.assertEqual(dict(db.execute("SELECT code, quantity FROM v2_positions")), {code: 900})
+
+    def test_pending_verification_freezes_marks_and_equity_curve(self):
+        db, feed, code = self._pending_split_workspace()
+
+        def curve():
+            return [tuple(r) for r in db.execute("SELECT * FROM v2_equity_curve ORDER BY day")]
+
+        def stored_mark():
+            return tuple(db.execute("SELECT last_price, last_price_date FROM v2_positions WHERE code=?", (code,)).fetchone())
+
+        before, mark = curve(), stored_mark()
+        self.assertEqual(db.execute("SELECT market_value FROM v2_equity_curve WHERE day='2026-12-04'").fetchone()[0], 10000)
+        self.assertIsNone(db.execute("SELECT 1 FROM v2_equity_curve WHERE day >= '2026-12-07'").fetchone())
+        for day, price in ((7, 20), (8, 21)):
+            self._set_etf_quote(feed, code, day, price, hour=15)
+            overview = workbench_v2.get_account_overview(db, feed=feed)
+            self.assertEqual(curve(), before)
+            self.assertEqual(stored_mark(), mark)
+            self.assertEqual(overview["summary"]["pending_verification_codes"], [code])
+            self.assertTrue(overview["summary"]["valuation_degraded"])
+            pos, = overview["positions"]
+            self.assertEqual((pos["valuation_status"], pos["quantity"], pos["sellable_qty"]),
+                             ("pending_verification", 900, 0))
+            # 买入含费成本 10005 元，卖出一成后余仓仅按 9004.50 元成本展示。
+            self.assertEqual((pos["market_value"], overview["summary"]["market_value"]), (9004.5, 9004.5))
+            self.assertEqual(overview["summary"]["total_assets"], overview["summary"]["available_cash"] + 9004.5)
+
+    def test_reverse_split_skips_qfq_fills_in_mixed_and_single_positions(self):
+        # 12 月 2 日盘后下单，3 日以前复权价补成交，7 日除权。混合仓仅旧的 1000 份缩为 500 份。
+        for old_qty, recovery_day in ((0, 8), (1000, 7), (1000, 8)):
+            with self.subTest(old_qty=old_qty, recovery_day=recovery_day):
+                db, feed, code = self._split_workspace(old_qty, day=2)
+                self._set_etf_quote(feed, code, 2, 10, hour=16)
+                pending = workbench_v2.submit_order(db, dict(
+                    code=code, side="buy", order_type="market", quantity=400,
+                ), feed=feed)["order"]
+                self.assertEqual(pending["status"], "pending")
+                self._set_etf_quote(feed, code, recovery_day, 20)
+                bars = [dict(date=f"2026-12-{day:02d}", open=20, high=20, low=20, close=20,
+                             volume=10000, price_basis="qfq") for day in (2, 3, 4)]
+                with patch.object(feed, "stock_chart", return_value={"bars": bars}):
+                    self.assertEqual(workbench_v2.match_pending_orders(db, feed), 1)
+                fill = db.execute("""
+                    SELECT filled_trade_date, corp_basis_date, filled_price FROM v2_orders WHERE id=?
+                """, (pending["id"],)).fetchone()
+                self.assertEqual(tuple(fill), ("2026-12-03", feed.trade_date, 20))
+                self._report_split(feed, code)
+                expected_qty, cost = (900, 18010) if old_qty else (400, 8005)
+                for _ in range(2):
+                    workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                    pos = db.execute("""
+                        SELECT quantity, avg_cost, cost_basis_cents, last_price FROM v2_positions WHERE code=?
+                    """, (code,)).fetchone()
+                    self.assertEqual(tuple(pos), (expected_qty, round(cost / expected_qty, 4), cost * 100, 20))
+                    if old_qty:
+                        row = db.execute("""
+                            SELECT pre_qty, post_qty, bonus_status FROM v2_corp_actions_applied
+                            WHERE scope_key='manual' AND code=?
+                        """, (code,)).fetchone()
+                        self.assertEqual(tuple(row), (1000, 500, "credited"))
+
+    def test_reverse_split_respects_position_baseline_on_or_after_ex_date(self):
+        for baseline in ("2026-12-07", "2026-12-08"):
+            with self.subTest(baseline=baseline):
+                db, feed, code = self._split_workspace()
+                # 单独验证余额基准日，保留原始买单的除权前 corp_basis_date。
+                db.execute("UPDATE v2_positions SET corp_baseline_date=? WHERE code=?", (baseline, code))
+                self._set_etf_quote(feed, code, 8, 10)
+                self._report_split(feed, code)
+                workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                pos = db.execute("SELECT quantity, avg_cost, cost_basis_cents, last_price FROM v2_positions").fetchone()
+                self.assertEqual(tuple(pos), (1000, 10.005, 1000500, 10))
+                self.assertIsNone(db.execute("""
+                    SELECT 1 FROM v2_corp_actions_applied WHERE scope_key='manual'
+                    AND (post_qty <> pre_qty OR bonus_status='pending_verification')
+                """).fetchone())
+
+    def _place_split_plan(self, db, feed, code, direction, quantity, trigger):
+        self._set_etf_quote(feed, code, 4, 10)
+        plan = workbench_v2.save_trade_plan(db, dict(
+            code=code, direction=direction, target_date="2026-12-07", quantity=quantity, trigger_price=trigger,
+        ), feed=feed)
+        result = workbench_v2.convert_plan_to_order(db, plan["plan_id"], {"mode": "conditional"}, feed=feed)
+        condition, = result["created"]
+        self.assertEqual(condition["status"], "active")
+        return plan["plan_id"]
+
+    def _assert_split_plan(self, db, plan_id, quantity, trigger, *, paused=False):
+        row, = db.execute("""
+            SELECT p.quantity, p.trigger_price, p.outcome_status, c.quantity, c.trigger_price, c.status
+            FROM v2_trade_plans p JOIN v2_conditional_orders c ON c.linked_plan_id=p.id WHERE p.id=?
+        """, (plan_id,))
+        self.assertEqual(tuple(row), (
+            quantity, trigger, "pending_confirmation" if paused else "pending",
+            quantity, trigger, "pending_confirmation" if paused else "active",
+        ))
+
+    def test_reverse_split_partial_stop_sells_only_scaled_quantity(self):
+        db, feed, code = self._split_workspace()
+        plan_id = self._place_split_plan(db, feed, code, "stop_loss", 400, 9.5)
+        self._set_etf_quote(feed, code, 7, 19)
+        self._report_split(feed, code)
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        self._assert_split_plan(db, plan_id, 200, 19)
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed), 1)
+        sell, = db.execute("SELECT quantity, filled_price, status FROM v2_orders WHERE side='sell'")
+        self.assertEqual(tuple(sell), (200, 19, "filled"))
+        self.assertEqual(db.execute("SELECT quantity FROM v2_positions").fetchone()[0], 300)
+
+    def test_reverse_split_pauses_invalid_lots_and_blocks_plan_conversion(self):
+        for direction, quantity, trigger, scaled, quote in (
+            ("stop_loss", 100, 9.5, 50, 19),
+            ("stop_loss", 300, 9.5, 150, 19),
+            ("buy_breakout", 100, 12, 50, 24),
+        ):
+            with self.subTest(direction=direction, quantity=quantity):
+                db, feed, code = self._split_workspace(0 if direction == "buy_breakout" else 1000)
+                plan_id = self._place_split_plan(db, feed, code, direction, quantity, trigger)
+                self._set_etf_quote(feed, code, 7, quote)
+                self._report_split(feed, code)
+                self.assertEqual(workbench_v2.match_conditional_orders(db, feed), 0)
+                self._assert_split_plan(db, plan_id, scaled, trigger * 2, paused=True)
+                with self.assertRaisesRegex(ValueError, "待确认"):
+                    workbench_v2.convert_plan_to_order(db, plan_id, {"mode": "conditional"}, feed=feed)
+                self.assertIsNone(db.execute("SELECT 1 FROM v2_orders WHERE submitted_trade_date='2026-12-07'").fetchone())
+
+    def test_reverse_split_reprices_empty_position_breakout_before_matching(self):
+        db, feed, code = self._split_workspace(0)
+        plan_id = self._place_split_plan(db, feed, code, "buy_breakout", 400, 12)
+        cash = db.execute("SELECT cash FROM v2_account").fetchone()[0]
+        self._set_etf_quote(feed, code, 7, 20)
+        self._report_split(feed, code)
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed), 0)
+        self._assert_split_plan(db, plan_id, 200, 24)
+        self.assertIsNone(db.execute("SELECT 1 FROM v2_orders").fetchone())
+        self.assertIsNone(db.execute("SELECT 1 FROM v2_positions").fetchone())
+        self.assertEqual(db.execute("SELECT cash FROM v2_account").fetchone()[0], cash)
+        self._set_etf_quote(feed, code, 8, 24)
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed), 1)
+        buy, = db.execute("SELECT side, quantity, filled_price, status FROM v2_orders")
+        self.assertEqual(tuple(buy), ("buy", 200, 24, "filled"))
+
+    def test_reverse_split_after_cash_dividend_applies_only_missing_component(self):
+        db, feed, code = self._split_workspace()
+        plan_id = self._place_split_plan(db, feed, code, "take_profit", 1000, 12)
+        cash = db.execute("SELECT cash FROM v2_account").fetchone()[0]
+        self._set_etf_quote(feed, code, 7, 19)
+
+        def balance():
+            row, = db.execute("""
+                SELECT quantity, avg_cost, cost_basis_cents, last_price, cash FROM v2_positions CROSS JOIN v2_account
+            """)
+            return tuple(row)
+
+        self._report_split(feed, code, bonus_share_per_10=0, cash_div_per_10=5, pay_date="2026-12-07")
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        self.assertEqual(balance(), (1000, 9.505, 950500, 9.5, cash + 500))
+        self._assert_split_plan(db, plan_id, 1000, 11.5)
+        # 第二批只补缩股，随后重发合并公告。已到账的 500 元和已扣除的每份 0.5 元都不能再算一次。
+        for fields in ({}, dict(cash_div_per_10=5, pay_date="2026-12-07")):
+            self._report_split(feed, code, **fields)
+            workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+            self.assertEqual(balance(), (500, 19.01, 950500, 19, cash + 500))
+            self._assert_split_plan(db, plan_id, 500, 23)
+            entry, = db.execute("""
+                SELECT pre_qty, post_qty, cash_credited, bonus_status FROM v2_corp_actions_applied
+                WHERE scope_key='manual' AND code=? AND ex_date='2026-12-07'
+            """, (code,))
+            self.assertEqual(tuple(entry), (1000, 500, 500, "credited"))
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed), 0)
+
+    def test_scorecard_replays_reverse_split_from_ex_date_through_liquidation(self):
+        db, feed, code = self._split_workspace(0)
+        sid = self._sc_insert_snap(db, "2026-12-02", 10, code, "沪深300ETF")
+        buy = workbench_v2.submit_order(db, dict(
+            code=code, side="buy", order_type="market", quantity=1000, source_snapshot_id=sid,
+        ), feed=feed)["order"]
+        self.assertEqual((buy["status"], buy["filled_amount"], buy["fee"]), ("filled", 10000, 5))
+        self._set_etf_quote(feed, code, 7, 20)
+        self._report_split(feed, code, share_listing_date="2026-12-10")
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        for day, quantity in ((8, 200), (9, 300)):
+            self._set_etf_quote(feed, code, day, 20)
+            sell = workbench_v2.submit_order(db, dict(
+                code=code, side="sell", order_type="market", quantity=quantity, source_snapshot_id=sid,
+            ), feed=feed)["order"]
+            self.assertEqual(sell["status"], "filled")
+        self.assertIsNone(db.execute("SELECT 1 FROM v2_positions").fetchone())
+
+        # 清仓后回看不同截止日，缩股在除权日扣减，不等到公告中的上市日。
+        self._set_etf_quote(feed, code, 9, 20, hour=16)
+        self._sc_set_bars(feed, [
+            dict(date=f"2026-12-{day:02d}", open=px, high=px, low=px, close=px, volume=10000)
+            for day, px in ((2, 10), (3, 10), (4, 10), (7, 20), (8, 20), (9, 20))
+        ], code)
+        for day, qty, cost, avg, market_value, realized in (
+            (4, 1000, 10005, 10.005, 10000, 0),
+            (7, 500, 10005, 20.01, 10000, 0),
+            (8, 300, 6003, 20.01, 6000, -7),
+            (9, 0, 0, 0, 0, -15),
+        ):
+            with self.subTest(day=day):
+                split = workbench_v2.get_candidate_maturity_scorecard(
+                    db, cutoff_date=f"2026-12-{day:02d}", feed=feed,
+                )["execution_split"]
+                book = split["account_reconciliation"]["by_code"][code]["account_moving_avg"]
+                self.assertEqual((book["open_qty"], book["remaining_cost_yuan"], book["remaining_avg_cost"]),
+                                 (qty, cost, avg))
+                self.assertEqual((book["market_value_yuan"], book["realized_net_pnl_yuan"]), (market_value, realized))
+                sample, = split["samples"]
+                self.assertEqual((sample["open_qty"], sample["realized_net_pnl_yuan"]), (qty, realized))
+                lot, = sample["ledger"]["lots"]
+                self.assertEqual(lot["remaining_cost_yuan"] + lot["remaining_buy_fee_yuan"], cost)
+                events = [(e["trade_date"], e["pre_qty"], e["post_qty"], e["bonus_qty"])
+                          for e in sample["ledger"]["entries"] if e["entry_type"] == "corp_action"]
+                self.assertEqual(events, [] if day == 4 else [("2026-12-07", 1000, 500, -500)])
+
+    def test_reverse_split_reduces_next_record_inventory_before_listing(self):
+        db, feed, code = self._split_workspace()
+        cash = db.execute("SELECT cash FROM v2_account").fetchone()[0]
+        self._set_etf_quote(feed, code, 7, 20)
+        self._report_split(feed, code, share_listing_date="2026-12-10")
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        # 下一笔派息的登记日在缩股除权和上市之间，只能按 500 份派现。
+        self._set_etf_quote(feed, code, 9, 19.5)
+        feed.events_by_code[code]["corporate_actions"].append(dict(
+            record_date="2026-12-08", ex_date="2026-12-09", pay_date="2026-12-09", cash_div_per_10=5,
+        ))
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        dividend, = db.execute("""
+            SELECT entitled_qty, cash_credited FROM v2_corp_actions_applied
+            WHERE scope_key='manual' AND code=? AND ex_date='2026-12-09'
+        """, (code,))
+        self.assertEqual(tuple(dividend), (500, 250))
+        self.assertEqual(db.execute("SELECT cash FROM v2_account").fetchone()[0], cash + 250)
+        pos, = db.execute("SELECT quantity, avg_cost, cost_basis_cents FROM v2_positions")
+        self.assertEqual(tuple(pos), (500, 19.51, 975500))
+
+    def test_reverse_split_qty_rounds_decimal_ties_to_even(self):
+        # 二进制浮点会把 57.5 算小、56.5 算大。两侧相邻值也不能被当成正好一半。
+        for bonus, expected in ((-4.25, 58), (-4.35, 56), (-4.250001, 57), (-4.349999, 57)):
+            with self.subTest(bonus=bonus):
+                self.assertEqual(workbench_v2._reverse_split_qty(100, bonus), expected)
+
+    def test_normalize_code_actions_rejects_invalid_or_conflicting_listing_dates(self):
+        action = dict(ex_date="2026-12-07", bonus_share_per_10=5, share_listing_date="2026-12-07")
+        for invalid in ("2026-02-30", "2026-12-07junk", "20261207", 20261207):
+            with self.subTest(invalid=invalid), self.assertRaises(market_feed.MarketDataError):
+                workbench_v2._normalize_code_actions([dict(action, share_listing_date=invalid)])
+        later = dict(action, share_listing_date="2026-12-10")
+        for pair in ([action, later], [later, action]):
+            with self.subTest(first=pair[0]["share_listing_date"]), self.assertRaises(market_feed.MarketDataError):
+                workbench_v2._normalize_code_actions(pair)
+        merged, = workbench_v2._normalize_code_actions([later, dict(later), dict(later, share_listing_date=None)])
+        self.assertEqual(merged["share_listing_date"], "2026-12-10")
+
+    def test_quant_registration_excludes_ex_date_top_up(self):
+        db, _ = self._experience_workspace(7)
+        code = "sh.511010"
+        stamp = "2026-12-07 15:10:00"
+        with guanshi.transaction(db):
+            bot_id = db.execute("""
+                INSERT INTO v2_quant_bots(name, strategy_id, status, pool, initial_cash, cash, params_json,
+                    started_date, last_synced_at, peak_equity, created_at)
+                VALUES('登记日测试舱', 'low_vol_value', 'active', 'hs300', 120030, 100000, '{}',
+                       '2026-12-03', ?, 120030, '2026-12-03 10:00:00')
+            """, (stamp,)).lastrowid
+            db.executemany("""
+                INSERT INTO v2_quant_orders(bot_id, code, name, trade_date, signal_date, side, quantity,
+                    exec_price, amount, fee, status, created_at)
+                VALUES(?, ?, '国债ETF', ?, ?, 'buy', 100, ?, ?, 5, 'filled', ?)
+            """, [(bot_id, code, "2026-12-04", "2026-12-03", 100, 10000, "2026-12-04 09:30:00"),
+                  (bot_id, code, "2026-12-07", "2026-12-04", 100.2, 10020, "2026-12-07 09:30:00")])
+            db.execute("""
+                INSERT INTO v2_quant_positions(bot_id, code, name, quantity, avg_cost, opened_date,
+                    last_buy_date, highest_price)
+                VALUES(?, ?, '国债ETF', 200, 100.15, '2026-12-04', '2026-12-07', 100.2)
+            """, (bot_id, code))
+            positions = {code: dict(db.execute("SELECT * FROM v2_quant_positions").fetchone())}
+            dividend = dict(record_date="2026-12-04", ex_date="2026-12-07", pay_date="2026-12-08", cash_div_per_10=1)
+            cash = workbench_v2.apply_quant_bot_corporate_actions_locked(
+                db, bot_id, positions, 100000, "2026-12-07", actions_by_code={code: [dividend]}, stamp=stamp,
+            )
+            entry, = db.execute("""
+                SELECT pre_qty, entitled_qty, cash_credited FROM v2_corp_actions_applied
+                WHERE scope_key=? AND code=? AND ex_date='2026-12-07'
+            """, (f"bot:{bot_id}", code))
+            self.assertEqual(tuple(entry), (100, 100, 0))
+            self.assertEqual(cash, 100000)
+            self.assertEqual(workbench_v2.quant_bot_receivable_dividend(db, bot_id, "2026-12-07"), 10)
+            paid = workbench_v2.apply_quant_bot_corporate_actions_locked(
+                db, bot_id, positions, cash, "2026-12-08", actions_by_code={}, stamp="2026-12-08 10:00:00",
+            )
+            self.assertEqual(paid, 100010)
+            self.assertEqual(workbench_v2.quant_bot_receivable_dividend(db, bot_id, "2026-12-08"), 0)
+            self.assertEqual(positions[code]["quantity"], 200)
+            self.assertAlmostEqual(positions[code]["avg_cost"], 100.10, places=6)
+
     def test_v21_corporate_actions_ex_dividend_split_manual_and_quant_bot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "v21_corp.sqlite3"
@@ -1082,6 +1495,7 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                             "ex_date": "2026-12-07",
                             "record_date": "2026-12-04",
                             "pay_date": "2026-12-07",
+                            "share_listing_date": "2026-12-07",
                             "bonus_share_per_10": 10.0,
                             "cash_div_per_10": 200.0,
                             "plan_text": "10转10派200元",
@@ -1866,7 +2280,8 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 "corporate_actions": [
                     {"ex_date": "2021-06-25", "bonus_share_per_10": 10.0, "cash_div_per_10": 192.9, "plan_text": "2020年报10转10派192.9"},
                     {"ex_date": "2024-06-19", "bonus_share_per_10": 10.0, "cash_div_per_10": 308.7, "plan_text": "2023年报10转10派308.7"},
-                    {"ex_date": "2026-12-07", "record_date": "2026-12-04", "pay_date": "2026-12-07", "bonus_share_per_10": 10.0, "cash_div_per_10": 200.0, "plan_text": "2026中报10转10派200"},
+                    {"ex_date": "2026-12-07", "record_date": "2026-12-04", "pay_date": "2026-12-07",
+                     "share_listing_date": "2026-12-07", "bonus_share_per_10": 10.0, "cash_div_per_10": 200.0, "plan_text": "2026中报10转10派200"},
                 ]
             }
             with guanshi.connect(db_legacy) as db:
@@ -1918,7 +2333,8 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
 
                 feed_t.events_by_code["sh.600519"] = {
                     "corporate_actions": [
-                        {"ex_date": "2026-12-07", "record_date": "2026-12-04", "pay_date": "2026-12-07", "bonus_share_per_10": 10.0, "cash_div_per_10": 200.0, "plan_text": "10转10派200元"}
+                        {"ex_date": "2026-12-07", "record_date": "2026-12-04", "pay_date": "2026-12-07",
+                         "share_listing_date": "2026-12-07", "bonus_share_per_10": 10.0, "cash_div_per_10": 200.0, "plan_text": "10转10派200元"}
                     ]
                 }
                 events_applied = workbench_v2.reconcile_corporate_actions(db, "2026-12-07", feed=feed_t)
@@ -5071,7 +5487,8 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                     "fetch_status": "ok",
                     "fetch_error": "",
                     "announcements": [],
-                    "corporate_actions": [{"ex_date": "2026-12-03", "record_date": "2026-12-02", "pay_date": "2026-12-03", "bonus_share_per_10": 10.0, "cash_div_per_10": 10.0, "plan_text": "10转10派10元"}],
+                    "corporate_actions": [{"ex_date": "2026-12-03", "record_date": "2026-12-02", "pay_date": "2026-12-03",
+                                           "share_listing_date": "2026-12-03", "bonus_share_per_10": 10.0, "cash_div_per_10": 10.0, "plan_text": "10转10派10元"}],
                     "unlocks": [],
                     "earnings": [],
                     "chart_markers": [],
@@ -5293,6 +5710,1036 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 self.assertEqual(vx_zero["status"], "zero_volatility")
                 self.assertEqual(vx_zero["basket_vol_pct"], 0.0)
                 self.assertEqual(vx_zero["account_vol_pct"], 0.0)
+
+    def test_r3_corrupt_quote_preserves_marks_and_blocks_orders(self):
+        db, feed, code = self._split_workspace()
+        self._set_etf_quote(feed, code, 4, 10.5)
+        live = workbench_v2.inspect_stock_workspace(db, code, feed=feed)["position"]
+        self.assertEqual((live["valuation_status"], live["price"]), ("live", 10.5))
+
+        def stored_mark():
+            row, = db.execute("SELECT last_price, last_price_date FROM v2_positions WHERE code=?", (code,))
+            return tuple(row)
+
+        self.assertEqual(stored_mark(), (10.5, "2026-12-04"))
+        # 脏价数值本身合法，必须单凭质量标记拒绝。旧日回包也不能倒写日期。
+        self._set_etf_quote(feed, code, 7, 11)
+        feed.quotes[code]["corrupt_quote"] = True
+        account = workbench_v2.get_account_overview(db, feed=feed)
+        pos, = account["positions"]
+        self.assertTrue(account["summary"]["valuation_degraded"])
+        self.assertEqual(account["summary"]["market_value"], 10500)
+        self.assertEqual((pos["valuation_status"], pos["price"]), ("stale", 10.5))
+        self.assertEqual(stored_mark(), (10.5, "2026-12-04"))
+        for side in ("buy", "sell"):
+            with self.subTest(side=side), self.assertRaisesRegex(ValueError, "有效参考报价"):
+                workbench_v2.submit_order(db, dict(code=code, side=side, quantity=100), feed=feed)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 1)
+
+        for flag, day in (("corrupt_quote", 7), ("stale_quote", 4), ("stale_quote", 3), (None, 3)):
+            with self.subTest(flag=flag, day=day):
+                self._set_etf_quote(feed, code, day, 11)
+                if flag:
+                    feed.quotes[code][flag] = True
+                pos = workbench_v2.inspect_stock_workspace(db, code, feed=feed)["position"]
+                self.assertEqual((pos["valuation_status"], pos["price"], pos["price_date"]),
+                                 ("stale", 10.5, "2026-12-04"))
+                self.assertEqual(stored_mark(), (10.5, "2026-12-04"))
+
+    def test_r3_plan_rejects_corrupt_and_backfilled_quotes(self):
+        db, feed, code = self._split_workspace(0)
+        workbench_v2.save_trade_plan(db, dict(
+            code=code, direction="buy_dip", target_date="2026-12-04", trigger_price=9.8, quantity=200,
+        ), feed=feed)
+        plan, = db.execute("SELECT * FROM v2_trade_plans")
+        self._set_etf_quote(feed, code, 4, 10)
+        quote = dict(feed.stock_detail(code), high=10.2, low=9.7)
+
+        def resolve(**flags):
+            # 排除独立日 K 兜底，单独验证目标日实时报价。
+            return workbench_v2._resolve_plan_bar_and_prices(
+                db, plan, {code: dict(quote, **flags)}, chart_cache={code: {}}, events_cache={}, feed=feed,
+            )
+
+        self.assertEqual(resolve(), (10.2, 9.7, 10, 9.8, None))
+        self.assertIsNone(resolve(corrupt_quote=True))
+        self.assertIsNone(resolve(price_backfilled=True))
+
+    def test_r3_corrupt_quote_blocks_closing_candidate_freeze(self):
+        db, feed = self._experience_workspace()
+        code = "sh.688256"
+        feed.advance_clock(datetime(2026, 12, 3, 15, 30, tzinfo=SHANGHAI), "2026-12-03")
+        clean = feed.stock_detail(code)
+        dirty = dict(clean, corrupt_quote=True)
+        # 分别污染股票池截面与候选二次核价，失败时不得封存部分名单。
+        for stage, quote, check in (("pool", dirty, clean), ("verify", clean, dirty)):
+            with self.subTest(stage=stage), patch.object(feed, "pool_snapshot", return_value=[quote]):
+                feed.quotes[code] = check
+                with self.assertRaisesRegex(market_feed.MarketDataError, r"sh\.688256"):
+                    workbench_v2.freeze_closing_candidates(db, feed=feed)
+                self.assertIsNone(db.execute("SELECT 1 FROM v2_candidate_snapshots").fetchone())
+                run, = db.execute("SELECT status, item_count FROM v2_candidate_runs")
+                self.assertEqual(tuple(run), ("failed", 0))
+        feed.quotes[code] = clean
+        with patch.object(feed, "pool_snapshot", return_value=[clean]):
+            item, = workbench_v2.freeze_closing_candidates(db, feed=feed)
+        self.assertEqual((item["code"], item["signal_close"]), (code, 600))
+
+    def test_r3_reverse_split_scales_overnight_limits_and_refunds_odd_lots(self):
+        db, feed, code = self._split_workspace()
+        self._set_etf_quote(feed, code, 4, 10)
+        cash = db.execute("SELECT cash FROM v2_account").fetchone()[0]
+        for side, price, qty in (("buy", 9.5, 400), ("sell", 10.5, 400), ("buy", 9.5, 100), ("buy", 9.5, 300)):
+            order = workbench_v2.submit_order(db, dict(
+                code=code, side=side, order_type="limit", limit_price=price, quantity=qty,
+            ), feed=feed)["order"]
+            self.assertEqual(order["status"], "pending")
+            self.assertEqual(order["frozen_cash"], price * qty + 5 if side == "buy" else 0)
+        self.assertEqual(db.execute("SELECT cash FROM v2_account").fetchone()[0], cash - 7615)
+
+        self._set_etf_quote(feed, code, 7, 20)
+        self._report_split(feed, code)
+        for _ in range(2):
+            self.assertEqual(workbench_v2.match_pending_orders(db, feed), 0)
+            orders = db.execute("""
+                SELECT side, status, quantity, limit_price, frozen_cash FROM v2_orders
+                WHERE submitted_trade_date='2026-12-04' ORDER BY id
+            """).fetchall()
+            self.assertEqual([tuple(r) for r in orders[:2]], [
+                ("buy", "pending", 200, 19, 3805), ("sell", "pending", 200, 21, 0),
+            ])
+            self.assertEqual([(r["status"], r["frozen_cash"]) for r in orders[2:]],
+                             [("cancelled", 0), ("cancelled", 0)])
+            # 100、300 份分别折成 50、150 份，连同两笔手续费退回 955 + 2855 元。
+            self.assertEqual(db.execute("SELECT cash FROM v2_account").fetchone()[0], cash - 3805)
+
+    def test_r3_pending_fill_cannot_sell_t1_locked_shares(self):
+        db, feed, code = self._split_workspace(100)
+        self._set_etf_quote(feed, code, 4, 10)
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=200), feed=feed)
+        with self.assertRaisesRegex(ValueError, r"T\+1"):
+            workbench_v2.submit_order(db, dict(code=code, side="sell", quantity=200), feed=feed)
+
+        def balance():
+            row, = db.execute("""
+                SELECT quantity, locked_today_qty, locked_date, cost_basis_cents, cash, fill_sequence
+                FROM v2_positions CROSS JOIN v2_account
+            """)
+            return tuple(row)
+
+        before = balance()
+        self.assertEqual(before[:3], (300, 200, "2026-12-04"))
+        # 直接注入已受理卖单，绕过提交校验，检验撮合时 _execute_fill 的独立防线。
+        oid = db.execute("""
+            INSERT INTO v2_orders(code, name, side, order_type, quantity, status, submitted_at, submitted_trade_date)
+            VALUES(?, '沪深300ETF', 'sell', 'market', 200, 'pending', '2026-12-04 10:00:00', '2026-12-04')
+        """, (code,)).lastrowid
+        self.assertEqual(workbench_v2.match_pending_orders(db, feed), 0)
+        rejected, = db.execute("SELECT status, filled_trade_date, filled_amount FROM v2_orders WHERE id=?", (oid,))
+        self.assertEqual(tuple(rejected), ("rejected", None, None))
+        self.assertEqual(balance(), before)
+        sold = workbench_v2.submit_order(db, dict(code=code, side="sell", quantity=100), feed=feed)["order"]
+        self.assertEqual(sold["status"], "filled")
+        self.assertEqual(balance()[:2], (200, 200))
+        self._set_etf_quote(feed, code, 7, 10)
+        sold = workbench_v2.submit_order(db, dict(code=code, side="sell", quantity=200), feed=feed)["order"]
+        self.assertEqual(sold["status"], "filled")
+        self.assertIsNone(db.execute("SELECT 1 FROM v2_positions").fetchone())
+
+    def _match_split_history(self, db, feed, code, *, basis, price, conditional=False):
+        # 12 月 2 日盘后委托，8 日恢复行情。3 日是离线期间首个可成交日。
+        self._set_etf_quote(feed, code, 8, 20)
+        bars = [dict(date=f"2026-12-{day:02d}", open=price, high=price, low=price, close=price,
+                     volume=10000, price_basis=basis) for day in (2, 3, 4)]
+        if basis == "raw":
+            bars[0].update(open=10, high=10, low=10, close=10)
+        match = workbench_v2.match_conditional_orders if conditional else workbench_v2.match_pending_orders
+        with patch.object(feed, "stock_chart", return_value={"bars": bars}):
+            self.assertEqual(match(db, feed), 1)
+        fill, = db.execute("""
+            SELECT side, quantity, filled_price, filled_trade_date, corp_basis_date FROM v2_orders
+            WHERE code=? AND status='filled' AND filled_trade_date='2026-12-03'
+        """, (code,))
+        return fill
+
+    def test_r3_raw_history_fill_uses_trade_day_before_late_split(self):
+        for conditional in (False, True):
+            with self.subTest(conditional=conditional):
+                db, feed, code = self._split_workspace(0, day=2)
+                self._set_etf_quote(feed, code, 2, 10, hour=16)
+                if conditional:
+                    workbench_v2.create_conditional_order(db, dict(
+                        code=code, cond_type="breakout_buy", trigger_price=10.2, quantity=400,
+                    ), feed=feed)
+                else:
+                    workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=400), feed=feed)
+                fill = self._match_split_history(db, feed, code, basis="raw", price=10.2, conditional=conditional)
+                # 原价按成交日记账，不能把 8 日的恢复报价日写成复权基准日。
+                self.assertEqual(tuple(fill), ("buy", 400, 10.2, "2026-12-03", "2026-12-03"))
+                self._report_split(feed, code)
+                for _ in range(2):
+                    workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                    pos, = db.execute("SELECT quantity, cost_basis_cents FROM v2_positions")
+                    self.assertEqual(tuple(pos), (200, 408500))
+                    action, = db.execute("""
+                        SELECT pre_qty, post_qty, bonus_status FROM v2_corp_actions_applied
+                        WHERE scope_key='manual' AND code=? AND ex_date='2026-12-07'
+                    """, (code,))
+                    self.assertEqual(tuple(action), (400, 200, "credited"))
+
+    def test_r3_pending_verification_pauses_both_sides_until_manual_adjustment(self):
+        db, feed, code = self._split_workspace()
+        self._set_etf_quote(feed, code, 7, 20)
+        # 公告迟到前，除权日已补买 100 份，并按新尺度挂出双向委托与条件单。
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=100), feed=feed)
+        for side, price in (("buy", 19.5), ("sell", 20.5)):
+            workbench_v2.submit_order(db, dict(
+                code=code, side=side, order_type="limit", limit_price=price, quantity=100,
+            ), feed=feed)
+        for kind in ("breakout_buy", "take_profit"):
+            workbench_v2.create_conditional_order(db, dict(
+                code=code, cond_type=kind, trigger_price=20.5, quantity=100,
+            ), feed=feed)
+        self._report_split(feed, code)
+        self._set_etf_quote(feed, code, 8, 20)
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+
+        def audit():
+            entry, = db.execute("""
+                SELECT bonus_status, applied_at, pre_qty, post_qty, bonus_per_10 FROM v2_corp_actions_applied
+                WHERE scope_key='manual' AND code=? AND ex_date='2026-12-07'
+            """, (code,))
+            return tuple(entry)
+
+        before = audit()
+        self.assertEqual((before[0], *before[2:]), ("pending_verification", 1000, 1000, -5))
+        cash = db.execute("SELECT cash FROM v2_account").fetchone()[0]
+        # 日内高低价覆盖四笔指令，人工核对前后用完全相同的报价重放。
+        quotes = {code: dict(feed.stock_detail(code), high=21, low=19)}
+        self.assertEqual(workbench_v2.match_pending_orders(db, feed, prefetched_quotes=quotes), 0)
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed, prefetched_quotes=quotes), 0)
+        pending = db.execute("SELECT side, frozen_cash FROM v2_orders WHERE status='pending' ORDER BY id")
+        self.assertEqual([tuple(r) for r in pending], [("buy", 1955), ("sell", 0)])
+        conds = db.execute("SELECT cond_type, status FROM v2_conditional_orders")
+        self.assertEqual(dict(conds), {"breakout_buy": "active", "take_profit": "active"})
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 4)
+        self.assertEqual(db.execute("SELECT cash FROM v2_account").fetchone()[0], cash)
+        self.assertEqual(db.execute("SELECT quantity FROM v2_positions").fetchone()[0], 1100)
+
+        workbench_v2.adjust_position_manual(db, dict(code=code, quantity=600, avg_cost=20), feed=feed)
+        self.assertEqual(audit(), ("verified_manual", *before[1:]))
+        self.assertEqual(workbench_v2.match_pending_orders(db, feed, prefetched_quotes=quotes), 2)
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed, prefetched_quotes=quotes), 2)
+        self.assertEqual(audit(), ("verified_manual", *before[1:]))
+        fills = db.execute("""
+            SELECT side, quantity, filled_price FROM v2_orders
+            WHERE status='filled' AND filled_trade_date='2026-12-08' ORDER BY id
+        """)
+        self.assertEqual([tuple(r) for r in fills], [
+            ("buy", 100, 19.5), ("sell", 100, 20.5), ("buy", 100, 20.5), ("sell", 100, 20.5),
+        ])
+        pos, = db.execute("SELECT quantity, locked_today_qty FROM v2_positions")
+        self.assertEqual(tuple(pos), (600, 200))
+
+    def test_r3_convert_plan_reconciles_and_rereads_on_ex_date(self):
+        for quantity, scaled, status in ((300, 150, "pending_confirmation"), (400, 200, "pending")):
+            with self.subTest(quantity=quantity):
+                db, feed, code = self._split_workspace(0, day=4)
+                plan_id = workbench_v2.save_trade_plan(db, dict(
+                    code=code, direction="buy_dip", target_date="2026-12-07", quantity=quantity, trigger_price=9.5,
+                ), feed=feed)["plan_id"]
+                self._set_etf_quote(feed, code, 7, 19)
+                self._report_split(feed, code)
+                # 除权日首次操作直接转单，不能依赖账户页预先对账。
+                if status == "pending_confirmation":
+                    with self.assertRaisesRegex(ValueError, "待确认"):
+                        workbench_v2.convert_plan_to_order(db, plan_id, {}, feed=feed)
+                    self.assertIsNone(db.execute("SELECT 1 FROM v2_orders").fetchone())
+                    linked_id = None
+                else:
+                    order = workbench_v2.convert_plan_to_order(db, plan_id, {}, feed=feed)["order"]
+                    linked_id = order["id"]
+                    self.assertEqual((order["status"], order["quantity"], order["limit_price"], order["filled_price"]),
+                                     ("filled", 200, 19, 19))
+                plan, = db.execute("""
+                    SELECT quantity, trigger_price, price_basis_date, outcome_status, linked_order_id
+                    FROM v2_trade_plans WHERE id=?
+                """, (plan_id,))
+                self.assertEqual(tuple(plan), (scaled, 19, "2026-12-07", status, linked_id))
+
+    def test_r3_mixed_qfq_dividend_is_independent_of_announcement_order(self):
+        split = dict(bonus_share_per_10=-5)
+        dividend = dict(bonus_share_per_10=0, cash_div_per_10=5, pay_date="2026-12-07")
+        complete = dividend | split
+        for label, batches in (("完整公告", [complete]), ("先缩后派", [split, dividend]), ("先派后缩", [dividend, split])):
+            with self.subTest(sequence=label):
+                db, feed, code = self._split_workspace(1000, day=2)
+                self._set_etf_quote(feed, code, 2, 10, hour=16)
+                workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=400), feed=feed)
+                fill = self._match_split_history(db, feed, code, basis="qfq", price=20)
+                self.assertEqual(tuple(fill), ("buy", 400, 20, "2026-12-03", "2026-12-08"))
+                cash = db.execute("SELECT cash FROM v2_account").fetchone()[0]
+                for index, fields in enumerate(batches):
+                    self._report_split(feed, code, **fields)
+                    workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                    if index == 0 and len(batches) == 2:
+                        first, = db.execute("SELECT quantity, cash FROM v2_positions CROSS JOIN v2_account")
+                        self.assertEqual(tuple(first), (900, cash) if fields == split else (1400, cash + 500))
+
+                def check_balance():
+                    row, = db.execute("""
+                        SELECT entitled_qty, cash_credited, pre_qty, post_qty, bonus_status
+                        FROM v2_corp_actions_applied WHERE scope_key='manual' AND code=? AND ex_date='2026-12-07'
+                    """, (code,))
+                    self.assertEqual(tuple(row), (1000, 500, 1000, 500, "credited"))
+                    # 补买的 400 份不再缩股或派息。含费成本 10005 + 8005，派息后减 500。
+                    pos, = db.execute("SELECT quantity, cost_basis_cents, cash FROM v2_positions CROSS JOIN v2_account")
+                    self.assertEqual(tuple(pos), (900, 1751000, cash + 500))
+
+                check_balance()
+                self._report_split(feed, code, **complete)
+                workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                check_balance()
+
+    def test_r3_late_reverse_split_restates_unpaid_dividend(self):
+        db, feed, code = self._split_workspace()
+        cash = db.execute("SELECT cash FROM v2_account").fetchone()[0]
+        self._set_etf_quote(feed, code, 9, 19.5)
+        self._report_split(feed, code, record_date="2026-12-08", ex_date="2026-12-09",
+                           pay_date="2026-12-11", bonus_share_per_10=0, cash_div_per_10=5)
+
+        def dividend():
+            row, = db.execute("""
+                SELECT entitled_qty, cash_per_10, cash_credited, cash_posted_at, cash
+                FROM v2_corp_actions_applied CROSS JOIN v2_account
+                WHERE scope_key='manual' AND code=? AND ex_date='2026-12-09'
+            """, (code,))
+            return tuple(row)
+
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        self.assertEqual(dividend(), (1000, 5, 0, None, cash))
+        # 只补报 7 日缩股，9 日除息须从账内重算，不能等到 11 日重新抓到派息公告。
+        self._set_etf_quote(feed, code, 10, 19.5)
+        self._report_split(feed, code)
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        self.assertEqual(dividend(), (500, 5, 0, None, cash))
+        self.assertEqual(db.execute("SELECT quantity FROM v2_positions").fetchone()[0], 500)
+        self._set_etf_quote(feed, code, 11, 19.5)
+        for _ in range(2):
+            workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed, actions_by_code={})
+            qty, rate, credited, posted, balance = dividend()
+            self.assertEqual((qty, rate, credited, posted[:10], balance), (500, 5, 250, "2026-12-11", cash + 250))
+
+    def test_r3_scorecard_qfq_sell_across_reverse_split_clears_cost(self):
+        db, feed, code = self._split_workspace(0, day=1)
+        sid = self._sc_insert_snap(db, "2026-11-30", 10, code, "沪深300ETF")
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=1000, source_snapshot_id=sid), feed=feed)
+        self._set_etf_quote(feed, code, 2, 10, hour=16)
+        sell = workbench_v2.submit_order(db, dict(
+            code=code, side="sell", quantity=1000, source_snapshot_id=sid,
+        ), feed=feed)["order"]
+        self.assertEqual(sell["status"], "pending")
+        self._report_split(feed, code)
+        fill = self._match_split_history(db, feed, code, basis="qfq", price=20)
+        self.assertEqual(tuple(fill), ("sell", 500, 20, "2026-12-03", "2026-12-08"))
+        self.assertIsNone(db.execute("SELECT 1 FROM v2_positions").fetchone())
+
+        # 成交凭据落在 3 日，卖出的 500 份已是 7 日缩股后的全部余仓。
+        self._set_etf_quote(feed, code, 8, 20, hour=16)
+        self._sc_set_bars(feed, [
+            dict(date=day, open=px, high=px, low=px, close=px, volume=10000)
+            for day, px in (("2026-11-30", 10), ("2026-12-01", 10), ("2026-12-02", 10),
+                            ("2026-12-03", 10), ("2026-12-04", 10), ("2026-12-07", 20), ("2026-12-08", 20))
+        ], code)
+        split = workbench_v2.get_candidate_maturity_scorecard(
+            db, cutoff_date=feed.trade_date, feed=feed,
+        )["execution_split"]
+        book = split["account_reconciliation"]["by_code"][code]["account_moving_avg"]
+        self.assertEqual((book["open_qty"], book["remaining_cost_yuan"], book["remaining_avg_cost"]), (0, 0, 0))
+        self.assertEqual(book["realized_net_pnl_yuan"], -10)
+        sample, = split["samples"]
+        self.assertEqual((sample["open_qty"], sample["realized_net_pnl_yuan"]), (0, -10))
+        lot, = sample["ledger"]["lots"]
+        self.assertEqual((lot["remaining_cost_yuan"], lot["remaining_buy_fee_yuan"]), (0, 0))
+        event, = [e for e in sample["ledger"]["entries"] if e["entry_type"] == "corp_action"]
+        self.assertEqual((event["trade_date"], event["bonus_qty"]), ("2026-12-07", -500))
+
+    def test_r3_manual_record_date_excludes_intervening_buy_from_cash_and_shares(self):
+        db, feed, code = self._split_workspace(1000, day=3)
+        self._set_etf_quote(feed, code, 4, 10)
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=400), feed=feed)
+        cash = db.execute("SELECT cash FROM v2_account").fetchone()[0]
+        self._set_etf_quote(feed, code, 7, 7.6)
+        self._report_split(feed, code, record_date="2026-12-03", bonus_share_per_10=2.5,
+                           cash_div_per_10=5, share_listing_date="2026-12-07", pay_date="2026-12-07")
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        entry, = db.execute("""
+            SELECT entitled_qty, cash_credited, bonus_entitled_qty, bonus_status
+            FROM v2_corp_actions_applied WHERE scope_key='manual' AND code=?
+        """, (code,))
+        self.assertEqual(tuple(entry), (1000, 500, 250, "credited"))
+        pos, = db.execute("SELECT quantity, cash FROM v2_positions CROSS JOIN v2_account")
+        self.assertEqual(tuple(pos), (1650, cash + 500))
+
+    def test_r3_quant_record_date_excludes_intervening_buy_from_cash_and_shares(self):
+        db, _ = self._experience_workspace(7)
+        code = "sh.600036"
+        stamp = "2026-12-07 10:00:00"
+        with guanshi.transaction(db):
+            bot_id = db.execute("""
+                INSERT INTO v2_quant_bots(name, strategy_id, status, pool, initial_cash, cash, params_json,
+                    started_date, last_synced_at, peak_equity, created_at)
+                VALUES('登记日测试舱', 'low_vol_value', 'active', 'hs300', 114010, 100000, '{}',
+                        '2026-12-02', ?, 114010, '2026-12-02 10:00:00')
+            """, (stamp,)).lastrowid
+            db.executemany("""
+                INSERT INTO v2_quant_orders(bot_id, code, name, trade_date, signal_date, side, quantity,
+                    exec_price, amount, fee, status, created_at)
+                VALUES(?, ?, '招商银行', ?, ?, 'buy', ?, 10, ?, 5, 'filled', ?)
+            """, [(bot_id, code, "2026-12-03", "2026-12-02", 1000, 10000, "2026-12-03 10:00:00"),
+                  (bot_id, code, "2026-12-04", "2026-12-03", 400, 4000, "2026-12-04 10:00:00")])
+            db.execute("""
+                INSERT INTO v2_quant_positions(bot_id, code, name, quantity, avg_cost, opened_date,
+                    last_buy_date, highest_price)
+                VALUES(?, ?, '招商银行', 1400, ?, '2026-12-03', '2026-12-04', 10)
+            """, (bot_id, code, 14010 / 1400))
+            positions = {code: dict(db.execute("SELECT * FROM v2_quant_positions").fetchone())}
+            action = dict(record_date="2026-12-03", ex_date="2026-12-07", pay_date="2026-12-07",
+                          share_listing_date="2026-12-07", cash_div_per_10=5, bonus_share_per_10=2.5)
+            cash = workbench_v2.apply_quant_bot_corporate_actions_locked(
+                db, bot_id, positions, 100000, "2026-12-07", actions_by_code={code: [action]}, stamp=stamp,
+            )
+            entry, = db.execute("""
+                SELECT entitled_qty, cash_credited, bonus_entitled_qty, bonus_status
+                FROM v2_corp_actions_applied WHERE scope_key=? AND code=?
+            """, (f"bot:{bot_id}", code))
+            self.assertEqual(tuple(entry), (1000, 500, 250, "credited"))
+            self.assertEqual((positions[code]["quantity"], cash), (1650, 100500))
+
+    def test_waveh_import_without_a_prior_mark_keeps_dirty_price_unconfirmed(self):
+        for flag in ("corrupt_quote", "out_of_order"):
+            with self.subTest(flag=flag):
+                db, feed, code = self._split_workspace(0)
+                feed.quotes[code][flag] = True
+                payload = dict(raw_text="510300 1000 9.8", mode="merge")
+                preview = workbench_v2.import_broker_positions(db, payload | {"dry_run": True}, feed=feed)
+                item, = preview["items"]
+                for key in ("price", "confirmed_price", "confirmed_date", "market_value", "pnl", "pnl_pct"):
+                    self.assertIsNone(item[key], key)
+                self.assertIsNone(preview["total_market_value"])
+                pos, = workbench_v2.import_broker_positions(db, payload, feed=feed)["account"]["positions"]
+                stored, = db.execute("SELECT last_price, last_price_date FROM v2_positions")
+                self.assertEqual(tuple(stored), (None, None))
+                self.assertEqual((pos["valuation_status"], pos["market_value"]), ("unpriced", 9800))
+
+    def test_waveh_import_rejects_dirty_marks_and_preserves_newer_price_on_merge(self):
+        for bad_quote in ({"corrupt_quote": True}, {"out_of_order": True}, {"price": None},
+                          {"trade_date": "2026-12-02"}):
+            with self.subTest(quote=bad_quote):
+                db, feed, code = self._split_workspace()
+                feed.quotes[code].update({"price": 11, **bad_quote})
+                payload = dict(raw_text="510300 1000 9.8", mode="merge")
+                pos, = workbench_v2.import_broker_positions(db, payload, feed=feed)["account"]["positions"]
+                stored, = db.execute("SELECT avg_cost, last_price, last_price_date FROM v2_positions")
+                self.assertEqual(tuple(stored), (9.8, 10, "2026-12-03"))
+                self.assertEqual((pos["valuation_status"], pos["price"], pos["market_value"]), ("stale", 10, 10000))
+
+                self._set_etf_quote(feed, code, 4, 10.5)
+                workbench_v2.import_broker_positions(db, payload, feed=feed)
+                stored, = db.execute("SELECT last_price, last_price_date FROM v2_positions")
+                self.assertEqual(tuple(stored), (10.5, "2026-12-04"))
+
+    def test_waveh_dirty_quotes_excluded_from_watch_screen_review_and_dropped_candidates(self):
+        db, feed = self._experience_workspace()
+        dirty = {"sh.688256": "corrupt_quote", "sh.600519": "out_of_order"}
+        db.execute("DELETE FROM v2_watchlist")
+        for code, flag in dirty.items():
+            feed.quotes[code][flag] = True
+            added = workbench_v2.add_watchlist(db, code, feed=feed)
+            self.assertIsNone(added["price"])
+            self._sc_insert_snap(db, "2026-12-02", feed.quotes[code]["price"], code, added["name"])
+        self.assertEqual(dict(db.execute("SELECT code, added_price FROM v2_watchlist")), dict.fromkeys(dirty))
+        self._sc_insert_snap(db, feed.trade_date, 220, "sh.600036", "招商银行")
+
+        # SWR 返回的正常旧快照仍可参与选股，损坏或倒序的报价必须先剔除。
+        feed.quotes["sh.600036"]["stale_quote"] = True
+        screen = workbench_v2.screen_pool(db, feed=feed)
+        prices = {r["code"]: r["price"] for r in screen["rows"]}
+        self.assertEqual(prices["sh.600036"], 220)
+        self.assertTrue(prices.keys().isdisjoint(dirty))
+        watch = {r["code"]: r for r in workbench_v2.get_watchlist(db, feed=feed)}
+        review = {r["code"]: r for r in workbench_v2.get_daily_review(db, feed=feed)["checkup"]}
+        report = workbench_v2.get_closing_candidates_report(db, feed=feed)
+        dropped = {r["code"]: r["current_price"] for r in report["dropped_out"]}
+        self.assertEqual(dropped, dict.fromkeys(dirty))
+        for code in dirty:
+            with self.subTest(code=code):
+                self.assertIsNone(watch[code]["price"])
+                self.assertIsNone(watch[code]["score"])
+                self.assertIsNone(review[code]["price"])
+                self.assertIsNone(review[code]["total_score"])
+                self.assertTrue(review[code]["unavailable"])
+        for code, flag in dirty.items():
+            del feed.quotes[code][flag]
+        expected = {"sh.688256": 600, "sh.600519": 1520}
+        self.assertEqual({r["code"]: r["price"] for r in workbench_v2.get_watchlist(db, feed=feed)}, expected)
+        checkup = workbench_v2.get_daily_review(db, feed=feed)["checkup"]
+        self.assertEqual({r["code"]: r["price"] for r in checkup}, expected)
+        restored = workbench_v2.get_closing_candidates_report(db, feed=feed)
+        self.assertEqual({r["code"]: r["current_price"] for r in restored["dropped_out"]}, expected)
+
+    def test_waveh_memory_schema_user_version_and_targeted_invalidation(self):
+        from contextlib import closing
+        import db_backend
+
+        with closing(db_backend.connect_sqlite(":memory:")) as db:
+            feed = FakeMarketFeed(datetime(2026, 12, 3, 10, tzinfo=SHANGHAI), "2026-12-03")
+            db.execute("PRAGMA user_version = 1")
+            workbench_v2.ensure_v2_schema(db, feed=feed)
+            self.assertEqual(db.execute("SELECT cash FROM v2_account").fetchone()[0], 1_000_000)
+            db.execute("UPDATE v2_account SET cash = 123.45")
+            for path in (":memory:", ""):
+                with self.subTest(path=path):
+                    db.execute("ALTER TABLE v2_positions DROP COLUMN last_price_date")
+                    db.execute("DROP TABLE v2_candidate_runs")
+                    workbench_v2.invalidate_v2_schema_cache(path)
+                    workbench_v2.ensure_v2_schema(db, feed=feed)
+                    self.assertIn("last_price_date", {r[1] for r in db.execute("PRAGMA table_info(v2_positions)")})
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_candidate_runs").fetchone()[0], 0)
+                    self.assertEqual(db.execute("SELECT cash FROM v2_account").fetchone()[0], 123.45)
+
+    def test_waveh_invalid_ex_date_rejects_entire_batch_without_ledger_changes(self):
+        db, feed, code = self._split_workspace()
+        self._set_etf_quote(feed, code, 22, 20)
+        valid = dict(ex_date="2026-12-07", record_date="2026-12-04", bonus_share_per_10=-5)
+        before = list(db.iterdump())
+        for bad in ("2026-12-07!bad", "2026-12-22junk"):
+            with self.subTest(ex_date=bad):
+                batch = [valid, dict(ex_date=bad, cash_div_per_10=5, pay_date="2026-12-22")]
+                with self.assertRaisesRegex(market_feed.MarketDataError, "除权生效日期"):
+                    workbench_v2._normalize_code_actions(batch)
+                with self.assertRaises(market_feed.MarketDataError):
+                    workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed,
+                                                            actions_by_code={code: batch})
+                self.assertEqual(list(db.iterdump()), before)
+
+    def _waveh_manual_action(self, db, code, day="2026-12-07"):
+        row, = db.execute("""
+            SELECT * FROM v2_corp_actions_applied WHERE scope_key='manual' AND code=? AND ex_date=?
+        """, (code, day))
+        return row
+
+    def _waveh_balance(self, db):
+        row, = db.execute("SELECT quantity, cost_basis_cents, cash FROM v2_positions CROSS JOIN v2_account")
+        return tuple(row)
+
+    def test_waveh_conflicting_announcements_freeze_manual_rights_in_either_order(self):
+        for field, first, second in (
+            ("bonus_share_per_10", -5, -6),
+            ("cash_div_per_10", 5, 6),
+            ("share_listing_date", "2026-12-08", "2026-12-10"),
+        ):
+            for old, new in ((first, second), (second, first)):
+                with self.subTest(field=field, old=old, new=new):
+                    db, feed, code = self._split_workspace()
+                    self._set_etf_quote(feed, code, 7, 10)
+                    terms = dict(bonus_share_per_10=5 if field == "share_listing_date" else 0,
+                                 pay_date="2026-12-07")
+                    terms[field] = old
+                    self._report_split(feed, code, **terms)
+                    workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                    prior = self._waveh_manual_action(db, code)
+                    self.assertNotEqual(prior["bonus_status"], "pending_verification")
+                    before = self._waveh_balance(db)
+
+                    terms[field] = new
+                    self._report_split(feed, code, **terms)
+                    for day in (8, 10):
+                        self._set_etf_quote(feed, code, day, 10)
+                        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                        row = self._waveh_manual_action(db, code)
+                        self.assertEqual(row["bonus_status"], "pending_verification")
+                        for key in ("bonus_per_10", "cash_per_10", "share_listing_date", "cash_credited", "post_qty"):
+                            self.assertEqual(row[key], prior[key], key)
+                        self.assertEqual(self._waveh_balance(db), before)
+
+    def test_waveh_omitted_listing_cannot_accelerate_scheduled_delivery(self):
+        db, feed, code = self._split_workspace()
+        self._set_etf_quote(feed, code, 7, 6.667)
+        self._report_split(feed, code, bonus_share_per_10=5, share_listing_date="2026-12-10")
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        self.assertEqual(self._waveh_manual_action(db, code)["bonus_status"], "scheduled")
+        # 后续只发简写公告，不能退回旧版的除权日直接交付。
+        short = dict(ex_date="2026-12-07", bonus_share_per_10=5)
+        for day in (8, 10, 11):
+            self._set_etf_quote(feed, code, day, 6.667)
+            workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed, actions_by_code={code: [short]})
+            row = self._waveh_manual_action(db, code)
+            self.assertEqual((row["share_listing_date"], row["bonus_entitled_qty"]), ("2026-12-10", 500))
+            if day == 8:
+                self.assertEqual((row["bonus_status"], row["bonus_posted_at"]), ("scheduled", None))
+                self.assertEqual(self._waveh_balance(db), (1000, 1_000_500, 989995))
+            else:
+                self.assertEqual((row["bonus_status"], row["bonus_posted_at"][:10]), ("credited", "2026-12-10"))
+                self.assertEqual(self._waveh_balance(db), (1500, 1_000_500, 989995))
+
+    def test_waveh_scheduled_without_listing_stays_locked_on_short_announcement(self):
+        db, feed, code = self._split_workspace()
+        # 存量账本已登记待上市份额，尚无上市日期证据。
+        db.execute("""
+            INSERT INTO v2_corp_actions_applied(scope_key, code, ex_date, bonus_per_10, pre_qty, post_qty,
+                share_record_date, bonus_entitled_qty, bonus_status, applied_at)
+            VALUES('manual', ?, '2026-12-07', 5, 1000, 1000, '2026-12-04', 500, 'scheduled', '2026-12-07 10:00:00')
+        """, (code,))
+        self._set_etf_quote(feed, code, 8, 6.667)
+        short = dict(ex_date="2026-12-07", bonus_share_per_10=5)
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed, actions_by_code={code: [short]})
+        row = self._waveh_manual_action(db, code)
+        self.assertEqual((row["bonus_status"], row["share_listing_date"], row["bonus_posted_at"]),
+                         ("scheduled", None, None))
+        self.assertEqual(self._waveh_balance(db), (1000, 1_000_500, 989995))
+
+    def test_waveh_unknown_listing_remains_undelivered_until_confirmed(self):
+        for extra in (dict(record_date="2026-12-04"), dict(progress="实施"),
+                      dict(record_date="2026-12-04", share_listing_date=None)):
+            with self.subTest(extra=extra):
+                db, feed, code = self._split_workspace()
+                short = dict(ex_date="2026-12-07", bonus_share_per_10=5)
+                for day, action in ((7, short | extra), (8, short)):
+                    self._set_etf_quote(feed, code, day, 6.667)
+                    workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed,
+                                                            actions_by_code={code: [action]})
+                    row = self._waveh_manual_action(db, code)
+                    self.assertIsNone(row["bonus_posted_at"])
+                    self.assertEqual(self._waveh_balance(db), (1000, 1_000_500, 989995))
+                self._report_split(feed, code, bonus_share_per_10=5, share_listing_date="2026-12-08")
+                workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                self.assertEqual(self._waveh_balance(db), (1500, 1_000_500, 989995))
+
+    def test_waveh_quant_omitted_listing_schedules_shares_until_confirmed(self):
+        for extra in (dict(record_date="2026-12-04"), dict(progress="实施")):
+            with self.subTest(extra=extra):
+                db, _ = self._experience_workspace(7)
+                code = "sh.600036"
+                with guanshi.transaction(db):
+                    bot_id = db.execute("""
+                        INSERT INTO v2_quant_bots(name, strategy_id, status, pool, initial_cash, cash, params_json,
+                            started_date, last_synced_at, peak_equity, created_at)
+                        VALUES('待上市测试舱', 'low_vol_value', 'active', 'hs300', 20000, 10000, '{}',
+                                '2026-12-03', '2026-12-04 15:10:00', 20000, '2026-12-03 10:00:00')
+                    """).lastrowid
+                    db.execute("""
+                        INSERT INTO v2_quant_positions(bot_id, code, name, quantity, avg_cost, opened_date,
+                            last_buy_date, highest_price) VALUES(?, ?, '招商银行', 1000, 10, '2026-12-03', '2026-12-03', 10)
+                    """, (bot_id, code))
+                    pos = dict(db.execute("SELECT * FROM v2_quant_positions").fetchone(), available_qty=1000)
+                    for day, fields in ((7, extra), (8, {}), (9, dict(share_listing_date="2026-12-09"))):
+                        date = f"2026-12-{day:02d}"
+                        action = dict(ex_date="2026-12-07", bonus_share_per_10=5, **fields)
+                        cash = workbench_v2.apply_quant_bot_corporate_actions_locked(
+                            db, bot_id, {code: pos}, 10000, date,
+                            actions_by_code={code: [action]}, stamp=date + " 10:00:00",
+                        )
+                        row, = db.execute("SELECT bonus_status, bonus_entitled_qty FROM v2_corp_actions_applied")
+                        self.assertEqual(tuple(row), ("scheduled" if day < 9 else "credited", 500))
+                        qty = 1000 if day < 9 else 1500
+                        self.assertEqual((pos["quantity"], pos["available_qty"], cash), (qty, qty, 10000))
+
+    def test_waveh_overnight_limit_reprices_and_refunds_in_any_announcement_order(self):
+        dates = dict(record_date="2026-12-04", ex_date="2026-12-07")
+        split = dict(dates, bonus_share_per_10=-5)
+        dividend = dict(dates, cash_div_per_10=5, pay_date="2026-12-07")
+        complete = dividend | split
+        for sequence, batches in (
+            ("完整公告", [[complete]]), ("同批分项", [[split, dividend]]),
+            ("先缩后派", [[split], [dividend]]), ("先派后缩", [[dividend], [split]]),
+        ):
+            with self.subTest(sequence=sequence):
+                db, feed, code = self._split_workspace(0, day=4)
+                self._set_etf_quote(feed, code, 4, 10, hour=16)
+                workbench_v2.submit_order(db, dict(
+                    code=code, side="buy", order_type="limit", limit_price=9.5, quantity=400,
+                ), feed=feed)
+
+                def order_cash():
+                    row, = db.execute("""
+                        SELECT status, quantity, limit_price, frozen_cash, cash FROM v2_orders CROSS JOIN v2_account
+                    """)
+                    return tuple(row)
+
+                self.assertEqual(order_cash(), ("pending", 400, 9.5, 3805, 996195))
+                self._set_etf_quote(feed, code, 7, 18.5)
+                for batch in batches:
+                    workbench_v2.reconcile_corporate_actions(
+                        db, feed.trade_date, feed=feed, actions_by_code={code: batch},
+                    )
+                # (9.5 - 0.5) / 0.5 = 18，冻结 200 × 18 + 5，余下 200 元退回可用现金。
+                self.assertEqual(order_cash(), ("pending", 200, 18, 3605, 996395))
+                self._report_split(feed, code, **complete)
+                self.assertEqual(workbench_v2.match_pending_orders(db, feed), 0)
+                self.assertEqual(order_cash(), ("pending", 200, 18, 3605, 996395))
+                self._set_etf_quote(feed, code, 7, 18, hour=11)
+                self.assertEqual(workbench_v2.match_pending_orders(db, feed), 1)
+                self.assertEqual(order_cash(), ("filled", 200, 18, 0, 996395))
+                self.assertEqual(self._waveh_balance(db), (200, 360500, 996395))
+
+    def test_waveh_pending_verification_blocks_plan_conversion(self):
+        db, feed, code = self._pending_split_workspace()
+        plan_id = workbench_v2.save_trade_plan(db, dict(
+            code=code, direction="buy_breakout", quantity=300, trigger_price=21, target_date="2026-12-08",
+        ), feed=feed)["plan_id"]
+        for payload in ({"mode": "conditional"}, {}):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(ValueError, "待核验"):
+                    workbench_v2.convert_plan_to_order(db, plan_id, payload, feed=feed)
+                plan, = db.execute("SELECT linked_order_id FROM v2_trade_plans WHERE id=?", (plan_id,))
+                self.assertIsNone(plan["linked_order_id"])
+                self.assertIsNone(db.execute(
+                    "SELECT 1 FROM v2_conditional_orders WHERE linked_plan_id=?", (plan_id,),
+                ).fetchone())
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0], 2)
+
+    def test_waveh_raw_buy_and_sale_restate_paid_dividend_and_delivered_shares(self):
+        # 旧仓含费 10005 元。补买成本 4085 元，补卖收回 4075 元并结转原成本 4002 元。
+        for side, entitled, paid, cost, cash in (
+            ("buy", 1400, 700, 1_339_000, 986610),
+            ("sell", 600, 300, 570300, 994370),
+        ):
+            for bonus in (-5, 5):
+                with self.subTest(side=side, bonus=bonus):
+                    db, feed, code = self._split_workspace(day=1)
+                    self._set_etf_quote(feed, code, 2, 10, hour=16)
+                    payload = dict(code=code, side=side, quantity=400)
+                    pending = workbench_v2.submit_order(db, payload, feed=feed)["order"]
+                    self.assertEqual(pending["status"], "pending")
+                    self._set_etf_quote(feed, code, 7, 19 if bonus < 0 else 6.333)
+                    self._report_split(feed, code, bonus_share_per_10=bonus, share_listing_date="2026-12-07",
+                                       cash_div_per_10=5, pay_date="2026-12-07")
+                    workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                    prior = self._waveh_manual_action(db, code)
+                    self.assertEqual((prior["entitled_qty"], prior["cash_credited"]), (1000, 500))
+                    self.assertEqual(prior["cash_cost_reduction_cents"], 50000)
+                    self.assertEqual(prior["bonus_status"], "credited")
+
+                    fill = self._match_split_history(db, feed, code, basis="raw", price=10.2)
+                    self.assertEqual(tuple(fill), (side, 400, 10.2, "2026-12-03", "2026-12-03"))
+                    final_qty = entitled // 2 if bonus < 0 else entitled * 3 // 2
+                    for replay in (False, True):
+                        if replay:
+                            workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                        row = self._waveh_manual_action(db, code)
+                        self.assertEqual((row["entitled_qty"], row["cash_credited"], row["cash_cost_reduction_cents"]),
+                                         (entitled, paid, paid * 100))
+                        self.assertEqual((row["pre_qty"], row["post_qty"], row["bonus_status"]),
+                                         (entitled, final_qty, "credited"))
+                        self.assertEqual(row["cash_posted_at"], prior["cash_posted_at"])
+                        self.assertEqual(self._waveh_balance(db), (final_qty, cost, cash))
+                        avg = db.execute("SELECT avg_cost FROM v2_positions").fetchone()[0]
+                        self.assertEqual(avg, round(cost / (100 * final_qty), 4))
+
+    def test_waveh_late_reverse_split_recovers_excess_paid_dividend(self):
+        db, feed, code = self._split_workspace()
+        self._set_etf_quote(feed, code, 9, 19.5)
+        self._report_split(feed, code, record_date="2026-12-08", ex_date="2026-12-09",
+                           pay_date="2026-12-09", bonus_share_per_10=0, cash_div_per_10=5)
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        prior = self._waveh_manual_action(db, code, "2026-12-09")
+        self.assertEqual((prior["entitled_qty"], prior["cash_credited"], prior["cash_cost_reduction_cents"]),
+                         (1000, 500, 50000))
+        self.assertEqual(self._waveh_balance(db), (1000, 950500, 990495))
+        # 10 日只收到更早的缩股，9 日已支付的 500 元中有 250 元需扣回并恢复成本。
+        self._set_etf_quote(feed, code, 10, 19.5)
+        self._report_split(feed, code)
+        for _ in range(2):
+            workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+            row = self._waveh_manual_action(db, code, "2026-12-09")
+            self.assertEqual((row["entitled_qty"], row["cash_credited"], row["cash_cost_reduction_cents"]),
+                             (500, 250, 25000))
+            self.assertEqual(row["cash_posted_at"], prior["cash_posted_at"])
+            self.assertEqual(self._waveh_balance(db), (500, 975500, 990245))
+
+    def test_waveh_raw_sale_with_insufficient_shares_to_claw_back_needs_verification(self):
+        db, feed, code = self._split_workspace(day=1)
+        self._set_etf_quote(feed, code, 2, 10, hour=16)
+        pending = workbench_v2.submit_order(db, dict(
+            code=code, side="sell", quantity=400, order_type="limit", limit_price=6.7,
+        ), feed=feed)["order"]
+        self.assertEqual(pending["status"], "pending")
+        self._set_etf_quote(feed, code, 7, 6.6)
+        self._report_split(feed, code, bonus_share_per_10=5, share_listing_date="2026-12-07")
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        self.assertEqual(self._waveh_balance(db), (1500, 1_000_500, 989995))
+        workbench_v2.submit_order(db, dict(code=code, side="sell", quantity=1000), feed=feed)
+        self.assertEqual(self._waveh_balance(db), (500, 333500, 996590))
+
+        # 余仓够卖 400 份，却不足以同时扣回登记日少持 400 份对应的 200 份送股。
+        self._set_etf_quote(feed, code, 8, 6.6)
+        self._sc_set_bars(feed, [
+            dict(date=f"2026-12-{day:02d}", open=px, high=px, low=px, close=px, volume=10000)
+            for day, px in ((2, 10), (3, 10.2), (4, 10.2), (7, 6.6))
+        ], code)
+        for _ in range(2):
+            self.assertEqual(workbench_v2.match_pending_orders(db, feed), 0)
+            row = self._waveh_manual_action(db, code)
+            self.assertEqual((row["pre_qty"], row["post_qty"], row["bonus_status"]),
+                             (1000, 1500, "pending_verification"))
+            order, = db.execute("SELECT status, filled_trade_date FROM v2_orders WHERE id=?", (pending["id"],))
+            self.assertEqual(tuple(order), ("pending", None))
+            self.assertEqual(self._waveh_balance(db), (500, 333500, 996590))
+
+    def test_waveh_non_integral_reverse_split_restores_raw_lot_and_cost(self):
+        for rate in (-6.676, -6.66):
+            with self.subTest(rate=rate):
+                db, feed, code = self._split_workspace(0, day=2)
+                self._set_etf_quote(feed, code, 2, 10, hour=16)
+                workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=300), feed=feed)
+                self._report_split(feed, code, bonus_share_per_10=rate)
+                self._set_etf_quote(feed, code, 7, 30)
+                workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                order, = db.execute("SELECT status, quantity FROM v2_orders")
+                self.assertEqual(tuple(order), ("pending", 100))
+                actions = [dict(bonus_share_per_10=rate, cash_div_per_10=0)]
+                adjusted = round(10.2 / (1 + rate / 10), 3)
+                self.assertEqual(workbench_v2._raw_fill_terms(adjusted, 100, actions, 3, code), (10.2, 300))
+                fill = self._match_split_history(db, feed, code, basis="raw", price=10.2)
+                self.assertEqual(tuple(fill), ("buy", 300, 10.2, "2026-12-03", "2026-12-03"))
+                order, = db.execute("SELECT filled_amount, fee, frozen_cash FROM v2_orders")
+                self.assertEqual(tuple(order), (3060, 5, 0))
+                row = self._waveh_manual_action(db, code)
+                self.assertEqual((row["pre_qty"], row["post_qty"]), (300, 100))
+                self.assertEqual(self._waveh_balance(db), (100, 306500, 996935))
+
+    def test_waveh_historical_conditional_sale_respects_buy_day_t_plus_one(self):
+        db, feed, code = self._split_workspace(0, day=2)
+        self._set_etf_quote(feed, code, 2, 10, hour=16)
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=400), feed=feed)
+        workbench_v2.create_conditional_order(db, dict(
+            code=code, cond_type="take_profit", trigger_price=10.2, quantity=400,
+        ), feed=feed)
+        self._set_etf_quote(feed, code, 8, 10)
+        bars = [dict(date=f"2026-12-0{day}", open=10, high=10.3 if day > 2 else 10, low=10, close=10, volume=10000)
+                for day in (2, 3, 4)]
+        self._sc_set_bars(feed, bars[:2], code)
+        self.assertEqual(workbench_v2.match_pending_orders(db, feed), 1)
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed), 0)
+        buy, = db.execute("SELECT side, filled_trade_date, filled_price FROM v2_orders")
+        self.assertEqual(tuple(buy), ("buy", "2026-12-03", 10))
+        self.assertEqual(db.execute("SELECT status FROM v2_conditional_orders").fetchone()[0], "active")
+        self.assertEqual(self._waveh_balance(db), (400, 400500, 995995))
+
+        # 行情恢复日不变，只有次日同样触价的 K 线新增。
+        self._sc_set_bars(feed, bars, code)
+        self.assertEqual(workbench_v2.match_conditional_orders(db, feed), 1)
+        sale, = db.execute("""
+            SELECT filled_trade_date, quantity, filled_price, realized_pnl FROM v2_orders WHERE side='sell'
+        """)
+        self.assertEqual(tuple(sale), ("2026-12-04", 400, 10.2, 70))
+        self.assertIsNone(db.execute("SELECT 1 FROM v2_positions").fetchone())
+        self.assertEqual(db.execute("SELECT cash FROM v2_account").fetchone()[0], 1_000_070)
+
+    def test_waveh_legacy_paid_dividend_migration_preserves_cost_for_later_delivery(self):
+        for rate, recorded, reduction, cash in (
+            (5, None, 50000, 990495),
+            (5.0001, None, 50001, 990495.01),
+            # 股息超过含费成本时，旧账已记载的冲本额不能被全额派息覆盖。
+            (120, 1_000_500, 1_000_500, 1_001_995),
+        ):
+            with self.subTest(rate=rate):
+                db, feed, code = self._split_workspace()
+                self._set_etf_quote(feed, code, 7, 9.5)
+                self._report_split(feed, code, bonus_share_per_10=0, cash_div_per_10=rate, pay_date="2026-12-07")
+                workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                # 还原升级前的已付行，现金和余仓仍保留真实派息后的余额。
+                db.execute("""
+                    UPDATE v2_corp_actions_applied SET cash_posted_at=NULL, entitled_qty=NULL,
+                        cash_fill_sequence=NULL, cash_cost_reduction_cents=? WHERE scope_key='manual'
+                """, (recorded,))
+                legacy = self._waveh_manual_action(db, code)
+                self.assertEqual(workbench_v2._book_dividend_reduction(legacy), reduction)
+                workbench_v2.invalidate_v2_schema_cache(":memory:")
+                workbench_v2.ensure_v2_schema(db, feed=feed)
+                migrated = self._waveh_manual_action(db, code)
+                self.assertEqual((migrated["cash_posted_at"], migrated["entitled_qty"]), (legacy["applied_at"], 1000))
+                self.assertEqual(migrated["cash_cost_reduction_cents"], reduction)
+                self.assertEqual(workbench_v2._book_dividend_reduction(migrated), reduction)
+                self.assertEqual(self._waveh_balance(db), (1000, 1_000_500 - reduction, cash))
+
+                self._set_etf_quote(feed, code, 9, 6.333)
+                self._report_split(feed, code, record_date="2026-12-08", ex_date="2026-12-09",
+                                   bonus_share_per_10=5, share_listing_date="2026-12-09")
+                workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+                delivery = self._waveh_manual_action(db, code, "2026-12-09")
+                self.assertEqual((delivery["bonus_status"], delivery["bonus_entitled_qty"]), ("credited", 500))
+                self.assertEqual(self._waveh_balance(db), (1500, 1_000_500 - reduction, cash))
+
+    def test_waveh_scorecard_transfers_zero_lot_cost_and_fees_then_reconciles_exit(self):
+        db, feed, code = self._split_workspace(0, day=1)
+        sid = self._sc_insert_snap(db, "2026-11-30", 10, code, "沪深300ETF")
+
+        def trade(side, qty):
+            order = workbench_v2.submit_order(db, dict(
+                code=code, side=side, quantity=qty, source_snapshot_id=sid,
+            ), feed=feed)["order"]
+            self.assertEqual(order["status"], "filled")
+
+        def scorecard():
+            split = workbench_v2.get_candidate_maturity_scorecard(
+                db, cutoff_date=feed.trade_date, feed=feed,
+            )["execution_split"]
+            sample, = split["samples"]
+            book = split["account_reconciliation"]["by_code"][code]["account_moving_avg"]
+            self.assertEqual(book["cost_status"], "verified")
+            lots = [(r["open_qty"], r["remaining_cost_yuan"], r["remaining_buy_fee_yuan"])
+                    for r in sample["ledger"]["lots"]]
+            return sample, book, lots
+
+        # 首批 100 份获送 1 份后卖出 100 份，留下本金 9.90 元、买费 0.05 元。
+        trade("buy", 100)
+        self._set_etf_quote(feed, code, 2, 10)
+        self._report_split(feed, code, record_date="2026-12-01", ex_date="2026-12-02",
+                           share_listing_date="2026-12-02", bonus_share_per_10=0.1)
+        trade("sell", 100)
+        self._set_etf_quote(feed, code, 3, 10)
+        trade("buy", 100)
+        self.assertEqual(self._waveh_balance(db), (101, 101495, 998985))
+        bars = [
+            dict(date=day, open=px, high=px, low=px, close=px, volume=10000)
+            for day, px in (("2026-11-30", 10), ("2026-12-01", 10), ("2026-12-02", 10), ("2026-12-03", 10),
+                            ("2026-12-04", 10))
+        ]
+        self._sc_set_bars(feed, bars, code)
+        self._set_etf_quote(feed, code, 4, 10, hour=16)
+        self.assertEqual(scorecard()[2], [(1, 9.90, 0.05), (100, 1000, 5)])
+        self._set_etf_quote(feed, code, 7, 20, hour=16)
+        bars.append(dict(date=feed.trade_date, open=20, high=20, low=20, close=20, volume=10000))
+        self._report_split(feed, code)
+        workbench_v2.reconcile_corporate_actions(db, feed.trade_date, feed=feed)
+        self.assertEqual(self._waveh_balance(db), (50, 101495, 998985))
+        sample, book, lots = scorecard()
+        self.assertEqual(lots, [(0, 0, 0), (50, 1009.90, 5.05)])
+        self.assertEqual((book["open_qty"], book["remaining_cost_yuan"]), (50, 1014.95))
+        self.assertEqual((sample["net_pnl_yuan"], book["total_net_pnl_yuan"]), (-15, -15))
+
+        self._set_etf_quote(feed, code, 8, 20)
+        trade("sell", 50)
+        self.assertIsNone(db.execute("SELECT 1 FROM v2_positions").fetchone())
+        self._set_etf_quote(feed, code, 8, 20, hour=16)
+        bars.append(dict(date=feed.trade_date, open=20, high=20, low=20, close=20, volume=10000))
+        sample, book, lots = scorecard()
+        self.assertEqual(lots, [(0, 0, 0), (0, 0, 0)])
+        self.assertEqual((book["open_qty"], book["remaining_cost_yuan"]), (0, 0))
+        # 两买两卖金额相抵，仅四笔最低佣金，现金、成交账本与候选归因须相符。
+        pnl = db.execute("SELECT cash - initial_cash FROM v2_account").fetchone()[0]
+        self.assertEqual(pnl, -20)
+        self.assertEqual(book["recorded_sell_orders_realized_pnl_yuan"], pnl)
+        self.assertEqual(book["realized_net_pnl_yuan"], pnl)
+        self.assertEqual(sample["realized_net_pnl_yuan"], pnl)
+        self.assertEqual(sample["net_pnl_yuan"], pnl)
+
+    def test_wavej_manual_negative_dividend_restatement_shortfall_quarantines_without_negative_cash(self):
+        """J3 P1 #1：已到账分红被花光后再发生负向重述，不得写出负现金触发 CHECK 死锁，须转 pending_verification。"""
+        db, feed, code = self._split_workspace(0, day=1)
+        self._set_etf_quote(feed, code, 1, 10.0)
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=1000), feed=feed)
+        self._set_etf_quote(feed, code, 8, 9.8)
+        self._report_split(feed, code, record_date="2026-12-07", ex_date="2026-12-08",
+                           bonus_share_per_10=0, cash_div_per_10=2.0, pay_date="2026-12-08")
+        workbench_v2.reconcile_corporate_actions(db, "2026-12-08", feed=feed)
+        with db:
+            db.execute("UPDATE v2_account SET cash = 0 WHERE id = 1")
+        # 补报更早日期缩股 -5/10 使 12-08 登记股数减半，应收股息由 200 降至 100，现金不足扣回。
+        feed.stock_events = lambda c: {
+            "_bonus_ok": True,
+            "fetch_status": "ok",
+            "corporate_actions": [
+                dict(record_date="2026-12-03", ex_date="2026-12-04", share_listing_date="2026-12-04",
+                     bonus_share_per_10=-5.0, cash_div_per_10=0.0, plan_text="10缩5"),
+                dict(record_date="2026-12-07", ex_date="2026-12-08",
+                     bonus_share_per_10=0.0, cash_div_per_10=2.0, pay_date="2026-12-08", plan_text="10派2"),
+            ],
+        } if c == code else {"_bonus_ok": True, "fetch_status": "ok", "corporate_actions": []}
+        workbench_v2.reconcile_corporate_actions(db, "2026-12-08", feed=feed)
+        self.assertEqual(db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()[0], 0.0)
+        row = db.execute(
+            "SELECT bonus_status, cash_credited FROM v2_corp_actions_applied WHERE scope_key='manual' AND code=? AND ex_date='2026-12-08'",
+            (code,),
+        ).fetchone()
+        self.assertEqual(row["bonus_status"], "pending_verification")
+        self.assertAlmostEqual(row["cash_credited"], 200.0, places=2)
+
+    def test_wavej_quant_bot_negative_dividend_restatement_shortfall_fails_closed(self):
+        """J3 P1 #2：自动舱迟补 record_date 负向重述超出可用现金时须抛 MarketDataError 拒绝负现金。"""
+        db, feed, code = self._split_workspace(0, day=8)
+        stamp = "2026-12-11 15:30:00"
+        with db:
+            db.execute(
+                """INSERT INTO v2_quant_bots(id, name, strategy_id, status, pool, initial_cash, cash, params_json,
+                           started_date, last_synced_at, peak_equity, created_at, execution_version)
+                   VALUES(1, '测舱', 'low_vol_value', 'active', 'hs300', 100000, 0, '{}',
+                          '2026-12-08', ?, 100000, '2026-12-08 09:30:00', 'open-v2')""",
+                (stamp,),
+            )
+            db.execute(
+                """INSERT INTO v2_quant_positions(bot_id, code, name, quantity, avg_cost, opened_date, last_buy_date, highest_price)
+                   VALUES(1, ?, '测试股', 1000, 10.0, '2026-12-08', '2026-12-08', 10.0)""",
+                (code,),
+            )
+            db.execute(
+                """INSERT INTO v2_quant_orders(bot_id, trade_date, signal_date, code, name, side, quantity, exec_price, amount, fee, status, created_at)
+                   VALUES(1, '2026-12-08', '2026-12-07', ?, '测试股', 'buy', 1000, 10.0, 10000, 5, 'filled', '2026-12-08 09:35:00')""",
+                (code,),
+            )
+        positions = {code: dict(code=code, name="测试股", quantity=1000, avg_cost=10.0, highest_price=10.0,
+                                stop_price=None, opened_date="2026-12-08", last_buy_date="2026-12-08", entry_reason="buy")}
+        cash = workbench_v2.apply_quant_bot_corporate_actions_locked(
+            db, 1, positions, 0.0, "2026-12-11",
+            actions_by_code={code: [dict(ex_date="2026-12-11", bonus_share_per_10=0.0, cash_div_per_10=5.0, pay_date="2026-12-11")]},
+            stamp=stamp,
+        )
+        self.assertAlmostEqual(cash, 500.0, places=2)
+        # 现金再平衡耗尽为 0 后，迟补早于建仓日的 record_date 导致需冲回 500 元，须抛 MarketDataError。
+        with self.assertRaises(market_feed.MarketDataError):
+            workbench_v2.apply_quant_bot_corporate_actions_locked(
+                db, 1, positions, 0.0, "2026-12-11",
+                actions_by_code={code: [dict(ex_date="2026-12-11", record_date="2026-12-07",
+                                             bonus_share_per_10=0.0, cash_div_per_10=5.0, pay_date="2026-12-11")]},
+                stamp=stamp,
+            )
+
+    def test_wavej_adjust_position_manual_does_not_double_deduct_dividend_and_scales_plan(self):
+        """J3 P1 #3：先派息已折算挂单/计划、后补同日缩股进 pending_verification，人工核销不再二次扣息且计划同步缩股。"""
+        db, feed, code = self._split_workspace(0, day=7)
+        self._set_etf_quote(feed, code, 7, 1.0)
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=1000), feed=feed)
+        self._set_etf_quote(feed, code, 7, 1.0, hour=16)
+        pend = workbench_v2.submit_order(
+            db, dict(code=code, side="buy", order_type="limit", limit_price=1.0, quantity=1000), feed=feed,
+        )["order"]
+        workbench_v2.save_trade_plan(
+            db, dict(code=code, direction="buy_dip", target_date="2026-12-15", trigger_price=1.0, quantity=1000), feed=feed,
+        )
+        plan_id = db.execute("SELECT id FROM v2_trade_plans WHERE code = ? ORDER BY id DESC LIMIT 1", (code,)).fetchone()[0]
+        # 批 1：12-08 仅派息 1.0/10 -> 挂单与计划均折为 0.900 / 1000
+        self._set_etf_quote(feed, code, 8, 0.9)
+        self._report_split(feed, code, record_date="2026-12-07", ex_date="2026-12-08",
+                           bonus_share_per_10=0.0, cash_div_per_10=1.0, pay_date="2026-12-08")
+        workbench_v2.reconcile_corporate_actions(db, "2026-12-08", feed=feed)
+        # 12-09 除权后加买一笔，使后续补报 12-08 缩股 -5/10 进入 pending_verification
+        self._set_etf_quote(feed, code, 9, 1.8)
+        workbench_v2.submit_order(db, dict(code=code, side="buy", quantity=200), feed=feed)
+        self._report_split(feed, code, record_date="2026-12-07", ex_date="2026-12-08",
+                           share_listing_date="2026-12-08", bonus_share_per_10=-5.0, cash_div_per_10=1.0, pay_date="2026-12-08")
+        workbench_v2.reconcile_corporate_actions(db, "2026-12-09", feed=feed)
+        self.assertEqual(
+            db.execute("SELECT bonus_status FROM v2_corp_actions_applied WHERE scope_key='manual' AND code=? AND ex_date='2026-12-08'", (code,)).fetchone()[0],
+            "pending_verification",
+        )
+        self._set_etf_quote(feed, code, 9, 1.9)
+        workbench_v2.adjust_position_manual(db, dict(code=code, quantity=700, avg_cost=1.8), feed=feed)
+        po = db.execute("SELECT status, quantity, limit_price, frozen_cash FROM v2_orders WHERE id = ?", (pend["id"],)).fetchone()
+        pl = db.execute("SELECT quantity, trigger_price FROM v2_trade_plans WHERE id = ?", (plan_id,)).fetchone()
+        self.assertEqual((po["status"], po["quantity"], po["limit_price"], po["frozen_cash"]), ("pending", 500, 1.8, 905.0))
+        self.assertEqual((pl["quantity"], pl["trigger_price"]), (500, 1.8))
 
 
 if __name__ == "__main__":

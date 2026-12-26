@@ -92,6 +92,10 @@ let cachedHotPool = null;
 let cachedBootstrap = null;
 let cachedActiveBotCount = null;
 let cachedQuantResearchPools = [];
+let cachedQuantResearchSpan = null;
+let cachedQuantResearchPoolSpans = {};
+let cachedQuantResearchEtfSpan = null;
+let cachedQuantHasPoolSpans = false;
 let cachedAiPaidEngine = true;
 let activeOrderDirty = false;
 let aiRequestInFlight = 0;
@@ -745,6 +749,10 @@ function resetClientSessionState() {
   sessionPromise = null;
   cachedActiveBotCount = null;
   cachedQuantResearchPools = [];
+  cachedQuantResearchSpan = null;
+  cachedQuantResearchPoolSpans = {};
+  cachedQuantResearchEtfSpan = null;
+  cachedQuantHasPoolSpans = false;
   cachedAiPaidEngine = true;
   activeOrderDirty = false;
   aiRequestInFlight = 0;
@@ -7203,6 +7211,29 @@ async function fetchTradeAnalytics(force = false) {
   return fetchCached('trade_analytics', '/api/v2/analytics');
 }
 
+function buildQuantPeriodPresets(span) {
+  const presets = [
+    {value: '', label: '全部可用区间'},
+    {value: 'lb:242', label: '近 1 年（约 242 交易日）'},
+  ];
+  const sStart = span && typeof span.start === 'string' ? span.start : '';
+  const sEnd = span && typeof span.end === 'string' ? span.end : '';
+  if (sStart && sEnd) {
+    const candidates = [
+      ['2018-01-02', '2018-06-01', '2018 单边熊市至今'],
+      ['2021-02-18', '2021-09-01', '2021–2023 熊市大考至今'],
+      ['2025-01-02', '2025-04-01', '2025 年以来（结构主升至今）'],
+      ['2026-01-05', '2026-03-15', '2026 年以来（高位震荡期）'],
+    ];
+    for (const [startDate, minEnd, label] of candidates) {
+      if (sStart <= startDate && sEnd >= minEnd) {
+        presets.push({value: `sd:${startDate}`, label});
+      }
+    }
+  }
+  return presets;
+}
+
 function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = false, prefillCash = null) {
   const modal = byId('quant-bt-modal');
   const titleEl = byId('quant-bt-title');
@@ -7215,6 +7246,16 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   const researchPools = cachedQuantResearchPools.length
     ? cachedQuantResearchPools
     : (hasHistory ? ['hs300'] : []);
+  function spanForPool(poolId) {
+    if (isEtf) return cachedQuantResearchEtfSpan;
+    // 新版即使返回空映射也以分池覆盖为准，只有旧版股票策略可用公共跨度。
+    if (cachedQuantHasPoolSpans) return (poolId && cachedQuantResearchPoolSpans[poolId]) || null;
+    return researchPools.includes(poolId) ? cachedQuantResearchSpan : null;
+  }
+  function periodOptionsHtml(presets) {
+    return presets.map(p => `<option value="${escapeHtml(p.value)}">${escapeHtml(p.label)}</option>`).join('');
+  }
+  const periodPresets = buildQuantPeriodPresets(spanForPool(isEtf ? 'etf_core' : strategyCard.default_pool));
   titleEl.textContent = `${strategyCard.name} · 历史组合回测与调参`;
 
   const poolControlHtml = isEtf
@@ -7241,41 +7282,48 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
     <form id="qbt-form" class="q-param-grid" autocomplete="off">
       ${poolControlHtml}
       <label class="v2-field">
+        <span>回测时间段</span>
+        <select id="qbt-period">
+          ${periodOptionsHtml(periodPresets)}
+        </select>
+      </label>
+      <label class="v2-field">
         <span>初始资金 (万)</span>
         <input type="number" id="qbt-cash" min="1" max="10000" step="0.0001" value="100" required>
       </label>
       <label class="v2-field">
         <span>持仓只数</span>
-        <input type="number" id="qbt-maxpos" min="1" max="${isEtf ? 5 : 15}" step="1" value="${dp.max_positions}">
+        <input type="number" id="qbt-maxpos" min="1" max="${isEtf ? 5 : 15}" step="1" value="${escapeHtml(dp.max_positions)}">
       </label>
       <label class="v2-field">
         <span>调仓周期 (交易日)</span>
-        <input type="number" id="qbt-rebal" min="1" max="60" step="1" value="${dp.rebalance_days}">
+        <input type="number" id="qbt-rebal" min="1" max="60" step="1" value="${escapeHtml(dp.rebalance_days)}">
       </label>
       <label class="v2-field">
         <span>单票仓位上限 (%)</span>
-        <input type="number" id="qbt-cap" min="10" max="100" step="1" value="${dp.single_cap_pct}">
+        <input type="number" id="qbt-cap" min="10" max="100" step="1" value="${escapeHtml(dp.single_cap_pct)}">
       </label>
       <label class="v2-field">
         <span>硬止损线 (%)</span>
-        <input type="number" id="qbt-stop" min="3" max="35" step="0.5" value="${dp.stop_loss_pct}">
+        <input type="number" id="qbt-stop" min="3" max="35" step="0.5" value="${escapeHtml(dp.stop_loss_pct)}">
       </label>
       ${strategyCard.id === 'steady_momentum' ? `
         <label class="v2-field">
           <span>动量窗口 (日)</span>
-          <input type="number" id="qbt-lb" min="10" max="120" step="1" value="${dp.lookback_days || 20}">
+          <input type="number" id="qbt-lb" min="10" max="120" step="1" value="${escapeHtml(dp.lookback_days || 20)}">
         </label>
       ` : ''}
       ${strategyCard.id === 'rsrs_timing' ? `
         <label class="v2-field">
           <span>RSRS 买入阈值</span>
-          <input type="number" id="qbt-bth" min="0.2" max="1.5" step="0.05" value="${dp.buy_threshold}">
+          <input type="number" id="qbt-bth" min="0.2" max="1.5" step="0.05" value="${escapeHtml(dp.buy_threshold)}">
         </label>
         <label class="v2-field">
           <span>RSRS 避险阈值</span>
-          <input type="number" id="qbt-sth" min="-1.5" max="-0.2" step="0.05" value="${dp.sell_threshold}">
+          <input type="number" id="qbt-sth" min="-1.5" max="-0.2" step="0.05" value="${escapeHtml(dp.sell_threshold)}">
         </label>
       ` : ''}
+      ${!isEtf ? `
       <label class="v2-field" style="justify-content:flex-end">
         <span>大盘风控过滤</span>
         <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
@@ -7283,12 +7331,18 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           <span>弱市自动避险</span>
         </label>
       </label>
-      ${!isEtf ? `
       <label class="v2-field" style="justify-content:flex-end">
         <span>赛道集中度保护</span>
         <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
           <input type="checkbox" id="qbt-indcap" ${Number(dp.industry_cap_pct) > 0 && Number(dp.industry_cap_pct) < 100 ? 'checked' : ''} style="width:auto;min-height:auto">
           <span>单行业上限 45%</span>
+        </label>
+      </label>
+      <label class="v2-field" style="justify-content:flex-end">
+        <span>财报排雷保护</span>
+        <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
+          <input type="checkbox" id="qbt-finguard" ${dp.financial_filter ? 'checked' : ''} style="width:auto;min-height:auto">
+          <span>剔除业绩双杀与高债失血</span>
         </label>
       </label>
       ` : ''}
@@ -7314,6 +7368,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   const cashField = byId('qbt-cash');
   const scope = byId('qbt-scope');
   const pool = byId('qbt-pool');
+  const period = byId('qbt-period');
   if (useBudget) {
     cashField.value = (Tonight.amount() ?? 500000) / 10000;
     if (scope && researchPools.includes(pool.value)) scope.value = 'active36';
@@ -7330,6 +7385,15 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       ? origin + `本次回测用 ${fmtMoney(amount)}，单票上限 ${cap}%，按策略分配。` : '请先核对本金和单票上限。';
     for (const button of qbtForm.querySelectorAll('[data-qbt-cash]')) {
       button.setAttribute('aria-pressed', String(Number(button.dataset.qbtCash) === cashField.valueAsNumber));
+    }
+    if (!isEtf && pool) {
+      const presets = buildQuantPeriodPresets(spanForPool(pool.value));
+      const values = presets.map(p => p.value);
+      if (Array.from(period.options, o => o.value).join('|') !== values.join('|')) {
+        const selected = period.value;
+        period.innerHTML = periodOptionsHtml(presets);
+        period.value = values.includes(selected) ? selected : '';
+      }
     }
     if (!scope) return;
     scope.disabled = !researchPools.includes(pool.value);
@@ -7375,12 +7439,13 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   });
 
   function collectCfg() {
+    const mfilterEl = byId('qbt-mfilter');
     const params = {
       max_positions: parseInt(byId('qbt-maxpos').value, 10),
       rebalance_days: parseInt(byId('qbt-rebal').value, 10),
       single_cap_pct: parseFloat(byId('qbt-cap').value),
       stop_loss_pct: parseFloat(byId('qbt-stop').value),
-      market_filter: Boolean(byId('qbt-mfilter').checked),
+      market_filter: mfilterEl ? Boolean(mfilterEl.checked) : Boolean(dp.market_filter),
     };
     const lbEl = byId('qbt-lb');
     if (lbEl) params.lookback_days = parseInt(lbEl.value, 10);
@@ -7390,6 +7455,8 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
     if (sthEl) params.sell_threshold = parseFloat(sthEl.value);
     const indCapEl = byId('qbt-indcap');
     if (indCapEl && indCapEl.checked) params.industry_cap_pct = 45;
+    const finGuardEl = byId('qbt-finguard');
+    if (finGuardEl && finGuardEl.checked) params.financial_filter = true;
     return {
       strategy_id: strategyCard.id,
       pool: isEtf ? 'etf_core' : byId('qbt-pool').value,
@@ -7404,6 +7471,15 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
     testedConfig = null;
     const config = collectCfg();
     const range = scope && !scope.disabled ? scope.value : '';
+    const periodVal = byId('qbt-period')?.value || '';
+    const reqPayload = range ? {...config, universe_mode: range} : {...config};
+    if (periodVal.startsWith('lb:')) {
+      reqPayload.lookback_days = parseInt(periodVal.slice(3), 10);
+    } else if (periodVal.startsWith('sd:')) {
+      reqPayload.start_date = periodVal.slice(3);
+      const span = spanForPool(config.pool);
+      if (span?.start && span.end) reqPayload.end_date = span.end;
+    }
     const resBox = byId('qbt-result');
     const runBtn = byId('qbt-run-btn');
     const launchBtn = byId('qbt-launch-btn');
@@ -7415,18 +7491,27 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
     if (focusResult) resBox.focus();
     runBtn.disabled = true;
     try {
-      const bt = await api('/api/v2/quant/backtest', 'POST', range ? {...config, universe_mode:range} : config);
+      const bt = await api('/api/v2/quant/backtest', 'POST', reqPayload);
       if (myReq !== qbtReqSeq || modal.hidden) return;
       if (range && bt.universe_mode !== (range === 'weekly' ? 'pit_weekly' : 'pit_active36')) {
         throw new Error('回测选股范围与选择不一致，请刷新重试。');
       }
+      const incompleteOpen = Boolean(bt.incomplete_open_evidence);
+      const emptySignalText = bt.signals_blocked || incompleteOpen
+        ? '目标日开盘证据待核验，暂停生成新信号'
+        : '当前处于择时避险空仓状态，暂无买入信号';
+      const openWarning = incompleteOpen
+        ? '<div class="q-regime-note" role="alert" style="margin-bottom:10px;border-left:3px solid var(--up-c);color:var(--up-c);font-size:13px"><b>历史区间内存在缺失的目标日开盘证据，部分调仓未能按完整开盘依据核验；补齐行情前暂不开放按此结果直接跟单或启动自动模拟舱。</b></div>'
+        : '';
       const sigRows = (bt.current_signals || []).map(sig => `
         <tr>
-          <td><a href="#watch?code=${encodeURIComponent(sig.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(sig.name)}</a> <small class="flat">${escapeHtml(sig.code)}</small></td>
-          <td>${fmtNum(sig.price, priceDigitsForCode(sig.code))}</td>
-          <td><b>${fmtNum(sig.target_weight_pct, 1)}%</b></td>
+          <td><a href="#watch?code=${escapeHtml(encodeURIComponent(sig.code))}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(sig.name)}</a> <small class="flat">${escapeHtml(sig.code)}</small></td>
+          <td>${escapeHtml(fmtNum(sig.price, priceDigitsForCode(sig.code)))}</td>
+          <td><b>${escapeHtml(fmtNum(sig.target_weight_pct, 1))}%</b></td>
           <td style="font-size:12px;color:var(--text-sub)">${escapeHtml(sig.reason)}</td>
-          <td><button type="button" class="v2-btn sm" data-q-copy="${escapeHtml(sig.code)}" data-q-w="${escapeHtml(sig.target_weight_pct)}">手动模拟跟单</button></td>
+          <td>${incompleteOpen
+            ? '<span class="flat">开盘证据待补齐</span>'
+            : `<button type="button" class="v2-btn sm" data-q-copy="${escapeHtml(sig.code)}" data-q-w="${escapeHtml(sig.target_weight_pct)}">手动模拟跟单</button>`}</td>
         </tr>
       `).join('');
 
@@ -7435,17 +7520,23 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           <td>${escapeHtml(tr.trade_date)}</td>
           <td><b>${escapeHtml(tr.name)}</b> <small class="flat">${escapeHtml(tr.code)}</small></td>
           <td><span class="pill ${tr.side === 'buy' ? 'bull' : 'bear'}">${tr.side === 'buy' ? '买入' : '卖出'}</span></td>
-          <td>${tr.quantity}</td>
-          <td>${fmtNum(tr.price, priceDigitsForCode(tr.code))}</td>
-          <td class="${tr.pnl !== null ? signClass(tr.pnl) : ''}">${tr.pnl !== null ? (tr.pnl > 0 ? '+' : '') + fmtNum(tr.pnl) : '—'}</td>
+          <td>${escapeHtml(tr.quantity)}</td>
+          <td>${escapeHtml(fmtNum(tr.price, priceDigitsForCode(tr.code)))}</td>
+          <td class="${tr.pnl !== null ? signClass(tr.pnl) : ''}">${escapeHtml(tr.pnl !== null ? (tr.pnl > 0 ? '+' : '') + fmtNum(tr.pnl) : '—')}</td>
           <td style="font-size:11.5px;color:var(--text-sub)">${escapeHtml(tr.reason)}</td>
         </tr>
       `).join('');
 
+      const startNote = reqPayload.start_date && bt.period_start > reqPayload.start_date
+        ? `<br>（请求自 ${escapeHtml(reqPayload.start_date)} 起算，按指标预热与有效行情实际自 ${escapeHtml(bt.period_start)} 起算）`
+        : '';
       const stStress = bt.slippage_stress && typeof bt.slippage_stress === 'object' ? bt.slippage_stress : null;
-      const stressLine = stStress && isFiniteQuantNum(stStress.total_return_pct)
+      let stressLine = stStress && isFiniteQuantNum(stStress.total_return_pct)
         ? `<br>滑点压力测试（扩至万 ${escapeHtml(fmtNum(stStress.slippage_bps, 0))}）：累计收益 <b class="${signClass(stStress.total_return_pct)}">${escapeHtml(fmtPct(stStress.total_return_pct))}</b>，较万 ${escapeHtml(fmtNum(bt.slippage_bps, 0))} 衰减 ${escapeHtml(fmtNum(stStress.return_drop_pct, 2))} 个百分点，最大回撤 -${escapeHtml(fmtNum(stStress.max_drawdown_pct))}%`
         : '';
+      if (stStress?.incomplete_open_evidence) {
+        stressLine = (stressLine || '<br>滑点压力测试') + '（含不完整开盘证据）';
+      }
       const headwindLine = bt.recent_headwind
         ? `<br><span class="pill watch">近期风格逆风</span> 近 60 交易日相对基准超额 ${escapeHtml(isFiniteQuantNum(bt.recent_60d_excess_pct) ? fmtExcess(bt.recent_60d_excess_pct) + ' 个百分点' : '—')}，建议先小仓或观察确认节奏。`
         : '';
@@ -7457,19 +7548,29 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
             ? `<br>赛道集中度保护（单行业上限 ${escapeHtml(fmtNum(indCapPct, 0))}%）：历史回测共触发控仓 ${escapeHtml(bt.industry_cap_applied_count || 0)} 次，超限部分保留现金。`
             : `<br>赛道集中度保护（单行业上限 ${escapeHtml(fmtNum(indCapPct, 0))}%）：历史研究库未收录逐日历史行业分类，为防回看偏差，历史回测未猜测行业；该上限会在最新选股信号及自动模拟舱按当日真实行业自动生效。`)
         : '';
+      const finGuardOn = Boolean(bt.params && bt.params.financial_filter);
+      const finCoverage = isFiniteQuantNum(bt.financial_filter_covered_count) && isFiniteQuantNum(bt.financial_filter_evaluated_count)
+        ? `核验 ${escapeHtml(bt.financial_filter_covered_count)}/${escapeHtml(bt.financial_filter_evaluated_count)} 股次可判定财报，`
+        : '';
+      const finGuardLine = finGuardOn
+        ? (bt.financial_filter_historical_covered
+            ? `<br>财报排雷保护（剔除业绩双杀与高债失血）：历史回测调仓共${finCoverage}剔除高危标的 ${escapeHtml(bt.financial_filter_excluded_count || 0)} 股次（金融行业自动豁免高负债规则）。`
+            : '<br>财报排雷保护（剔除业绩双杀与高债失血）：当前历史面板缺少可判定的逐期披露财报，为防前视偏差未做历史猜测；仅在本地研究库或带有效披露日的行情源覆盖近 240 日财报时，最新信号与自动模拟舱才会执行排雷。')
+        : '';
 
       resBox.innerHTML = `
+        ${openWarning}
         <p class="qbt-capital">模拟本金 <b>${escapeHtml(fmtMoney(config.initial_cash))}</b>
           ${bt.final_equity != null ? ` → 期末 <b>${escapeHtml(fmtMoney(bt.final_equity))}</b>` : ''}
           <span>${escapeHtml(bt.period_start)} 至 ${escapeHtml(bt.period_end)}</span></p>
         ${compareRanges(bt, range, config)}
         <div class="q-kpi-6" style="margin-bottom:12px">
-          <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(bt.total_return_pct)}">${fmtPct(bt.total_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>年化收益</span><strong class="${signClass(bt.annual_return_pct)}">${fmtPct(bt.annual_return_pct)}</strong></div>
-          <div class="q-kpi-cell"><span>区间累计超额（较 510300）</span><strong class="${signClass(bt.excess_return_pct)}">${isFiniteQuantNum(bt.excess_return_pct) ? fmtExcess(bt.excess_return_pct) + ' 个百分点' : '—'}<small class="flat" style="display:block;font-size:11px;font-weight:500">${escapeHtml(bt.period_start)}~${escapeHtml(bt.period_end)} · 累计 ${fmtQuantPct(bt.total_return_pct)} vs ETF ${fmtQuantPct(bt.benchmark_return_pct)}</small></strong></div>
-          <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${fmtNum(bt.max_drawdown_pct)}%</strong></div>
-          <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(bt.sharpe_ratio, 2)}</strong></div>
-          <div class="q-kpi-cell"><span>胜率 / 笔数</span><strong>${fmtNum(bt.win_rate_pct, 1)}% · ${bt.trade_count}笔</strong></div>
+          <div class="q-kpi-cell"><span>累计收益</span><strong class="${signClass(bt.total_return_pct)}">${escapeHtml(fmtPct(bt.total_return_pct))}</strong></div>
+          <div class="q-kpi-cell"><span>年化收益</span><strong class="${signClass(bt.annual_return_pct)}">${escapeHtml(fmtPct(bt.annual_return_pct))}</strong></div>
+          <div class="q-kpi-cell"><span>区间累计超额（较 510300）</span><strong class="${signClass(bt.excess_return_pct)}">${escapeHtml(isFiniteQuantNum(bt.excess_return_pct) ? fmtExcess(bt.excess_return_pct) + ' 个百分点' : '—')}<small class="flat" style="display:block;font-size:11px;font-weight:500">${escapeHtml(bt.period_start)}~${escapeHtml(bt.period_end)} · 累计 ${escapeHtml(fmtQuantPct(bt.total_return_pct))} vs ETF ${escapeHtml(fmtQuantPct(bt.benchmark_return_pct))}</small></strong></div>
+          <div class="q-kpi-cell"><span>最大回撤</span><strong class="down">-${escapeHtml(fmtNum(bt.max_drawdown_pct))}%</strong></div>
+          <div class="q-kpi-cell"><span>夏普比率</span><strong>${escapeHtml(fmtNum(bt.sharpe_ratio, 2))}</strong></div>
+          <div class="q-kpi-cell"><span>胜率 / 笔数</span><strong>${escapeHtml(fmtNum(bt.win_rate_pct, 1))}% · ${escapeHtml(bt.trade_count)}笔</strong></div>
         </div>
         <div class="universe-prov-bar">
           ${bt.universe_mode === 'pit_weekly' ? `<span>${range === 'weekly' ? '有效名单起算' : '策略卡原区间'}</span>` : ''}
@@ -7478,21 +7579,23 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           <span>数据源 <code>${escapeHtml(bt.data_source === 'research_sqlite' ? '本地历史研究库' : (bt.data_source === 'research_pg' ? '历史研究库' : (bt.data_source || '')))}</code></span>
         </div>
         <div class="q-regime-note" style="margin-bottom:10px">
-          ${escapeHtml(bt.trading_days)} 个交易日 · ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}%${isFiniteQuantNum(bt.total_fees) ? ` · 累计模拟税费 ${escapeHtml(fmtMoney(bt.total_fees))}` : ''} · 当前状态：${escapeHtml(bt.regime_note)}
+          ${escapeHtml(bt.trading_days)} 个交易日 · ${escapeHtml(bt.pool_label)} · 年化换手 ${escapeHtml(fmtNum(bt.annual_turnover_pct, 0))}%${isFiniteQuantNum(bt.total_fees) ? ` · 累计模拟税费 ${escapeHtml(fmtMoney(bt.total_fees))}` : ''} · 当前状态：${escapeHtml(bt.regime_note)}
+          ${startNote}
           ${stressLine}
           ${headwindLine}
           ${indCapLine}
+          ${finGuardLine}
           <br>沿用模拟成交日对应的费用版本。选股实验室统一用现行费用重算，历史结果可能有差异。
         </div>
         ${renderDualCurveSvg(bt.equity_curve, 'strategy_return_pct', 'benchmark_return_pct', bt.strategy_name, '沪深300ETF（510300）')}
-        <div class="bt-section-h">${escapeHtml(bt.period_end)} 回测目标（共 ${(bt.current_signals || []).length} 只） · 手动跟单按手动账户资产另算</div>
+        <div class="bt-section-h">${escapeHtml(bt.period_end)} 回测目标（共 ${(bt.current_signals || []).length} 只）${incompleteOpen ? '' : ' · 手动跟单按手动账户资产另算'}</div>
         <div class="v2-table-wrap">
           <table class="v2-table">
             <thead><tr><th>标的</th><th>参考价</th><th>目标权重</th><th>入选依据</th><th>跟单</th></tr></thead>
-            <tbody>${sigRows || '<tr><td colspan="5" style="text-align:center;color:var(--text-sub);padding:16px">当前处于择时避险空仓状态，暂无买入信号</td></tr>'}</tbody>
+            <tbody>${sigRows || `<tr><td colspan="5" style="text-align:center;color:var(--text-sub);padding:16px">${emptySignalText}</td></tr>`}</tbody>
           </table>
         </div>
-        <div class="bt-section-h">历史调仓执行明细（展示最近 ${Math.min(24, (bt.recent_trades || []).length)} 笔，共 ${bt.trade_count} 笔）</div>
+        <div class="bt-section-h">历史调仓执行明细（展示最近 ${Math.min(24, (bt.recent_trades || []).length)} 笔，共 ${escapeHtml(bt.trade_count)} 笔）</div>
         <div class="v2-table-wrap">
           <table class="v2-table">
             <thead><tr><th>成交日</th><th>标的</th><th>方向</th><th>股数</th><th>成交价</th><th>已实现盈亏</th><th>执行理由</th></tr></thead>
@@ -7501,6 +7604,10 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         </div>
       `;
 
+      if (incompleteOpen) {
+        resBox.dataset.outcome = 'incomplete';
+        return;
+      }
       for (const cb of resBox.querySelectorAll('[data-q-copy]')) {
         cb.onclick = () => {
           const weight = Number(cb.dataset.qW);
@@ -8257,12 +8364,31 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   const hasDegradedBot = activeBots.some(b => b.valuation_degraded);
   cachedActiveBotCount = activeCount;
   cachedQuantResearchPools = Array.isArray(quantData.research_pools) ? quantData.research_pools.map(String) : [];
+  cachedQuantResearchSpan = (quantData.research_span && typeof quantData.research_span === 'object') ? quantData.research_span : null;
+  cachedQuantHasPoolSpans = Boolean(quantData.research_pool_spans && typeof quantData.research_pool_spans === 'object');
+  cachedQuantResearchPoolSpans = cachedQuantHasPoolSpans ? quantData.research_pool_spans : {};
+  cachedQuantResearchEtfSpan = (quantData.research_etf_span && quantData.research_etf_span.start && quantData.research_etf_span.end)
+    ? quantData.research_etf_span : null;
   const strategies = quantData.strategies || [];
   const arena = quantData.arena;
   // 今日大盘温度与主力策略推荐由后端按行情与风险收益比生成，前端仅做极简导览。
   const rec = quantData.recommendations && typeof quantData.recommendations === 'object' ? quantData.recommendations : null;
   const weather = rec && rec.market_weather ? rec.market_weather : null;
-  const featured = Array.isArray(rec?.featured) ? rec.featured : [];
+  // 兼容仍将缺开盘证据的策略列为首选的总览，推荐栏和卡片共用过滤结果。
+  const incompleteIds = new Set();
+  const blockedSignalIds = new Set();
+  for (const card of strategies) {
+    const m = card.metrics;
+    const incompleteOpen = Boolean(card.incomplete_open_evidence || m?.incomplete_open_evidence);
+    const signalsBlocked = Boolean(card.signals_blocked || m?.signals_blocked)
+      || (incompleteOpen && !card.current_signals?.length && Number(m?.position_ratio_pct) > 0)
+      || String(m?.regime_note || '').includes('暂停生成新信号');
+    if (incompleteOpen || signalsBlocked) incompleteIds.add(String(card.id));
+    if (signalsBlocked) blockedSignalIds.add(String(card.id));
+  }
+  const featured = Array.isArray(rec?.featured)
+    ? rec.featured.filter(f => !incompleteIds.has(String(f.strategy_id)))
+    : [];
   const recIdSet = new Set(featured.map(f => String(f.strategy_id)));
   const weatherTone = weather?.code === 'bull_attack' ? 'bull' : (weather?.code === 'bear_defensive' ? 'bear' : 'watch');
   const recBarHtml = (weather || featured.length) ? `
@@ -8396,9 +8522,16 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
 
   const stratCardsHtml = strategies.map(st => {
     const isUnavailable = st.status === 'unavailable' || st.available === false || !st.metrics;
+    const incompleteOpen = incompleteIds.has(String(st.id));
+    const cardStatus = incompleteOpen ? 'incomplete' : (isUnavailable ? 'unavailable' : 'ready');
+    const openWarning = incompleteOpen ? `
+      <div class="q-regime-note" style="min-width:0;white-space:normal;overflow-wrap:anywhere">
+        <span class="pill watch" style="white-space:normal">历史开盘证据待补齐</span>
+        部分交易日无法确认开盘时能否成交，收益与回撤仅供参考。此策略不参与默认推荐。
+      </div>` : '';
     if (isUnavailable) {
       return `
-        <div class="q-card" data-qstrat-id="${escapeHtml(st.id)}" data-qstrat-status="unavailable">
+        <div class="q-card" data-qstrat-id="${escapeHtml(st.id)}" data-qstrat-status="${escapeHtml(cardStatus)}">
           <div class="q-card-head">
             <div class="q-card-title">
               <span>${escapeHtml(st.name)}</span>
@@ -8408,6 +8541,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
             </div>
           </div>
           <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
+          ${openWarning}
           <div class="q-kpi-4">
             <div class="q-kpi-cell"><span>历史年化</span><strong class="flat">—</strong></div>
             <div class="q-kpi-cell"><span>区间累计超额（较 510300）</span><strong class="flat">—</strong></div>
@@ -8431,7 +8565,9 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     }
     const m = st.metrics;
     const allSigs = st.current_signals || [];
-    const renderSigChip = sig => `<a class="q-signal-chip" href="#watch?code=${encodeURIComponent(sig.code)}">${escapeHtml(sig.name)} <span>${fmtNum(sig.target_weight_pct, 1)}%</span></a>`;
+    const signalsBlocked = blockedSignalIds.has(String(st.id));
+    const emptySignalText = signalsBlocked ? '开盘证据待核验，暂停生成新信号' : '当前避险空仓';
+    const renderSigChip = sig => `<a class="q-signal-chip" href="#watch?code=${escapeHtml(encodeURIComponent(sig.code))}">${escapeHtml(sig.name)} <span>${escapeHtml(fmtNum(sig.target_weight_pct, 1))}%</span></a>`;
     const headChips = allSigs.slice(0, 3).map(renderSigChip).join('');
     const restSigs = allSigs.slice(3);
     const restChips = restSigs.map(renderSigChip).join('');
@@ -8445,7 +8581,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       ? `${fmtExcess(m.excess_return_pct)} 个百分点<small class="flat" style="display:block;font-size:11px;font-weight:500">${escapeHtml(m.period_start)}~${escapeHtml(m.period_end)}（累计 ${fmtQuantPct(m.total_return_pct)} vs ETF ${fmtQuantPct(m.benchmark_return_pct)}）</small>`
       : '—';
     return `
-      <div class="q-card" data-qstrat-id="${escapeHtml(st.id)}" data-qstrat-status="ready">
+      <div class="q-card" data-qstrat-id="${escapeHtml(st.id)}" data-qstrat-status="${escapeHtml(cardStatus)}">
         <div class="q-card-head">
           <div class="q-card-title">
             <span>${escapeHtml(st.name)}</span>
@@ -8456,6 +8592,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           </div>
         </div>
         <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
+        ${openWarning}
         ${recIdSet.has(st.id) && st.plain_guide?.suitable_for ? `<p class="q-card-suitable">适合：${escapeHtml(st.plain_guide.suitable_for)}</p>` : ''}
         <div class="q-kpi-4">
           <div class="q-kpi-cell"><span>历史年化</span><strong class="${signClass(m.annual_return_pct)}">${fmtQuantPct(m.annual_return_pct)}</strong></div>
@@ -8465,11 +8602,11 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         </div>
         <div class="q-signal-row" data-qstrat-sig-count="${allSigs.length}">
           <span>${sigTitle}</span>
-          ${headChips || '<span class="pill neutral">当前避险空仓</span>'}
+          ${headChips || `<span class="pill ${signalsBlocked ? 'watch' : 'neutral'}">${escapeHtml(emptySignalText)}</span>`}
           ${sigMoreHtml}
         </div>
         <div class="q-card-foot">
-          <span style="font-size:11px;color:var(--text-sub)">回测 ${escapeHtml(m.period_start)}~${escapeHtml(m.period_end)}（${m.trade_count}笔） · <span class="pill ${m.universe_mode === 'pit_weekly' ? 'bull' : (m.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(m.universe_mode === 'pit_weekly' ? '历史周名单' : (m.universe_mode === 'etf_fixed' ? '固定核心ETF池' : '当前活跃股回看'))}</span></span>
+          <span style="font-size:11px;color:var(--text-sub)">回测 ${escapeHtml(m.period_start)}~${escapeHtml(m.period_end)}（${escapeHtml(m.trade_count)}笔） · <span class="pill ${m.universe_mode === 'pit_weekly' ? 'bull' : (m.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(m.universe_mode === 'pit_weekly' ? '历史周名单' : (m.universe_mode === 'etf_fixed' ? '固定核心ETF池' : '当前活跃股回看'))}</span></span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="v2-btn sm" data-qstrat-bt="${escapeHtml(st.id)}">回测调参</button>
             <button type="button" class="v2-btn sm primary" data-qstrat-start="${escapeHtml(st.id)}">按本金试跑</button>
@@ -8685,7 +8822,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
 
   for (const b of screen.querySelectorAll('[data-qrec-try]')) {
     b.onclick = () => {
-      if (b.disabled) return;
+      if (b.disabled || !recIdSet.has(b.dataset.qrecTry)) return;
       const st = strategies.find(x => x.id === b.dataset.qrecTry);
       if (!st || st.status === 'unavailable' || st.available === false) return;
       b.focus({preventScroll:true});

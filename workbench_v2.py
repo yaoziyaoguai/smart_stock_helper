@@ -9,6 +9,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 import csv
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_EVEN
 from functools import cache, lru_cache
 import hashlib
 import hmac
@@ -100,6 +101,8 @@ ALERT_CHANNELS = {
 
 _V2_SCHEMA_LOCK = threading.Lock()
 _V2_SCHEMA_READY: set[tuple] = set()
+_V2_MEM_SCHEMA_VER = 0x47530001
+_ISO_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _BENCH_META_LOCK = threading.Lock()
 _BENCH_PREV_DAY: dict[str, str] = {}
 _PLAN_CONVERT_LOCK = threading.Lock()
@@ -119,12 +122,14 @@ def _prev_weekday_str(day_str: str) -> str:
 _REALPATH_CACHE: dict[str, str] = {}
 
 
-def _v2_schema_cache_key(db) -> tuple | None:
+def _v2_schema_cache_key(db, *, memory_key: tuple | None = None) -> tuple | None:
     if db_backend.is_postgres_conn(db):
         return ("pg", db.dsn, db.current_schema)
     row = db.execute("PRAGMA database_list").fetchone()
-    if row is None or not row[2]:
+    if row is None:
         return None
+    if not row[2]:
+        return memory_key
     raw_p = str(row[2])
     try:
         st = os.stat(raw_p)
@@ -142,9 +147,12 @@ def _v2_schema_cache_key(db) -> tuple | None:
 
 def invalidate_v2_schema_cache(dsn_or_path: str | Path | None = None, schema: str | None = None) -> None:
     """清理已缓存的 v2 表初始化标记（用于测试库重建或 Schema 重置）。"""
+    global _V2_MEM_SCHEMA_VER
     with _V2_SCHEMA_LOCK:
         if dsn_or_path is None:
             _V2_SCHEMA_READY.clear()
+        if dsn_or_path is None or str(dsn_or_path) in ("", ":memory:"):
+            _V2_MEM_SCHEMA_VER += 1
             return
         if isinstance(dsn_or_path, str) and db_backend.is_postgres_target(dsn_or_path):
             dsn = db_backend.dsn_for(dsn_or_path)
@@ -379,6 +387,16 @@ _DIVIDEND_COLUMNS = (
     ("bonus_entitled_qty", "INTEGER"),
     ("bonus_status", "TEXT"),
     ("bonus_posted_at", "TEXT"),
+    ("bonus_cost_basis", "DOUBLE PRECISION"),
+    ("bonus_highest_price", "DOUBLE PRECISION"),
+    ("bonus_stop_price", "DOUBLE PRECISION"),
+    ("bonus_opened_date", "TEXT"),
+)
+
+CORP_ACTIONS_APPLIED_COLUMNS: tuple[str, ...] = (
+    "scope_key", "code", "name", "ex_date", "bonus_per_10", "cash_per_10",
+    "pre_qty", "post_qty", "cash_credited", "plan_text", "applied_at",
+    *(name for name, _ in _DIVIDEND_COLUMNS),
 )
 
 
@@ -629,7 +647,7 @@ def v2_personal_ddl(schema_prefix: str = "", *, pg: bool = False) -> tuple[str, 
             quantity INTEGER NOT NULL CHECK (quantity > 0),
             linked_plan_id BIGINT,
             triggered_order_id BIGINT,
-            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('waiting_parent', 'active', 'triggered', 'cancelled', 'expired', 'failed')),
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('waiting_parent', 'active', 'triggered', 'cancelled', 'expired', 'failed', 'pending_confirmation')),
             expire_date TEXT,
             note TEXT NOT NULL DEFAULT '',
             trigger_note TEXT NOT NULL DEFAULT '',
@@ -793,6 +811,21 @@ def _ensure_v2_columns_locked(db, schema_prefix: str = "", *, pg: bool = False) 
         db.execute(f"ALTER TABLE {p_dot}v2_account ADD COLUMN IF NOT EXISTS fill_sequence BIGINT NOT NULL DEFAULT 0")
         for column, kind in _DIVIDEND_COLUMNS:
             db.execute(f"ALTER TABLE {p_dot}v2_corp_actions_applied ADD COLUMN IF NOT EXISTS {column} {kind}")
+    else:
+        dividend_cols = {r[1] for r in db.execute("PRAGMA table_info(v2_corp_actions_applied)")}
+        for column, kind in _DIVIDEND_COLUMNS:
+            if column not in dividend_cols:
+                db.execute(f"ALTER TABLE v2_corp_actions_applied ADD COLUMN {column} {kind}")
+    # 旧版派息已进现金余额，升级时补齐过账证据，避免再次计入应收。
+    db.execute(
+        f"""UPDATE {p_dot}v2_corp_actions_applied
+            SET cash_posted_at = COALESCE(applied_at, ex_date || ' 15:00:00'),
+                entitled_qty = COALESCE(entitled_qty, pre_qty),
+                cash_cost_reduction_cents = COALESCE(cash_cost_reduction_cents, CAST(ROUND(cash_credited * 100) AS BIGINT)),
+                post_qty = COALESCE(post_qty, pre_qty)
+            WHERE COALESCE(cash_credited, 0) > 0 AND cash_posted_at IS NULL"""
+    )
+    if pg:
         db.execute(f"ALTER TABLE {p_dot}v2_position_events ADD COLUMN IF NOT EXISTS before_basis_date TEXT")
         db.execute(f"ALTER TABLE {p_dot}v2_orders ADD COLUMN IF NOT EXISTS filled_at TEXT")
         db.execute(f"ALTER TABLE {p_dot}v2_orders ADD COLUMN IF NOT EXISTS fill_sequence BIGINT")
@@ -835,7 +868,7 @@ def _ensure_v2_columns_locked(db, schema_prefix: str = "", *, pg: bool = False) 
         for con_row in chk_rows:
             c_name, c_def = str(con_row[0]), str(con_row[1])
             if "status" in c_def:
-                if "waiting_parent" not in c_def:
+                if "waiting_parent" not in c_def or "pending_confirmation" not in c_def:
                     safe_cname = c_name.replace('"', '""')
                     db.execute(f'ALTER TABLE {p_dot}v2_conditional_orders DROP CONSTRAINT "{safe_cname}"')
                     dropped_status_chk = True
@@ -844,7 +877,7 @@ def _ensure_v2_columns_locked(db, schema_prefix: str = "", *, pg: bool = False) 
         if dropped_status_chk and not has_valid_status_chk:
             db.execute(
                 f"ALTER TABLE {p_dot}v2_conditional_orders ADD CONSTRAINT v2_conditional_orders_status_check "
-                "CHECK (status IN ('waiting_parent', 'active', 'triggered', 'cancelled', 'expired', 'failed'))"
+                "CHECK (status IN ('waiting_parent', 'active', 'triggered', 'cancelled', 'expired', 'failed', 'pending_confirmation'))"
             )
         db.execute(
             f"""
@@ -869,10 +902,6 @@ def _ensure_v2_columns_locked(db, schema_prefix: str = "", *, pg: bool = False) 
         )
         return
 
-    dividend_cols = {r[1] for r in db.execute("PRAGMA table_info(v2_corp_actions_applied)")}
-    for column, kind in _DIVIDEND_COLUMNS:
-        if column not in dividend_cols:
-            db.execute(f"ALTER TABLE v2_corp_actions_applied ADD COLUMN {column} {kind}")
     if "before_basis_date" not in {r[1] for r in db.execute("PRAGMA table_info(v2_position_events)")}:
         db.execute("ALTER TABLE v2_position_events ADD COLUMN before_basis_date TEXT")
     account_cols = {r[1] for r in db.execute("PRAGMA table_info(v2_account)")}
@@ -938,7 +967,7 @@ def _ensure_v2_columns_locked(db, schema_prefix: str = "", *, pg: bool = False) 
     cond_sql_row = db.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'v2_conditional_orders'"
     ).fetchone()
-    if cond_sql_row is not None and "waiting_parent" not in str(cond_sql_row[0] or ""):
+    if cond_sql_row is not None and "pending_confirmation" not in str(cond_sql_row[0] or ""):
         db.execute(
             """
             CREATE TABLE v2_conditional_orders_v21(
@@ -959,7 +988,7 @@ def _ensure_v2_columns_locked(db, schema_prefix: str = "", *, pg: bool = False) 
                 quantity INTEGER NOT NULL CHECK (quantity > 0),
                 linked_plan_id BIGINT,
                 triggered_order_id BIGINT,
-                status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('waiting_parent', 'active', 'triggered', 'cancelled', 'expired', 'failed')),
+                status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('waiting_parent', 'active', 'triggered', 'cancelled', 'expired', 'failed', 'pending_confirmation')),
                 expire_date TEXT,
                 note TEXT NOT NULL DEFAULT '',
                 trigger_note TEXT NOT NULL DEFAULT '',
@@ -1010,12 +1039,19 @@ def _ensure_v2_columns_locked(db, schema_prefix: str = "", *, pg: bool = False) 
 
 def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
     """幂等确保当前连接可见的个人 v2/v2.1 表结构及初始 100 万账户与默认观察标的已就绪。"""
-    cache_key = _v2_schema_cache_key(db)
-    if cache_key is not None:
+    cache_key = _v2_schema_cache_key(db, memory_key=("memory",))
+    is_pg = db_backend.is_postgres_conn(db)
+    is_mem_sqlite = cache_key == ("memory",)
+    if is_mem_sqlite:
+        with _V2_SCHEMA_LOCK:
+            target_ver = _V2_MEM_SCHEMA_VER
+        if (int(db.execute("PRAGMA user_version").fetchone()[0]) == target_ver
+                and db_backend.has_table(db, "v2_account", current_schema_only=True)):
+            return
+    elif cache_key is not None:
         with _V2_SCHEMA_LOCK:
             if cache_key in _V2_SCHEMA_READY:
                 return
-    is_pg = db_backend.is_postgres_conn(db)
     schema_prefix = db.current_schema if (is_pg and getattr(db, "current_schema", "")) else ""
     p_dot = f"{schema_prefix}." if schema_prefix else ""
     cal_ddl = (
@@ -1065,10 +1101,28 @@ def ensure_v2_schema(db, *, feed: market_feed.MarketFeed | None = None) -> None:
     if ready_key is not None:
         with _V2_SCHEMA_LOCK:
             _V2_SCHEMA_READY.add(ready_key)
+    elif is_mem_sqlite:
+        # 建表期间若发生失效，下一次仍需按新版本重新检查。
+        db.execute(f"PRAGMA user_version = {target_ver}")
 
 
 def _price_decimals(code: str) -> int:
     return 3 if market_feed.is_etf_code(code) else 2
+
+
+def _usable_quote(q, *, allow_stale: bool = False) -> bool:
+    if not isinstance(q, dict) or q.get("corrupt_quote") or q.get("out_of_order"):
+        return False
+    if not allow_stale and q.get("stale_quote"):
+        return False
+    price = q.get("price")
+    if isinstance(price, bool):
+        return False
+    try:
+        value = float(price)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(value) and value > 0
 
 
 FEE_VERSION = "cn-transfer-v2"
@@ -1829,10 +1883,96 @@ def send_test_alert_detached(
         return _record_test_alert(db, stamp, result, feed)
 
 
-def _ex_right_price(price: float, bonus_per_10: float, cash_per_10: float, decimals: int) -> float:
-    factor = 1.0 + max(0.0, bonus_per_10) / 10.0
+def _ex_right_price(
+    price: float, bonus_per_10: float, cash_per_10: float, decimals: int, *, later_cash: float = 0.0,
+) -> float:
+    if bonus_per_10 <= -10.0:
+        raise market_feed.MarketDataError("权益折算比例必须大于零")
+    factor = 1.0 + bonus_per_10 / 10.0
     cash_ps = max(0.0, cash_per_10) / 10.0
-    return round(max(0.01, (float(price) - cash_ps) / factor), decimals)
+    # 迟报缩股插在已扣息的价格之前，需要先还原后续每股派现，再按新尺度扣回。
+    return round(max(0.01, (float(price) + later_cash - cash_ps) / factor - later_cash), decimals)
+
+
+def _action_date(raw: object) -> str | None:
+    # 行情通用解析会截取前十位。权益覆盖区间和日期证据必须是完整的日历日期。
+    if not isinstance(raw, str):
+        return None
+    if len(raw) == 10:
+        return market_feed._valid_iso_date(raw)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", raw):
+        try:
+            return datetime.fromisoformat(raw).date().isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_code_actions(acts: list[dict], *, keep_dates: bool = False) -> list[dict]:
+    """同一标的同日分拆发布的送转与派现均以除权前份额为基数，只折算一次。"""
+    merged: dict[str, dict] = {}
+    plans: dict[str, list[str]] = {}
+    for act in acts:
+        if not isinstance(act, dict):
+            raise market_feed.MarketDataError("权益事件格式无效")
+        ex_date = _action_date(act.get("ex_date"))
+        if ex_date is None:
+            raise market_feed.MarketDataError("除权生效日期未核实")
+        bonus = act.get("bonus_share_per_10", 0.0)
+        cash = act.get("cash_div_per_10", 0.0)
+        if isinstance(bonus, bool) or isinstance(cash, bool):
+            raise market_feed.MarketDataError(f"{ex_date} 权益折算比例或派息金额无效")
+        try:
+            bonus, cash = float(bonus), float(cash)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise market_feed.MarketDataError(f"{ex_date} 权益折算比例或派息金额无效") from exc
+        if not math.isfinite(bonus) or bonus <= -10 or not math.isfinite(cash) or cash < 0:
+            raise market_feed.MarketDataError(f"{ex_date} 权益折算比例或派息金额无效")
+        prev = merged.get(ex_date, {})
+        item = {**prev, **act, "ex_date": ex_date}
+        for field, value in (("bonus_share_per_10", bonus), ("cash_div_per_10", cash)):
+            prior = prev.get(field, 0.0)
+            if prior and value and abs(prior - value) > 1e-9:
+                raise market_feed.MarketDataError(f"{ex_date} 同日权益 {field} 冲突")
+            item[field] = prior or value
+        for field in ("record_date", "pay_date", "share_listing_date"):
+            if field not in act:
+                continue
+            day = _action_date(act[field])
+            prior = prev.get(field)
+            if day is None and act[field] not in (None, ""):
+                raise market_feed.MarketDataError(f"{ex_date} 权益 {field} 无效")
+            if prior and day and day != prior:
+                raise market_feed.MarketDataError(f"{ex_date} 同日权益 {field} 冲突")
+            item[field] = prior or day
+        record = item.get("record_date")
+        if record and record > ex_date:
+            raise market_feed.MarketDataError(f"{ex_date} 股权登记日晚于除权日")
+        if record and item.get("pay_date") and item["pay_date"] < record:
+            raise market_feed.MarketDataError(f"{ex_date} 派息日早于股权登记日")
+        if item.get("share_listing_date") and item["share_listing_date"] < ex_date:
+            raise market_feed.MarketDataError(f"{ex_date} 送转上市日早于除权日")
+        if "record_date" in item:
+            item.setdefault("pay_date", None)
+        texts = plans.setdefault(ex_date, [])
+        plan = str(act.get("plan_text") or "").strip()
+        if plan and plan not in texts:
+            texts.append(plan)
+        item["plan_text"] = "；".join(texts)
+        merged[ex_date] = item
+    return [item for _, item in sorted(merged.items())
+            if item["bonus_share_per_10"] or item["cash_div_per_10"] or keep_dates]
+
+
+def _reverse_split_qty(qty: int, bonus_10: float) -> int:
+    # 缩股对折算后的总份额取整，送转仍对新增份额取整。
+    scaled = Decimal(qty) * (Decimal(10) + Decimal(str(bonus_10))) / 10
+    return int(scaled.to_integral_value(rounding=ROUND_HALF_EVEN))
+
+
+def _legacy_direct_shares(act: dict, row: dict) -> bool:
+    return ("record_date" not in act and "share_listing_date" not in act and "progress" not in act
+            and not row.get("record_date") and row.get("bonus_status") != "scheduled")
 
 
 def prefetch_corporate_actions(
@@ -1840,67 +1980,62 @@ def prefetch_corporate_actions(
     *,
     feed: market_feed.MarketFeed | None = None,
 ) -> dict[str, list[dict]]:
-    """在数据库事务外并发预取持仓标的的分红送转事件（分批全量覆盖，不截断 >24 只持仓）。"""
-    feed = market_feed.default_feed() if feed is None else feed
-    if not codes:
-        return {}
-    targets = [c for c in dict.fromkeys(codes) if not market_feed.is_etf_code(c)]
-    if not targets:
-        return {}
+    return prefetch_corporate_actions_with_coverage(codes, feed=feed)[0]
 
-    def _extract_valid(ev: object) -> list[dict] | None:
+
+def prefetch_corporate_actions_with_coverage(
+    codes: list[str],
+    *,
+    feed: market_feed.MarketFeed | None = None,
+) -> tuple[dict[str, list[dict]], dict[str, tuple[str | None, str | None]]]:
+    """在数据库事务外并发预取持仓标的的分红、送转与折算事件（分批全量覆盖，不截断 >24 只持仓）。"""
+    feed = market_feed.default_feed() if feed is None else feed
+    targets = list(dict.fromkeys(codes))
+    out: dict[str, list[dict]] = {}
+    coverage: dict[str, tuple[str | None, str | None]] = {}
+
+    def _collect(sym: str, ev: object) -> None:
         if not isinstance(ev, dict) or ev.get("_bonus_ok") is not True or ev.get("fetch_status") not in ("ok", "partial"):
-            return None
+            return
         acts = ev.get("corporate_actions")
         if not isinstance(acts, list):
-            return None
-        valid = []
-        for act in acts:
-            if not isinstance(act, dict):
-                continue
-            ex_date = market_feed._valid_iso_date(act.get("ex_date"))
-            bonus = float(act.get("bonus_share_per_10") or 0.0)
-            cash = float(act.get("cash_div_per_10") or 0.0)
-            if ex_date is not None and math.isfinite(bonus) and math.isfinite(cash) and (bonus > 0 or cash > 0):
-                valid.append({**act, "ex_date": ex_date, "bonus_share_per_10": bonus, "cash_div_per_10": cash})
-        return sorted(valid, key=lambda act: act["ex_date"])
+            return
+        out[sym] = _normalize_code_actions(acts, keep_dates=True)
+        sources = ev.get("sources")
+        bonus = sources.get("bonus") if isinstance(sources, dict) else None
+        if isinstance(bonus, dict):
+            if bonus.get("ok", True) is True:
+                coverage[sym] = (_action_date(bonus.get("from_date")), _action_date(bonus.get("through_date")))
+        else:
+            coverage[sym] = (None, None)
 
-    def _one(sym: str) -> list[dict] | None:
+    def _one(sym: str) -> dict | None:
         try:
-            ev = feed.stock_events(sym)
+            return feed.stock_events(sym)
         except (market_feed.MarketDataError, ValueError):
             return None
-        return _extract_valid(ev)
 
-    out: dict[str, list[dict]] = {}
     missing: list[str] = []
     is_real_feed = type(feed) is market_feed.MarketFeed
     for sym in targets:
-        if is_real_feed:
+        # 默认行情源的 ETF 缓存固定返回“不适用”，直接询问事件接口以兼容提供折算数据的行情源。
+        if is_real_feed and not market_feed.is_etf_code(sym):
             ev_cached = feed.cached_stock_events(sym, require_bonus_only=True)
             if ev_cached is not None:
-                items_c = _extract_valid(ev_cached)
-                if items_c is not None:
-                    out[sym] = items_c
+                _collect(sym, ev_cached)
                 continue
         missing.append(sym)
 
-    if not missing:
-        return out
     if len(missing) == 1:
-        res0 = _one(missing[0])
-        if res0 is not None:
-            out[missing[0]] = res0
-        return out
+        _collect(missing[0], _one(missing[0]))
+        return out, coverage
 
     for start_idx in range(0, len(missing), 24):
         batch = missing[start_idx : start_idx + 24]
         futs = {c: _EXEC.submit(_one, c) for c in batch}
         for c, fut in futs.items():
-            items = fut.result()
-            if items is not None:
-                out[c] = items
-    return out
+            _collect(c, fut.result())
+    return out, coverage
 
 
 def _plan_history(row) -> dict:
@@ -1922,8 +2057,75 @@ def _adjust_pre_ex_conds_and_plans_locked(
     new_pos_qty: int | None,
     stamp: str,
     lock_clause: str,
-) -> bool:
+    supplement: bool = False,
+    later_cash: float = 0.0,
+) -> tuple[bool, int]:
+    def scaled_quantity(side: str, quantity: int) -> tuple[int, bool]:
+        if side == "sell" and old_pos_qty == quantity and new_pos_qty is not None:
+            return new_pos_qty, False
+        if bonus_10 >= 0:
+            return quantity, False
+        scaled = _reverse_split_qty(quantity, bonus_10)
+        try:
+            validate_order_quantity(code, side, scaled, sellable_qty=new_pos_qty or 0)
+        except ValueError:
+            # 条件单数量有正数约束。折成零股时保留原指令作核对依据，禁止撮合。
+            return scaled if scaled > 0 else quantity, True
+        return scaled, False
+
+    confirm_note = "缩股后委托数量不符合交易规则，已暂停，请核对手数后重新设置"
     touched = False
+    refund_cents = 0
+    if bonus_10 < 0 or cash_10:
+        pending = db.execute(
+            f"""SELECT id, side, quantity, limit_price, frozen_cash FROM v2_orders
+                WHERE code = ? AND status = 'pending' AND submitted_trade_date < ?
+                  AND (limit_price IS NOT NULL OR ? < 0)
+                ORDER BY id{lock_clause}""", (code, ex_date, bonus_10),
+        ).fetchall()
+        for order in pending:
+            touched = True
+            qty = _reverse_split_qty(order["quantity"], bonus_10) if bonus_10 < 0 else order["quantity"]
+            limit = order["limit_price"]
+            if limit is not None:
+                limit = _ex_right_price(limit, bonus_10, cash_10, px_dec, later_cash=later_cash)
+            frozen = round(order["frozen_cash"] * 100)
+            required = frozen
+            try:
+                # 隔夜单折算后不自动假定用户愿意按零股清仓。
+                if bonus_10 < 0:
+                    validate_order_quantity(code, "buy", qty)
+                    if order["side"] == "sell":
+                        validate_order_quantity(code, "sell", qty, sellable_qty=new_pos_qty or 0)
+                if limit is not None and (not math.isfinite(limit) or limit > 1_000_000):
+                    raise ValueError("折算后限价超限")
+                if limit is not None and order["side"] == "buy":
+                    amount = round(limit * qty, 2)
+                    required = round(amount * 100) + round(ledger_fee(code, "buy", amount, ex_date) * 100)
+                    if required > frozen:
+                        available = round(db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()[0] * 100)
+                        if required > frozen + available + refund_cents:
+                            raise ValueError("折算后冻结资金不足")
+            except ValueError as exc:
+                refund_cents += frozen
+                db.execute(
+                    """UPDATE v2_orders SET status = 'cancelled', frozen_cash = 0, settled_at = ?, note = ?
+                       WHERE id = ?""", (stamp, f"缩股后委托自动撤销，{exc}", order["id"]),
+                )
+                db.execute(
+                    """UPDATE v2_conditional_orders SET status = 'cancelled', updated_at = ?,
+                           trigger_note = '缩股后父委托撤销，保护单自动撤销'
+                       WHERE parent_order_id = ? AND status IN ('waiting_parent', 'active')""",
+                    (stamp, order["id"]),
+                )
+                continue
+            refund_cents += frozen - required
+            db.execute("UPDATE v2_orders SET quantity = ?, limit_price = ?, frozen_cash = ? WHERE id = ?",
+                       (qty, limit, required / 100, order["id"]))
+            db.execute(
+                "UPDATE v2_conditional_orders SET quantity = ? WHERE parent_order_id = ? AND status = 'waiting_parent'",
+                (qty, order["id"]),
+            )
     active_conds = db.execute(
         f"SELECT id, side, status, trigger_price, extreme_price, attached_stop_price, quantity, created_at FROM v2_conditional_orders WHERE code = ? AND status IN ('active', 'waiting_parent'){lock_clause}",
         (code,),
@@ -1931,37 +2133,34 @@ def _adjust_pre_ex_conds_and_plans_locked(
     for cr in active_conds:
         if str(cr["created_at"])[:10] >= ex_date:
             continue
-        new_trig = _ex_right_price(float(cr["trigger_price"]), bonus_10, cash_10, px_dec)
+        new_trig = _ex_right_price(cr["trigger_price"], bonus_10, cash_10, px_dec, later_cash=later_cash)
         new_ext = (
-            _ex_right_price(float(cr["extreme_price"]), bonus_10, cash_10, px_dec)
+            _ex_right_price(cr["extreme_price"], bonus_10, cash_10, px_dec, later_cash=later_cash)
             if cr["extreme_price"] is not None
             else None
         )
         new_att_stop = (
-            _ex_right_price(float(cr["attached_stop_price"]), bonus_10, cash_10, px_dec)
+            _ex_right_price(cr["attached_stop_price"], bonus_10, cash_10, px_dec, later_cash=later_cash)
             if cr["attached_stop_price"] is not None
             else None
         )
-        can_scale_qty = (
-            old_pos_qty is not None
-            and new_pos_qty is not None
-            and str(cr["status"]) == "active"
-            and str(cr["side"]) == "sell"
-            and int(cr["quantity"]) == old_pos_qty
-        )
-        new_c_qty = new_pos_qty if can_scale_qty else int(cr["quantity"])
+        new_c_qty, pause = int(cr["quantity"]), False
+        if cr["status"] == "active":
+            new_c_qty, pause = scaled_quantity(cr["side"], new_c_qty)
         db.execute(
             """
             UPDATE v2_conditional_orders
-            SET trigger_price = ?, extreme_price = ?, attached_stop_price = ?, quantity = ?, updated_at = ?
+            SET trigger_price = ?, extreme_price = ?, attached_stop_price = ?, quantity = ?, updated_at = ?,
+                status = ?, trigger_note = COALESCE(?, trigger_note)
             WHERE id = ?
             """,
-            (new_trig, new_ext, new_att_stop, new_c_qty, stamp, int(cr["id"])),
+            (new_trig, new_ext, new_att_stop, new_c_qty, stamp,
+             "pending_confirmation" if pause else cr["status"], confirm_note if pause else None, int(cr["id"])),
         )
         touched = True
 
     pend_plans = db.execute(
-        f"""SELECT id, plan_date, target_date, price_basis_date, trigger_price, stop_price, verification_json
+        f"""SELECT id, plan_date, target_date, price_basis_date, trigger_price, stop_price, verification_json, direction, quantity
             FROM v2_trade_plans WHERE code = ? AND (outcome_status = 'pending' OR id IN (
                 SELECT plan_id FROM v2_plan_reminders WHERE retired_at IS NULL AND status IN ('active','triggered')
             )){lock_clause}""",
@@ -1972,18 +2171,42 @@ def _adjust_pre_ex_conds_and_plans_locked(
         p_target = str(pr["target_date"] or "")
         # 仅当计划制定于除权前（p_basis < ex_date）且目标执行日落在除权当日或之后（p_target >= ex_date）时折算；
         # 若目标日早于除权日（如 05-06 制定 05-07 计划、05-08 才除权），05-07 当日实际按除权前价格交易，严禁事后篡改计划价。
-        if p_basis >= ex_date or (p_target and p_target < ex_date):
+        if p_target and p_target < ex_date:
             continue
-        p_trig = _ex_right_price(float(pr["trigger_price"]), bonus_10, cash_10, px_dec) if pr["trigger_price"] is not None else None
-        p_stop = _ex_right_price(float(pr["stop_price"]), bonus_10, cash_10, px_dec) if pr["stop_price"] is not None else None
         history = _plan_history(pr)
+        if p_basis > ex_date and not (
+            bonus_10 < 0 and (history["original"]["price_basis_date"] or pr["plan_date"]) < ex_date
+            and any(entry["ex_date"] > ex_date for entry in history["adjustments"])
+        ):
+            continue
+        if p_basis == ex_date and not (supplement and any(
+            entry["ex_date"] == ex_date for entry in history["adjustments"]
+        )):
+            continue
+        plan_cash = sum(entry["cash_per_10"] / 10 for entry in history["adjustments"] if entry["ex_date"] > ex_date)
+        p_trig = (_ex_right_price(pr["trigger_price"], bonus_10, cash_10, px_dec, later_cash=plan_cash)
+                  if pr["trigger_price"] is not None else None)
+        p_stop = (_ex_right_price(pr["stop_price"], bonus_10, cash_10, px_dec, later_cash=plan_cash)
+                  if pr["stop_price"] is not None else None)
         history['adjustments'].append(dict(ex_date=ex_date, seen_at=stamp, bonus_per_10=bonus_10,
                                             cash_per_10=cash_10, trigger_price=p_trig, stop_price=p_stop))
+        plan_qty = pr["quantity"]
+        pause = False
+        side = PLAN_DIRECTIONS[pr["direction"]]["side"]
+        if bonus_10 < 0 and plan_qty is not None and side is not None:
+            plan_qty, pause = scaled_quantity(side, plan_qty)
+            history["adjustments"][-1].update(pre_qty=pr["quantity"], post_qty=plan_qty)
         db.execute(
-            "UPDATE v2_trade_plans SET trigger_price = ?, stop_price = ?, price_basis_date = ?, verification_json = ? WHERE id = ?",
-            (p_trig, p_stop, ex_date, json.dumps(history, ensure_ascii=False), int(pr["id"])),
+            """UPDATE v2_trade_plans SET trigger_price = ?, stop_price = ?, price_basis_date = ?,
+                   verification_json = ?, quantity = ? WHERE id = ?""",
+            (p_trig, p_stop, max(p_basis, ex_date), json.dumps(history, ensure_ascii=False), plan_qty, int(pr["id"])),
         )
         plan_reminders.adjusted(db, pr['id'], stamp)
+        if pause:
+            db.execute("""UPDATE v2_trade_plans SET outcome_status = 'pending_confirmation', outcome_note = ?
+                          WHERE id = ?""", (confirm_note, pr["id"]))
+            db.execute("""UPDATE v2_plan_reminders SET status = 'paused'
+                          WHERE plan_id = ? AND retired_at IS NULL AND status = 'active'""", (pr["id"],))
         touched = True
 
     active_palerts = db.execute(
@@ -1992,22 +2215,22 @@ def _adjust_pre_ex_conds_and_plans_locked(
     ).fetchall()
     for pa in active_palerts:
         pa_base = str(pa["corp_adjusted_date"] or "") or str(pa["created_at"])[:10]
-        if pa_base >= ex_date:
+        if str(pa["created_at"])[:10] >= ex_date or (pa_base > ex_date and bonus_10 >= 0) or (pa_base == ex_date and not supplement):
             continue
-        new_pa_th = _ex_right_price(float(pa["threshold"]), bonus_10, cash_10, px_dec)
+        new_pa_th = _ex_right_price(pa["threshold"], bonus_10, cash_10, px_dec, later_cash=later_cash)
         db.execute(
             "UPDATE v2_price_alerts SET threshold = ?, corp_adjusted_date = ?, updated_at = ? WHERE id = ?",
-            (new_pa_th, ex_date, stamp, int(pa["id"])),
+            (new_pa_th, max(pa_base, ex_date), stamp, int(pa["id"])),
         )
         touched = True
-    return touched
+    return touched, refund_cents
 
 
 def _paper_action_codes(db) -> list[str]:
     rows = db.execute(
         """
         SELECT code FROM v2_positions
-        UNION SELECT code FROM v2_orders WHERE status = 'filled'
+        UNION SELECT code FROM v2_orders WHERE status IN ('filled', 'pending')
         UNION SELECT code FROM v2_position_events WHERE code <> ''
         UNION SELECT code FROM v2_corp_actions_applied WHERE scope_key = 'manual' AND (
             (cash_per_10 > 0 AND cash_posted_at IS NULL AND cash_credited = 0)
@@ -2034,21 +2257,40 @@ class _PaperMovement(NamedTuple):
 
 
 def _paper_share_day(action) -> str:
+    if action["post_qty"] < action["pre_qty"] or action["bonus_per_10"] < 0:
+        return action["ex_date"]
     listing = action["share_listing_date"]
     return listing if listing is not None else action["ex_date"]
+
+
+def _paper_fill_inventory_day(order, actions) -> str:
+    # 前复权补卖用的是缩股后的份额，库存和成本要在对应缩股之后扣减。
+    # 成交凭据、可卖性与归因仍使用原始成交日。
+    day = order["eff_day"]
+    basis = order["corp_day"] or day
+    if order["side"] == "sell" and basis > day:
+        return max((a["ex_date"] for a in actions
+                    if day < a["ex_date"] <= basis and a["post_qty"] < a["pre_qty"]), default=day)
+    return day
 
 
 def _paper_movements(db, code: str) -> list[_PaperMovement]:
     orders = _replay_fill_order(db.execute(
         """
-        SELECT *, COALESCE(NULLIF(filled_trade_date, ''), submitted_trade_date) AS eff_day
+        SELECT *, COALESCE(NULLIF(filled_trade_date, ''), submitted_trade_date) AS eff_day,
+               corp_basis_date AS corp_day
         FROM v2_orders WHERE code = ? AND status = 'filled'
         """, (code,),
     ).fetchall())
+    actions = db.execute(
+        """SELECT * FROM v2_corp_actions_applied
+           WHERE code = ? AND (scope_key = 'manual' OR scope_key LIKE 'manual:topup:%')
+           ORDER BY ex_date, scope_key""", (code,),
+    ).fetchall()
     by_day: dict[str, list] = {}
     moves = []
     for i, order in enumerate(orders):
-        day = order["eff_day"]
+        day = _paper_fill_inventory_day(order, actions)
         by_day.setdefault(day, []).append((i, order))
         side = order["side"]
         moves.append(_PaperMovement(day, (1, 2 * i, 0, 0), side,
@@ -2062,13 +2304,7 @@ def _paper_movements(db, code: str) -> list[_PaperMovement]:
         day = event["trade_date"]
         rank = after_fills(day, event["account_sequence"], event["occurred_at"])
         moves.append(_PaperMovement(day, rank, "position", event["quantity_after"] - event["quantity_before"], dict(event)))
-    for action in db.execute(
-        """
-        SELECT * FROM v2_corp_actions_applied
-        WHERE code = ? AND (scope_key = 'manual' OR scope_key LIKE 'manual:topup:%')
-        ORDER BY ex_date, scope_key
-        """, (code,),
-    ):
+    for action in actions:
         i = date.fromisoformat(action["ex_date"]).toordinal()
         delta = action["post_qty"] - action["pre_qty"]
         if delta or action["bonus_status"] == "included_in_snapshot":
@@ -2095,6 +2331,22 @@ def _dividend_record_inventory(day: str, current_qty: int, baseline: str, moves:
         if not any(anchor and anchor <= day for anchor in anchors):
             return None
     return at_record
+
+
+def _already_adjusted_qty(moves: list[_PaperMovement], day: str, ex_date: str, qty: int) -> int:
+    # 成绩单按 FIFO 扣减。登记日仍持有的买入批次从最近一笔往前数，绝对余额声明重置基准。
+    adjusted = 0
+    for move in reversed(moves):
+        if move.day > day:
+            continue
+        if not qty or move.kind == "position":
+            break
+        if move.kind == "buy":
+            take = min(qty, move.delta)
+            if (move.row["corp_basis_date"] or move.day) >= ex_date:
+                adjusted += take
+            qty -= take
+    return adjusted
 
 
 def _remaining_dividend_cents(cash_cents: int, record_qty: int, record_date: str, moves: list[_PaperMovement]) -> int:
@@ -2233,12 +2485,12 @@ def reconcile_corporate_actions(
     fetched = prefetch_corporate_actions(codes, feed=feed) if actions_by_code is None else actions_by_code
     stamp = _now_iso(feed)
     through = min(current_trade_date, stamp[:10])
-    actions = {(c, a["ex_date"]): a for c in codes for a in fetched.get(c, ()) if a["ex_date"] <= through}
-    for key, announcement in _confirmed_paper_dividends(db, set(codes)).items():
-        if key[1] <= through:
-            combined = {**actions.get(key, {}), **announcement}
-            combined.setdefault("share_listing_date", None)
-            actions[key] = combined
+    by_code = {code: list(fetched.get(code, ())) for code in codes}
+    for (code, ex_date), announcement in _confirmed_paper_dividends(db, set(codes)).items():
+        if ex_date <= through:
+            by_code[code].append({**announcement, "share_listing_date": None})
+    actions = {(code, act["ex_date"]): act for code, acts in by_code.items()
+               for act in _normalize_code_actions(acts) if act["ex_date"] <= through}
     if not actions and db.execute(
         """
         SELECT 1 FROM v2_corp_actions_applied WHERE scope_key = 'manual' AND ex_date <= ?
@@ -2249,6 +2501,22 @@ def reconcile_corporate_actions(
     ).fetchone() is None:
         return []
 
+    return _apply_paper_actions(db, actions, through, stamp, {})
+
+
+def _flag_paper_action(db, row, stamp: str, reason: str) -> None:
+    code, ex_date = row["code"], row["ex_date"]
+    db.execute(
+        """UPDATE v2_corp_actions_applied SET scope_key = 'manual', bonus_status = 'pending_verification'
+           WHERE scope_key = ? AND code = ? AND ex_date = ?""",
+        (row["scope_key"], code, ex_date),
+    )
+    source_id = f"rights:{code}:{ex_date}"
+    action_center.emit(db, "reconcile", source_id, 1, code=code, observed_at=stamp, source_at=ex_date,
+                       quality="pending", priority=0, evidence_ref=source_id, reason=reason)
+
+
+def _apply_paper_actions(db, actions: dict, through: str, stamp: str, restated_from: dict[str, str]) -> list[dict]:
     applied_events: list[dict] = []
     lock_clause = " FOR UPDATE" if db_backend.is_postgres_conn(db) else ""
     with db_backend.transaction(db):
@@ -2258,14 +2526,18 @@ def reconcile_corporate_actions(
             "SELECT * FROM v2_corp_actions_applied WHERE scope_key IN ('manual', 'manual_cond')"
         ).fetchall()
         manual_rows = {(r["code"], r["ex_date"]): r for r in applied_rows if r["scope_key"] == "manual"}
-        cond_done = {(r["code"], r["ex_date"]) for r in applied_rows}
-        action_codes = {code for code, _ in actions}
-        restated_from: dict[str, str] = {}
-        for key, row in manual_rows.items():
+        cond_rows = {(r["code"], r["ex_date"]): r for r in applied_rows if r["scope_key"] == "manual_cond"}
+        action_codes = {code for code, _ in actions} | restated_from.keys()
+        for key, row in (cond_rows | manual_rows).items():
+            if restated_from and (key[0] not in restated_from or key[1] <= restated_from[key[0]]):
+                continue
+            if row["scope_key"] == "manual_cond" and not restated_from:
+                continue
             if key[1] <= through and (
                 key[0] in action_codes
                 or (row["cash_credited"] == 0 and row["cash_posted_at"] is None and row["pay_date"] is not None and row["pay_date"] <= through)
-                or (row["bonus_status"] == "scheduled" and row["share_listing_date"] <= through)
+                or (row["bonus_status"] == "scheduled" and row["share_listing_date"] is not None
+                    and row["share_listing_date"] <= through)
             ):
                 actions.setdefault(key, {
                     "ex_date": row["ex_date"],
@@ -2287,11 +2559,24 @@ def reconcile_corporate_actions(
             )
             cash_already = previous is not None and (prev["cash_credited"] > 0 or prev["cash_posted_at"] is not None)
             old_bonus = prev["post_qty"] - prev["pre_qty"] if previous is not None else 0
-            stock_already = old_bonus > 0 or prev["bonus_status"] in ("credited", "included_in_snapshot")
-            bonus_10 = prev["bonus_per_10"] if stock_already else float(act["bonus_share_per_10"])
-            cash_10 = prev["cash_per_10"] if cash_already or prev["cash_confirmed_at"] is not None else float(act["cash_div_per_10"])
+            stock_already = old_bonus != 0 or prev["bonus_status"] in ("credited", "included_in_snapshot", "verified_manual")
+            prior_adjustment = previous or cond_rows.get((code, ex_date))
+            old_b10 = prior_adjustment["bonus_per_10"] if prior_adjustment else 0.0
+            old_c10 = prior_adjustment["cash_per_10"] if prior_adjustment else 0.0
+            if prev["bonus_status"] == "pending_verification":
+                continue
+            if prior_adjustment is not None and (
+                (old_b10 and act["bonus_share_per_10"] and abs(old_b10 - act["bonus_share_per_10"]) > 1e-9)
+                or (old_c10 and act["cash_div_per_10"] and abs(old_c10 - act["cash_div_per_10"]) > 1e-9)
+                or (prior_adjustment["share_listing_date"] and act.get("share_listing_date")
+                    and prior_adjustment["share_listing_date"] != act["share_listing_date"])
+            ):
+                _flag_paper_action(db, prior_adjustment, stamp, "跨批权益公告冲突，请核对权益分派公告与持仓")
+                continue
+            bonus_10 = old_b10 if stock_already else float(act["bonus_share_per_10"]) or old_b10
+            cash_10 = old_c10 if cash_already or prev["cash_confirmed_at"] is not None else float(act["cash_div_per_10"]) or old_c10
             stock_restatement = restated_from.get(code)
-            if previous is not None and stock_restatement is None and (stock_already or bonus_10 <= 0) and (cash_already or cash_10 <= 0):
+            if previous is not None and stock_restatement is None and (stock_already or bonus_10 == 0) and (cash_already or cash_10 <= 0):
                 continue
 
             record_date = market_feed._valid_iso_date(act.get("record_date"))
@@ -2329,42 +2614,59 @@ def reconcile_corporate_actions(
             moves = _paper_movements(db, code)
             lookup_day = record_date if record_date is not None else (date.fromisoformat(ex_date) - timedelta(days=1)).isoformat()
             record_qty = _dividend_record_inventory(lookup_day, qty, baseline, moves)
+            adjusted_qty = 0
+            if bonus_10 < 0 and not stock_already and baseline and baseline >= ex_date:
+                record_qty = 0
+            elif record_qty:
+                # 派息和缩股可能分批到达，两者都不能把已按除权后尺度补买的批次算进登记库存。
+                adjusted_qty = _already_adjusted_qty(moves, lookup_day, ex_date, record_qty)
+                record_qty -= adjusted_qty
             entitled_qty = record_qty if record_date is not None else None
-            if prev["record_date"] == record_date and prev["entitled_qty"] is not None:
-                if not revise_cash or entitled_qty is None or entitled_qty < prev["entitled_qty"]:
-                    entitled_qty = prev["entitled_qty"]
+            if (prev["record_date"] == record_date and prev["entitled_qty"] is not None
+                    and (not revise_cash or entitled_qty is None)):
+                entitled_qty = prev["entitled_qty"]
             share_base = record_qty if share_record == lookup_day else None
+            if share_record is None and bonus_10 > 0 and prev["bonus_status"] == "credited":
+                # 旧简写已按除权前库存送股，补成交仍沿用原登记口径。
+                share_base = record_qty
+                revise_stock = stock_restatement is not None and stock_restatement <= lookup_day
             if share_record is not None and share_record != lookup_day:
                 share_base = _dividend_record_inventory(share_record, qty, baseline, moves)
+                if share_base:
+                    share_base -= _already_adjusted_qty(moves, share_record, ex_date, share_base)
             possible_right = record_qty != 0 or (entitled_qty is not None and entitled_qty > 0)
 
             added_shares, delivery = 0, None
             bonus_status, bonus_entitled = prev["bonus_status"], prev["bonus_entitled_qty"]
             bonus_posted_at = prev["bonus_posted_at"]
             adjusted_reductions: dict[tuple[str, str], int] = {}
-            share_day = listing if listing is not None else ex_date
+            share_day = ex_date if bonus_10 < 0 else listing or ex_date
             already_delivered = bonus_entitled if bonus_status == "included_in_snapshot" else old_bonus
             stock_target = round(share_base * bonus_10 / 10) if share_base is not None else None
-            extra_stock_due = revise_stock and stock_target is not None and stock_target > already_delivered
-            if bonus_10 > 0 and (not stock_already or extra_stock_due) and share_base != 0:
+            revise_delivery = revise_stock and stock_target is not None and stock_target != already_delivered
+            # 旧数据源没有独立上市字段，延续连续持仓的除权折股。新公告的明确缺证保留为应收。
+            legacy_effective = (
+                _legacy_direct_shares(act, prev) and prev["bonus_status"] != "pending_confirmation"
+                and baseline and baseline < ex_date and qty > 0
+            )
+            if bonus_10 > 0 and ((not stock_already and share_base != 0) or revise_delivery):
                 absolute = next((move for move in moves if move.day >= share_day and move.kind == "position"), None)
-                # 旧数据源没有独立上市字段，延续连续持仓的除权折股。新公告的明确缺证保留为应收。
-                legacy_effective = (
-                    "share_listing_date" not in act and "progress" not in act
-                    and baseline and baseline < ex_date and qty > 0
-                )
                 if share_record is None and legacy_effective:
                     share_base = record_qty
                 if share_base is not None:
                     bonus_entitled = round(share_base * bonus_10 / 10)
                 bonus_status = "pending_confirmation"
-                if bonus_entitled is not None and share_day > through:
+                if bonus_entitled is not None and (share_day > through or (
+                    listing is None and prev["bonus_status"] == "scheduled"
+                )):
                     bonus_status = "scheduled"
-                elif bonus_entitled is not None and bonus_entitled > 0:
+                elif bonus_entitled is not None and (bonus_entitled > 0 or revise_delivery):
                     row = {"ex_date": ex_date, "pre_qty": share_base, "entitled_qty": share_base,
                            "bonus_entitled_qty": bonus_entitled, "bonus_status": None, "share_record_date": share_record}
                     share_rank = (0, date.fromisoformat(ex_date).toordinal(), 0, 0)
-                    if absolute is not None:
+                    if bonus_entitled - old_bonus < -qty:
+                        bonus_status = "pending_verification"
+                    elif absolute is not None:
                         bonus_status = "pending_verification"
                         if listing is not None and absolute.row["operation"] == "merge" and absolute.delta == bonus_entitled:
                             bonus_status = "included_in_snapshot"
@@ -2372,7 +2674,12 @@ def reconcile_corporate_actions(
                             delivery = _PaperMovement(share_day, share_rank, "shares", 0, row)
                     elif listing is not None or legacy_effective or stock_already:
                         hypothetical = _PaperMovement(share_day, share_rank, "shares", bonus_entitled, row)
-                        restored = _stock_delivery_cost(moves, hypothetical, qty, cost_cents)
+                        # 已交付后没有卖出时，改份额不改变总成本。原派息可能因补卖全额冲回，
+                        # 此时旧冲本金额会暂时超过余仓成本，随下方现金差额一并校正。
+                        if stock_already and not any(m.kind == "sell" and m.day >= share_day for m in moves):
+                            restored = cost_cents, {}
+                        else:
+                            restored = _stock_delivery_cost(moves, hypothetical, qty, cost_cents)
                         if restored is None:
                             bonus_status = "pending_verification"
                         else:
@@ -2382,23 +2689,48 @@ def reconcile_corporate_actions(
                             if bonus_posted_at is None:
                                 bonus_posted_at = stamp
                             restated_from[code] = min(stock_restatement, share_day) if stock_restatement is not None else share_day
+            elif bonus_10 < 0 and not stock_already and record_qty != 0:
+                # 派息不改变库存。除权后已有成交或余额声明则不能直接改写旧成交成本。
+                post_moves = [m for m in moves if m.day >= ex_date and m.kind != "dividend"]
+                # 后续已到账送股可按登记库存重述，不能将这些新增份额计入早先的缩股基数。
+                can_restate = all(m.kind == "shares" and m.delta > 0 for m in post_moves)
+                original_qty = qty - adjusted_qty - sum(m.delta for m in post_moves)
+                share_base = record_qty if share_record is None else share_base
+                new_total = _reverse_split_qty(share_base, bonus_10) if share_base else 0
+                if can_restate and share_base == original_qty and new_total > 0:
+                    added_shares = new_total - share_base
+                    bonus_entitled = added_shares
+                    bonus_status = "credited"
+                    bonus_posted_at = stamp
+                    restated_from[code] = min(stock_restatement or ex_date, ex_date)
+                else:
+                    bonus_status = "pending_verification"
 
             payable = (
-                (not cash_already or revise_cash) and cash_10 > 0 and entitled_qty is not None and entitled_qty > 0
+                (not cash_already or revise_cash) and cash_10 > 0 and entitled_qty is not None
+                and (entitled_qty > 0 or cash_already)
                 and pay_date is not None and pay_date <= through
             )
             paid_cents = sum(round(move.row["cash_credited"] * 100) for move in moves
                              if move.kind == "dividend" and move.row["ex_date"] == ex_date)
-            cash_c = max(0, round(entitled_qty * cash_10 * 10) - paid_cents) if payable else 0
+            cash_c = round(entitled_qty * cash_10 * 10) - paid_cents if payable else 0
+            cash_shortfall = cash_c < 0 and cash_cents + cash_c < 0
+            if cash_shortfall:
+                # 已到账分红若已被花掉/冻结，不可写出负现金触发 CHECK 死锁，转人工核验。
+                cash_c = 0
+                bonus_status = "pending_verification"
+            credited_cents = (round(prev["cash_credited"] * 100) if cash_already else 0) + cash_c
             first_payment = payable and not cash_already
             cost_reduction = adjusted_reductions.pop(("manual", ex_date), prev["cash_cost_reduction_cents"])
-            new_reduction = None
-            if cash_c:
+            reduction_delta = 0
+            if (cash_c or first_payment) and not cash_shortfall:
                 cash_history = _with_stock_delivery(moves, delivery) if delivery is not None else moves
-                new_reduction = min(cost_cents, _remaining_dividend_cents(cash_c, entitled_qty, record_date, cash_history))
-                cost_cents -= new_reduction
-            if first_payment:
-                cost_reduction = new_reduction if new_reduction is not None else 0
+                old_reduction = cost_reduction or 0
+                cost_reduction = min(cost_cents + old_reduction, _remaining_dividend_cents(
+                    credited_cents, entitled_qty, record_date, cash_history,
+                ))
+                reduction_delta = cost_reduction - old_reduction
+                cost_cents -= reduction_delta
             for (scope, other_ex), reduction in adjusted_reductions.items():
                 db.execute(
                     "UPDATE v2_corp_actions_applied SET cash_cost_reduction_cents = ? WHERE scope_key = ? AND code = ? AND ex_date = ?",
@@ -2409,14 +2741,35 @@ def reconcile_corporate_actions(
 
             new_qty = qty + added_shares
             name = pos["name"] if pos is not None else moves[-1].row["name"] if moves else code
-            reprice = previous is None and baseline and baseline < ex_date and (added_shares or possible_right)
-            if pos is not None and (added_shares or new_reduction or reprice):
+            # 分批补报只折算缺失的分项。先折股后派现时，每份扣息也须换算到新尺度。
+            price_bonus = bonus_10 if not old_b10 else 0.0
+            price_cash = cash_10 / (1 + old_b10 / 10) if not old_c10 else 0.0
+            adjust_prices = bool(price_bonus or price_cash) and not (
+                bonus_10 < 0 and bonus_status == "pending_verification"
+            )
+            later_cash = 0.0
+            if adjust_prices and price_bonus < 0:
+                later_cash = sum(
+                    r["cash_per_10"] / 10 for (sym, day), r in (cond_rows | manual_rows).items()
+                    if sym == code and ex_date < day <= through and r["bonus_status"] != "pending_verification"
+                )
+            reprice = (adjust_prices and baseline and baseline < ex_date and (added_shares or possible_right)
+                       and not any(m.kind == "buy" and m.day == pos["last_price_date"]
+                                   and (m.row["corp_basis_date"] or m.day) >= ex_date for m in moves))
+            if pos is not None and new_qty == 0:
+                db.execute("DELETE FROM v2_positions WHERE code = ?", (code,))
+            elif pos is not None and (added_shares or reduction_delta or reprice):
                 last_price = pos["last_price"]
                 if reprice and last_price is not None and (pos["last_price_date"] is None or pos["last_price_date"] < ex_date):
-                    last_price = _ex_right_price(float(last_price), bonus_10, cash_10, _price_decimals(code))
+                    last_price = _ex_right_price(last_price, price_bonus, price_cash, _price_decimals(code),
+                                                 later_cash=later_cash)
+                locked = pos["locked_today_qty"]
+                if bonus_10 < 0 and added_shares and locked:
+                    locked = 0 if pos["locked_date"] < through else _reverse_split_qty(locked, bonus_10)
                 db.execute(
-                    "UPDATE v2_positions SET quantity = ?, avg_cost = ?, cost_basis_cents = ?, last_price = ?, updated_at = ? WHERE code = ?",
-                    (new_qty, round(cost_cents / (new_qty * 100), 4), cost_cents, last_price, stamp, code),
+                    """UPDATE v2_positions SET quantity = ?, avg_cost = ?, cost_basis_cents = ?, last_price = ?,
+                           locked_today_qty = ?, updated_at = ? WHERE code = ?""",
+                    (new_qty, round(cost_cents / (new_qty * 100), 4), cost_cents, last_price, locked, stamp, code),
                 )
             elif added_shares:
                 db.execute(
@@ -2426,27 +2779,31 @@ def reconcile_corporate_actions(
                     """, (code, name, new_qty, share_day, share_day, round(cost_cents / (new_qty * 100), 4), cost_cents, stamp),
                 )
 
-            adjusted = (code, ex_date) not in cond_done and _adjust_pre_ex_conds_and_plans_locked(
-                db,
-                code=code,
-                ex_date=ex_date,
-                bonus_10=bonus_10,
-                cash_10=cash_10,
-                px_dec=_price_decimals(code),
-                old_pos_qty=qty if qty else None,
-                new_pos_qty=new_qty if qty else None,
-                stamp=stamp,
-                lock_clause=lock_clause,
-            )
+            adjusted = False
+            if adjust_prices:
+                adjusted, refund = _adjust_pre_ex_conds_and_plans_locked(
+                    db, code=code, ex_date=ex_date, bonus_10=price_bonus, cash_10=price_cash,
+                    supplement=prior_adjustment is not None, px_dec=_price_decimals(code), later_cash=later_cash,
+                    old_pos_qty=qty or None, new_pos_qty=new_qty if qty else None,
+                    stamp=stamp, lock_clause=lock_clause,
+                )
+                cash_cents += refund
             if previous is None and not (added_shares or possible_right or bonus_status is not None):
                 if adjusted:
                     db.execute(
                         """
                         INSERT INTO v2_corp_actions_applied(
-                            scope_key, code, name, ex_date, bonus_per_10, cash_per_10, pre_qty, post_qty, plan_text, applied_at
-                        ) VALUES('manual_cond', ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                            scope_key, code, name, ex_date, bonus_per_10, cash_per_10, pre_qty, post_qty, plan_text, applied_at,
+                            record_date, pay_date, share_listing_date
+                        ) VALUES('manual_cond', ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
+                        ON CONFLICT(scope_key, code, ex_date) DO UPDATE SET
+                            bonus_per_10 = excluded.bonus_per_10, cash_per_10 = excluded.cash_per_10,
+                            record_date = COALESCE(excluded.record_date, v2_corp_actions_applied.record_date),
+                            pay_date = COALESCE(excluded.pay_date, v2_corp_actions_applied.pay_date),
+                            share_listing_date = COALESCE(excluded.share_listing_date, v2_corp_actions_applied.share_listing_date),
+                            plan_text = excluded.plan_text
                         """,
-                        (code, name, ex_date, bonus_10, cash_10, plan_text, stamp),
+                        (code, name, ex_date, bonus_10, cash_10, plan_text, stamp, record_date, pay_date, listing),
                     )
                 continue
 
@@ -2455,20 +2812,21 @@ def reconcile_corporate_actions(
                 confirmed_at = stamp
             if added_shares:
                 before, after = share_base, share_base + old_bonus + added_shares
-            elif stock_already:
+            elif stock_already or (previous is not None and bonus_status == "pending_verification"):
                 before, after = prev["pre_qty"], prev["post_qty"]
             else:
                 before = record_qty if record_qty is not None else qty
                 after = before
             details = {
                 "bonus_per_10": bonus_10, "cash_per_10": cash_10, "pre_qty": before, "post_qty": after,
-                "cash_credited": prev["cash_credited"] if cash_already else cash_c / 100, "plan_text": plan_text,
+                "cash_credited": credited_cents / 100,
+                "plan_text": plan_text,
                 "record_date": record_date, "pay_date": pay_date, "entitled_qty": entitled_qty,
                 "cash_confirmation_source": source if pay_date is not None else None, "cash_confirmed_at": confirmed_at,
                 "cash_posted_at": stamp if first_payment else prev["cash_posted_at"],
                 "cash_fill_sequence": acc["fill_sequence"] if first_payment else prev["cash_fill_sequence"],
                 "cash_cost_reduction_cents": cost_reduction, "share_listing_date": listing,
-                "share_record_date": share_record if bonus_10 > 0 else None,
+                "share_record_date": share_record if bonus_10 != 0 else None,
                 "bonus_entitled_qty": bonus_entitled, "bonus_status": bonus_status, "bonus_posted_at": bonus_posted_at,
             }
             values = ", ".join("?" for _ in details)
@@ -2476,6 +2834,20 @@ def reconcile_corporate_actions(
                 f"INSERT INTO v2_corp_actions_applied(scope_key, code, name, ex_date, applied_at, {', '.join(details)}) "
                 f"VALUES(?, ?, ?, ?, ?, {values})"
             )
+            if bonus_10 < 0 and bonus_status == "pending_verification" and old_c10 > 0 and not old_b10:
+                # 记录批 1 已对挂单/计划/提醒执行过的派息折算，人工核销缩股时仅补折缩股不再二次扣息。
+                db.execute(
+                    """
+                    INSERT INTO v2_corp_actions_applied(
+                        scope_key, code, name, ex_date, bonus_per_10, cash_per_10, pre_qty, post_qty, plan_text, applied_at,
+                        record_date, pay_date, share_listing_date
+                    ) VALUES('manual_cond', ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key, code, ex_date) DO UPDATE SET
+                        cash_per_10 = excluded.cash_per_10,
+                        plan_text = excluded.plan_text
+                    """,
+                    (code, name, ex_date, old_c10, plan_text, stamp, record_date, pay_date, listing),
+                )
             if previous is None or any(prev[column] != value for column, value in details.items()):
                 update = ", ".join(f"{column} = excluded.{column}" for column in details)
                 db.execute(
@@ -2493,18 +2865,6 @@ def reconcile_corporate_actions(
                 elif previous is not None:
                     db.execute("""UPDATE v2_action_events SET valid_until=? WHERE owner='local' AND kind='reconcile'
                                   AND source_id=? AND valid_until IS NULL""", (stamp,source_id))
-            extra_cash = cash_c if cash_already else 0
-            extra_shares = added_shares if stock_already else 0
-            if extra_cash or extra_shares:
-                # 前次送转补记扩大了下次登记库存。新增到账单独留实际时点，原派现金额不改写。
-                supplemental = {**details, "pre_qty": before, "post_qty": before,
-                                "cash_credited": extra_cash / 100, "cash_posted_at": stamp if extra_cash else None,
-                                "cash_fill_sequence": acc["fill_sequence"] if extra_cash else None,
-                                "cash_cost_reduction_cents": new_reduction if extra_cash else None,
-                                "bonus_entitled_qty": extra_shares, "bonus_status": "supplement" if extra_shares else None,
-                                "bonus_posted_at": stamp if extra_shares else None}
-                scope = f"manual:topup:{entitled_qty if extra_cash else 0}:{bonus_entitled if extra_shares else 0}"
-                db.execute(insert, (scope, code, name, ex_date, stamp, *supplemental.values()))
             cash_cents += cash_c
             if previous is None or cash_c or added_shares:
                 applied_events.append({
@@ -2514,6 +2874,134 @@ def reconcile_corporate_actions(
         if cash_cents != round(float(acc["cash"]) * 100):
             db.execute("UPDATE v2_account SET cash = ?, updated_at = ? WHERE id = 1", (cash_cents / 100, stamp))
     return applied_events
+
+
+def _quant_adjusted_qty(code: str, ex_date: str, old_qty: int, bonus_10: float) -> int:
+    if bonus_10 < 0:
+        new_qty = _reverse_split_qty(old_qty, bonus_10)
+        if new_qty <= 0:
+            raise market_feed.MarketDataError(f"{code} {ex_date} 折算后持仓不足一份，需核实权益")
+        return new_qty
+    return old_qty + int(round(old_qty * (bonus_10 / 10.0)))
+
+
+def _quant_ex_right_terms(
+    code: str, act: dict, old_qty: int, avg_cost: float, highest_price: float, stop_price: float | None,
+) -> tuple[int, float, float, float | None, float] | None:
+    """自动舱与回测都在除权日按原份额扣除全部应收股息，发放时不再扣减成本。"""
+    bonus_10 = act["bonus_share_per_10"]
+    cash_10 = act["cash_div_per_10"]
+    entitled_cash_div = round(old_qty * cash_10 / 10.0, 2)
+    new_qty = _quant_adjusted_qty(code, act["ex_date"], old_qty, bonus_10)
+    if bonus_10 >= 0 and new_qty == old_qty and entitled_cash_div == 0:
+        return None
+    px_dec = _price_decimals(code)
+    new_avg = max(0.0001, (float(avg_cost) * old_qty - entitled_cash_div) / new_qty)
+    new_high = _ex_right_price(highest_price, bonus_10, cash_10, px_dec)
+    new_stop = _ex_right_price(stop_price, bonus_10, cash_10, px_dec) if stop_price is not None else None
+    return new_qty, new_avg, new_high, new_stop, entitled_cash_div
+
+
+def _quant_dividend_amount(row) -> float:
+    qty = row["entitled_qty"] if row["entitled_qty"] is not None else row["pre_qty"]
+    return round(int(qty) * float(row["cash_per_10"]) / 10.0, 2)
+
+
+def quant_bot_receivable_dividend(db, bot_id: int, as_of_day: str) -> float:
+    """按实际过账日回查应收，今天的已付金额不能冲掉历史应收。"""
+    rows = db.execute(
+        """SELECT entitled_qty, pre_qty, cash_per_10, cash_posted_at, cash_credited FROM v2_corp_actions_applied
+           WHERE scope_key = ? AND ex_date <= ? AND cash_per_10 > 0
+             AND (cash_posted_at IS NULL OR substr(cash_posted_at, 1, 10) > ?)""",
+        (f"bot:{int(bot_id)}", as_of_day, as_of_day),
+    )
+    total = 0.0
+    for row in rows:
+        paid = max(0.0, float(row["cash_credited"] or 0.0)) if row["cash_posted_at"] is None else 0.0
+        total += max(0.0, _quant_dividend_amount(row) - paid)
+    return round(total, 2)
+
+
+def quant_bot_unlisted_shares(db, bot_id: int, as_of_day: str) -> dict[str, int]:
+    """除权后到上市前的经济持仓，独立于可卖库存。"""
+    rows = db.execute(
+        """SELECT code, SUM(bonus_entitled_qty) AS qty FROM v2_corp_actions_applied
+           WHERE scope_key = ? AND ex_date <= ? AND bonus_entitled_qty > 0
+             AND (bonus_posted_at IS NULL OR substr(bonus_posted_at, 1, 10) > ?)
+           GROUP BY code""",
+        (f"bot:{int(bot_id)}", as_of_day, as_of_day),
+    )
+    return {row["code"]: int(row["qty"]) for row in rows}
+
+
+def update_quant_bot_unlisted_highs_locked(
+    db, bot_id: int, day: str, closes_by_code: dict[str, float],
+) -> None:
+    """正式收盘事务内，原仓清空后仍逐批保留待上市期间的收盘高点。"""
+    scope = f"bot:{int(bot_id)}"
+    for code, close in closes_by_code.items():
+        if isinstance(close, bool) or not isinstance(close, (int, float)) or not math.isfinite(close) or close <= 0:
+            continue
+        db.execute(
+            """UPDATE v2_corp_actions_applied SET bonus_highest_price = ?
+               WHERE scope_key = ? AND code = ? AND bonus_status = 'scheduled'
+                 AND ex_date <= ? AND bonus_entitled_qty > 0 AND COALESCE(bonus_highest_price, 0.0) < ?""",
+            (close, scope, code, day, close),
+        )
+
+
+def _quant_registration_qty(
+    db, bot_id: int, code: str, ex_date: str, pos: dict | None, ledger: dict[tuple[str, str], dict],
+    record_date: str | None = None,
+) -> int:
+    # 从登记日次日起倒推净成交和已交付份额。未给独立登记日时仍排除除权日买入。
+    since = ex_date
+    if record_date and record_date < ex_date:
+        since = (date.fromisoformat(record_date) + timedelta(days=1)).isoformat()
+    trades = db.execute(
+        """SELECT COALESCE(SUM(CASE WHEN side = 'buy' THEN quantity ELSE -quantity END), 0) AS net,
+                  COALESCE(SUM(CASE WHEN side = 'sell' THEN quantity ELSE 0 END), 0) AS sold
+           FROM v2_quant_orders WHERE bot_id = ? AND code = ? AND status = 'filled' AND trade_date >= ?""",
+        (bot_id, code, since),
+    ).fetchone()
+    qty = int(pos["quantity"]) if pos is not None else 0
+    if pos is not None and pos["opened_date"] >= since and not trades["sold"]:
+        return 0
+    changes = sum(
+        row["post_qty"] - row["pre_qty"] for row in ledger.values()
+        if row["code"] == code and _paper_share_day(row) >= since
+    )
+    return max(0, qty - int(trades["net"]) - changes)
+
+
+def _quant_deliver_shares(db, bot_id: int, positions: dict[str, dict], row: dict, day: str) -> None:
+    code = row["code"]
+    qty = row["bonus_entitled_qty"]
+    basis = row["bonus_cost_basis"]
+    high = row["bonus_highest_price"]
+    if qty is None or qty <= 0 or basis is None or high is None:
+        raise market_feed.MarketDataError(f"{code} 待上市份额或成本依据缺失")
+    pos = positions.get(code)
+    if pos is None:
+        # 原仓清空后上市的送股当日即可卖出，不产生一笔新的 T+1 买入。
+        pos = dict(bot_id=bot_id, code=code, name=row["name"], quantity=qty, available_qty=qty,
+                   avg_cost=basis / qty, opened_date=day, last_buy_date=row["record_date"] or row["ex_date"],
+                   highest_price=high, stop_price=row["bonus_stop_price"], entry_reason="送转份额上市")
+        db.execute(
+            """INSERT INTO v2_quant_positions(bot_id, code, name, quantity, avg_cost, opened_date,
+                   last_buy_date, highest_price, stop_price, entry_reason) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (bot_id, code, pos["name"], qty, pos["avg_cost"], day, pos["last_buy_date"],
+             high, pos["stop_price"], pos["entry_reason"]),
+        )
+        positions[code] = pos
+    else:
+        total = pos["quantity"] + qty
+        pos["avg_cost"] = (pos["avg_cost"] * pos["quantity"] + basis) / total
+        pos["quantity"] = total
+        pos["highest_price"] = max(pos["highest_price"], high)
+        if "available_qty" in pos:
+            pos["available_qty"] += qty
+    row.update(post_qty=row["pre_qty"] + qty, bonus_status="credited")
 
 
 def apply_quant_bot_corporate_actions_locked(
@@ -2527,73 +3015,298 @@ def apply_quant_bot_corporate_actions_locked(
     stamp: str,
     quotes: dict[str, dict] | None = None,
 ) -> float:
-    """在自动策略舱写事务锁内，于风控止损检查前完成持仓股数、现金分红、成本价与最高价/止损价的除权校准。"""
-    if not positions or not actions_by_code:
-        return cash
+    """在舱锁内分别登记权益、交付可卖份额、结转现金。已登记的两项权利不依赖现仓。"""
     scope = f"bot:{int(bot_id)}"
-    applied_rows = db.execute(
-        "SELECT code, ex_date FROM v2_corp_actions_applied WHERE scope_key = ?",
-        (scope,),
-    ).fetchall()
-    done_set = {(str(r["code"]), str(r["ex_date"])) for r in applied_rows}
+    ledger = {(r["code"], r["ex_date"]): dict(r) for r in db.execute(
+        """SELECT scope_key, code, name, ex_date, pre_qty, post_qty, entitled_qty, applied_at,
+                  cash_credited, cash_posted_at, cash_confirmation_source, bonus_entitled_qty, bonus_status,
+                  bonus_posted_at, bonus_cost_basis, bonus_highest_price, bonus_stop_price, bonus_opened_date,
+                  bonus_per_10, cash_per_10, record_date, pay_date, share_listing_date, plan_text
+           FROM v2_corp_actions_applied WHERE scope_key = ?""", (scope,),
+    )}
+    events = {}
+    for code, acts in actions_by_code.items():
+        for act in _normalize_code_actions(acts, keep_dates=True):
+            key = (code, act["ex_date"])
+            if key in ledger or act["bonus_share_per_10"] or act["cash_div_per_10"]:
+                events[key] = act
+    for key, row in ledger.items():
+        if (row["bonus_status"] == "scheduled" or
+                (row["cash_per_10"] > 0 and not row["cash_posted_at"] and row["pay_date"])):
+            events.setdefault(key, {})
 
-    for code, pos in positions.items():
-        actions = actions_by_code.get(code)
-        if not actions:
+    for (code, ex_date), act in sorted(events.items()):
+        quote = quotes.get(code) if quotes else None
+        q_day = _action_date(quote.get("trade_date")) if isinstance(quote, dict) else None
+        eff_date = min(q_day, latest_date) if q_day is not None else latest_date
+        if ex_date > eff_date:
             continue
-        px_dec = _price_decimals(code)
-        q_day = str((quotes.get(code) or {}).get("trade_date") or "") if quotes else ""
-        eff_date = q_day or latest_date
-        for act in actions:
-            ex_date = str(act["ex_date"])
-            if ex_date > eff_date or (code, ex_date) in done_set:
+        prior = ledger.get((code, ex_date))
+        if quotes is not None and ex_date >= latest_date and (
+            q_day is None or quote.get("corrupt_quote") or quote.get("out_of_order") or quote.get("stale_quote")
+        ):
+            if prior is None:
                 continue
-            if str(pos["opened_date"]) >= ex_date:
+            # 仍可补日期并结转已登记权益，但不能借缺失或损坏的行情新增当日分项。
+            act = {k: v for k, v in act.items() if k not in ("bonus_share_per_10", "cash_div_per_10")}
+        old_bonus = prior["bonus_per_10"] if prior else 0.0
+        old_cash = prior["cash_per_10"] if prior else 0.0
+        if prior:
+            # 用同一套校验拒绝跨批次互相矛盾的非零分项和日期。
+            known = dict(ex_date=ex_date, bonus_share_per_10=old_bonus, cash_div_per_10=old_cash,
+                         record_date=prior["record_date"], pay_date=prior["pay_date"],
+                         share_listing_date=prior["share_listing_date"])
+            merged = _normalize_code_actions([known, act] if act else [known], keep_dates=True)[0]
+        else:
+            merged = act
+        bonus = merged["bonus_share_per_10"]
+        dividend = merged["cash_div_per_10"]
+        listing = merged.get("share_listing_date")
+        pay = merged.get("pay_date")
+        add_bonus = bonus != 0 and not old_bonus
+        add_cash = dividend > 0 and not old_cash
+        record = merged.get("record_date")
+        late_record = prior is not None and prior["record_date"] is None and record is not None and record < ex_date
+        was_pending = prior is not None and prior["bonus_status"] == "scheduled"
+        if code not in positions and (add_bonus or add_cash or was_pending or late_record):
+            # 无待执行信号的同步可以只传空字典，仍须合并到实际持仓。
+            stored = db.execute("SELECT * FROM v2_quant_positions WHERE bot_id = ? AND code = ?",
+                                (bot_id, code)).fetchone()
+            if stored is not None:
+                positions[code] = dict(stored)
+        pos = positions.get(code)
+        base = (_quant_registration_qty(db, bot_id, code, ex_date, pos, ledger, record)
+                if prior is None or late_record else prior["pre_qty"])
+        restate = late_record and base != prior["pre_qty"]
+        if prior is None:
+            if not base:
                 continue
-            old_qty = int(pos["quantity"])
-            bonus_10 = float(act.get("bonus_share_per_10") or 0.0)
-            cash_10 = float(act.get("cash_div_per_10") or 0.0)
-            added_shares = int(round(old_qty * (bonus_10 / 10.0))) if bonus_10 > 0.0 else 0
-            cash_div = round(old_qty * (cash_10 / 10.0), 2) if cash_10 > 0.0 else 0.0
-            if added_shares <= 0 and cash_div <= 0.0:
-                continue
+            row = dict(scope_key=scope, code=code, name=pos["name"] if pos else code, ex_date=ex_date,
+                       pre_qty=base, post_qty=base, entitled_qty=base, applied_at=stamp,
+                       cash_credited=0.0, cash_posted_at=None, cash_confirmation_source=None,
+                       bonus_entitled_qty=None, bonus_status=None,
+                       bonus_posted_at=None, bonus_cost_basis=None, bonus_highest_price=None, bonus_stop_price=None,
+                       bonus_opened_date=None)
+        else:
+            row = prior.copy()
+            if restate:
+                row.update(pre_qty=base, post_qty=base, entitled_qty=base)
+        row.update(bonus_per_10=bonus, cash_per_10=dividend, record_date=record,
+                   pay_date=pay, share_listing_date=listing,
+                   plan_text=str(act.get("plan_text") or row.get("plan_text") or "")[:120])
+        # 先到的送转分项也可能明确声明派息日未知，后到的简写派现不得覆盖该证据。
+        unknown_pay = pay is None and (
+            "pay_date" in act or "record_date" in act or "progress" in act or bool(record)
+        )
+        if pay:
+            row["cash_confirmation_source"] = "stock_events"
+        elif unknown_pay and row["cash_posted_at"] is None:
+            row["cash_confirmation_source"] = "pending_confirmation"
 
-            new_qty = old_qty + added_shares
-            new_avg = max(0.0001, (float(pos["avg_cost"]) * old_qty - cash_div) / new_qty)
-            new_high = _ex_right_price(float(pos["highest_price"]), bonus_10, cash_10, px_dec)
-            new_stop = (
-                _ex_right_price(float(pos["stop_price"]), bonus_10, cash_10, px_dec)
-                if pos.get("stop_price") is not None
-                else None
-            )
-            pos["quantity"] = new_qty
-            pos["avg_cost"] = new_avg
-            pos["highest_price"] = new_high
-            pos["stop_price"] = new_stop
-            cash = round(cash + cash_div, 2)
-            plan_txt = str(act.get("plan_text") or "")[:120]
-
-            db.execute(
-                """
-                UPDATE v2_quant_positions
-                SET quantity = ?, avg_cost = ?, highest_price = ?, stop_price = ?
-                WHERE bot_id = ? AND code = ?
-                """,
-                (new_qty, new_avg, new_high, new_stop, int(bot_id), code),
-            )
-            db.execute(
-                """
-                INSERT INTO v2_corp_actions_applied(
-                    scope_key, code, name, ex_date, bonus_per_10, cash_per_10,
-                    pre_qty, post_qty, cash_credited, plan_text, applied_at
+        if add_cash or add_bonus or restate:
+            # 已折股再补派息，现金仍按原登记份额算，价格扣息则要换成折股后的每份金额。
+            inc_bonus = bonus if add_bonus else 0.0
+            inc_cash = dividend if add_cash else 0.0
+            target = _quant_adjusted_qty(code, ex_date, base, bonus) if base else 0
+            delta = target - base
+            reduction = _quant_dividend_amount(row) - (_quant_dividend_amount(prior) if prior else 0.0)
+            unit_cash = inc_cash / (1 + old_bonus / 10)
+            decimals = _price_decimals(code)
+            if add_bonus or (restate and bonus):
+                scheduled = delta > 0 and (
+                    was_pending or (listing > eff_date if listing else not _legacy_direct_shares(act, row))
                 )
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(scope_key, code, ex_date) DO NOTHING
-                """,
-                (scope, code, str(pos["name"]), ex_date, bonus_10, cash_10, old_qty, new_qty, cash_div, plan_txt, stamp),
+                if scheduled and pos is not None and pos["opened_date"] < ex_date:
+                    row["bonus_opened_date"] = pos["opened_date"]
+                row.update(bonus_entitled_qty=delta, bonus_status="scheduled" if scheduled else "credited",
+                           bonus_posted_at=None if scheduled else row["bonus_posted_at"] or stamp,
+                           post_qty=base if scheduled else target)
+            pending = row["bonus_status"] == "scheduled"
+            locked = row["bonus_entitled_qty"] if pending else 0
+            # 补登记日只重述总权益与已交付数量之差，原有待上市成本先并回再分摊。
+            delivered = prior["post_qty"] - prior["pre_qty"] if prior else 0
+            live_delta = row["post_qty"] - base - delivered
+            if pos is not None and pos["opened_date"] < ex_date:
+                qty = pos["quantity"] + live_delta
+                if qty <= 0:
+                    raise market_feed.MarketDataError(f"{code} 折算后库存与已有卖出不符，需核实权益")
+                basis = pos["avg_cost"] * pos["quantity"]
+                if was_pending:
+                    basis += prior["bonus_cost_basis"]
+                avg = max(0.0001, (basis - reduction) / (qty + locked))
+                high, stop = pos["highest_price"], pos.get("stop_price")
+                if restate and not base:
+                    # 补报后本批全部属于登记日后买入，撤回原先施加的价格折算。
+                    factor = 1 + old_bonus / 10
+                    high = round(high * factor + old_cash / 10, decimals)
+                    stop = round(stop * factor + old_cash / 10, decimals) if stop is not None else None
+                    row.update(bonus_cost_basis=None, bonus_highest_price=None, bonus_stop_price=None,
+                               bonus_opened_date=None, bonus_status=None, bonus_posted_at=None)
+                elif inc_bonus or inc_cash:
+                    high = _ex_right_price(high, inc_bonus, unit_cash, decimals)
+                    stop = _ex_right_price(stop, inc_bonus, unit_cash, decimals) if stop is not None else None
+                pos.update(quantity=qty, avg_cost=avg, highest_price=high, stop_price=stop)
+                if "available_qty" in pos:
+                    pos["available_qty"] = max(0, pos["available_qty"] + live_delta)
+                if pending:
+                    row.update(bonus_cost_basis=avg * locked, bonus_highest_price=high, bonus_stop_price=stop)
+            elif live_delta < 0:
+                raise market_feed.MarketDataError(f"{code} 折算前持仓已卖出，需核实权益")
+            elif delta > 0 and (add_bonus or live_delta):
+                # 迟报送股时若原仓已清空，原成本已随卖出结转，不能再计一次。
+                sale = db.execute(
+                    """SELECT name, exec_price, trade_date FROM v2_quant_orders WHERE bot_id = ? AND code = ?
+                       AND side = 'sell' AND status = 'filled' AND trade_date >= ? ORDER BY trade_date, id LIMIT 1""",
+                    (bot_id, code, (date.fromisoformat(record) + timedelta(days=1)).isoformat()
+                     if record and record < ex_date else ex_date),
+                ).fetchone()
+                if sale is None:
+                    raise market_feed.MarketDataError(f"{code} 缺少登记后卖出依据")
+                high = sale["exec_price"]
+                if sale["trade_date"] < ex_date:
+                    high = _ex_right_price(high, bonus, dividend, decimals)
+                row.update(name=sale["name"], bonus_cost_basis=0.0, bonus_highest_price=high)
+                if not pending:
+                    _quant_deliver_shares(db, bot_id, positions, dict(row, bonus_entitled_qty=live_delta), latest_date)
+            elif pending and (add_cash or restate):
+                # 原仓已售，补派息仅冲减仍在账上的待上市批次成本。
+                basis = prior["bonus_cost_basis"] * locked / prior["bonus_entitled_qty"]
+                row["bonus_cost_basis"] = max(0.0, basis - reduction * locked / (base + locked))
+                row["bonus_highest_price"] = _ex_right_price(row["bonus_highest_price"], 0, unit_cash, decimals)
+                if row["bonus_stop_price"] is not None:
+                    row["bonus_stop_price"] = _ex_right_price(row["bonus_stop_price"], 0, unit_cash, decimals)
+
+        if row["bonus_status"] == "scheduled" and listing is not None and listing <= eff_date:
+            _quant_deliver_shares(db, bot_id, positions, row, latest_date)
+            row["bonus_posted_at"] = stamp
+        direct = add_cash and not unknown_pay and row["cash_confirmation_source"] != "pending_confirmation"
+        posted = row["cash_posted_at"] is not None
+        due = pay <= eff_date if pay else direct
+        if dividend and ((posted and restate) or (not posted and due)):
+            amount = _quant_dividend_amount(row)
+            if row["cash_credited"] > amount and not restate:
+                raise market_feed.MarketDataError(f"{code} {ex_date} 已入账股息超过登记金额")
+            next_cash = round(cash + amount - row["cash_credited"], 2)
+            if next_cash < 0:
+                raise market_feed.MarketDataError(f"{code} {ex_date} 股息重述扣回超出可用现金，需核实权益")
+            cash = next_cash
+            row.update(cash_credited=amount, cash_posted_at=row["cash_posted_at"] or stamp)
+        if row == prior:
+            continue
+        if pos is not None:
+            db.execute(
+                """UPDATE v2_quant_positions SET quantity = ?, avg_cost = ?, highest_price = ?, stop_price = ?
+                   WHERE bot_id = ? AND code = ?""",
+                (pos["quantity"], pos["avg_cost"], pos["highest_price"], pos.get("stop_price"), bot_id, code),
             )
-            done_set.add((code, ex_date))
+        columns = list(row)
+        update = ", ".join(f"{col} = excluded.{col}" for col in columns
+                           if col not in ("scope_key", "code", "ex_date", "applied_at"))
+        db.execute(
+            f"INSERT INTO v2_corp_actions_applied({', '.join(columns)}) VALUES({', '.join('?' for _ in columns)}) "
+            f"ON CONFLICT(scope_key, code, ex_date) DO UPDATE SET {update}", tuple(row.values()),
+        )
+        ledger[(code, ex_date)] = row
     return cash
+
+
+def _pre_split_qty(qty: int, bonus: float, code: str = "") -> int:
+    # 折算到整份不可逆。按原市场的委托步长选最近的合法数量，再正向验证。
+    exact = Decimal(qty) * 10 / (10 + Decimal(str(bonus)))
+    before = round(exact / 100) * 100
+    if code.startswith(("sh.688", "sh.689", "bj.")) and _reverse_split_qty(before, bonus) != qty:
+        before = round(exact)
+    if before <= 0 or _reverse_split_qty(before, bonus) != qty:
+        raise market_feed.MarketDataError(f"{code} 无法核实缩股前委托数量")
+    return before
+
+
+def _raw_fill_terms(price: float, qty: int, actions: list[dict], decimals: int, code: str = "") -> tuple[float, int]:
+    """原价日 K 仅在触发比较时换算尺度，成交金额仍按当日原价和当日份额计算。"""
+    for act in reversed(actions):
+        bonus = act["bonus_share_per_10"]
+        price = price * (1 + bonus / 10) + act["cash_div_per_10"] / 10
+        if bonus < 0:
+            qty = _pre_split_qty(qty, bonus, code)
+    return round(price, decimals), qty
+
+
+def _record_raw_fill(db, code: str, side: str, qty: int, actions: list[dict], trade_date: str, stamp: str) -> None:
+    # 补成交在缩股登记之前，实时库存已经用新份额记账。同步修正历史折算的两端，
+    # 避免下一次对账重复缩股，也让回放能从原价成交还原当前库存。
+    sign = 1 if side == "buy" else -1
+    for act in reversed(actions):
+        if act["bonus_share_per_10"] >= 0:
+            continue
+        before = _pre_split_qty(qty, act["bonus_share_per_10"], code)
+        key = (code, act["ex_date"])
+        row = db.execute(
+            """SELECT scope_key, pre_qty, post_qty FROM v2_corp_actions_applied
+               WHERE scope_key IN ('manual', 'manual_cond') AND code = ? AND ex_date = ?
+               ORDER BY scope_key LIMIT 1""", key,
+        ).fetchone()
+        if row is None:
+            raise market_feed.MarketDataError(f"{code} 原价补成交缺少缩股登记")
+        pre, post = row["pre_qty"] + sign * before, row["post_qty"] + sign * qty
+        if min(pre, post) < 0 or _reverse_split_qty(pre, act["bonus_share_per_10"]) != post:
+            raise market_feed.MarketDataError(f"{code} 原价补成交与缩股登记份额不符，需核实权益")
+        db.execute(
+            """UPDATE v2_corp_actions_applied SET scope_key = 'manual', pre_qty = ?, post_qty = ?,
+                   entitled_qty = ?, bonus_entitled_qty = ?, bonus_status = 'credited',
+                   bonus_posted_at = COALESCE(bonus_posted_at, applied_at)
+               WHERE code = ? AND ex_date = ? AND scope_key = ?""",
+            (pre, post, pre, post - pre, *key, row["scope_key"]),
+        )
+        qty = before
+    # 成交和已存权益的有符号差额必须在同一个账户事务内落账。
+    _apply_paper_actions(db, {}, stamp[:10], stamp, {code: trade_date})
+
+
+def _raw_sale_cost(db, code: str, day: str, qty: int, cost: int, sold: int, stamp: str) -> int | None:
+    moves = _paper_movements(db, code)
+    # 先检查补卖及随之失去的送股份额能否一并扣回。后续成交已消耗库存时保留原单待核验。
+    required = sold
+    delivery = None
+    for move in moves:
+        if move.kind != "shares" or move.day <= day:
+            continue
+        row = move.row
+        if row["ex_date"] <= day or (row["share_record_date"] and row["share_record_date"] < day):
+            continue
+        if move.delta < 0:
+            required = _reverse_split_qty(required, row["bonus_per_10"])
+        elif move.delta > 0:
+            remaining = max(0, row["pre_qty"] - required)
+            required += move.delta - round(remaining * row["bonus_per_10"] / 10)
+            delivery = row
+    if delivery is not None and required > qty:
+        _flag_paper_action(db, delivery, stamp, "原价补卖后送股份额不足扣回，请核对持仓与成交记录")
+        return None
+    # 补卖发生在除权前，卖出成本不能分摊后来的送股或派息冲本。
+    for move in reversed(moves):
+        if move.day <= day:
+            break
+        row = move.row
+        if move.kind == "position":
+            cost = row["cost_before_cents"]
+        elif move.kind == "dividend":
+            cost += _book_dividend_reduction(row)
+        elif move.kind == "buy":
+            cost -= round(row["filled_amount"] * 100) + round(row["fee"] * 100)
+        elif move.kind == "sell":
+            if row["realized_pnl"] is None:
+                raise market_feed.MarketDataError(f"{code} 原价补卖缺少历史成本依据")
+            cost += round(row["filled_amount"] * 100) - round(row["fee"] * 100) - round(row["realized_pnl"] * 100)
+        qty -= move.delta
+    if qty < sold or cost < 0:
+        raise market_feed.MarketDataError(f"{code} 原价补卖与成交日库存不符")
+    return _prorate_cents(cost, sold, qty)
+
+
+class _RawBarTerms(NamedTuple):
+    actions: list[dict]
+    original_open: float
+    adjusted_open: float
 
 
 def _execute_fill(
@@ -2606,6 +3319,8 @@ def _execute_fill(
     note_msg: str,
     corp_basis_date: str | None = None,
     has_execution_time: bool = True,
+    raw_actions: list[dict] | None = None,
+    raw_open: float | None = None,
 ) -> dict | None:
     eff_corp_basis = corp_basis_date or trade_date
     oid = int(order_row["id"])
@@ -2615,8 +3330,14 @@ def _execute_fill(
     qty = int(order_row["quantity"])
     frozen = float(order_row["frozen_cash"])
     px_dec = _price_decimals(code)
-    exec_p = round(float(fill_price), px_dec)
-    amount = round(exec_p * qty, 2)
+    mark = round(float(fill_price), px_dec)
+    exec_p, fill_qty = mark, qty
+    if raw_actions:
+        exec_p, fill_qty = _raw_fill_terms(mark, qty, raw_actions, px_dec, code)
+        if raw_open is not None:
+            # 开盘成交直接采用日 K 原价，避免先除权再反推产生一个报价单位的误差。
+            exec_p = round(float(raw_open), px_dec)
+    amount = round(exec_p * fill_qty, 2)
     fee = ledger_fee(code, side, amount, trade_date)
 
     lock_clause = " FOR UPDATE" if db_backend.is_postgres_conn(db) else ""
@@ -2666,11 +3387,13 @@ def _execute_fill(
                                          avg_cost, cost_basis_cents, last_price, last_price_date, updated_at)
                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (code, name, qty, qty, trade_date, eff_corp_basis, new_avg, total_cost_cents, exec_p, trade_date, settled_at),
+                (code, name, qty, qty, trade_date, eff_corp_basis, new_avg, total_cost_cents, mark, trade_date, settled_at),
             )
         else:
             old_qty = int(pos["quantity"])
-            old_locked = int(pos["locked_today_qty"]) if str(pos["locked_date"]) == trade_date else 0
+            lock_day = max(str(pos["locked_date"]), trade_date)
+            old_locked = int(pos["locked_today_qty"]) if str(pos["locked_date"]) == lock_day else 0
+            merged_locked = old_locked + qty if trade_date == lock_day else old_locked
             old_base = str(pos["corp_baseline_date"] or "") or str(pos["locked_date"])
             merged_qty = old_qty + qty
             merged_cost_cents = _position_cost_cents(pos) + total_cost_cents
@@ -2682,18 +3405,20 @@ def _execute_fill(
                     avg_cost = ?, cost_basis_cents = ?, last_price = ?, last_price_date = ?, updated_at = ?
                 WHERE code = ?
                 """,
-                (name, merged_qty, old_locked + qty, trade_date, old_base, merged_avg, merged_cost_cents,
-                 exec_p, trade_date, settled_at, code),
+                (name, merged_qty, merged_locked, lock_day, old_base, merged_avg, merged_cost_cents,
+                 mark, trade_date, settled_at, code),
             )
         db.execute(
             """
             UPDATE v2_orders
-            SET status = 'filled', frozen_cash = 0.0, filled_price = ?, filled_amount = ?, fee = ?,
+            SET status = 'filled', frozen_cash = 0.0, quantity = ?, filled_price = ?, filled_amount = ?, fee = ?,
                 filled_trade_date = ?, corp_basis_date = ?, settled_at = ?, filled_at = ?, fill_sequence = ?, note = ?
             WHERE id = ? AND status = 'pending'
             """,
-            (exec_p, amount, fee, trade_date, eff_corp_basis, settled_at, filled_at, fill_sequence, note_msg, oid),
+            (fill_qty, exec_p, amount, fee, trade_date, eff_corp_basis, settled_at, filled_at, fill_sequence, note_msg, oid),
         )
+        if raw_actions:
+            _record_raw_fill(db, code, side, qty, raw_actions, trade_date, settled_at)
         activated_stamp = f"{eff_corp_basis}{settled_at[10:]}" if len(settled_at) >= 10 else eff_corp_basis
         db.execute(
             """
@@ -2708,7 +3433,7 @@ def _execute_fill(
             "code": code,
             "name": name,
             "side": "buy",
-            "quantity": qty,
+            "quantity": fill_qty,
             "filled_price": exec_p,
             "realized_pnl": None,
             "note": note_msg,
@@ -2718,15 +3443,20 @@ def _execute_fill(
         f"SELECT quantity, locked_today_qty, locked_date, corp_baseline_date, avg_cost, cost_basis_cents FROM v2_positions WHERE code = ?{lock_clause}",
         (code,),
     ).fetchone()
-    if pos is None or int(pos["quantity"]) < qty:
+    locked = int(pos["locked_today_qty"]) if pos is not None and pos["locked_date"] == trade_date else 0
+    sellable = max(0, int(pos["quantity"]) - locked) if pos is not None else 0
+    if qty > sellable:
         db.execute(
-            "UPDATE v2_orders SET status = 'rejected', settled_at = ?, note = '持仓不足，委托已失效' WHERE id = ? AND status = 'pending'",
+            "UPDATE v2_orders SET status = 'rejected', settled_at = ?, note = '可卖持仓不足，委托已失效' WHERE id = ? AND status = 'pending'",
             (settled_at, oid),
         )
         return None
     old_qty = int(pos["quantity"])
     cost_basis_cents = _position_cost_cents(pos)
-    sold_cost_cents = _prorate_cents(cost_basis_cents, qty, old_qty)
+    sold_cost_cents = (_raw_sale_cost(db, code, trade_date, old_qty, cost_basis_cents, fill_qty, settled_at)
+                       if raw_actions else _prorate_cents(cost_basis_cents, qty, old_qty))
+    if sold_cost_cents is None:
+        return None
     net_cents = round(amount * 100) - round(fee * 100)
     realized = (net_cents - sold_cost_cents) / 100
     new_cash = (round(cash * 100) + net_cents) / 100
@@ -2753,7 +3483,8 @@ def _execute_fill(
                 (settled_at, code),
             )
     else:
-        locked = min(rem_qty, int(pos["locked_today_qty"]) if str(pos["locked_date"]) == trade_date else 0)
+        if pos["locked_date"] > trade_date:
+            locked = min(rem_qty, int(pos["locked_today_qty"]))
         remaining_cost = cost_basis_cents - sold_cost_cents
         avg_cost = round(remaining_cost / (100 * rem_qty), 4)
         db.execute(
@@ -2761,25 +3492,27 @@ def _execute_fill(
             UPDATE v2_positions SET quantity = ?, locked_today_qty = ?, avg_cost = ?, cost_basis_cents = ?,
                                     last_price = ?, last_price_date = ?, updated_at = ? WHERE code = ?
             """,
-            (rem_qty, locked, avg_cost, remaining_cost, exec_p, trade_date, settled_at, code),
+            (rem_qty, locked, avg_cost, remaining_cost, mark, trade_date, settled_at, code),
         )
     db.execute(
         """
         UPDATE v2_orders
-        SET status = 'filled', filled_price = ?, filled_amount = ?, fee = ?, realized_pnl = ?,
+        SET status = 'filled', quantity = ?, filled_price = ?, filled_amount = ?, fee = ?, realized_pnl = ?,
             filled_trade_date = ?, corp_basis_date = ?, settled_at = ?, filled_at = ?, fill_sequence = ?,
             before_basis_date = ?, note = ?
         WHERE id = ? AND status = 'pending'
         """,
-        (exec_p, amount, fee, realized, trade_date, eff_corp_basis, settled_at, filled_at, fill_sequence,
+        (fill_qty, exec_p, amount, fee, realized, trade_date, eff_corp_basis, settled_at, filled_at, fill_sequence,
          pos["corp_baseline_date"] if rem_qty == 0 else None, note_msg, oid),
     )
+    if raw_actions:
+        _record_raw_fill(db, code, side, qty, raw_actions, trade_date, settled_at)
     return {
         "order_id": oid,
         "code": code,
         "name": name,
         "side": "sell",
-        "quantity": qty,
+        "quantity": fill_qty,
         "filled_price": exec_p,
         "realized_pnl": realized,
         "note": note_msg,
@@ -2815,6 +3548,41 @@ def _eval_bar_fill(
     return None, ""
 
 
+def _manual_pending_codes(db) -> set[str]:
+    return {r[0] for r in db.execute(
+        """SELECT DISTINCT code FROM v2_corp_actions_applied
+           WHERE scope_key = 'manual' AND bonus_status = 'pending_verification'"""
+    )}
+
+
+def _align_matching_bars(db, history: dict[str, list[dict]], quotes: dict[str, dict]) -> dict[tuple[str, str], _RawBarTerms]:
+    """普通单、OCO 排序和棘轮共用已校准的价格尺度，保留每根 K 的原始价格口径。"""
+    raw_bars = {}
+    for code, bars in history.items():
+        if not any(b.get("price_basis") == "raw" for b in bars):
+            continue
+        actions = _manual_etf_actions(db, code, quotes[code]["trade_date"])
+        if not actions:
+            continue
+        aligned = []
+        for bar in bars:
+            day = bar["date"]
+            if bar.get("price_basis") == "raw" and day < actions[-1]["ex_date"]:
+                later = [a for a in actions if day < a["ex_date"]]
+                original_open = bar.get("open")
+                bar = dict(bar)
+                for act in later:
+                    for field in ("open", "high", "low", "close"):
+                        if bar.get(field) is not None:
+                            bar[field] = _ex_right_price(bar[field], act["bonus_share_per_10"],
+                                                        act["cash_div_per_10"], _price_decimals(code))
+                if original_open is not None:
+                    raw_bars[code, day] = _RawBarTerms(later, original_open, bar["open"])
+            aligned.append(bar)
+        history[code] = aligned
+    return raw_bars
+
+
 def _match_pending_rows(
     db,
     pending: list,
@@ -2822,6 +3590,7 @@ def _match_pending_rows(
     *,
     feed: market_feed.MarketFeed,
 ) -> list[dict]:
+    quotes = {c: q for c, q in quotes.items() if _usable_quote(q) and q.get("trade_date")}
     if not pending or not quotes:
         return []
     any_quote = next(iter(quotes.values()))
@@ -2853,7 +3622,8 @@ def _match_pending_rows(
     with db_backend.transaction(db):
         # 必须先锁定账户行并重查挂单状态，杜绝并发读取/撤单与撮合竞态造成的双倍成交或凭空造币。
         db.execute(f"SELECT cash FROM v2_account WHERE id = 1{lock_clause}").fetchone()
-        _unlock_t1_shares(db, any_quote["trade_date"])
+        raw_bars = _align_matching_bars(db, hist_bars_by_code, quotes)
+        pending_verification = _manual_pending_codes(db)
         for cand in pending:
             row = db.execute(
                 f"SELECT * FROM v2_orders WHERE id = ? AND status = 'pending'{lock_clause}",
@@ -2862,6 +3632,8 @@ def _match_pending_rows(
             if row is None:
                 continue
             code = str(row["code"])
+            if code in pending_verification:
+                continue
             q = quotes.get(code)
             if q is None or not q["tradable"] or q["price"] is None:
                 continue
@@ -2924,7 +3696,7 @@ def _match_pending_rows(
                         if cand_p is not None:
                             fill_price = cand_p
                             fill_day = b_day
-                            filled_via_qfq_hist = True
+                            filled_via_qfq_hist = b.get("price_basis") != "raw"
                             reason = cand_r
                             break
                 if fill_price is None:
@@ -2960,7 +3732,8 @@ def _match_pending_rows(
                         reason = f"盘中现价达到限价 {limit_p:{px_fmt}} 元即时成交"
 
             if fill_price is not None:
-                # stock_chart 日 K 为锚定 q_day 的前复权（qfq）序列；历史前复权成交的除权基准日须锚定 q_day 防止二次除权。
+                # 只有前复权成交才锚定报价日；原价成交保留真实交易日。
+                raw = raw_bars.get((code, fill_day)) if not filled_via_qfq_hist else None
                 ev = _execute_fill(
                     db,
                     order_row=row,
@@ -2970,12 +3743,15 @@ def _match_pending_rows(
                     note_msg=reason,
                     corp_basis_date=q_day if filled_via_qfq_hist else fill_day,
                     has_execution_time=not crossed_session,
+                    raw_actions=raw.actions if raw else None,
+                    raw_open=raw.original_open if raw and raw.adjusted_open == fill_price else None,
                 )
-                if fill_day < any_quote["trade_date"]:
-                    _unlock_t1_shares(db, any_quote["trade_date"])
                 if ev is not None:
                     filled_events.append(ev)
+                elif code in _manual_pending_codes(db):
+                    pending_verification.add(code)
 
+        _unlock_t1_shares(db, any_quote["trade_date"])
         queued = [queue_alert(db, 'order_fill', f"order_fill:{ev['order_id']}", feed) for ev in filled_events]
     for key in queued:
         start_delivery(db, key, feed)
@@ -3003,7 +3779,7 @@ def match_pending_orders(
         except market_feed.MarketDataError:
             return 0
     if quotes:
-        ref_day = max(str(q.get("trade_date") or "") for q in quotes.values())
+        ref_day = max((str(q.get("trade_date") or "") for q in quotes.values() if _usable_quote(q)), default="")
         if ref_day:
             reconcile_corporate_actions(db, ref_day, feed=feed)
             pending = db.execute("SELECT * FROM v2_orders WHERE status = 'pending' ORDER BY id ASC").fetchall()
@@ -3039,6 +3815,7 @@ def _fmt_conditional_order(r) -> dict:
         "status": status,
         "status_label": {
             "waiting_parent": "待父单成交",
+            "pending_confirmation": "缩股数量待确认",
             "active": "监控中",
             "triggered": "已触发",
             "cancelled": "已撤销",
@@ -3158,9 +3935,9 @@ def create_conditional_order(db, payload: dict, *, feed: market_feed.MarketFeed 
     ensure_v2_schema(db, feed=feed)
     canon = market_feed.normalize_symbol(str(payload.get("code", "")))
     detail = feed.stock_detail(canon)
-    live_p = float(detail["price"] or 0.0)
-    if live_p <= 0.0:
-        raise ValueError(f"{detail['name']} 当前无有效参考报价")
+    if not _usable_quote(detail):
+        raise ValueError(f"{canon} 当前无有效参考报价")
+    live_p = float(detail["price"])
     px_dec = _price_decimals(canon)
 
     raw_qty = payload.get("quantity")
@@ -3366,14 +4143,14 @@ def cancel_conditional_order(db, cond_id: int, *, cancel_oco_group: bool = False
         row = db.execute(f"SELECT * FROM v2_conditional_orders WHERE id = ?{lock_clause}", (int(cond_id),)).fetchone()
         if row is None:
             raise KeyError("未找到该笔条件单")
-        if str(row["status"]) not in ("active", "waiting_parent"):
-            raise ValueError("仅监控中或待父单成交的条件单可撤销")
+        if str(row["status"]) not in ("active", "waiting_parent", "pending_confirmation"):
+            raise ValueError("仅监控中、待确认或待父单成交的条件单可撤销")
         if cancel_oco_group and row["oco_group_id"]:
             db.execute(
                 """
                 UPDATE v2_conditional_orders
                 SET status = 'cancelled', trigger_note = '用户撤销 OCO 条件单组', updated_at = ?
-                WHERE oco_group_id = ? AND status IN ('active', 'waiting_parent')
+                WHERE oco_group_id = ? AND status IN ('active', 'waiting_parent', 'pending_confirmation')
                 """,
                 (stamp, str(row["oco_group_id"])),
             )
@@ -3382,7 +4159,7 @@ def cancel_conditional_order(db, cond_id: int, *, cancel_oco_group: bool = False
                 """
                 UPDATE v2_conditional_orders
                 SET status = 'cancelled', trigger_note = '用户主动撤销条件单', updated_at = ?
-                WHERE id = ? AND status IN ('active', 'waiting_parent')
+                WHERE id = ? AND status IN ('active', 'waiting_parent', 'pending_confirmation')
                 """,
                 (stamp, int(cond_id)),
             )
@@ -3533,7 +4310,7 @@ def _match_conditional_rows(
         return []
     now = feed._now()
     sess = market_feed.session_info(now)
-    quotes = {c: q for c, q in quotes.items() if market_feed.quote_is_fresh(q, now)}
+    quotes = {c: q for c, q in quotes.items() if _usable_quote(q) and market_feed.quote_is_fresh(q, now)}
     if not quotes or _is_exchange_trading_day(db, sess['today'], feed=feed) != (True, True):
         return []
     stamp = _now_iso(feed)
@@ -3561,11 +4338,11 @@ def _match_conditional_rows(
                 except market_feed.MarketDataError:
                     hist_bars_by_code[c_code] = []
 
-    ordered_candidates = _order_oco_candidates(active_rows, quotes, hist_bars_by_code)
-
     with db_backend.transaction(db):
         db.execute(f"SELECT cash FROM v2_account WHERE id = 1{lock_clause}").fetchone()
-        _unlock_t1_shares(db, sess["today"])
+        raw_bars = _align_matching_bars(db, hist_bars_by_code, quotes)
+        ordered_candidates = _order_oco_candidates(active_rows, quotes, hist_bars_by_code)
+        pending_verification = _manual_pending_codes(db)
 
         for cand in ordered_candidates:
             row = db.execute(
@@ -3578,6 +4355,8 @@ def _match_conditional_rows(
             code = str(row["code"])
             name = str(row["name"])
             side = str(row["side"])
+            if code in pending_verification:
+                continue
             ctype = str(row["cond_type"])
             trig_p = float(row["trigger_price"])
             qty = int(row["quantity"])
@@ -3623,7 +4402,24 @@ def _match_conditional_rows(
             trig_reason = ""
 
             bars_hist = hist_bars_by_code.get(code, [])
+            history_sellable = None
             if crossed_session and bars_hist:
+                if side == "sell":
+                    # 恢复日会解锁旧买单。回放每根日 K 时仍需排除当日及之后才买到的库存。
+                    available = db.execute(
+                        """SELECT quantity - (SELECT COALESCE(SUM(quantity), 0) FROM v2_orders
+                               WHERE code = ? AND side = 'sell' AND status = 'pending')
+                           FROM v2_positions WHERE code = ?""", (code, code),
+                    ).fetchone()
+                    buys = db.execute(
+                        """SELECT filled_trade_date, quantity FROM v2_orders WHERE code = ? AND side = 'buy'
+                           AND status = 'filled' AND filled_trade_date > ?""", (code, created_day),
+                    ).fetchall()
+                    history_sellable = {
+                        bar["date"]: (available[0] if available else 0)
+                        - sum(buy["quantity"] for buy in buys if buy["filled_trade_date"] >= bar["date"])
+                        for bar in bars_hist
+                    }
                 prev_close_b: float | None = None
                 start_anchor = ratchet_day if ctype == "trailing_stop" else created_day
                 trail_pct_h = float(row["trail_pct"] or 5.0) if ctype == "trailing_stop" else 0.0
@@ -3654,11 +4450,13 @@ def _match_conditional_rows(
                     b_high = float(b["high"])
                     b_low = float(b["low"])
                     prev_close_b = b_close
+                    if history_sellable is not None and history_sellable[b_day] <= 0:
+                        continue
                     if ctype == "trailing_stop":
                         if b_low <= trig_p + 1e-6:
                             hit = True
                             hit_day = b_day
-                            hit_via_qfq_hist = True
+                            hit_via_qfq_hist = b.get("price_basis") != "raw"
                             hit_lim_up, hit_lim_dn = b_up, b_dn
                             candidate_exec_p = min(b_open, trig_p)
                             trig_reason = f"{COND_ORDER_TYPES[ctype]['label']}触发（{b_day} 触及 {trig_p:.{px_dec}f} 元）"
@@ -3678,7 +4476,7 @@ def _match_conditional_rows(
                         if b_close <= trig_p + 1e-6:
                             hit = True
                             hit_day = b_day
-                            hit_via_qfq_hist = True
+                            hit_via_qfq_hist = b.get("price_basis") != "raw"
                             hit_lim_up, hit_lim_dn = b_up, b_dn
                             candidate_exec_p = b_close
                             trig_reason = f"{COND_ORDER_TYPES[ctype]['label']}触发（{b_day} 冲高回落破 {trig_p:.{px_dec}f} 元）"
@@ -3686,7 +4484,7 @@ def _match_conditional_rows(
                     elif ctype == "stop_loss" and b_low <= trig_p + 1e-6:
                         hit = True
                         hit_day = b_day
-                        hit_via_qfq_hist = True
+                        hit_via_qfq_hist = b.get("price_basis") != "raw"
                         hit_lim_up, hit_lim_dn = b_up, b_dn
                         candidate_exec_p = min(b_open, trig_p)
                         trig_reason = f"{COND_ORDER_TYPES[ctype]['label']}触发（{b_day} 触及 {trig_p:.{px_dec}f} 元）"
@@ -3694,7 +4492,7 @@ def _match_conditional_rows(
                     elif ctype in ("take_profit", "breakout_buy") and b_high >= trig_p - 1e-6:
                         hit = True
                         hit_day = b_day
-                        hit_via_qfq_hist = True
+                        hit_via_qfq_hist = b.get("price_basis") != "raw"
                         hit_lim_up, hit_lim_dn = b_up, b_dn
                         candidate_exec_p = max(b_open, trig_p)
                         lbl_t = "目标止盈触发" if ctype == "take_profit" else "放量突破追买触发"
@@ -3830,6 +4628,8 @@ def _match_conditional_rows(
                     ).fetchone()[0]
                 )
                 sellable = max(0, held_qty - locked_q - frozen_sell)
+                if history_sellable is not None and hit_day < q_day:
+                    sellable = min(sellable, history_sellable[hit_day])
                 if sellable <= 0:
                     db.execute(
                         "UPDATE v2_conditional_orders SET trigger_note = '已触价，但持仓受 T+1 或挂单冻结暂缓触发', updated_at = ? WHERE id = ?",
@@ -3910,6 +4710,7 @@ def _match_conditional_rows(
             fill_ev = None
             if can_fill_now:
                 inserted_ord = db.execute("SELECT * FROM v2_orders WHERE id = ?", (new_oid,)).fetchone()
+                raw = raw_bars.get((code, hit_day)) if not hit_via_qfq_hist else None
                 fill_ev = _execute_fill(
                     db,
                     order_row=inserted_ord,
@@ -3919,9 +4720,11 @@ def _match_conditional_rows(
                     note_msg=order_note,
                     corp_basis_date=eff_corp_basis_day,
                     has_execution_time=not crossed_session,
+                    raw_actions=raw.actions if raw else None,
+                    raw_open=raw.original_open if raw and raw.adjusted_open == candidate_exec_p else None,
                 )
-                if hit_day < sess["today"]:
-                    _unlock_t1_shares(db, sess["today"])
+                if fill_ev is None and code in _manual_pending_codes(db):
+                    pending_verification.add(code)
 
             if side == "buy" and att_stop_val is not None and float(att_stop_val) > 0:
                 ord_st_row = db.execute("SELECT status FROM v2_orders WHERE id = ?", (new_oid,)).fetchone()
@@ -3987,6 +4790,7 @@ def _match_conditional_rows(
                 }
             )
 
+        _unlock_t1_shares(db, sess["today"])
         queued = [queue_alert(db, 'cond_trigger', f"cond_trig:{ev['cond_id']}", feed) for ev in triggered_events]
     for key in queued:
         start_delivery(db, key, feed)
@@ -4013,7 +4817,7 @@ def match_conditional_orders(
         except market_feed.MarketDataError:
             return 0
     if quotes:
-        ref_day = max(str(q.get("trade_date") or "") for q in quotes.values())
+        ref_day = max((str(q.get("trade_date") or "") for q in quotes.values() if _usable_quote(q)), default="")
         if ref_day:
             reconcile_corporate_actions(db, ref_day, feed=feed)
             active = db.execute("SELECT * FROM v2_conditional_orders WHERE status = 'active' ORDER BY id ASC").fetchall()
@@ -4348,7 +5152,7 @@ def evaluate_price_alerts(
     today = sess['today']
     if _is_exchange_trading_day(db, today, feed=feed) != (True, True):
         return []
-    eligible_quotes = {code: q for code, q in quotes.items() if market_feed.quote_is_fresh(q, now)}
+    eligible_quotes = {code: q for code, q in quotes.items() if _usable_quote(q) and market_feed.quote_is_fresh(q, now)}
     cross_day = {r['code'] for r in active_rows if r['code'] in eligible_quotes and r['rule_type'].startswith('price_')
                  and r['corp_adjusted_date'] < today and not market_feed.is_etf_code(r['code'])}
     if cross_day:
@@ -4523,7 +5327,7 @@ def get_watchlist(
         code = str(r["code"])
         q = quotes.get(code)
         bar_scored = False
-        if q is not None and (q.get("price") is None or q["price"] <= 0):
+        if not _usable_quote(q, allow_stale=True):
             q = None
         if q is not None and prefetched_scores is not None and code in prefetched_scores:
             scored = prefetched_scores[code]
@@ -4631,6 +5435,7 @@ def add_watchlist(db, code: str, *, note: str = "", feed: market_feed.MarketFeed
     ensure_v2_schema(db, feed=feed)
     canon = market_feed.normalize_symbol(code)
     detail = feed.stock_detail(canon)
+    added_price = detail["price"] if _usable_quote(detail) else None
     clean_note = note.strip()[:120]
     stamp = _now_iso(feed)
     with db_backend.transaction(db):
@@ -4643,9 +5448,9 @@ def add_watchlist(db, code: str, *, note: str = "", feed: market_feed.MarketFeed
                 name = excluded.name,
                 note = CASE WHEN excluded.note <> '' THEN excluded.note ELSE v2_watchlist.note END
             """,
-            (canon, detail["name"], clean_note, detail["price"], stamp, int(max_ord) + 1),
+            (canon, detail["name"], clean_note, added_price, stamp, int(max_ord) + 1),
         )
-    return {"ok": True, "code": canon, "name": detail["name"], "price": detail["price"]}
+    return {"ok": True, "code": canon, "name": detail["name"], "price": added_price}
 
 
 def remove_watchlist(db, code: str, *, feed: market_feed.MarketFeed | None = None) -> dict:
@@ -4844,6 +5649,7 @@ def get_account_overview(
         if need_corp_actions:
             corp_actions_map = prefetch_corporate_actions(corp_codes_list, feed=feed)
 
+    quotes = {c: q for c, q in quotes.items() if _usable_quote(q)}
     if overview_meta is not None:
         trade_date = overview_meta["trade_date"]
         sess = overview_meta["session"]
@@ -4869,7 +5675,7 @@ def get_account_overview(
             trade_date = lpd_v
 
     def _is_non_regressed_quote(c_sym: str, q_obj: dict | None) -> bool:
-        if q_obj is None or q_obj.get("price") is None or float(q_obj["price"]) <= 0.0:
+        if q_obj is None:
             return False
         q_day_v = str(q_obj.get("trade_date") or "")
         raw_prev_lpd = stored_lpd_by_code.get(c_sym, "")
@@ -4925,15 +5731,15 @@ def get_account_overview(
             if include_history
             else []
         )
-        return acc_r, pend_r, pos_r, ord_r, cond_r, corp_r
+        return acc_r, pend_r, pos_r, ord_r, cond_r, corp_r, _manual_pending_codes(db)
 
     # 网络 I/O 与撮合后先在无写锁一致性读快照内统一读取状态，杜绝并发下单 TOCTOU 撕裂；仅当确有跨日 T+1 锁仓时才切写事务解锁重读。
     with db_backend.read_snapshot(db):
-        acc, pending_orders, pos_rows, order_rows, cond_rows, corp_applied_rows = _read_account_state()
+        acc, pending_orders, pos_rows, order_rows, cond_rows, corp_applied_rows, pending_verification = _read_account_state()
     if reconcile_and_match and any(int(r["locked_today_qty"]) > 0 and str(r["locked_date"]) < trade_date for r in pos_rows):
         with db_backend.transaction(db):
             _unlock_t1_shares(db, trade_date)
-            acc, pending_orders, pos_rows, order_rows, cond_rows, corp_applied_rows = _read_account_state()
+            acc, pending_orders, pos_rows, order_rows, cond_rows, corp_applied_rows, pending_verification = _read_account_state()
     initial_cash = float(acc["initial_cash"])
     available_cash = round(float(acc["cash"]), 2)
 
@@ -4977,19 +5783,20 @@ def get_account_overview(
         stored_lpd = str(r["last_price_date"] or "") if "last_price_date" in r_keys else ""
 
         q = quotes.get(code)
-        raw_has_q = q is not None and q.get("price") is not None and float(q["price"]) > 0.0
-        q_td = str(q.get("trade_date") or trade_date) if raw_has_q and q is not None else ""
+        q_td = str(q.get("trade_date") or "") if q is not None else ""
         # 迟到/倒退报价拦截：若行情日期早于当前时钟可见的已确认 last_price_date 或早于当前账户交易日，绝不标为 live 或倒写价格日期。
         eff_stored_lpd = stored_lpd if stored_lpd <= clock_today else ""
-        is_regressed_q = bool(
-            raw_has_q
-            and (
-                (eff_stored_lpd and q_td < eff_stored_lpd)
-                or (trade_date and q_td < trade_date)
-            )
-        )
-        has_live_q = raw_has_q and not is_regressed_q
-        if has_live_q:
+        has_live_q = bool(q_td and q_td >= eff_stored_lpd and q_td >= trade_date)
+        if code in pending_verification:
+            # 迟报前的成交可能已把新尺度写进 last_price，旧份额只能暂按账面成本展示。
+            sellable = 0
+            price = cost_basis / qty
+            price_date = None
+            valuation_status = "pending_verification"
+            pct_chg = None
+            item_today_pnl = 0.0
+            stale_position_codes.append(code)
+        elif has_live_q:
             assert q is not None
             price = float(q["price"])
             price_date: str | None = q_td
@@ -5034,7 +5841,7 @@ def get_account_overview(
             group = condition["oco_group_id"] or condition["id"]
             stop_groups[group] = max(stop_groups.get(group, 0), condition["quantity"])
         configured = min(qty, sum(stop_groups.values()))
-        protected = min(configured, max(0, qty - frozen_sell))
+        protected = 0 if code in pending_verification else min(configured, max(0, qty - frozen_sell))
         tp_cond = next((x for x in pos_conds if x["cond_type"] == "take_profit"), None)
 
         market_value += mv
@@ -5069,15 +5876,23 @@ def get_account_overview(
 
     if persist_marks and mark_updates:
         with db_backend.transaction(db):
+            if db_backend.is_postgres_conn(db):
+                db.execute("SELECT id FROM v2_account WHERE id = 1 FOR UPDATE").fetchone()
+            pending_verification.update(_manual_pending_codes(db))
             for lp_val, lpd_val, lp_code in mark_updates:
+                if lp_code in pending_verification:
+                    continue
                 db.execute(
-                    "UPDATE v2_positions SET last_price = ?, last_price_date = ? WHERE code = ?",
-                    (lp_val, lpd_val, lp_code),
+                    """UPDATE v2_positions SET last_price = ?, last_price_date = ? WHERE code = ?
+                       AND (last_price_date IS NULL OR last_price_date <= ?)""",
+                    (lp_val, lpd_val, lp_code, lpd_val),
                 )
 
-    valuation_degraded = bool(stale_position_codes)
+    valuation_degraded = bool(stale_position_codes or pending_verification)
     valuation_note = ""
-    if valuation_degraded:
+    if pending_verification:
+        valuation_note = f"{', '.join(sorted(pending_verification))} 权益份额待核验，相关持仓暂按成本展示，暂停卖出和净值归档。"
+    elif valuation_degraded:
         if unpriced_position_codes:
             valuation_note = (
                 f"行情源暂未返回 {', '.join(stale_position_codes[:4])} 实时报价；未曾定标持仓暂按成本展示，"
@@ -5145,13 +5960,20 @@ def get_account_overview(
     if not eq_unchanged:
         stamp = _now_iso(feed)
         with db_backend.transaction(db):
+            # 基准行情获取期间可能刚完成一轮对账。归档前按账户锁顺序再次确认。
+            if db_backend.is_postgres_conn(db):
+                db.execute("SELECT id FROM v2_account WHERE id = 1 FOR UPDATE").fetchone()
+            pending_verification.update(_manual_pending_codes(db))
+            if pending_verification:
+                valuation_degraded = True
+                valuation_note = "权益份额待核验，暂停净值归档，请刷新持仓。"
             first_eq = eq_rows[0] if eq_rows else None
             if first_eq is not None and first_eq["benchmark_close"] is not None:
                 base_bench = float(first_eq["benchmark_close"])
             elif b_bars and len(b_bars) >= 2 and float(b_bars[-2]["close"] or 0.0) > 0.0:
                 prev_day_seed = str(b_bars[-2]["date"])
                 prev_bench_seed = float(b_bars[-2]["close"])
-                if prev_day_seed < trade_date:
+                if prev_day_seed < trade_date and not pending_verification:
                     db.execute(
                         """
                         INSERT INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at)
@@ -5168,21 +5990,22 @@ def get_account_overview(
                 if (bench_close is not None and base_bench is not None and base_bench > 0)
                 else (1.0 if today_eq is None else None)
             )
-            db.execute(
-                """
-                INSERT INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(day) DO UPDATE SET
-                    total_assets = excluded.total_assets,
-                    cash = excluded.cash,
-                    market_value = excluded.market_value,
-                    nav = excluded.nav,
-                    benchmark_close = COALESCE(excluded.benchmark_close, v2_equity_curve.benchmark_close),
-                    benchmark_nav = COALESCE(excluded.benchmark_nav, v2_equity_curve.benchmark_nav),
-                    updated_at = excluded.updated_at
-                """,
-                (trade_date, total_assets, total_cash, market_value, nav, bench_close, bench_nav, stamp),
-            )
+            if not pending_verification:
+                db.execute(
+                    """
+                    INSERT INTO v2_equity_curve(day, total_assets, cash, market_value, nav, benchmark_close, benchmark_nav, updated_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(day) DO UPDATE SET
+                        total_assets = excluded.total_assets,
+                        cash = excluded.cash,
+                        market_value = excluded.market_value,
+                        nav = excluded.nav,
+                        benchmark_close = COALESCE(excluded.benchmark_close, v2_equity_curve.benchmark_close),
+                        benchmark_nav = COALESCE(excluded.benchmark_nav, v2_equity_curve.benchmark_nav),
+                        updated_at = excluded.updated_at
+                    """,
+                    (trade_date, total_assets, total_cash, market_value, nav, bench_close, bench_nav, stamp),
+                )
         eq_rows = db.execute(equity_sql, (since,)).fetchall()
 
     equity_curve = [] if is_zero_principal_empty else _manual_equity_curve(eq_rows, funding, trade_date)
@@ -5262,6 +6085,7 @@ def get_account_overview(
             "conditional_active_count": active_cond_count,
             "conditional_waiting_count": waiting_cond_count,
             "valuation_degraded": valuation_degraded,
+            "pending_verification_codes": sorted(pending_verification),
             "marked_nav": marked_nav,
             "stale_position_codes": stale_position_codes,
             "unpriced_position_codes": unpriced_position_codes,
@@ -5317,7 +6141,7 @@ def preview_order_impact(db, payload: dict, *, feed: market_feed.MarketFeed | No
         if not math.isfinite(lp_f) or lp_f <= 0.0 or lp_f > 1_000_000.0:
             raise ValueError("委托价格须在 0 至 1,000,000 元之间")
         ref_price = round(lp_f, px_dec)
-    elif detail.get("price") is not None and float(detail["price"]) > 0.0:
+    elif _usable_quote(detail):
         ref_price = round(float(detail["price"]), px_dec)
     if ref_price is None or ref_price <= 0.0:
         raise ValueError(f"{detail.get('name') or canon} 当前暂无有效参考报价，无法预演组合影响")
@@ -5476,9 +6300,9 @@ def submit_order(db, payload: dict, *, feed: market_feed.MarketFeed | None = Non
         linked_plan_id = raw_lpid
 
     detail = feed.stock_detail(canon)
-    live_price = detail["price"]
-    if live_price is None or live_price <= 0:
-        raise ValueError(f"{detail['name']} 当前暂无有效参考报价，无法计算委托金额")
+    if not _usable_quote(detail):
+        raise ValueError(f"{canon} 当前暂无有效参考报价，无法计算委托金额")
+    live_price = float(detail["price"])
     trade_date = detail["trade_date"]
     sess = market_feed.session_info(feed._now(), latest_trade_date=trade_date)
     source_snapshot_id = _parse_and_verify_snapshot_link(
@@ -5548,6 +6372,8 @@ def submit_order(db, payload: dict, *, feed: market_feed.MarketFeed | None = Non
     with db_backend.transaction(db):
         # 严格先锁定 v2_account(id=1) 再更新/锁定 v2_positions，消除 PostgreSQL 15 并发 AB-BA 死锁。
         acc = db.execute(f"SELECT initial_cash, cash FROM v2_account WHERE id = 1{lock_clause}").fetchone()
+        if canon in _manual_pending_codes(db):
+            raise ValueError("权益份额待核验，暂不可卖出" if side == "sell" else "权益份额待核验，暂不可买入")
         _unlock_t1_shares(db, trade_date)
         available_cash = float(acc["cash"])
 
@@ -5985,15 +6811,17 @@ def screen_pool(
         and feed._cache.inspect(f"pool:{norm_pool}")[0] == "miss"
     )
     sector_job = _EXEC.submit(feed.list_sectors, 24) if parallel_sectors else None
-    raw_items = (_closing_snapshot if _closing_snapshot is not None
-                 else feed.pool_snapshot(norm_pool, watch_codes=watch_codes))
+    snapshot = (_closing_snapshot if _closing_snapshot is not None
+                else feed.pool_snapshot(norm_pool, watch_codes=watch_codes))
+    raw_items = []
     # 从行情快照提取最新有效交易日，缺失时由 session_info 以当前上海交易日为准。
     latest_td = None
-    for _it in raw_items:
-        if not isinstance(_it, dict):
+    for _it in snapshot:
+        if not _usable_quote(_it, allow_stale=True):
             continue
+        raw_items.append(_it)
         _td = str(_it.get("trade_date") or "").strip()
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", _td) and (latest_td is None or _td > latest_td):
+        if _ISO_DAY_RE.fullmatch(_td) and (latest_td is None or _td > latest_td):
             latest_td = _td
     session = market_feed.session_info(feed._now(), latest_td)
 
@@ -6009,7 +6837,9 @@ def screen_pool(
     token = _pool_snapshot_token(feed, raw_items) if can_cache else None
     with _SCORED_POOL_LOCK:
         hit = _SCORED_POOL_CACHE.get(key) if can_cache else None
-    if hit is not None and (hit[0] is token if is_real_feed else hit[0] == token):
+    if hit is not None and (hit[0] is token if is_real_feed else hit[0] == token) and (
+        not is_real_feed or list(hit[2]) == [it.get("code") for it in raw_items]
+    ):
         _, search_pairs, raw_by_code, industries_in_pool = hit
     else:
         # 同一批的分数、财务和代码必须来自同一份行情；缓存不包含自选状态、风险结论和筛选偏好。
@@ -6017,6 +6847,9 @@ def screen_pool(
         industries_in_pool = sorted({it["industry"] for it in raw_items if it.get("industry") not in (None, "", "—")})[:48]
         scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode)
         scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] or 0.0), x["code"]))
+        # 无风险标记的行可以直接分页，Scan.page 会复制输出的可变字段。
+        for row in scored:
+            row.update(bar_scored=False, above_ma20=None, event_risks=())
         search_pairs = [(r, f"{r['code']} {r['name']} {r['industry']}".lower()) for r in scored]
         if can_cache:
             with _SCORED_POOL_LOCK:
@@ -6074,8 +6907,8 @@ def screen_pool(
                 state, evidence = cache.inspect(f"events:{row['code']}")
                 if state in ('fresh', 'stale') and isinstance(evidence, dict) and evidence.get('risk_flags'):
                     event_risk_map[row['code']] = list(evidence['risk_flags'])
-    rows = [dict(r, bar_scored=False, above_ma20=None, event_risks=event_risk_map.get(r['code'], []))
-            for r in filtered]
+    rows = [dict(r, event_risks=event_risk_map[r['code']]) if r['code'] in event_risk_map else r
+            for r in filtered] if event_risk_map else filtered
 
     sector_name_resolved: str | None = None
     sectors_list = read_sectors()
@@ -6097,7 +6930,7 @@ def screen_pool(
                 sectors=sectors_list[:24], industries=list(industries_in_pool), mode=mode,
                 mode_label="短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
                 total_count=len(search_pairs), risk_coverage=risk,
-                expected_count=getattr(raw_items, 'expected', None), sample_pool=getattr(raw_items, 'sample', False),
+                expected_count=getattr(snapshot, 'expected', None), sample_pool=getattr(snapshot, 'sample', False),
                 session=session, trade_date=latest_td or session["today"])
     scan = screener.Scan(info, rows, raw_by_code, deep=enrich_bars, above=above_ma20,
                          min_score=min_score, missing=missing_metrics)
@@ -6177,6 +7010,11 @@ def inspect_stock_workspace(
         if partial:
             return partial
 
+    if not isinstance(detail, dict):
+        raise market_feed.MarketDataError(f"{canon} 行情格式无效")
+    usable = _usable_quote(detail)
+    if not usable:
+        detail = {**detail, "price": None, "tradable": False}
     if prefetched_events is not None:
         events_data = prefetched_events
     elif f_events is not None:
@@ -6236,7 +7074,11 @@ def inspect_stock_workspace(
         avg_c = float(pos["avg_cost"])
         stored_lp = float(pos["last_price"]) if pos["last_price"] is not None else None
         stored_lpd = str(pos["last_price_date"] or "")
-        if detail.get("price") is not None and float(detail["price"]) > 0.0:
+        if canon in _manual_pending_codes(db):
+            price = avg_c
+            val_status = "pending_verification"
+            val_date = None
+        elif usable and detail.get("trade_date") and str(detail["trade_date"]) >= stored_lpd:
             price = float(detail["price"])
             val_status = "live"
             val_date: str | None = str(detail.get("trade_date") or "")
@@ -6244,8 +7086,9 @@ def inspect_stock_workspace(
             if persist_marks and (stored_lp is None or round(stored_lp, px_dec) != rounded_p or stored_lpd != val_date):
                 with db_backend.transaction(db):
                     db.execute(
-                        "UPDATE v2_positions SET last_price = ?, last_price_date = ? WHERE code = ?",
-                        (rounded_p, val_date, canon),
+                        """UPDATE v2_positions SET last_price = ?, last_price_date = ? WHERE code = ?
+                           AND (last_price_date IS NULL OR last_price_date <= ?)""",
+                        (rounded_p, val_date, canon, val_date),
                     )
         elif stored_lp is not None and stored_lp > 0.0:
             price = stored_lp
@@ -6257,7 +7100,7 @@ def inspect_stock_workspace(
             val_date = None
         pos_info = {
             "quantity": qty,
-            "sellable_qty": max(0, qty - locked - frozen_sell),
+            "sellable_qty": 0 if val_status == "pending_verification" else max(0, qty - locked - frozen_sell),
             "frozen_sell_qty": frozen_sell,
             "avg_cost": round(avg_c, 3),
             "price": round(price, px_dec),
@@ -6512,6 +7355,19 @@ def _query_research_bar_with_adj(
     return None
 
 
+def _manual_etf_actions(db, code: str, through: str) -> list[dict]:
+    """ETF 原始行情与计划价需要沿用同一套已登记折算，不能把缩股当成价格上涨。"""
+    rows = db.execute(
+        """SELECT ex_date, bonus_per_10, cash_per_10 FROM v2_corp_actions_applied
+           WHERE scope_key IN ('manual', 'manual_cond') AND code = ? AND ex_date <= ?
+           ORDER BY ex_date""", (code, through),
+    )
+    return _normalize_code_actions([
+        dict(ex_date=r["ex_date"], bonus_share_per_10=r["bonus_per_10"], cash_div_per_10=r["cash_per_10"])
+        for r in rows
+    ])
+
+
 def _get_cached_events_for_plan(
     code: str,
     events_cache: dict[str, dict | None],
@@ -6569,8 +7425,10 @@ def _resolve_plan_bar_and_prices(
         return round(cur, px_dec)
 
     def _load_validated_actions(start_exclusive: str, end_inclusive: str) -> tuple[bool, list[dict]]:
-        if market_feed.is_etf_code(code) or end_inclusive <= start_exclusive:
+        if end_inclusive <= start_exclusive:
             return True, []
+        if market_feed.is_etf_code(code):
+            return True, [a for a in _manual_etf_actions(db, code, end_inclusive) if a["ex_date"] > start_exclusive]
         ev = _get_cached_events_for_plan(code, events_cache, feed)
         if ev is None or ev.get('fetch_status') not in ('ok', 'partial') or ev.get('_bonus_ok') is not True:
             return False, []
@@ -6592,11 +7450,10 @@ def _resolve_plan_bar_and_prices(
                 continue
             b10 = float(a.get("bonus_share_per_10") or 0.0)
             c10 = float(a.get("cash_div_per_10") or 0.0)
-            if b10 <= 0.0 and c10 <= 0.0:
+            if b10 <= -10.0 or (b10 == 0.0 and c10 <= 0.0):
                 return False, []
             in_range.append(a)
-        in_range.sort(key=lambda x: str(x["ex_date"]))
-        return True, in_range
+        return True, _normalize_code_actions(in_range)
 
     # 1) 优先从只读历史研究库读取 target_date 当日真实未除权原始 OHLC 与复权因子（天然免疫 target_date 之后发生的送转除权污染）
     res_target = _query_research_bar_with_adj(db, code, t_day, at_or_before=False)
@@ -6628,11 +7485,12 @@ def _resolve_plan_bar_and_prices(
 
     # 2) 当日实时报价精确命中 target_date（实时报价恒为 target_date 当日原始未复权价格）
     q = quotes.get(code)
-    if q is not None and q.get("price") is not None and str(q.get("trade_date") or "") == t_day:
+    if (_usable_quote(q) and not q.get("price_backfilled") and q.get("tradable") is True
+            and str(q.get("trade_date") or "") == t_day):
         cl = float(q["price"])
         hi = float(q["high"]) if q.get("high") is not None else cl
         lo = float(q["low"]) if q.get("low") is not None else cl
-        if cl > 0.0 and hi > 0.0 and lo > 0.0:
+        if math.isfinite(hi) and hi >= cl >= lo > 0.0:
             if p_basis < t_day:
                 ok_act, acts_bt = _load_validated_actions(p_basis, t_day)
                 if not ok_act:
@@ -7151,7 +8009,7 @@ def get_daily_review(
                 inline_single=False,
             )
             overview = f_ov.result()
-            quotes = f_q.result()
+            quotes = {c: q for c, q in f_q.result().items() if _usable_quote(q, allow_stale=True)}
         except BaseException:
             f_ov.cancel()
             f_q.cancel()
@@ -7223,8 +8081,7 @@ def get_daily_review(
             }
         else:
             q = quotes.get(code)
-            if (q is None or q.get("price") is None or q["price"] <= 0
-                    or (q.get("trade_date") and q["trade_date"] != eff_trade_date)):
+            if q is None or (q.get("trade_date") and q["trade_date"] != eff_trade_date):
                 missing_quote(code, "当日报价暂缺")
                 continue
         scored = quant_v2.score_stock_with_bars(q, bars, mode=mode) if bars else quant_v2.score_pool_item(q, mode=mode)
@@ -7308,6 +8165,7 @@ def get_daily_review(
 
     outcome_labels = {
         "pending": "待验证",
+        "pending_confirmation": "缩股数量待确认",
         "triggered": "已触及目标价",
         "stopped": "触及止损线",
         "untriggered": "未触及条件",
@@ -7871,15 +8729,11 @@ def freeze_closing_candidates(
     if norm_pool != "watchlist" and not raw_pool_items:
         raise market_feed.MarketDataError(f"{pool} 股票池截面行情为空，采集未就绪")
     pool_missing_quotes = [
-        str(it.get("code") or "?")
+        str(it.get("code") or "?") if isinstance(it, dict) else "?"
         for it in raw_pool_items
-        if not it.get("is_st")
-        and (
-            it.get("price") is None
-            or not math.isfinite(float(it["price"]))
-            or float(it["price"]) <= 0.0
-            or (it.get("trade_date") and str(it["trade_date"]) != eff_date)
-        )
+        if not isinstance(it, dict) or (not it.get("is_st") and (
+            not _usable_quote(it) or (it.get("trade_date") and str(it["trade_date"]) != eff_date)
+        ))
     ]
     expected_size = getattr(raw_pool_items, 'expected', None)
     cov_err = None
@@ -7957,15 +8811,14 @@ def freeze_closing_candidates(
     for r in expected_candidates:
         c_sym = str(r["code"])
         vq = q_verify.get(c_sym)
-        q_day = str((vq or {}).get("trade_date") or "")
+        q_day = str(vq.get("trade_date") or "") if isinstance(vq, dict) else ""
         if q_day:
             observed_q_dates.add(q_day)
-        px_v = (vq or {}).get("price")
-        if vq is None or px_v is None or not math.isfinite(float(px_v)) or float(px_v) <= 0.0 or q_day != eff_date:
+        if not _usable_quote(vq) or q_day != eff_date:
             missing_quote_codes.append(f"{c_sym}({q_day or '无报价'})")
             continue
         merged_r = dict(r)
-        merged_r["price"] = float(px_v)
+        merged_r["price"] = float(vq["price"])
         merged_r["trade_date"] = eff_date
         if vq.get("pct_change") is not None:
             merged_r["pct_change"] = vq["pct_change"]
@@ -8564,7 +9417,7 @@ def get_closing_candidates_report(
             q_now = drop_quotes.get(c)
             reason = f"被更高分标的轮换挤出前 {len(items)} 名（当期门槛 {min_cur_score:.1f} 分）"
             cur_px: float | None = None
-            if q_now is not None and q_now.get("price") is not None and str(q_now.get("trade_date") or "") == eff_date:
+            if _usable_quote(q_now, allow_stale=True) and q_now.get("trade_date") == eff_date:
                 cur_px = float(q_now["price"])
                 sc_now = quant_v2.score_pool_item(q_now, mode=mode)
                 if q_now.get("is_st"):
@@ -9006,7 +9859,7 @@ def _execution_lot(
         "code": code,
         "name": name,
         "eff_day": day,
-        "valuation_start_date": day,
+        "valuation_start_date": max(day, corp_day or day),
         "sellable_date": sellable_date,
         "lock_day": day,
         "locked_qty": locked_qty,
@@ -9279,7 +10132,7 @@ def get_candidate_maturity_scorecard(
     @cache
     def _get_verified_corp_actions(code: str) -> tuple[bool, list[dict], str]:
         if market_feed.is_etf_code(code):
-            return (True, [], "")
+            return (True, _manual_etf_actions(db, code, eff_cutoff), "")
         try:
             events = feed.stock_events(code)
         except (market_feed.MarketDataError, ValueError) as exc:
@@ -9290,19 +10143,10 @@ def get_candidate_maturity_scorecard(
         actions = events.get("corporate_actions")
         if not isinstance(actions, list):
             return (False, [], "公司行动列表缺失")
-        normalized = []
-        for action in actions:
-            if not isinstance(action, dict) or not action.get("ex_date"):
-                continue
-            bonus = float(action.get("bonus_share_per_10") or 0.0)
-            cash = float(action.get("cash_div_per_10") or 0.0)
-            if bonus > 0.0 or cash > 0.0:
-                normalized.append({
-                    "ex_date": str(action["ex_date"]),
-                    "bonus_share_per_10": bonus,
-                    "cash_div_per_10": cash,
-                })
-        return (True, sorted(normalized, key=lambda a: a["ex_date"]), "")
+        try:
+            return (True, _normalize_code_actions(actions), "")
+        except market_feed.MarketDataError as exc:
+            return (False, [], f"公司行动数据未核验（{exc}）")
 
     load_codes = list(uniq_codes)
     if snaps and explicit_bench == "sh.510300" and "sh.510300" not in load_codes:
@@ -9553,6 +10397,8 @@ def get_candidate_maturity_scorecard(
         latest_buy_day: str,
         latest_corp_day: str,
     ) -> tuple[str, str | None, float | None, str | None, str]:
+        if any(row["bonus_status"] == "pending_verification" for row in corp_applied_by_code.get(code_k, ())):
+            return ("missing", None, None, None, f"{code_k} 权益份额待核验，暂不计算余仓市值")
         cand_d, cand_px, cand_src = _latest_verified_close(code_k)
         if cand_src == "conflicting_frozen_closes":
             return ("missing", None, None, None, f"{cand_d} {code_k} 的冻结原始收盘价不一致，估值待核对")
@@ -9684,6 +10530,11 @@ def get_candidate_maturity_scorecard(
     for od in all_filled_orders:
         c_od = str(od["code"])
         ord_eff_d = str(od["eff_day"])
+        inventory_day = _paper_fill_inventory_day(od, corp_applied_by_code.get(c_od, ()))
+        if inventory_day != ord_eff_d:
+            rank = (len(corp_applied_rows), fill_order[int(od["id"])], 0)
+            events_by_code.setdefault(c_od, []).append((inventory_day, 0, rank, "order", od))
+            continue
         events_by_code.setdefault(c_od, []).append((ord_eff_d, 1, (2 * fill_order[int(od["id"])], 0, 0), "order", od))
         fills_by_code_day.setdefault((c_od, ord_eff_d), []).append(od)
 
@@ -9704,7 +10555,7 @@ def get_candidate_maturity_scorecard(
         ex_d = str(ca["ex_date"])
         events = events_by_code.setdefault(c_ca, [])
         share_day = _paper_share_day(ca)
-        shares = ca["post_qty"] > ca["pre_qty"] and share_day <= eff_cutoff
+        shares = ca["post_qty"] != ca["pre_qty"] and share_day <= eff_cutoff
         cash_day = ca["cash_posted_at"][:10] if ca["cash_posted_at"] is not None else ex_d
         if shares:
             share_record = ca["share_record_date"] if ca["share_record_date"] is not None else ca["record_date"]
@@ -9758,7 +10609,15 @@ def get_candidate_maturity_scorecard(
                     bonus_qty = 0
                     cash_cents = round(float(ca_r["cash_credited"]) * 100)
                     reduction = _book_dividend_reduction(ca_r)
+                if ca_r["bonus_per_10"] < 0 or ev_kind == "cash_dividend":
+                    participants = [(lt, qty) for lt, qty in participants
+                                    if max(lt["corp_basis_date"], lt["valuation_start_date"]) < ex_d]
                 remaining_qty = sum(qty for _, qty in participants)
+                if bonus_qty < 0:
+                    scaled = _reverse_split_qty(remaining_qty, ca_r["bonus_per_10"])
+                    if scaled - remaining_qty != bonus_qty:
+                        acct_st["inventory_complete"] = False
+                    bonus_qty = scaled - remaining_qty
                 remaining_bonus = bonus_qty
                 remaining_cash = cash_cents
                 entitled = ca_r["entitled_qty"] if ev_kind == "cash_dividend" else ca_r["pre_qty"]
@@ -9796,6 +10655,15 @@ def get_candidate_maturity_scorecard(
                     remaining_bonus -= add
                     remaining_cash -= dividend
                     remaining_qty -= quantity
+                if bonus_qty < 0:
+                    # 合计取整后，零份批次的未摊成本和买费仍属于存活份额。
+                    survivor = next((lt for lt, _ in participants if lt["open_qty"] > 0), None)
+                    if survivor is not None:
+                        for lt, _ in participants:
+                            if lt["open_qty"] == 0:
+                                for field in ("rem_cost_cents", "rem_buy_fee_cents"):
+                                    survivor[field] += lt[field]
+                                    lt[field] = 0
                 acct_st["qty"] += bonus_qty
                 acct_st["cash_flow_cents"] += cash_cents
                 if reduction > acct_st["cost_cents"]:
@@ -9836,7 +10704,7 @@ def get_candidate_maturity_scorecard(
                 rem_amt_c = amt_cents
                 rem_fee_c = fee_cents
                 # 期初、移入与成交使用各自的可卖状态，再按同来源优先和 FIFO 扣减。
-                sellable_lots = [lt for lt in lots if _execution_lot_sellable(lt, eff_d) > 0]
+                sellable_lots = [lt for lt in lots if lt["eff_day"] <= eff_d and _execution_lot_sellable(lt, eff_d) > 0]
                 ordered_lots = (
                     [
                         *[lt for lt in sellable_lots if lt["source_snapshot_id"] == sid_od],
@@ -10330,7 +11198,7 @@ def get_candidate_maturity_scorecard(
                         "account_order_realized_pnl_yuan": None,
                         "lot_realized_net_pnl_yuan": div_y,
                         "note": (
-                            f"除权除息（10送转{b10_v:g}派{c10_v:g}）：{agg['pre_qty']}→{agg['post_qty']}股，分红 +{div_y:.2f}元"
+                            f"除权除息（10{'缩减' if b10_v < 0 else '送转'}{abs(b10_v):g}派{c10_v:g}）：{agg['pre_qty']}→{agg['post_qty']}股，分红 +{div_y:.2f}元"
                             if agg["trade_date"] == agg["ex_date"]
                             else f"登记 {agg['record_date']} · 发放 {agg['pay_date']} · 入账 {agg['trade_date']}，分红 +{div_y:.2f}元"
                         ),
@@ -11210,10 +12078,19 @@ def convert_plan_to_order(db, plan_id: int, payload: dict, *, feed: market_feed.
     lock_clause = " FOR UPDATE" if db_backend.is_postgres_conn(db) else ""
 
     with _PLAN_CONVERT_LOCK:
+        target = db.execute("SELECT code FROM v2_trade_plans WHERE id = ?", (plan_id,)).fetchone()
+        if target is None:
+            raise KeyError("未找到对应的交易计划")
+        # 先独立提交权益校准，再加锁读取计划。待确认的转单失败不能回滚校准。
+        reconcile_corporate_actions(db, _now_iso(feed)[:10], feed=feed, watch_codes=[target["code"]])
         with db_backend.transaction(db):
             plan = db.execute(f"SELECT * FROM v2_trade_plans WHERE id = ?{lock_clause}", (plan_id,)).fetchone()
             if plan is None:
                 raise KeyError("未找到对应的交易计划")
+            if plan["code"] in _manual_pending_codes(db):
+                raise ValueError("该标的存在待核验除权除息事件，请先核对持仓后再转单")
+            if plan["outcome_status"] == "pending_confirmation":
+                raise ValueError("缩股后计划数量待确认，请核对手数后重新制定计划")
             existing_loid = int(plan["linked_order_id"]) if plan["linked_order_id"] is not None else None
             if existing_loid == -1:
                 raise ValueError("该交易计划正在转单处理中，请勿重复提交")
@@ -11494,11 +12371,7 @@ def import_broker_positions(db, payload: dict, *, feed: market_feed.MarketFeed |
     values = []
     for code, rec in parsed.items():
         quote = quotes.get(code)
-        px = None
-        if quote is not None and quote.get('price') is not None:
-            price = float(quote['price'])
-            if math.isfinite(price) and price > 0:
-                px = round(price, _price_decimals(code))
+        px = round(float(quote['price']), _price_decimals(code)) if _usable_quote(quote) else None
         cost, qty = rec['avg_cost'], rec['quantity']
         if cost is not None:
             cost_cents_by_code[code] = round(round(cost * qty, 2) * 100)
@@ -11509,7 +12382,7 @@ def import_broker_positions(db, payload: dict, *, feed: market_feed.MarketFeed |
         items_preview.append(dict(
             **rec, name=quote['name'] if quote is not None else code, board=market_feed.board_name(code),
             cost_source='declared' if cost is not None else None, price=px, confirmed_price=px,
-            confirmed_date=quote['trade_date'] if px is not None else None, market_value=mv,
+            confirmed_date=quote.get('trade_date') if px is not None else None, market_value=mv,
             pnl=(round(mv * 100) - cost_cents_by_code[code]) / 100 if known else None,
             pnl_pct=round((px / cost - 1) * 100, 2) if known else None,
         ))
@@ -11610,8 +12483,12 @@ def import_broker_positions(db, payload: dict, *, feed: market_feed.MarketFeed |
                         corp_baseline_date = excluded.corp_baseline_date,
                         avg_cost = excluded.avg_cost,
                         cost_basis_cents = excluded.cost_basis_cents,
-                        last_price = COALESCE(excluded.last_price, v2_positions.last_price),
-                        last_price_date = COALESCE(excluded.last_price_date, v2_positions.last_price_date),
+                        last_price = CASE WHEN excluded.last_price IS NOT NULL
+                            AND excluded.last_price_date >= COALESCE(v2_positions.last_price_date, '')
+                            THEN excluded.last_price ELSE v2_positions.last_price END,
+                        last_price_date = CASE WHEN excluded.last_price IS NOT NULL
+                            AND excluded.last_price_date >= COALESCE(v2_positions.last_price_date, '')
+                            THEN excluded.last_price_date ELSE v2_positions.last_price_date END,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -11709,12 +12586,50 @@ def adjust_position_manual(db, payload: dict, *, feed: market_feed.MarketFeed | 
         cur_init = 0.0 if raw_cur_init <= 1e-3 else raw_cur_init
         cur_cash = float(acc["cash"])
         old_pos = db.execute(f"SELECT * FROM v2_positions WHERE code = ?{lock_clause}", (canon,)).fetchone()
-        if old_pos is None and quantity == 0:
+        pending_rights = db.execute(
+            f"""SELECT * FROM v2_corp_actions_applied WHERE scope_key = 'manual' AND code = ?
+                AND bonus_status = 'pending_verification' AND ex_date <= ? ORDER BY ex_date{lock_clause}""",
+            (canon, stamp[:10]),
+        ).fetchall()
+        if old_pos is None and quantity == 0 and not pending_rights:
             raise KeyError("当前未持有该标的，无需清零移除")
         pre_cost = _positions_total_cost(db)
         before = _inventory_state(old_pos, trade_date)
         kept_locked_qty = min(quantity, before[0] - before[1])
         new_cost_cents = round(avg_cost * quantity * 100)
+        if quantity:
+            # 人工确认只替换持仓余额。冻结期间尚未折算的旧指令也要先换到新尺度才可恢复。
+            prior_conds = {
+                r["ex_date"]: r for r in db.execute(
+                    "SELECT ex_date, bonus_per_10, cash_per_10 FROM v2_corp_actions_applied WHERE scope_key = 'manual_cond' AND code = ?",
+                    (canon,),
+                ).fetchall()
+            }
+            all_div_days: dict[str, float] = {}
+            for r in db.execute(
+                """SELECT ex_date, cash_per_10, bonus_status FROM v2_corp_actions_applied
+                   WHERE scope_key IN ('manual', 'manual_cond') AND code = ? AND ex_date <= ?""",
+                (canon, stamp[:10]),
+            ).fetchall():
+                if r["bonus_status"] != "pending_verification":
+                    all_div_days[r["ex_date"]] = max(all_div_days.get(r["ex_date"], 0.0), float(r["cash_per_10"] or 0.0))
+            for right in pending_rights:
+                if right["bonus_per_10"] < 0 and right["bonus_posted_at"] is None:
+                    prior_c = prior_conds.get(right["ex_date"])
+                    cash_priced = bool(prior_c is not None and float(prior_c["cash_per_10"] or 0.0) > 0 and float(prior_c["bonus_per_10"] or 0.0) == 0)
+                    later_cash = sum(c10 / 10 for d, c10 in all_div_days.items() if d > right["ex_date"])
+                    _, refund = _adjust_pre_ex_conds_and_plans_locked(
+                        db, code=canon, ex_date=right["ex_date"], bonus_10=right["bonus_per_10"],
+                        cash_10=0.0 if cash_priced else right["cash_per_10"],
+                        supplement=cash_priced, px_dec=_price_decimals(canon), later_cash=later_cash,
+                        old_pos_qty=right["pre_qty"], new_pos_qty=quantity, stamp=stamp, lock_clause=lock_clause,
+                    )
+                    cur_cash = (round(cur_cash * 100) + refund) / 100
+                    if cash_priced:
+                        db.execute(
+                            "DELETE FROM v2_corp_actions_applied WHERE scope_key = 'manual_cond' AND code = ? AND ex_date = ?",
+                            (canon, right["ex_date"]),
+                        )
         if quantity == 0:
             db.execute("DELETE FROM v2_positions WHERE code = ?", (canon,))
             db.execute(
@@ -11748,7 +12663,7 @@ def adjust_position_manual(db, payload: dict, *, feed: market_feed.MarketFeed | 
         else:
             adj_live_lp = (
                 round(float(detail["price"]), _price_decimals(canon))
-                if (detail.get("price") is not None and float(detail["price"]) > 0.0)
+                if _usable_quote(detail) and (old_pos is None or quote_day >= (old_pos["last_price_date"] or ""))
                 else None
             )
             adj_live_lpd = quote_day if adj_live_lp is not None else None
@@ -11795,6 +12710,23 @@ def adjust_position_manual(db, payload: dict, *, feed: market_feed.MarketFeed | 
                 """,
                 (quantity, stamp, canon, quantity),
             )
+        if pending_rights and (quantity or db.execute(
+            """SELECT 1 FROM v2_orders WHERE code = ? AND status = 'pending'
+               UNION ALL SELECT 1 FROM v2_conditional_orders
+               WHERE code = ? AND status IN ('active', 'waiting_parent') LIMIT 1""", (canon, canon),
+        ).fetchone() is None):
+            db.execute(
+                """UPDATE v2_corp_actions_applied SET bonus_status = 'verified_manual'
+                   WHERE scope_key = 'manual' AND code = ? AND ex_date <= ? AND bonus_status = 'pending_verification'""",
+                (canon, stamp[:10]),
+            )
+            for right in pending_rights:
+                if right["cash_per_10"] <= 0 or right["cash_confirmed_at"] or right["cash_posted_at"]:
+                    db.execute(
+                        """UPDATE v2_action_events SET valid_until = ? WHERE owner = 'local' AND kind = 'reconcile'
+                           AND source_id = ? AND valid_until IS NULL""",
+                        (stamp, f"rights:{canon}:{right['ex_date']}"),
+                    )
         post_cost = _positions_total_cost(db)
         frozen_buy = float(
             db.execute(
@@ -11818,8 +12750,8 @@ def adjust_position_manual(db, payload: dict, *, feed: market_feed.MarketFeed | 
             0, round((new_init - raw_cur_init) * 100), round((cur_cash + frozen_buy) * 100), round(new_init * 100),
         )
         db.execute(
-            "UPDATE v2_account SET initial_cash = ?, updated_at = ?, fill_sequence = ? WHERE id = 1",
-            (new_init, stamp, sequence),
+            "UPDATE v2_account SET initial_cash = ?, cash = ?, updated_at = ?, fill_sequence = ? WHERE id = 1",
+            (new_init, cur_cash, stamp, sequence),
         )
 
     return {
@@ -11847,7 +12779,7 @@ def _patrol_single_schema(
     trade_date = overview_meta['trade_date'] if overview_meta is not None else stamp[:10]
     now = feed._now()
     opened = _is_exchange_trading_day(db, stamp[:10], feed=feed) == (True, True)
-    valid = {c: q for c, q in quotes.items() if opened and market_feed.quote_is_fresh(q, now)}
+    valid = {c: q for c, q in quotes.items() if opened and _usable_quote(q) and market_feed.quote_is_fresh(q, now)}
     if valid:
         trade_date = stamp[:10]
     missing = len(requested_codes - valid.keys())

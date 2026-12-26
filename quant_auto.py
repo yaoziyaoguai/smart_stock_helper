@@ -5,7 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import itertools
@@ -17,6 +17,7 @@ import sqlite3
 import sys
 import threading
 import time
+from weakref import WeakKeyDictionary, finalize
 from zoneinfo import ZoneInfo
 
 import db_backend
@@ -182,8 +183,8 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "category_tone": "neutral",
         "asset_class": "etf",
         "default_pool": "etf_core",
-        "tagline": "宽基 + 红利 + 黄金 + 国债 ETF 风险调整轮动，控波余仓自动切入国债避险，免印花税。",
-        "rules_summary": "在沪深300、中证500、创业板、红利、黄金5只风险ETF中按20/60/120日风险调整动量择强，要求站上60日均线且60日动量为正；按波动率倒数与15%目标波动率控仓，未用完的风险预算与空余席位自动切入国债ETF（511010）避险。",
+        "tagline": "宽基 + 红利 + 黄金 + 国债 ETF 风险调整轮动，配 2.8×ATR 吊灯锁利与国债余仓避险，免印花税。",
+        "rules_summary": "在沪深300、中证500、创业板、红利、黄金5只风险ETF中按20/60/120日风险调整动量择强，要求站上60日均线且60日动量为正；按波动率倒数与15%目标波动率控仓，浮盈达+12%启用2.8×ATR吊灯移动锁利并在风控离场当日同步重配余仓，未用完的风险预算与空余席位自动切入国债ETF（511010）避险。",
         "default_params": {
             "max_positions": 2,
             "rebalance_days": 20,
@@ -253,8 +254,9 @@ _PANEL_INFLIGHT: dict[str, _PanelFlight] = {}
 _PANEL_CACHE_MAX = 16
 _CACHE_EPOCH = 0
 _SHOWCASE_LOCK = threading.Lock()
-# 按 scope -> {strategy_id: (expire_at, card)} 仅缓存完整成功的策略体检卡，严禁缓存残缺或失败卡。
-_SHOWCASE_CACHE: dict[str, dict[str, tuple[float, dict]]] = {}
+# 策略卡寿命可能超过原面板。只保留末日收盘摘要，不延长整张面板的生命周期。
+_CloseSummary = tuple[str, dict[str, tuple[float | None, bool, bool]]]
+_SHOWCASE_CACHE: dict[str, dict[str, tuple[float, dict, _CloseSummary | None]]] = {}
 _SHOWCASE_INFLIGHT: dict[tuple[str, int], _PanelFlight] = {}
 _SHOWCASE_CACHE_MAX = 16
 _QUANT_EXEC = ThreadPoolExecutor(max_workers=12, thread_name_prefix="guanshi-quant")
@@ -285,6 +287,29 @@ def _cache_put(cache: dict[str, tuple[float, object]], key: str, value: object, 
     cache[key] = (now_m + ttl, value)
 
 
+_FIN_FIELDS = ("profit_yoy", "revenue_yoy", "cfo_to_or", "debt_ratio", "roe")
+
+
+@dataclass(frozen=True, slots=True)
+class _Report:
+    stat: str
+    pub: str
+    values: tuple
+    published: tuple
+
+    def merge(self, other: _Report | None) -> _Report:
+        if other is None or self.stat > other.stat:
+            return self
+        if other.stat > self.stat:
+            return other
+        # 更正只覆盖这次确实披露的字段，不能抬高同季其他字段的披露日期。
+        sources = [other if (b or "") > (a or "") else self
+                   for a, b in zip(self.published, other.published, strict=True)]
+        return _Report(self.stat, max(self.pub, other.pub),
+                       tuple(src.values[i] for i, src in enumerate(sources)),
+                       tuple(src.published[i] for i, src in enumerate(sources)))
+
+
 @dataclass(slots=True)
 class _Series:
     code: str
@@ -309,11 +334,18 @@ class _Series:
     in_universe: list[bool]
     # 研究库有未复权 OHLC 和交易状态；普通图表不一定有同等级证据。
     open_evidence: list[str] | None = None
-    open_tradable: list[bool] | None = None
+    open_tradable: list[bool | None] | None = None
     amount: list[float | None] | None = None
     industry: list[str | None] | None = None
     profit_yoy: list[float | None] | None = None
     revenue_yoy: list[float | None] | None = None
+    cfo_to_or: list[float | None] | None = None
+    debt_ratio: list[float | None] | None = None
+    fin_stat_date: list[str | None] | None = None
+    fin_pub_date: list[str | None] | None = None
+    reports: list[_Report | None] | None = None
+    ind_eff_date: list[str | None] | None = None
+    snapshot: dict | None = None
     # 1-indexed O(1) 前缀和缓存数组：彻底消除多策略组合回测中的 O(W) 列表推导与重复浮点除法
     _p_ready: bool = field(default=False, init=False, repr=False)
     _p_ac_sum: list[float] = field(default_factory=list, init=False, repr=False)
@@ -485,6 +517,9 @@ class _MarketPanel:
     expected_members: int = 300
     available_pools: tuple[str, ...] = ("hs300",)
     panel_seq: int = field(default_factory=lambda: next(_PANEL_SEQ_GEN))
+    close_actions: dict[tuple[str, str], dict] = field(default_factory=dict)
+    confirmed_suspensions: frozenset[str] = frozenset()
+    raw_financials: dict[str, list[tuple[str, str, dict]]] | None = None
 
 
 @dataclass(slots=True)
@@ -525,6 +560,13 @@ def _clone_series_with_universe(src: _Series, in_universe: list[bool]) -> _Serie
         industry=src.industry,
         profit_yoy=src.profit_yoy,
         revenue_yoy=src.revenue_yoy,
+        cfo_to_or=src.cfo_to_or,
+        debt_ratio=src.debt_ratio,
+        fin_stat_date=src.fin_stat_date,
+        fin_pub_date=src.fin_pub_date,
+        reports=src.reports,
+        ind_eff_date=src.ind_eff_date,
+        snapshot=src.snapshot,
     )
     cloned._p_ready = src._p_ready
     cloned._p_ac_sum = src._p_ac_sum
@@ -570,6 +612,19 @@ def _now_iso(feed: market_feed.MarketFeed | None = None) -> str:
 
 def _price_limit_pct(code: str, is_st: bool, day: str) -> float:
     return market_feed.price_limit_ratio(code, is_st=is_st, day=day)
+
+
+def _safe_haven_rebal_dir(equity: float, weight: float, current_mv: float) -> int:
+    """与开盘撮合一致，目标金额截到分，偏离恰好 8% 时不调仓。"""
+    eq_fen = round(float(equity) * 100)
+    target_fen = int(Decimal(eq_fen) * Decimal(str(weight)))
+    cur_fen = round(float(current_mv) * 100)
+    diff_fen = target_fen - cur_fen
+    if diff_fen * 100 > eq_fen * 8:
+        return 1
+    if -diff_fen * 100 > eq_fen * 8:
+        return -1
+    return 0
 
 
 def _round_buy_qty(code: str, budget_yuan: float, price: float) -> int:
@@ -1000,14 +1055,12 @@ def _adaptive_chandelier_exit_reason(
     highest: float,
     atr14: float | None,
 ) -> str | None:
-    """adaptive_alpha 专属 2.8×ATR 吊灯移动锁利判定（浮盈达 +12% 激活，回测与实盘冻结共用同一纯函数）。"""
+    """自适应策略与风险 ETF 共用的吊灯保护，浮盈达 +12% 激活。"""
     if avg_cost <= 0.0 or highest < avg_cost * 1.12:
         return None
-    if atr14 is not None and math.isfinite(atr14) and atr14 > 0.0:
-        threshold = highest - 2.8 * atr14
-    else:
-        threshold = highest * 0.915
-    if price < threshold:
+    if type(atr14) not in (float, int) or not math.isfinite(atr14) or atr14 <= 0.0:
+        return "移动锁利：高点回撤触及 8.5% 吊灯保护线" if price < highest * 0.915 else None
+    if price < highest - 2.8 * atr14:
         return "移动锁利：高点回撤触及 2.8×ATR 吊灯止盈"
     return None
 
@@ -1026,15 +1079,12 @@ def _probe_research_store(db) -> tuple[bool, str, str, Path | None] | None:
         }
         if "bars" not in tbls:
             return None
-        rev = ""
         if "build_state" in tbls:
             bs = db.execute("SELECT status, revision FROM research.build_state WHERE id = 1").fetchone()
-            if bs is not None:
-                st_val = str(bs[0] or "").strip().lower()
-                if st_val in ("building", "failed"):
-                    return None
-                rev = str(bs[1] or "")
-        if not rev:
+            rev = str(bs[1] or "").strip() if bs is not None else ""
+            if not rev or bs[0] != "ready":
+                return None
+        else:
             max_d = db.execute("SELECT COALESCE(MAX(date), '') FROM research.bars").fetchone()
             rev = str(max_d[0]) if max_d is not None else ""
         return True, f"pg_research:{db.dsn}:{rev}", rev, None
@@ -1061,15 +1111,12 @@ def _probe_research_store(db) -> tuple[bool, str, str, Path | None] | None:
             tbls = {str(r[0]) for r in rdb.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "bars" not in tbls:
                 return None
-            rev = ""
             if "build_state" in tbls:
                 bs = rdb.execute("SELECT status, revision FROM build_state WHERE id = 1").fetchone()
-                if bs is not None:
-                    st_val = str(bs[0] or "").strip().lower()
-                    if st_val in ("building", "failed"):
-                        return None
-                    rev = str(bs[1] or "")
-            if not rev:
+                rev = str(bs[1] or "").strip() if bs is not None else ""
+                if not rev or bs[0] != "ready":
+                    return None
+            else:
                 max_d = rdb.execute("SELECT COALESCE(MAX(date), '') FROM bars").fetchone()
                 rev = str(max_d[0]) if max_d is not None else ""
     except sqlite3.Error:
@@ -1078,7 +1125,9 @@ def _probe_research_store(db) -> tuple[bool, str, str, Path | None] | None:
     return False, cache_key, rev, resolved
 
 
-def _valid_stamp(value: str) -> bool:
+def _valid_stamp(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
     try:
         return date.fromisoformat(value).isoformat() == value
     except ValueError:
@@ -1095,6 +1144,7 @@ def _stream_research_bundle_from_cursor(
     has_amount: bool = True,
     has_industries: bool = False,
     has_financials: bool = False,
+    has_financial_ext_cols: bool = False,
     data_source: str,
     revision: str,
 ) -> _ResearchPanelBundle | None:
@@ -1104,6 +1154,14 @@ def _stream_research_bundle_from_cursor(
         dates = [str(r[0]) for r in date_cur if r[0]]
     finally:
         date_cur.close()
+    if dates and (has_member_tables or has_zz500_tables):
+        # 全市场同时缺 K 时，仍按库内交易日历保留缺口。不外推行情首尾。
+        calendar = exec_raw(f"SELECT date FROM {table_prefix}calendar")
+        try:
+            lo, hi = dates[0], dates[-1]
+            dates = sorted(set(dates).union(str(r[0]) for r in calendar if lo <= str(r[0]) <= hi))
+        finally:
+            calendar.close()
     if len(dates) < 60:
         return None
     date_idx = {d: i for i, d in enumerate(dates)}
@@ -1209,6 +1267,7 @@ def _stream_research_bundle_from_cursor(
                     is_st=[False] * n_days,
                     in_universe=[True] * n_days if (is_etf or not has_pit_members) else [False] * n_days,
                     open_evidence=["raw"] * n_days,
+                    open_tradable=[None] * n_days,
                     amount=[None] * n_days,
                 )
                 series_map[code] = s
@@ -1258,6 +1317,8 @@ def _stream_research_bundle_from_cursor(
                 if math.isfinite(roe_calc):
                     s.roe[idx] = roe_calc
             s.tradable[idx] = trad
+            if r[12] in (0, 1) and r[13] in (0, 1):
+                s.open_tradable[idx] = r[12] == 1
             s.is_st[idx] = st
             if s.amount is not None:
                 s.amount[idx] = amt
@@ -1343,7 +1404,7 @@ def _stream_research_bundle_from_cursor(
             ind_rows_by_code: dict[str, list[tuple[str, str]]] = {}
             for ir in ind_cur:
                 c_key = str(ir[0])
-                if c_key in series_map and ir[1] and ir[2]:
+                if c_key in series_map and _valid_stamp(str(ir[1])) and ir[2]:
                     ind_rows_by_code.setdefault(c_key, []).append((str(ir[1]), str(ir[2])))
         finally:
             ind_cur.close()
@@ -1352,58 +1413,77 @@ def _stream_research_bundle_from_cursor(
             arr: list[str | None] = [None] * n_days
             pos = 0
             cur_ind: str | None = None
+            effective = [None] * n_days
             for idx_d, d_str in enumerate(dates):
                 while pos < len(timeline) and timeline[pos][0] <= d_str:
                     cur_ind = _clean_classified_industry(timeline[pos][1])
                     pos += 1
                 arr[idx_d] = cur_ind
+                if cur_ind is not None:
+                    effective[idx_d] = timeline[pos - 1][0]
             if any(x is not None for x in arr):
                 s_obj.industry = arr
+                s_obj.ind_eff_date = effective
 
+    raw_financials = {} if has_financials else None
     if has_financials:
-        fin_cur = exec_raw(
+        fin_sql = (
             f"""
+            SELECT code, stat_date, pub_date, roe_ytd_pct, revenue_yoy_pct, net_profit_yoy_pct,
+                   parent_profit_yoy_pct, cfo_to_or_pct, debt_ratio_pct
+            FROM {table_prefix}financials
+            ORDER BY code ASC, pub_date ASC, stat_date ASC
+            """
+            if has_financial_ext_cols
+            else f"""
             SELECT code, stat_date, pub_date, roe_ytd_pct, revenue_yoy_pct, net_profit_yoy_pct, parent_profit_yoy_pct
             FROM {table_prefix}financials
             ORDER BY code ASC, pub_date ASC, stat_date ASC
             """
         )
+        fin_cur = exec_raw(fin_sql)
         try:
-            fin_rows_by_code: dict[str, list[tuple]] = {}
             for fr in fin_cur:
                 c_key = str(fr[0])
-                if c_key in series_map and fr[1] and fr[2]:
-                    fin_rows_by_code.setdefault(c_key, []).append(
-                        (
-                            str(fr[2]),
-                            str(fr[1]),
-                            _clean_finite(fr[4]),
-                            _clean_finite(fr[6]) if fr[6] is not None else _clean_finite(fr[5]),
-                        )
-                    )
+                stat_d, pub_d = str(fr[1]), str(fr[2])
+                if c_key in series_map and _valid_stamp(stat_d) and _valid_stamp(pub_d) and stat_d <= pub_d:
+                    raw_financials.setdefault(c_key, []).append((pub_d, stat_d, dict(
+                        profit_yoy=_clean_finite(fr[6]) if fr[6] is not None else _clean_finite(fr[5]),
+                        revenue_yoy=_clean_finite(fr[4]),
+                        cfo_to_or=_clean_finite(fr[7]) if has_financial_ext_cols else None,
+                        debt_ratio=_clean_finite(fr[8]) if has_financial_ext_cols else None,
+                        roe=_clean_finite(fr[3]),
+                    )))
         finally:
             fin_cur.close()
-        for c_key, ftimeline in fin_rows_by_code.items():
+        day_ordinals = [date.fromisoformat(d).toordinal() for d in dates] if raw_financials else []
+        for c_key, ftimeline in raw_financials.items():
             s_obj = series_map[c_key]
             py_arr: list[float | None] = [None] * n_days
             ry_arr: list[float | None] = [None] * n_days
+            cfo_arr: list[float | None] = [None] * n_days
+            debt_arr: list[float | None] = [None] * n_days
             pos = 0
-            best_key: tuple[str, str] | None = None
-            best_py: float | None = None
-            best_ry: float | None = None
+            report = None
+            valid_through = 0
+            s_obj.fin_stat_date = [None] * n_days
+            s_obj.fin_pub_date = [None] * n_days
+            s_obj.reports = [None] * n_days
             for idx_d, d_str in enumerate(dates):
                 while pos < len(ftimeline) and ftimeline[pos][0] <= d_str:
-                    pub_d, stat_d, rev_yoy, prof_yoy = ftimeline[pos]
-                    cand_key = (stat_d, pub_d)
-                    if best_key is None or cand_key >= best_key:
-                        best_key = cand_key
-                        best_ry = rev_yoy
-                        best_py = prof_yoy
+                    report = _research_report(*ftimeline[pos]).merge(report)
+                    valid_through = date.fromisoformat(report.stat).toordinal() + _FIN_REPORT_MAX_AGE_DAYS
                     pos += 1
-                py_arr[idx_d] = best_py
-                ry_arr[idx_d] = best_ry
+                if report is not None and day_ordinals[idx_d] <= valid_through:
+                    s_obj.fin_stat_date[idx_d] = report.stat
+                    s_obj.fin_pub_date[idx_d] = report.pub
+                    # 历史评分仍沿用 PE/PB 推算口径，报告 ROE 单独留给实时截面合并。
+                    s_obj.reports[idx_d] = report
+                    py_arr[idx_d], ry_arr[idx_d], cfo_arr[idx_d], debt_arr[idx_d], _ = report.values
             s_obj.profit_yoy = py_arr
             s_obj.revenue_yoy = ry_arr
+            s_obj.cfo_to_or = cfo_arr
+            s_obj.debt_ratio = debt_arr
 
     for s_item in series_map.values():
         _build_series_prefixes(s_item)
@@ -1411,6 +1491,11 @@ def _stream_research_bundle_from_cursor(
     bench = series_map.get(BENCHMARK_CODE)
     rsrs_mod, ma20, ma60 = _compute_benchmark_regime(bench, n_days)
 
+    has_hs300_active = bool(
+        has_pit_members
+        and member_counts is not None
+        and any(c > 0 for c in member_counts)
+    )
     has_zz500_active = bool(
         has_zz500_members
         and zz500_member_counts is not None
@@ -1420,7 +1505,7 @@ def _stream_research_bundle_from_cursor(
     has_csi800_active = False
     if (
         has_zz500_active
-        and has_pit_members
+        and has_hs300_active
         and member_counts is not None
         and zz500_member_counts is not None
         and hs300_seen_by_day is not None
@@ -1435,7 +1520,7 @@ def _stream_research_bundle_from_cursor(
         has_csi800_active = any(c > 0 for c in csi800_member_counts)
 
     avail_list: list[str] = []
-    if has_pit_members:
+    if has_hs300_active:
         avail_list.append("hs300")
     if has_zz500_active:
         avail_list.append("zz500")
@@ -1459,6 +1544,7 @@ def _stream_research_bundle_from_cursor(
         revision=revision,
         member_counts=member_counts,
         expected_members=300,
+        raw_financials=raw_financials,
         available_pools=available_pools,
     )
     panels: dict[str, _MarketPanel] = {"hs300": hs300_panel}
@@ -1486,6 +1572,7 @@ def _stream_research_bundle_from_cursor(
             revision=revision,
             member_counts=zz500_member_counts,
             expected_members=500,
+            raw_financials=raw_financials,
             available_pools=available_pools,
         )
 
@@ -1516,6 +1603,7 @@ def _stream_research_bundle_from_cursor(
             revision=revision,
             member_counts=csi800_member_counts,
             expected_members=800,
+            raw_financials=raw_financials,
             available_pools=available_pools,
         )
 
@@ -1615,6 +1703,21 @@ def _load_research_panel(db, pool: str = "hs300") -> _MarketPanel | None:
                 ).fetchone()
                 is not None
             )
+            has_financials = "financials" in meta_tbls
+            has_financial_ext_cols = bool(
+                has_financials
+                and int(
+                    db.execute(
+                        """
+                        SELECT COUNT(*) FROM information_schema.columns
+                        WHERE table_schema = 'research'
+                          AND table_name = 'financials'
+                          AND column_name IN ('cfo_to_or_pct', 'debt_ratio_pct')
+                        """
+                    ).fetchone()[0]
+                )
+                == 2
+            )
             bundle = _stream_research_bundle_from_cursor(
                 exec_fn,
                 table_prefix="research.",
@@ -1623,7 +1726,8 @@ def _load_research_panel(db, pool: str = "hs300") -> _MarketPanel | None:
                 has_zz500_tables={"calendar", "zz500_weeks", "zz500_members"}.issubset(meta_tbls),
                 has_amount=has_amount,
                 has_industries="industries" in meta_tbls,
-                has_financials="financials" in meta_tbls,
+                has_financials=has_financials,
+                has_financial_ext_cols=has_financial_ext_cols,
                 data_source="research_pg",
                 revision=rev,
             )
@@ -1638,6 +1742,13 @@ def _load_research_panel(db, pool: str = "hs300") -> _MarketPanel | None:
                     str(r[1]) == "amount"
                     for r in rdb.execute("PRAGMA table_info(bars)").fetchall()
                 )
+                has_financials = "financials" in meta_tbls
+                has_financial_ext_cols = bool(
+                    has_financials
+                    and {"cfo_to_or_pct", "debt_ratio_pct"}.issubset(
+                        {str(r[1]) for r in rdb.execute("PRAGMA table_info(financials)").fetchall()}
+                    )
+                )
                 bundle = _stream_research_bundle_from_cursor(
                     lambda sql: rdb.execute(sql),
                     table_prefix="",
@@ -1646,7 +1757,8 @@ def _load_research_panel(db, pool: str = "hs300") -> _MarketPanel | None:
                     has_zz500_tables={"calendar", "zz500_weeks", "zz500_members"}.issubset(meta_tbls),
                     has_amount=has_amount,
                     has_industries="industries" in meta_tbls,
-                    has_financials="financials" in meta_tbls,
+                    has_financials=has_financials,
+                    has_financial_ext_cols=has_financial_ext_cols,
                     data_source="research_sqlite",
                     revision=rev,
                 )
@@ -1724,6 +1836,97 @@ def _apply_industry_exposure_cap(
     return [(items[i][0], weights[i], clipped[i]) for i in range(len(items))]
 
 
+_FIN_PUB_KEYS = ("fin_pub_date", "financial_pub_date", "pub_date", "report_pub_date")
+_FIN_STAT_KEYS = ("fin_stat_date", "financial_stat_date", "stat_date", "report_date")
+_FIN_REPORT_MAX_AGE_DAYS = 240
+
+
+def _extract_fin_dates(row: dict) -> tuple[bool, str | None, str | None]:
+    """返回是否声明披露日、披露日与报告期。别名冲突不允许退回无日期兼容路径。"""
+    dates = []
+    for keys in (_FIN_PUB_KEYS, _FIN_STAT_KEYS):
+        value = None
+        for key in keys:
+            candidate = row.get(key)
+            if candidate is None or candidate == "":
+                continue
+            if not isinstance(candidate, str) or (value is not None and candidate != value):
+                return True, None, None
+            value = candidate
+        dates.append(value)
+    return any(key in row for key in _FIN_PUB_KEYS), dates[0], dates[1]
+
+
+def _report_valid(stat, pub, day) -> bool:
+    return (_valid_stamp(stat) and _valid_stamp(pub) and _valid_stamp(day) and stat <= pub <= day
+            and (date.fromisoformat(day) - date.fromisoformat(stat)).days <= _FIN_REPORT_MAX_AGE_DAYS)
+
+
+def _chart_financials_at(row: dict, day: str, *, snapshot: bool = False) -> _Report | None:
+    _, pub, stat = _extract_fin_dates(row)
+    if not _report_valid(stat, pub, day):
+        return None
+    py_key, alt_py = ("net_profit_yoy", "profit_yoy") if snapshot else ("profit_yoy", "net_profit_yoy")
+    values = (
+        _clean_finite(row.get(py_key) if row.get(py_key) is not None else row.get(alt_py)),
+        _clean_finite(row.get("revenue_yoy")),
+        _clean_finite(row.get("cfo_to_or") if row.get("cfo_to_or") is not None else row.get("cfo_to_or_pct")),
+        _clean_finite(row.get("debt_ratio") if row.get("debt_ratio") is not None else row.get("debt_ratio_pct")),
+        None if row.get("roe_undated") else _clean_finite(row.get("roe")),
+    )
+    if all(v is None for v in values):
+        return None
+    return _Report(stat, pub, values, tuple(pub if v is not None else None for v in values))
+
+
+def _industry_at(row, day, *, snapshot=False):
+    industry = _clean_classified_industry(row.get("industry"))
+    effective = row.get("industry_effective_date") or row.get("effective_date")
+    if effective is None:
+        if snapshot:
+            fetched = row.get("fetched_at")
+            effective = (row.get("_fetched_day") or (fetched[:10] if isinstance(fetched, str) else None)
+                         or row.get("trade_date") or day)
+            if _valid_stamp(row.get("trade_date")) and row["trade_date"] > day:
+                return None, None
+        else:
+            effective = day
+    if industry is None or not _valid_stamp(effective) or effective > day:
+        return None, None
+    return industry, effective
+
+
+def _research_report(pub, stat, facts):
+    values = tuple(facts.get(key) for key in _FIN_FIELDS)
+    return _Report(stat, pub, values, tuple(pub if v is not None else None for v in values))
+
+
+def _report_fields(report: _Report, pe, pb) -> dict:
+    fields = dict(zip(_FIN_FIELDS, report.values, strict=True))
+    if fields["roe"] is None and pe and pe > 0 and pb and pb > 0:
+        fields["roe"] = _clean_finite(pb / pe * 100)
+    return dict(fields, fin_stat_date=report.stat, fin_pub_date=report.pub, reports=report)
+
+
+def _chart_facts(day, bar, snapshots, pe, pb) -> dict:
+    report = _chart_financials_at(bar, day)
+    industry, effective = _industry_at(bar, day)
+    for meta in snapshots:
+        other = _chart_financials_at(meta, day, snapshot=True)
+        report = report.merge(other) if report is not None else other
+        ind, eff = _industry_at(meta, day, snapshot=True)
+        if eff and (not effective or eff > effective):
+            industry, effective = ind, eff
+    fields = {"industry": industry, "ind_eff_date": effective}
+    if report is not None:
+        fields.update(_report_fields(report, pe, pb))
+    elif pe and pe > 0 and pb and pb > 0:
+        fields["roe"] = _clean_finite(pb / pe * 100)
+    else:
+        fields["roe"] = None
+    return fields
+
+
 def _build_panel_from_charts(
     charts_by_code: dict[str, tuple[str, list[dict], dict]],
     *,
@@ -1763,20 +1966,26 @@ def _build_panel_from_charts(
             is_st=[False] * n_days,
             in_universe=[True] * n_days,
             open_evidence=["unknown"] * n_days,
-            open_tradable=[False] * n_days,
+            open_tradable=[None] * n_days,
             industry=[None] * n_days,
+            profit_yoy=[None] * n_days,
+            revenue_yoy=[None] * n_days,
+            cfo_to_or=[None] * n_days,
+            debt_ratio=[None] * n_days,
+            fin_stat_date=[None] * n_days,
+            fin_pub_date=[None] * n_days,
+            reports=[None] * n_days,
+            ind_eff_date=[None] * n_days,
+            snapshot=dict(meta),
         )
-        # 静态快照估值/ST/行业仅对最新交易日有效，严禁向历史日期回填造成未来信息泄露。
-        snap_ind = _clean_classified_industry(meta.get("industry"))
-        snap_pe = _clean_finite(meta.get("pe_dynamic"))
-        snap_pb = _clean_finite(meta.get("pb"))
-        snap_roe = _clean_finite(meta.get("roe"))
-        if snap_roe is None and snap_pe is not None and snap_pe > 0.0 and snap_pb is not None and snap_pb > 0.0:
-            roe_calc = (snap_pb / snap_pe) * 100.0
-            if math.isfinite(roe_calc):
-                snap_roe = roe_calc
-        snap_turn = _clean_finite(meta.get("turnover_rate"))
-        snap_st = bool(meta.get("is_st", False))
+        # 截面行情仅能补同日估值，损坏或乱序快照一律禁止污染面板末日估值与财报。
+        usable_meta = not meta.get("corrupt_quote") and not meta.get("out_of_order")
+        meta_day = meta.get("trade_date") or meta.get("_fetched_day")
+        dated = usable_meta and (not meta_day or (_valid_stamp(meta_day) and dates and meta_day == dates[-1]))
+        snap_pe = _clean_finite(meta.get("pe_dynamic")) if dated else None
+        snap_pb = _clean_finite(meta.get("pb")) if dated else None
+        snap_turn = _clean_finite(meta.get("turnover_rate")) if dated else None
+        snap_st = bool(dated and meta.get("is_st", False))
 
         prev_c: float | None = None
         for b in bars:
@@ -1796,18 +2005,8 @@ def _build_panel_from_charts(
             if bar_pe is None:
                 bar_pe = _clean_finite(b.get("pe"))
             bar_pb = _clean_finite(b.get("pb"))
-            bar_roe = _clean_finite(b.get("roe"))
             pe_v = bar_pe if bar_pe is not None else (snap_pe if is_latest else None)
             pb_v = bar_pb if bar_pb is not None else (snap_pb if is_latest else None)
-            if bar_roe is not None:
-                roe_v: float | None = bar_roe
-            elif is_latest and snap_roe is not None:
-                roe_v = snap_roe
-            elif pe_v is not None and pe_v > 0.0 and pb_v is not None and pb_v > 0.0:
-                roe_calc = (pb_v / pe_v) * 100.0
-                roe_v = roe_calc if math.isfinite(roe_calc) else None
-            else:
-                roe_v = None
             s.open[idx] = op
             s.high[idx] = hi
             s.low[idx] = lo
@@ -1822,21 +2021,23 @@ def _build_panel_from_charts(
             s.turnover[idx] = turn
             s.pe[idx] = pe_v
             s.pb[idx] = pb_v
-            s.roe[idx] = roe_v
             s.is_st[idx] = bool(b["is_st"]) if "is_st" in b else (snap_st if is_latest else False)
-            bar_ind = _clean_classified_industry(b.get("industry"))
-            s.industry[idx] = bar_ind if bar_ind is not None else (snap_ind if is_latest else None)
+            facts = _chart_facts(dates[idx], b, (meta,) if (is_latest and usable_meta) else (), pe_v, pb_v)
+            for key, value in facts.items():
+                getattr(s, key)[idx] = value
             # 收盘筛选仍要求有成交量；开盘只读独立状态和开盘印记。普通日线仅能作图表回测。
             s.tradable[idx] = cl is not None and cl > 0.0 and vol > 0.0 and ("tradable" not in b or b["tradable"] in (True, 1))
             if "open_tradable" in b or "tradable" in b:
                 state = b["open_tradable"] if "open_tradable" in b else b["tradable"]
-                s.open_tradable[idx] = state in (True, 1)
-                if b.get("price_basis") == "raw":
-                    s.open_evidence[idx] = "raw"
+                s.open_tradable[idx] = bool(state) if state in (0, 1) else None
+            elif "suspended" in b:
+                s.open_tradable[idx] = not bool(b["suspended"])
             else:
-                s.open_tradable[idx] = op is not None and op > 0.0 and not b.get("suspended", False)
-            if b.get("price_basis") == "qfq":
+                s.open_tradable[idx] = True if op is not None and op > 0 else None
+            if b.get("price_basis") == "qfq" or b.get("adjusted") is True or meta.get("adjusted") is True:
                 s.open_evidence[idx] = "adjusted_chart"
+            elif b.get("price_basis") == "raw":
+                s.open_evidence[idx] = "raw"
             if cl is not None and cl > 0.0:
                 prev_c = cl
         _build_series_prefixes(s)
@@ -1903,8 +2104,45 @@ def _live_panel(cache_key, build):
             flight.event.set()
 
 
+_FEED_UID_SEQ = itertools.count(1)
+_FEED_UID_LOCK = threading.Lock()
+_FEED_WEAK_UIDS: WeakKeyDictionary = WeakKeyDictionary()
+_FEED_SLOT_UIDS: dict[int, int] = {}
+
+
+def _feed_cache_token(feed: object) -> str:
+    """缓存按行情源实例、自然日、交易时段和行情日期隔离。"""
+    with _FEED_UID_LOCK:
+        attrs = getattr(feed, "__dict__", None)
+        if attrs is not None:
+            pair = attrs.get("_quant_cache_pair")
+            if pair is None or pair[0] != id(feed):
+                pair = attrs["_quant_cache_pair"] = (id(feed), next(_FEED_UID_SEQ))
+            uid = pair[1]
+        elif type(feed).__hash__ is None or type(feed).__eq__ is not object.__eq__:
+            # 弱键字典也遵循对象的哈希与相等规则，这类对象需要按身份单独绑定。
+            uid = _FEED_SLOT_UIDS.get(id(feed))
+            if uid is None:
+                try:
+                    finalize(feed, _FEED_SLOT_UIDS.pop, id(feed), None)
+                except TypeError:
+                    return f"ephemeral:{next(_FEED_UID_SEQ)}"
+                uid = _FEED_SLOT_UIDS[id(feed)] = next(_FEED_UID_SEQ)
+        else:
+            try:
+                uid = _FEED_WEAK_UIDS.get(feed)
+                if uid is None:
+                    uid = next(_FEED_UID_SEQ)
+                    _FEED_WEAK_UIDS[feed] = uid
+            except TypeError:
+                return f"ephemeral:{next(_FEED_UID_SEQ)}"
+    now = _now_iso(feed if hasattr(feed, "_now") else None)
+    phase = "pre" if now[11:] < "09:30:00" else "intra" if now[11:] < "15:00:00" else "closed"
+    return f"{uid}:{now[:10]}:{phase}:{getattr(feed, 'trade_date', None)}"
+
+
 def _load_etf_panel(feed: market_feed.MarketFeed, *, limit: int = 640) -> _MarketPanel:
-    cache_key = f"etf_panel:{id(feed)}:{limit}"
+    cache_key = f"etf_panel:{_feed_cache_token(feed)}:{limit}"
 
     def build(futs):
         codes = [c for c, _, _ in CORE_ETFS]
@@ -1923,7 +2161,7 @@ def _load_etf_panel(feed: market_feed.MarketFeed, *, limit: int = 640) -> _Marke
                 return code, None, "缺少有效历史日K"
             q = quotes.get(code, {}) if isinstance(quotes, dict) else {}
             name = str(q.get("name") or CORE_ETF_NAMES[code])
-            return code, (name, bars, {"is_st": False}), None
+            return code, (name, bars, {"is_st": False, "adjusted": ch.get("adjusted")}), None
 
         charts: dict[str, tuple[str, list[dict], dict]] = {}
         missing: list[str] = []
@@ -1958,7 +2196,7 @@ def _load_live_stock_panel(
 ) -> _MarketPanel:
     """当未挂载 research.bars 或用户选择了中证500/创业板时，按流动性和持仓并行拉取实时池日线面板。"""
     extra_sorted = tuple(sorted(set(extra_codes or ())))
-    cache_key = f"live_pool:{id(feed)}:{pool}:{max_stocks}:{limit}:{extra_sorted}"
+    cache_key = f"live_pool:{_feed_cache_token(feed)}:{pool}:{max_stocks}:{limit}:{extra_sorted}"
 
     def build(futs):
         pool_items = feed.pool_snapshot(pool)
@@ -1970,7 +2208,7 @@ def _load_live_stock_panel(
             raise market_feed.MarketDataError(f"股票池 {pool} 抽样报价仅有 {len(pool_items)}/{expected} 只，暂停排名")
         clean_items = [
             it for it in pool_items
-            if it.get("code") and it.get("price") and not it.get("is_st") and float(it.get("price") or 0) > 0
+            if it.get("code") and not it.get("is_st") and workbench_v2._usable_quote(it, allow_stale=True)
         ]
         clean_items.sort(key=lambda x: float(x.get("amount_yuan") or 0.0), reverse=True)
         selected: dict[str, dict] = {}
@@ -1979,12 +2217,13 @@ def _load_live_stock_panel(
         for code in extra_sorted:
             if code not in selected:
                 found = next((x for x in pool_items if x.get("code") == code), None)
-                if found is not None:
-                    selected[code] = found
-                else:
-                    q = feed.batch_quotes([code]).get(code)
-                    if q is not None:
-                        selected[code] = q
+                raw_meta = found if found is not None else feed.batch_quotes([code]).get(code)
+                if raw_meta is not None:
+                    if workbench_v2._usable_quote(raw_meta, allow_stale=True):
+                        selected[code] = raw_meta
+                    else:
+                        # 持仓股即使当日快照损坏仍需拉取历史日K，但剥离损坏估值字段。
+                        selected[code] = {"code": code, "name": raw_meta.get("name") or code, "corrupt_quote": True}
 
         codes_to_fetch = list(selected.keys())
         if BENCHMARK_CODE not in selected:
@@ -1994,6 +2233,8 @@ def _load_live_stock_panel(
             try:
                 ch = feed.stock_chart(code, period="day", limit=limit)
                 bars = ch.get("bars") if isinstance(ch, dict) else None
+                if isinstance(bars, list) and ch.get("adjusted") is True:
+                    bars = [dict(bar, adjusted=True) for bar in bars]
                 return code, bars if isinstance(bars, list) and bars else None
             except market_feed.MarketDataError:
                 return code, None
@@ -2006,7 +2247,7 @@ def _load_live_stock_panel(
                 continue
             meta = selected.get(code, {})
             name = str(meta.get("name") or CORE_ETF_NAMES.get(code, code))
-            charts[code] = (name, bars, meta)
+            charts[code] = (name, bars, {**meta, "_fetched_day": _now_iso(feed)[:10]})
 
         # 缺历史不能当作持仓跌出排名，也不能在缩小后的股票池上继续计算信号。
         missing = set(codes_to_fetch).union(extra_sorted).difference(charts)
@@ -2018,14 +2259,73 @@ def _load_live_stock_panel(
     return _live_panel(cache_key, build)
 
 
-def _resolve_panel(db, strategy_id: str, pool: str, *, feed: market_feed.MarketFeed, extra_codes: list[str] | None = None) -> _MarketPanel:
+def _core_prices_complete(panel: _MarketPanel, t: int) -> bool:
+    for code in CORE_ETF_NAMES:
+        s = panel.series.get(code)
+        if s is None or not all(px and px > 0 and math.isfinite(px) for px in (s.close[t], s.adj_close[t])):
+            return False
+    return True
+
+
+def _core_warmup_ready(panel: _MarketPanel, t: int) -> bool:
+    if not _core_prices_complete(panel, t):
+        return False
+    return all(bool(panel.series[code].tradable[t]) for code in CORE_ETF_NAMES)
+
+
+def _research_etf_range(panel: _MarketPanel, *, req_start=None, req_end=None) -> tuple[int, int] | None:
+    """按 6 只核心 ETF 共同有效交易日独立起算预热，不借用无关股票历史，且可执行区间不得跨行情空洞。"""
+    if not CORE_ETF_NAMES.keys() <= panel.series.keys():
+        return None
+    ready = [t for t in range(len(panel.dates)) if _core_warmup_ready(panel, t)]
+    if not ready:
+        return None
+    segments: list[list[int]] = [[ready[0]]]
+    for idx in ready[1:]:
+        if idx - segments[-1][-1] - 1 > 5:
+            segments.append([idx])
+        else:
+            segments[-1].append(idx)
+    # 栈顶总是较新的一段。预热期允许短缺口，只计共同可交易日。
+    while segments:
+        seg = segments.pop()
+        warmup = _backtest_start_index(panel, len(seg), require_members=False)
+        if len(seg) < max(60, warmup + 15):
+            continue
+        start_t = seg[warmup]
+        segment_end = seg[-1] + 1
+        end = req_end if req_end is not None else segment_end
+        if req_start is not None and start_t <= req_start <= segment_end + 5:
+            # 显式区间只要求价格完整，不能因末日有已核实的历史停牌而拒绝。
+            if end - req_start >= 15 and all(_core_prices_complete(panel, t) for t in range(req_start, end)):
+                return req_start, end
+            continue
+        if not seg[0] < end <= segment_end:
+            continue
+        gap = next((t for t in range(segment_end - 1, start_t - 1, -1) if not _core_prices_complete(panel, t)), None)
+        if gap is not None:
+            cut = bisect_left(seg, gap)
+            segments.extend((seg[:cut], seg[cut:]))
+            continue
+        if req_start is None and end - start_t >= 15:
+            return start_t, end
+    return None
+
+
+def _has_core_etf_history(panel: _MarketPanel | None) -> bool:
+    return panel is not None and _research_etf_range(panel) is not None
+
+
+def _resolve_panel(
+    db, strategy_id: str, pool: str, *, feed: market_feed.MarketFeed,
+    extra_codes: list[str] | None = None, explicit_etf_range: bool = False,
+) -> _MarketPanel:
     spec = STRATEGY_BY_ID[strategy_id]
     if spec["asset_class"] == "etf" or pool == "etf_core":
         res_panel = _load_research_panel(db)
-        if res_panel is not None and all(
-            (s := res_panel.series.get(c)) is not None and sum(1 for ok in s.tradable if ok) >= 60
-            for c, _, _ in CORE_ETFS
-        ):
+        if explicit_etf_range and res_panel is not None and CORE_ETF_NAMES.keys() <= res_panel.series.keys():
+            return res_panel
+        if _has_core_etf_history(res_panel):
             return res_panel
         return _load_etf_panel(feed)
     if pool in ("hs300", "zz500", "csi800") and not extra_codes:
@@ -2041,6 +2341,8 @@ def normalize_strategy_params(strategy_id: str, raw_params: dict | None = None) 
     spec = STRATEGY_BY_ID[strategy_id]
     defaults = dict(spec["default_params"])
     src = raw_params if isinstance(raw_params, dict) else {}
+    if "financial_filter" in src and type(src["financial_filter"]) is not bool:
+        raise ValueError("参数 financial_filter 须为布尔值")
 
     def _int_param(key: str, lo: int, hi: int) -> int:
         val = src.get(key, defaults.get(key))
@@ -2068,6 +2370,7 @@ def normalize_strategy_params(strategy_id: str, raw_params: dict | None = None) 
         "stop_loss_pct": _float_param("stop_loss_pct", 3.0, 35.0),
         "market_filter": bool(src.get("market_filter", defaults.get("market_filter", False))),
         "industry_cap_pct": 100.0 if spec["asset_class"] == "etf" else _float_param("industry_cap_pct", 15.0, 100.0, fallback=100.0),
+        "financial_filter": False if spec["asset_class"] == "etf" else src.get("financial_filter", defaults.get("financial_filter", False)),
     }
     if strategy_id == "rsrs_timing":
         clean["buy_threshold"] = _float_param("buy_threshold", 0.2, 1.5)
@@ -2156,38 +2459,58 @@ def _is_active36_eligible(s: _Series, t: int) -> bool:
     )
 
 
+def _history_day_error(panel, stocks, t, require_amount):
+    day = panel.dates[t]
+    count = panel.member_counts[t]
+    expected = panel.expected_members
+    if expected == 300 and count != 300:
+        return f"{day} 沪深300历史周名单不完整，无法比较"
+    if abs(count - expected) > 5:
+        return f"{day} {panel.universe_label}不完整（{count}/{expected}），无法比较"
+    benchmark = panel.series.get(panel.bench_code)
+    price = benchmark.adj_close[t] if benchmark is not None else None
+    if price is None or not math.isfinite(price) or price <= 0:
+        return f"{day} 缺少基准收盘价，无法比较"
+    observed = 0
+    for stock in stocks:
+        if not stock.in_universe[t]:
+            continue
+        raw, adj = stock.close[t], stock.adj_close[t]
+        if raw and adj and raw > 0 and adj > 0 and math.isfinite(raw) and math.isfinite(adj):
+            observed += 1
+        if require_amount and _is_active36_eligible(stock, t):
+            amt = stock.amount[t] if stock.amount is not None else None
+            if amt is None or not math.isfinite(amt) or amt <= 0:
+                return f"{day} {stock.code} 缺少有效原始成交额，无法比较"
+    if observed * 10 < count * 9:
+        return f"{day} 有效行情不足九成，无法比较"
+    return None
+
+
 def _check_history_range(panel: _MarketPanel, start: int, end: int, require_amount: bool) -> None:
     """与选股实验室共用完整周名单和最低九成行情覆盖要求，避免把缺失误当空仓。"""
-    benchmark = panel.series.get(panel.bench_code)
     stocks = [s for s in panel.series.values() if not s.is_etf]
-    expected = int(getattr(panel, "expected_members", 300))
     for t in range(start, end):
-        day = panel.dates[t]
-        cnt_t = panel.member_counts[t]
-        if expected == 300:
-            if cnt_t != 300:
-                raise ValueError(f"{day} 沪深300历史周名单不完整，无法比较")
-            min_observed = 270
-        else:
-            if abs(cnt_t - expected) > 5:
-                raise ValueError(f"{day} {panel.universe_label}不完整（{cnt_t}/{expected}），无法比较")
-            min_observed = int(cnt_t * 0.9)
-        price = benchmark.adj_close[t] if benchmark is not None else None
-        if price is None or not math.isfinite(price) or price <= 0:
-            raise ValueError(f"{day} 缺少基准收盘价，无法比较")
-        observed = 0
-        for stock in stocks:
-            if not stock.in_universe[t]:
-                continue
-            raw, adj = stock.close[t], stock.adj_close[t]
-            if raw and adj and raw > 0 and adj > 0 and math.isfinite(raw) and math.isfinite(adj):
-                observed += 1
-            if require_amount and _is_active36_eligible(stock, t):
-                amt = stock.amount[t] if stock.amount is not None else None
-                if amt is None or not math.isfinite(amt) or amt <= 0:
-                    raise ValueError(f"{day} {stock.code} 缺少有效原始成交额，无法比较")
-        if observed < min_observed:
-            raise ValueError(f"{day} 有效行情不足九成，无法比较")
+        error = _history_day_error(panel, stocks, t, require_amount)
+        if error:
+            raise ValueError(error)
+
+
+def _research_stock_span(panel: _MarketPanel) -> dict[str, str] | None:
+    if panel.universe_mode != "pit_weekly" or panel.member_counts is None:
+        return None
+    n = len(panel.dates)
+    warmup = _backtest_start_index(panel, n, require_members=True)
+    stocks = [s for s in panel.series.values() if not s.is_etf]
+    start = warmup
+    span = None
+    # 两种模式共用该区间，与 _check_history_range 共用同一完整周名单与成交额准入门槛。
+    for t in range(warmup, n):
+        if _history_day_error(panel, stocks, t, True):
+            start = t + 1
+        elif t - start + 1 >= 15:
+            span = {"start": panel.dates[start], "end": panel.dates[t]}
+    return span
 
 
 def _active36_codes_at(
@@ -2211,6 +2534,29 @@ def _active36_codes_at(
     return allowed
 
 
+_FINANCIAL_SECTOR_KEYWORDS = ("银行", "保险", "证券", "金融", "资本市场")
+
+
+def _pit_financial_verdict(s: _Series, t: int) -> bool | None:
+    """True 表示触发排雷，False 表示有可判定规则但未触发，None 表示两条规则都缺依据。"""
+    py = s.profit_yoy[t] if (s.profit_yoy is not None and 0 <= t < len(s.profit_yoy)) else None
+    ry = s.revenue_yoy[t] if (s.revenue_yoy is not None and 0 <= t < len(s.revenue_yoy)) else None
+    earnings_known = py is not None and ry is not None
+    if earnings_known and py < -20.0 and ry < -10.0:
+        return True
+    debt = s.debt_ratio[t] if (s.debt_ratio is not None and 0 <= t < len(s.debt_ratio)) else None
+    cfo = s.cfo_to_or[t] if (s.cfo_to_or is not None and 0 <= t < len(s.cfo_to_or)) else None
+    if debt is not None and cfo is not None:
+        ind = _series_industry_at(s, t)
+        if ind is not None and not any(kw in ind for kw in _FINANCIAL_SECTOR_KEYWORDS):
+            return debt > 75.0 and cfo < 0.0
+    return False if earnings_known else None
+
+
+def _fails_pit_financial_guard(s: _Series, t: int) -> bool:
+    return _pit_financial_verdict(s, t) is True
+
+
 def _score_universe_at(
     panel: _MarketPanel,
     t: int,
@@ -2219,8 +2565,15 @@ def _score_universe_at(
     *,
     prev_regime: str = "risk_on",
     allowed_codes: set[str] | None = None,
+    excluded_codes: set[str] | frozenset[str] = frozenset(),
+    excluded_counter: list[int] | None = None,
+    fin_eval_stats: list[int] | None = None,
 ) -> tuple[str, str, list[dict]]:
     """严格基于截至第 t 个交易日收盘的已知数据，计算当日择时状态与候选目标排序。"""
+    if t == len(panel.dates) - 1:
+        error = _decision_bar_error(panel, strategy_id, panel.dates[t])
+        if error:
+            raise market_feed.MarketDataError(error)
     regime, regime_note = _evaluate_regime_at(panel, t, strategy_id, params, prev_regime=prev_regime)
     if regime == "risk_off" and strategy_id != "etf_rotation":
         return regime, regime_note, []
@@ -2231,7 +2584,7 @@ def _score_universe_at(
         target_vol = 0.15
         single_cap = float(params.get("single_cap_pct", 55.0)) / 100.0
         for code, default_name, role in CORE_ETFS:
-            if code == SAFE_HAVEN_ETF:
+            if code == SAFE_HAVEN_ETF or code in excluded_codes:
                 continue
             s = panel.series.get(code)
             if s is None or not s.tradable[t]:
@@ -2334,6 +2687,22 @@ def _score_universe_at(
         elif code not in allowed_codes:
             continue
         tradable_stocks.append(s)
+
+    if params.get("financial_filter") and tradable_stocks:
+        kept_stocks: list[_Series] = []
+        fin_excl = 0
+        for s in tradable_stocks:
+            verdict = _pit_financial_verdict(s, t)
+            if fin_eval_stats is not None:
+                fin_eval_stats[0] += 1
+                fin_eval_stats[1] += int(verdict is not None)
+            if verdict is True:
+                fin_excl += 1
+                continue
+            kept_stocks.append(s)
+        if excluded_counter is not None:
+            excluded_counter[0] += fin_excl
+        tradable_stocks = kept_stocks
 
     if not tradable_stocks:
         return regime, regime_note, []
@@ -2720,22 +3089,49 @@ def _score_universe_at(
     return regime, regime_note, scored
 
 
-def _can_fill_at_open(s: _Series, t: int, day: str, side: str) -> tuple[bool, str]:
+def _valid_open_price(code, raw_open, prev_close, lim_dn, lim_up, day) -> bool:
+    """只检验开盘印记及其双边界。触板仍由订单方向决定能否成交。"""
+    if (type(raw_open) not in (int, float) or not 0 < raw_open <= 1e6
+            or round(raw_open, workbench_v2._price_decimals(code)) != raw_open):
+        return False
+    dn, up = market_feed.calc_price_limits(code, _clean_finite(prev_close), day=day)
+    if not dn or not up:
+        dn, up = _clean_finite(lim_dn), _clean_finite(lim_up)
+    if dn is None or up is None or not 0 < dn <= up:
+        return True
+    return dn - 1e-6 <= raw_open <= up + 1e-6
+
+
+def _series_open_limits(s: _Series, t: int, day: str):
+    return market_feed.calc_price_limits(s.code, _clean_finite(s.prev_close[t]), is_st=s.is_st[t], day=day)
+
+
+def _classify_open_fill(s: _Series, t: int, day: str, side: str) -> tuple[str, str]:
     """只使用开盘时有效的交易状态、当日开盘价及涨跌停依据。"""
-    status = s.tradable if s.open_tradable is None else s.open_tradable
-    if not status[t]:
-        return False, "停牌或不可交易"
     raw_open = s.open[t]
-    if any(v is None or not math.isfinite(v) or v <= 0 for v in (raw_open, s.adj_open[t])):
-        return False, "缺少开盘或份额换算依据"
-    limit_down, limit_up = market_feed.calc_price_limits(s.code, s.prev_close[t], is_st=s.is_st[t], day=day)
-    if limit_up is None or limit_down is None:
-        return False, "缺少涨跌停价依据"
+    limit_down, limit_up = _series_open_limits(s, t, day)
+    if not _valid_open_price(s.code, raw_open, None, limit_down, limit_up, day):
+        return "unknown", "缺少开盘或份额换算依据"
+    open_state = s.open_tradable[t] if s.open_tradable is not None else s.tradable[t]
+    if type(open_state) is not bool:
+        return "unknown", "缺少开盘交易状态"
+    if not open_state:
+        return "rejected", "停牌或不可交易"
+    if limit_up is None or limit_down is None or limit_up <= 0 or limit_down <= 0:
+        return "unknown", "缺少涨跌停价依据"
     if side == "buy" and raw_open >= limit_up:
-        return False, "开盘触及涨停无法买入"
+        return "rejected", "开盘触及涨停无法买入"
     if side == "sell" and raw_open <= limit_down:
-        return False, "开盘触及跌停无法卖出"
-    return True, ""
+        return "rejected", "开盘触及跌停无法卖出"
+    adj_open = s.adj_open[t]
+    if adj_open is None or not math.isfinite(adj_open) or adj_open <= 0:
+        return "unknown", "缺少开盘或份额换算依据"
+    return "fillable", ""
+
+
+def _can_fill_at_open(s: _Series, t: int, day: str, side: str) -> tuple[bool, str]:
+    state, reason = _classify_open_fill(s, t, day, side)
+    return state == "fillable", reason
 
 
 def _downsample_curve(points: list[dict], max_points: int = 240) -> list[dict]:
@@ -2764,6 +3160,179 @@ def _clone_backtest_result(bt: dict) -> dict:
     return cloned
 
 
+def _backtest_start_index(panel: _MarketPanel, n_days: int, *, require_members: bool) -> int:
+    warmup = 62 if n_days >= 120 else max(22, n_days // 4)
+    if not require_members:
+        return warmup
+    first = next((i for i, count in enumerate(panel.member_counts or ()) if count > 0), n_days)
+    return max(warmup, first)
+
+
+def _bot_close_actions(db, bot_id, panel, actions_by_code, day):
+    # 行情源可能只返回最近一页，开盘已经入账的事件不能在收盘评分时消失。
+    events = {code: list(acts) for code, acts in actions_by_code.items()}
+    for row in db.execute(
+        """SELECT code, ex_date, bonus_per_10, cash_per_10 FROM v2_corp_actions_applied
+           WHERE scope_key=? AND ex_date BETWEEN ? AND ?""",
+        (f"bot:{bot_id}", panel.dates[0], day),
+    ):
+        events.setdefault(row["code"], []).append(dict(
+            ex_date=row["ex_date"], bonus_share_per_10=row["bonus_per_10"], cash_div_per_10=row["cash_per_10"],
+        ))
+    return {code: workbench_v2._normalize_code_actions(acts) for code, acts in events.items()}
+
+
+def _with_close_actions(panel, actions_by_code, day):
+    actions = {(c, day): a for c, acts in actions_by_code.items() for a in acts if a["ex_date"] == day}
+    return replace(panel, close_actions=actions) if actions else panel
+
+
+def _with_verified_etf_history(
+    panel: _MarketPanel, actions_by_code: dict[str, list[dict]], *, db=None, bot_id=None,
+) -> _MarketPanel:
+    """仅为明确未复权的 ETF 图表补连续指标。从除权日起累乘因子，保留此前信号与成交原价。"""
+    if panel.data_source in ("research_sqlite", "research_pg"):
+        return panel
+    if db is not None and bot_id is not None:
+        actions_by_code = _bot_close_actions(db, bot_id, panel, actions_by_code, panel.dates[-1])
+    overlay = {}
+    for code, actions in actions_by_code.items():
+        s = panel.series.get(code)
+        if not actions or s is None or not s.is_etf or s.open_evidence is None:
+            continue
+        factors = {}
+        for act in actions:
+            idx = panel.date_idx.get(act["ex_date"])
+            if not idx or s.open_evidence[idx - 1] != "raw" or s.open_evidence[idx] != "raw":
+                continue
+            prior = s.close[idx - 1]
+            if prior is None or prior <= 0 or prior != s.adj_close[idx - 1] or s.close[idx] != s.adj_close[idx]:
+                continue
+            ref = workbench_v2._ex_right_price(prior, act["bonus_share_per_10"], act["cash_div_per_10"], 3)
+            if ref != prior:
+                factors[idx] = prior / ref
+        if not factors:
+            continue
+        clone = _clone_series_with_universe(s, s.in_universe)
+        clone.prev_close = list(s.prev_close)
+        for idx, scale in factors.items():
+            if s.prev_close[idx] in (None, s.close[idx - 1]):
+                clone.prev_close[idx] = round(s.close[idx - 1] / scale, 3)
+        factor = 1.0
+        scales = []
+        for i in range(len(panel.dates)):
+            factor *= factors.get(i, 1.0)
+            scales.append(factor)
+        for key in ("adj_open", "adj_close", "adj_high", "adj_low"):
+            setattr(clone, key, [px * scale if px is not None else None
+                                 for px, scale in zip(getattr(s, key), scales, strict=True)])
+        _build_series_prefixes(clone)
+        overlay[code] = clone
+    return _with_series_overrides(panel, overlay)
+
+
+def _raw_ledger_supported(panel, s, start, end, actions, *, through=None) -> bool:
+    """按时间顺序证明原价与份额账本一致。已发生的权益不允许被未来行情撤销。"""
+    if s.open_evidence is None:
+        return False
+    by_day = {a["ex_date"]: a for a in actions}
+    for ex in by_day:
+        if panel.dates[start] <= ex <= panel.dates[end - 1] and ex not in panel.date_idx:
+            raise market_feed.MarketDataError(f"{s.code} {ex} 缺少除权日行情，无法核实权益")
+    last_valid = None
+    if start > 0 and s.open_evidence[start - 1] == "raw" and (s.close[start - 1] or 0) > 0:
+        last_valid = start - 1
+    applied = False
+    for k in range(start, end):
+        day = panel.dates[k]
+        cur = s.close[k]
+        act = by_day.get(day)
+        reason = None
+        if s.open_evidence[k] != "raw" and (cur is not None or s.open[k] is not None or applied):
+            reason = "行情不再是原始价格"
+        elif through is not None and through < day:
+            reason = "权益覆盖已截止"
+        elif last_valid is not None and cur and cur > 0:
+            prior, prev = s.close[last_valid], s.prev_close[k]
+            a0, a1 = s.adj_close[last_valid], s.adj_close[k]
+            ref = prior
+            if act:
+                ref = workbench_v2._ex_right_price(
+                    prior, act["bonus_share_per_10"], act["cash_div_per_10"], workbench_v2._price_decimals(s.code),
+                )
+            # 普通 raw 图表的复权价只是原价副本，不能把它当作独立复权证据。
+            copied = panel.data_source not in ("research_sqlite", "research_pg") and a0 == prior and a1 == cur
+            dn, up = market_feed.calc_price_limits(s.code, ref, is_st=s.is_st[k], day=day)
+            tolerance = 0.002 if s.is_etf else 0.02
+            if prev and not (copied and prev == prior) and abs(_price_delta(prev, ref)) > tolerance:
+                reason = "昨收与权益折算不符"
+            elif a0 and a1 and not copied and abs(_price_delta(a0 * cur / a1, ref)) > tolerance:
+                reason = "价格因子跳变缺少对应权益"
+            elif dn and up and not dn - 1e-6 <= cur <= up + 1e-6:
+                reason = "价格跳变与权益折算不符"
+            if reason and (act or copied):
+                raise market_feed.MarketDataError(f"{s.code} {day} {reason}，无法核实权益")
+        if reason:
+            if applied:
+                raise market_feed.MarketDataError(f"{s.code} {day} {reason}，无法连续回放已核实的份额账本")
+            return False
+        if act:
+            if last_valid is None or not cur or cur <= 0:
+                raise market_feed.MarketDataError(f"{s.code} {day} 缺少权益折算当日或此前价格依据")
+            applied = True
+        if cur and cur > 0:
+            last_valid = k
+    return True
+
+
+def _check_raw_etf_fallback(panel, s, start, end):
+    """无明细时只能依赖真实连续序列，隔夜除权折算跳变不得靠复制原价掩盖。"""
+    if not s.open_evidence:
+        return
+    last_valid = None
+    for k in range(end):
+        cur = s.close[k]
+        if not cur or cur <= 0:
+            continue
+        if (k >= start and last_valid is not None and s.open_evidence[k] == "raw"
+                and s.open_evidence[last_valid] == "raw" and cur == s.adj_close[k]
+                and s.close[last_valid] == s.adj_close[last_valid]):
+            day = panel.dates[k]
+            prior = s.close[last_valid]
+            prev = s.prev_close[k]
+            op = s.open[k]
+            dn, up = market_feed.calc_price_limits(s.code, prior, day=day)
+            prev_gap = bool(prev and dn and up and not dn - 1e-6 <= prev <= up + 1e-6)
+            open_gap = bool(op and dn and up and not dn - 1e-6 <= op <= up + 1e-6)
+            close_only_gap = bool(not prev and not op and dn and up and not dn - 1e-6 <= cur <= up + 1e-6)
+            if prev_gap or open_gap or close_only_gap:
+                raise market_feed.MarketDataError(f"{s.code} {day} 原价跳变缺少可核实权益或独立复权行情")
+        # 单根盘中冲击不否定开盘印记，但异常收盘不能成为次日核验基准。
+        if s.open_evidence[k] == "raw" and cur == s.adj_close[k]:
+            base = s.prev_close[k] or s.open[k]
+            if base and base > 0:
+                dn, up = market_feed.calc_price_limits(s.code, base, day=panel.dates[k])
+                if dn and up and not dn - 1e-6 <= cur <= up + 1e-6:
+                    continue
+        last_valid = k
+
+
+class _EventsThrough:
+    """在预取器合并同日公告之前截断，截止日之后的冲突不能改变历史结果。"""
+
+    def __init__(self, feed, day):
+        self.feed = feed
+        self.day = day
+
+    def stock_events(self, code):
+        result = self.feed.stock_events(code)
+        if not isinstance(result, dict) or not isinstance(result.get("corporate_actions"), list):
+            return result
+        acts = [a for a in result["corporate_actions"]
+                if not isinstance(a, dict) or not _valid_stamp(a.get("ex_date")) or a["ex_date"] <= self.day]
+        return dict(result, corporate_actions=acts)
+
+
 def run_portfolio_backtest(
     db,
     strategy_id: str,
@@ -2780,6 +3349,10 @@ def run_portfolio_backtest(
     universe_mode: str | None = None,
     include_stress: bool = False,
     _study=None,
+    _verified_actions=None,
+    _panel: _MarketPanel | None = None,
+    _pit_panel: _MarketPanel | None = None,
+    _close_summaries: dict[str, _CloseSummary] | None = None,
 ) -> dict:
     """T 日收盘冻结权重、次日开盘撮合。保留默认万五滑点，零滑点用于与自动模拟同口径核对。"""
     if type(slippage_bps) not in (float, int) or not 0 <= slippage_bps < 10_000:
@@ -2807,17 +3380,10 @@ def run_portfolio_backtest(
         raise ValueError("回测初始资金须在 1万–1亿元之间")
 
     clean_start_date: str | None = None
-    if start_date is not None:
-        if not isinstance(start_date, str):
+    if start_date is not None and start_date != "":
+        if not isinstance(start_date, str) or not _valid_stamp(start_date.strip()):
             raise ValueError("回测起始日期格式须为 YYYY-MM-DD")
-        sd_txt = start_date.strip()
-        if sd_txt:
-            try:
-                if len(sd_txt) != 10 or date.fromisoformat(sd_txt).isoformat() != sd_txt:
-                    raise ValueError
-            except ValueError as exc:
-                raise ValueError("回测起始日期格式须为 YYYY-MM-DD") from exc
-            clean_start_date = sd_txt
+        clean_start_date = start_date.strip()
 
     clean_end_date: str | None = None
     if end_date is not None and str(end_date).strip():
@@ -2832,22 +3398,52 @@ def run_portfolio_backtest(
     if clean_start_date is not None and clean_end_date is not None and clean_start_date > clean_end_date:
         raise ValueError("回测起始日期不能晚于截止日期")
 
-    if explicit_pit_mode:
-        panel = _load_research_panel(db, pool=eff_pool)
-        if panel is None or panel.universe_mode != "pit_weekly" or panel.member_counts is None:
-            raise ValueError(f"{universe_mode} 回测需要本地完整{POOL_LABELS[eff_pool]}历史周名单研究面板，不支持联网回退")
+    is_etf_strat = spec["asset_class"] == "etf" or eff_pool == "etf_core"
+    # 权益接口仅核验固定 ETF 池。研究面板可能还包含数百只无关股票。
+    if _verified_actions is not None:
+        verified_bt_actions = _verified_actions
+        coverage_by_code = dict.fromkeys(verified_bt_actions, (None, None))
+    elif feed is not None and not _study and is_etf_strat:
+        verified_bt_actions, coverage_by_code = workbench_v2.prefetch_corporate_actions_with_coverage(
+            list(CORE_ETF_NAMES), feed=_EventsThrough(feed, clean_end_date) if clean_end_date else feed,
+        )
     else:
-        feed = feed or market_feed.default_feed()
-        panel = _study.panel if _study else _resolve_panel(db, strategy_id, eff_pool, feed=feed)
+        verified_bt_actions, coverage_by_code = {}, {}
+    cache_epoch = _CACHE_EPOCH
+    if _panel is not None:
+        panel = _panel
+    elif explicit_pit_mode:
+        panel = _load_research_panel(db, pool=eff_pool)
+    elif _study:
+        panel = _study.panel
+    else:
+        live_feed = feed if feed is not None else market_feed.default_feed()
+        panel = _resolve_panel(
+            db, strategy_id, eff_pool, feed=live_feed,
+            explicit_etf_range=is_etf_strat and bool(clean_start_date or clean_end_date),
+        )
+        if panel.data_source not in ("research_sqlite", "research_pg"):
+            panel = _aligned_backtest_panel(
+                live_feed, panel, db=db, strategy_id=strategy_id, pool=eff_pool, actions=verified_bt_actions,
+            )
+    if explicit_pit_mode and (panel is None or panel.universe_mode != "pit_weekly" or panel.member_counts is None):
+        raise ValueError(f"{universe_mode} 回测需要本地完整{POOL_LABELS[eff_pool]}历史周名单研究面板，不支持联网回退")
+    base_panel = panel
     rank = _study.rank if _study else _score_universe_at
     eff_n_days = bisect_right(panel.dates, clean_end_date) if clean_end_date is not None else len(panel.dates)
-    warmup = 62 if eff_n_days >= 120 else max(22, eff_n_days // 4)
-    start_t = warmup
-    is_etf_strat = spec["asset_class"] == "etf" or eff_pool == "etf_core"
-    if (explicit_pit_mode or (is_etf_strat and panel.data_source in ("research_sqlite", "research_pg"))) and panel.member_counts is not None:
-        # 研究库开头可能只有指标预热数据；显式周名单与跨资产 ETF 三年研究统一从有效区间首日开始。
-        first_pit = next((i for i in range(eff_n_days) if panel.member_counts[i] > 0), eff_n_days)
-        start_t = max(start_t, first_pit)
+
+    research = panel.data_source in ("research_sqlite", "research_pg")
+    # 预热期取自同一面板，延长截止日不能把已经成交的日期变成预热期。
+    if is_etf_strat and research:
+        span = _research_etf_range(
+            panel, req_start=bisect_left(panel.dates, clean_start_date) if clean_start_date else None,
+            req_end=eff_n_days if clean_start_date or clean_end_date else None,
+        )
+        if span is None:
+            raise _ShortHistory("核心 ETF 共同有效交易日不足，无法完成组合回测")
+        start_t, eff_n_days = span
+    else:
+        start_t = _backtest_start_index(panel, len(panel.dates), require_members=explicit_pit_mode)
     if clean_start_date is not None:
         start_t = max(start_t, bisect_left(panel.dates, clean_start_date))
     if type(lookback_days) is int and lookback_days >= 40:
@@ -2858,8 +3454,52 @@ def run_portfolio_backtest(
         raise _ShortHistory("历史交易日不足，无法完成组合回测")
 
     end_day_key = panel.dates[eff_n_days - 1] if eff_n_days > 0 else ""
+    if _close_summaries is not None and not research:
+        idx = eff_n_days - 1
+        _close_summaries[strategy_id] = (end_day_key, {
+            c: (s.close[idx], bool(s.tradable[idx]) and (_clean_finite(s.volume[idx]) or 0) > 0,
+                c in panel.confirmed_suspensions) for c, s in panel.series.items()
+        })
+
+    actions_at: dict[int, list[tuple[str, dict]]] = {}
+    exact_actions: dict[str, list[dict]] = {}
+    registrations_at: dict[int, list[tuple[str, str]]] = {}
+    action_key = []
+    for code in sorted(verified_bt_actions):
+        series = panel.series.get(code)
+        if (series is None or series.is_etf != is_etf_strat or code not in coverage_by_code
+                or (is_etf_strat and code not in CORE_ETF_NAMES)):
+            continue
+        first, last = coverage_by_code[code]
+        if first is not None and first > panel.dates[start_t]:
+            continue
+        acts = workbench_v2._normalize_code_actions(
+            [a for a in verified_bt_actions[code] if a["ex_date"] <= end_day_key]
+        )
+        if not _raw_ledger_supported(panel, series, start_t, eff_n_days, acts, through=last):
+            continue
+        # 已核实的空区间同样有资格，不能由未来第一条事件决定建仓口径。
+        exact_actions[code] = acts
+        action_key.append((code, tuple(
+            (a["ex_date"], a["bonus_share_per_10"], a["cash_div_per_10"], a.get("record_date"),
+             "record_date" in a, "pay_date" in a, a.get("pay_date"), "share_listing_date" in a, a.get("share_listing_date"),
+             "progress" in a, a.get("progress"))
+            for a in acts
+        )))
+        for act in acts:
+            if act["ex_date"] > panel.dates[start_t]:
+                actions_at.setdefault(bisect_left(panel.dates, act["ex_date"]), []).append((code, act))
+                record = act.get("record_date")
+                if record and record < act["ex_date"]:
+                    reg_t = bisect_right(panel.dates, record) - 1
+                    registrations_at.setdefault(reg_t, []).append((code, act["ex_date"]))
+    pit_panel = _pit_panel
+    if (_panel is None and not (_study or research or is_etf_strat)
+            and (clean_params["financial_filter"] or clean_params["industry_cap_pct"] < 99.99)):
+        pit_panel = _load_research_panel(db)
     bt_cache_key = (
         panel.panel_seq,
+        tuple(sorted(panel.confirmed_suspensions)),
         end_day_key,
         strategy_id,
         eff_pool,
@@ -2871,6 +3511,8 @@ def run_portfolio_backtest(
         bool(include_stress),
         start_t,
         eff_n_days,
+        pit_panel.panel_seq if pit_panel is not None else None,
+        tuple(action_key),
     )
     with _BACKTEST_LOCK:
         bt_hit = None if _study else _BACKTEST_CACHE.get(bt_cache_key)
@@ -2879,9 +3521,18 @@ def run_portfolio_backtest(
 
     if explicit_pit_mode:
         _check_history_range(panel, start_t, eff_n_days, active36_mode)
+    if is_etf_strat and not research:
+        for code in sorted(CORE_ETF_NAMES.keys() - exact_actions.keys()):
+            _check_raw_etf_fallback(panel, panel.series[code], start_t, eff_n_days)
+        if exact_actions:
+            panel = _with_verified_etf_history(panel, exact_actions)
 
     cash = init_cash
     positions: dict[str, dict] = {}
+    receivable_fen: dict[str | None, int] = {}
+    unlisted: list[tuple[str | None, str, dict]] = []
+    registered_qty: dict[tuple[str, str], int] = {}
+    has_postings = False
     # 收盘只留权重，目标金额必须按次日开盘组合权益重算。
     pending_sells: dict[str, str] = {}
     pending_trims: dict[str, tuple[float, str]] = {}
@@ -2896,6 +3547,8 @@ def run_portfolio_backtest(
     industry_cap = float(clean_params["industry_cap_pct"]) / 100.0
     stop_loss_ratio = float(clean_params["stop_loss_pct"]) / 100.0
     ind_cap_hits = 0
+    fin_guard_hits_box = [0]
+    fin_eval_stats = [0, 0]
     rank_buffer = (
         int(round(max_pos * 1.8))
         if strategy_id in ("low_vol_value", "multifactor_core", "adaptive_alpha")
@@ -2928,14 +3581,130 @@ def run_portfolio_backtest(
             return workbench_v2.calc_trade_fee(code, side, amount)
         return workbench_v2.ledger_fee(code, side, amount, day)
 
+    def post_dividend(act, day, dividend):
+        nonlocal cash
+        pay_day = act.get("pay_date") or None
+        unknown = pay_day is None and ("pay_date" in act or "record_date" in act or "progress" in act)
+        if dividend > 0 and (unknown or (pay_day and pay_day > day)):
+            receivable_fen[pay_day] = receivable_fen.get(pay_day, 0) + round(dividend * 100)
+        else:
+            cash = round(cash + dividend, 2)
+
+    def settle_actions(t: int, day: str) -> None:
+        nonlocal cash, has_postings
+        # 登记后独立于持仓存续，卖空原仓也不丢失待发股息。
+        for pay_day in [d for d in receivable_fen if d is not None and d <= day]:
+            cash = (round(cash * 100) + receivable_fen.pop(pay_day)) / 100
+        for listing, code, lot in unlisted[:]:
+            if listing is None or listing > day:
+                continue
+            unlisted.remove((listing, code, lot))
+            pos = positions.get(code)
+            if pos is None:
+                positions[code] = lot
+            else:
+                pos["qty"] += lot["qty"]
+                pos["cost_basis"] += lot["cost_basis"]
+                pos["avg_raw_cost"] = pos["cost_basis"] / pos["qty"]
+                pos["highest_raw"] = max(pos["highest_raw"], lot["highest_raw"])
+        for code, act in actions_at.get(t, ()):
+            pos = positions.get(code)
+            record = act.get("record_date")
+            if record and record < act["ex_date"]:
+                base = registered_qty.get((code, day), 0)
+            else:
+                base = pos["qty"] if pos and pos["opened_t"] < t else 0
+            if not base:
+                continue
+            listing = act.get("share_listing_date")
+            legacy_direct = "record_date" not in act and "share_listing_date" not in act and "progress" not in act
+            pending = listing > day if listing else not legacy_direct
+            if pos is None:
+                # 原仓成本已随卖出结清，登记份额仍独立享有派息和送股。
+                bonus, cash_div = act["bonus_share_per_10"], act["cash_div_per_10"]
+                delta = workbench_v2._quant_adjusted_qty(code, day, base, bonus) - base
+                if delta < 0:
+                    raise market_feed.MarketDataError(f"{code} {day} 登记后库存不足以完成折算")
+                if delta:
+                    sale = next((tr for tr in trades if tr["code"] == code and tr["side"] == "sell"
+                                 and tr["trade_date"] > record), None)
+                    if sale is None:
+                        raise market_feed.MarketDataError(f"{code} {day} 缺少登记后卖出依据")
+                    high = workbench_v2._ex_right_price(sale["price"], bonus, cash_div, workbench_v2._price_decimals(code))
+                    lot = dict(exact_ledger=True, qty=delta, cost_basis=0.0, avg_raw_cost=0.0, highest_raw=high,
+                               opened_t=t, acquired_t=panel.date_idx[sale["trade_date"]], last_mark=high, stop_price=None)
+                    if pending:
+                        unlisted.append((listing, code, lot))
+                    else:
+                        positions[code] = lot
+                post_dividend(act, day, round(base * cash_div / 10, 2))
+                has_postings = True
+                continue
+            terms = workbench_v2._quant_ex_right_terms(
+                code, act, base, pos["avg_raw_cost"], pos["highest_raw"], pos["stop_price"],
+            )
+            if terms is None:
+                continue
+            has_postings = True
+            qty, avg, high, stop, dividend = terms
+            delta = qty - base
+            qty = pos["qty"] + delta
+            if qty <= 0:
+                raise market_feed.MarketDataError(f"{code} {day} 登记后库存不足以完成折算")
+            if base != pos["qty"]:
+                avg = max(0.0001, (pos["cost_basis"] - dividend) / qty)
+            locked = delta if delta > 0 and pending else 0
+            qty -= locked
+            pos.update(qty=qty, cost_basis=avg * qty, avg_raw_cost=avg, highest_raw=high, stop_price=stop)
+            pos["last_mark"] = workbench_v2._ex_right_price(
+                pos["last_mark"], act["bonus_share_per_10"], act["cash_div_per_10"],
+                workbench_v2._price_decimals(code),
+            )
+            if locked:
+                # 独立保存待上市批次，即使可卖仓位先清空，也不丢失成本或份额。
+                unlisted.append((listing, code, dict(pos, qty=locked, cost_basis=avg * locked)))
+            post_dividend(act, day, dividend)
+
+    def position_units(pos: dict) -> float:
+        return pos["qty"] if pos["exact_ledger"] else pos["adj_units"]
+
+    def opening_value_fen(s: _Series, pos: dict, t: int) -> int | None:
+        raw_open = s.open[t]
+        open_state = s.open_tradable[t] if s.open_tradable is not None else s.tradable[t]
+        day = panel.dates[t]
+        dn, up = _series_open_limits(s, t, day)
+        if type(open_state) is not bool or not _valid_open_price(s.code, raw_open, None, dn, up, day):
+            return None
+        mark = raw_open if pos["exact_ledger"] else s.adj_open[t]
+        if mark is None or not math.isfinite(mark) or mark <= 0:
+            return None
+        return round(position_units(pos) * mark * 100)
+
     def opening_equity_fen(t: int) -> int | None:
         # 缺少任一持仓的开盘依据，不得借用当日收盘、前一日市值或申报成本。
         equity_fen = round(cash * 100)
         for code, pos in positions.items():
-            mark = panel.series[code].adj_open[t]
-            if mark is None or not math.isfinite(mark) or mark <= 0:
+            value = opening_value_fen(panel.series[code], pos, t)
+            if value is None:
                 return None
-            equity_fen += round(pos["adj_units"] * mark * 100)
+            equity_fen += value
+        return equity_fen
+
+    incomplete_open_evidence = False
+    last_day_blocked = False
+
+    def order_equity_fen(s: _Series, t: int, side: str) -> int | None:
+        # 缺证据的前序单保留现金和席位优先权，明确拒绝的订单不阻塞后序单。
+        nonlocal day_blocked, incomplete_open_evidence
+        if day_blocked:
+            return None
+        state, _ = _classify_open_fill(s, t, panel.dates[t], side)
+        if state == "rejected":
+            return None
+        equity_fen = opening_equity_fen(t) if state == "fillable" else None
+        if equity_fen is None:
+            day_blocked = True
+            incomplete_open_evidence = True
         return equity_fen
 
     def opening_evidence(s: _Series, t: int) -> str:
@@ -2949,7 +3718,13 @@ def run_portfolio_backtest(
         if close is not None and _round_buy_qty(code, equity * weight, close):
             pending_buys.append((code, weight, reason, atr))
 
-    def score_at(day_t: int) -> tuple[str, str, list[dict]]:
+    def score_at(
+        day_t: int,
+        *,
+        excluded_codes: set[str] | frozenset[str] = frozenset(),
+        count_fin: bool = False,
+    ) -> tuple[str, str, list[dict]]:
+        counter = fin_guard_hits_box if count_fin else None
         if active36_mode:
             return _score_universe_at(
                 panel,
@@ -2958,30 +3733,53 @@ def run_portfolio_backtest(
                 clean_params,
                 prev_regime=regime,
                 allowed_codes=_active36_codes_at(panel, day_t, set(positions.keys())),
+                excluded_codes=excluded_codes,
+                excluded_counter=counter,
+                fin_eval_stats=fin_eval_stats if count_fin else None,
             )
-        return rank(panel, day_t, strategy_id, clean_params, prev_regime=regime)
+        if _study:
+            return rank(panel, day_t, strategy_id, clean_params, prev_regime=regime)
+        return _score_universe_at(
+            panel,
+            day_t,
+            strategy_id,
+            clean_params,
+            prev_regime=regime,
+            excluded_codes=excluded_codes,
+            excluded_counter=counter,
+            fin_eval_stats=fin_eval_stats if count_fin else None,
+        )
 
     for t in range(start_t, eff_n_days):
         day = panel.dates[t]
         signal_day = panel.dates[t - 1] if t > 0 else day
 
         # Step 1：第 t 日开盘按真实规则撮合 T-1 日排队委托（先卖后买）
+        day_blocked = False
+        if t in actions_at or receivable_fen or unlisted:
+            settle_actions(t, day)
         if pending_sells:
             for code, reason in pending_sells.items():
                 pos = positions[code]
-                if pos["acquired_t"] >= t or opening_equity_fen(t) is None:
-                    continue
                 s = panel.series[code]
-                ok, _ = _can_fill_at_open(s, t, day, "sell")
-                if not ok:
+                if pos["acquired_t"] >= t or order_equity_fen(s, t, "sell") is None:
                     continue
-                adj_sell_p = float(s.adj_open[t]) * (1.0 - slip)
                 raw_sell_p = float(s.open[t]) * (1.0 - slip)
-                amount = round(pos["adj_units"] * adj_sell_p, 2)
+                if pos["exact_ledger"]:
+                    display_qty = pos["qty"]
+                    amount = round(raw_sell_p * display_qty * 100) / 100
+                else:
+                    adj_sell_p = float(s.adj_open[t]) * (1.0 - slip)
+                    amount = round(pos["adj_units"] * adj_sell_p, 2)
+                    display_qty = max(1, int(round(amount / raw_sell_p)))
                 fee = simulation_fee(code, "sell", amount, day)
-                cash += amount - fee
-                pnl = amount - fee - pos["cost_basis"]
-                display_qty = max(1, int(round(amount / raw_sell_p)))
+                if pos["exact_ledger"]:
+                    net_fen = round(amount * 100) - round(fee * 100)
+                    cash = (round(cash * 100) + net_fen) / 100
+                    pnl = (net_fen - round(pos["cost_basis"] * 100)) / 100
+                else:
+                    cash += amount - fee
+                    pnl = amount - fee - pos["cost_basis"]
                 total_traded_notional += amount
                 total_closed += 1
                 if pnl > 0.0:
@@ -3001,7 +3799,7 @@ def run_portfolio_backtest(
                         "amount": amount,
                         "open_price": s.open[t],
                         "open_evidence": opening_evidence(s, t),
-                        "budget_fen": round(pos["adj_units"] * s.adj_open[t] * 100),
+                        "budget_fen": opening_value_fen(s, pos, t),
                         "cash_after_fen": round(cash * 100),
                         "fee": fee,
                         "pnl": round(pnl, 2),
@@ -3017,35 +3815,37 @@ def run_portfolio_backtest(
                 pos = positions.get(code)
                 if pos is None or pos["acquired_t"] >= t:
                     continue
-                s = panel.series.get(code)
-                if s is None:
-                    continue
-                ok, _ = _can_fill_at_open(s, t, day, "sell")
-                if not ok:
+                s = panel.series[code]
+                eq_fen = order_equity_fen(s, t, "sell")
+                if eq_fen is None:
                     continue
                 adj_sell_p = float(s.adj_open[t]) * (1.0 - slip)
                 raw_sell_p = float(s.open[t]) * (1.0 - slip)
-                eq_fen = opening_equity_fen(t)
-                if eq_fen is None:
-                    continue
-                value_fen = round(pos["adj_units"] * s.adj_open[t] * 100)
+                value_fen = opening_value_fen(s, pos, t)
                 trim_fen = value_fen - int(eq_fen * Decimal(str(weight)))
                 if trim_fen * 100 <= eq_fen * 8:
                     continue
                 sell_qty = _round_buy_qty(code, trim_fen * 10, round(s.open[t] * 1000))
-                available = round(pos["adj_units"] * adj_sell_p / raw_sell_p)
+                available = pos["qty"] if pos["exact_ledger"] else round(pos["adj_units"] * adj_sell_p / raw_sell_p)
                 if not 0 < sell_qty < available:
                     continue
-                sell_amount = round(sell_qty * raw_sell_p, 2)
-                frac = sell_qty / available
+                sell_amount = (round(raw_sell_p * sell_qty * 100) / 100 if pos["exact_ledger"]
+                               else round(sell_qty * raw_sell_p, 2))
                 fee = simulation_fee(code, "sell", sell_amount, day)
                 cost_part = workbench_v2._prorate_cents(round(pos["cost_basis"] * 100), sell_qty, available) / 100
                 pnl = sell_amount - fee - cost_part
                 cash += sell_amount - fee
-                pos["adj_units"] *= 1.0 - frac
                 pos["cost_basis"] -= cost_part
-                pos["avg_adj_cost"] = pos["cost_basis"] / pos["adj_units"] if pos["adj_units"] > 0.0 else pos["avg_adj_cost"]
-                pos["qty"] = max(1, int(round((pos["adj_units"] * adj_sell_p) / raw_sell_p)))
+                if pos["exact_ledger"]:
+                    cash = round(cash, 2)
+                    pnl = round(pnl, 2)
+                    pos["qty"] -= sell_qty
+                    pos["cost_basis"] = round(pos["cost_basis"], 2)
+                    pos["avg_raw_cost"] = pos["cost_basis"] / pos["qty"]
+                else:
+                    pos["adj_units"] *= 1.0 - sell_qty / available
+                    pos["avg_adj_cost"] = pos["cost_basis"] / pos["adj_units"]
+                    pos["qty"] = max(1, int(round((pos["adj_units"] * adj_sell_p) / raw_sell_p)))
                 total_traded_notional += sell_amount
                 total_closed += 1
                 if pnl > 0.0:
@@ -3076,6 +3876,10 @@ def run_portfolio_backtest(
 
         if pending_buys:
             for code, weight, reason, atr_opt in pending_buys:
+                s = panel.series[code]
+                eq_fen = order_equity_fen(s, t, "buy")
+                if eq_fen is None:
+                    continue
                 is_safe_etf = strategy_id == "etf_rotation" and code == SAFE_HAVEN_ETF
                 occupied = (
                     sum(1 for c in positions if c != SAFE_HAVEN_ETF)
@@ -3086,19 +3890,10 @@ def run_portfolio_backtest(
                     continue
                 if code in positions and strategy_id != "etf_rotation":
                     continue
-                s = panel.series.get(code)
-                if s is None:
-                    continue
-                ok, _ = _can_fill_at_open(s, t, day, "buy")
-                if not ok:
-                    continue
-                eq_fen = opening_equity_fen(t)
-                if eq_fen is None:
-                    continue
                 # 实际仓位按开盘计，手续费逐单扣除后再算下一个目标的可用预算。
                 raw_exec_p = s.open[t] * (1.0 + slip)
                 adj_exec_p = s.adj_open[t] * (1.0 + slip)
-                existing = round(positions[code]["adj_units"] * s.adj_open[t] * 100) if code in positions else 0
+                existing = opening_value_fen(s, positions[code], t) if code in positions else 0
                 gap = int(eq_fen * Decimal(str(weight))) - existing
                 if code in positions and gap * 100 <= eq_fen * 8:
                     continue
@@ -3129,11 +3924,25 @@ def run_portfolio_backtest(
                     if round((amount + fee) * 100) > cash_fen:
                         continue
                 cash = round(cash - amount - fee, 2)
-                adj_units = raw_exec_p * qty / adj_exec_p
                 total_traded_notional += amount
-                if code in positions:
+                if code in exact_actions:
+                    cost_fen = round(amount * 100) + round(fee * 100)
+                    if code in positions:
+                        old = positions[code]
+                        cost_fen += round(old["cost_basis"] * 100)
+                        old["qty"] += qty
+                        old.update(cost_basis=cost_fen / 100, avg_raw_cost=cost_fen / 100 / old["qty"],
+                                   highest_raw=max(old["highest_raw"], raw_exec_p), acquired_t=t)
+                    else:
+                        positions[code] = {
+                            "exact_ledger": True, "qty": qty, "cost_basis": cost_fen / 100,
+                            "avg_raw_cost": cost_fen / 100 / qty, "highest_raw": raw_exec_p,
+                            "opened_t": t, "acquired_t": t, "last_mark": raw_exec_p,
+                            "stop_price": round(raw_exec_p * (1 - stop_loss_ratio), workbench_v2._price_decimals(code)),
+                        }
+                elif code in positions:
                     old = positions[code]
-                    new_units = old["adj_units"] + adj_units
+                    new_units = old["adj_units"] + raw_exec_p * qty / adj_exec_p
                     old["adj_units"] = new_units
                     old["qty"] += qty
                     old["cost_basis"] += amount + fee
@@ -3141,12 +3950,14 @@ def run_portfolio_backtest(
                     old["avg_adj_cost"] = old["cost_basis"] / new_units
                     old["acquired_t"] = t
                 else:
+                    adj_units = raw_exec_p * qty / adj_exec_p
                     cost_basis = amount + fee
                     unit_adj_cost = cost_basis / adj_units
                     stop_p = unit_adj_cost * (1.0 - stop_loss_ratio)
                     if atr_opt is not None and atr_opt > 0.0:
                         stop_p = max(stop_p, adj_exec_p - 2.0 * atr_opt)
                     positions[code] = {
+                        "exact_ledger": False,
                         "qty": qty,
                         "adj_units": adj_units,
                         "avg_adj_cost": unit_adj_cost,
@@ -3179,21 +3990,50 @@ def run_portfolio_backtest(
                 )
             pending_buys = []
 
+        # 登记日交易结束后的库存决定权益，期间增仓不能增加应收或送转份额。
+        for code, ex_date in registrations_at.get(t, ()):
+            if code in positions:
+                registered_qty[code, ex_date] = positions[code]["qty"]
+
+        # 已成交部分及权益流水继续有效，阻塞日不产生正式估值或下一期信号。
+        is_last_day = t == eff_n_days - 1
+        if day_blocked:
+            if is_last_day:
+                last_day_blocked = True
+                latest_ranked = []
+                regime_note = f"{day} 存在待核验开盘证据，暂停生成新信号"
+                break
+            continue
+        bar_err = _decision_bar_error(panel, strategy_id, day, end_t=eff_n_days - 1)
+        if bar_err:
+            raise market_feed.MarketDataError(bar_err)
+
         # Step 2：按第 t 日收盘价估值并更新净值曲线与最高价
         mv = 0.0
         for code, pos in positions.items():
             s = panel.series[code]
-            mark_p = s.adj_close[t]
+            mark_p = s.close[t] if pos["exact_ledger"] else s.adj_close[t]
             if mark_p is not None and mark_p > 0.0:
                 p_val = float(mark_p)
                 pos["last_mark"] = p_val
-                if p_val > pos["highest"]:
-                    pos["highest"] = p_val
+                high_key = "highest_raw" if pos["exact_ledger"] else "highest"
+                if p_val > pos[high_key]:
+                    pos[high_key] = p_val
             else:
                 p_val = float(pos["last_mark"])
-            mv += pos["adj_units"] * p_val
+            mv += position_units(pos) * p_val
 
-        equity = cash + mv
+        for _, code, lot in unlisted:
+            mark = panel.series[code].close[t]
+            if mark is not None and mark > 0:
+                lot["last_mark"] = mark
+                lot["highest_raw"] = max(lot["highest_raw"], mark)
+            mv += lot["qty"] * lot["last_mark"]
+        if has_postings:
+            mv = round(mv, 2)
+            equity = round(cash + mv + sum(receivable_fen.values()) / 100, 2)
+        else:
+            equity = cash + mv
         if equity > peak_eq:
             peak_eq = equity
         elif peak_eq > 0.0:
@@ -3221,46 +4061,53 @@ def run_portfolio_backtest(
         if _study:
             curve[-1]["equity_fen"] = round(equity * 100)
 
-        # 末日只计算最新一期信号预览，不再排队 T+1 成交。
-        is_last_day = t == eff_n_days - 1
-        if is_last_day:
-            regime, regime_note, latest_ranked = score_at(t)
-            break
-
         # Step 3a：O(1) 评估大盘择时状态（非调仓日避免重复扫描全市场 381 只股票）
         prev_regime = regime
         next_regime, next_note = _evaluate_regime_at(panel, t, strategy_id, clean_params, prev_regime=regime)
         regime = next_regime
         regime_note = next_note
+        if is_last_day and strategy_id != "etf_rotation":
+            if pit_panel is not None:
+                # 截止日可能早于实时面板末日，叠加只影响本次预览的截面。
+                panel = _with_pit_financials(panel, pit_panel, t=t)
+            regime, regime_note, latest_ranked = score_at(t)
+            break
+        ordered_positions = sorted(positions.items(), key=lambda kv: (kv[1]["opened_t"], kv[0]))
         regime_reentry = strategy_id in ("rsrs_timing", "adaptive_alpha") and prev_regime == "risk_off" and regime == "risk_on"
         if regime == "risk_off" and strategy_id != "etf_rotation":
-            for code in list(positions.keys()):
+            for code, _ in ordered_positions:
                 if code not in pending_sells:
                     pending_sells[code] = regime_note
             continue
 
         # 3b. 持仓个股每日风控退出检查
-        for code, pos in list(positions.items()):
+        etf_protective_exit = False
+        for code, pos in ordered_positions:
             if code in pending_sells:
                 continue
             s = panel.series[code]
-            cl = s.adj_close[t]
+            exact = pos["exact_ledger"]
+            cl = s.close[t] if exact else s.adj_close[t]
             if cl is None or cl <= 0.0:
                 continue
             cl_f = float(cl)
+            avg_cost = pos["avg_raw_cost"] if exact else pos["avg_adj_cost"]
+            highest = pos["highest_raw"] if exact else pos["highest"]
+            # ATR 与均线沿用连续复权序列，比较时换算到当日原始报价尺度。
+            scale = cl_f / s.adj_close[t] if exact and s.adj_close[t] and s.adj_close[t] > 0 else 1.0
             held_days = t - pos["opened_t"]
-            if code != SAFE_HAVEN_ETF and cl_f <= pos["avg_adj_cost"] * (1.0 - stop_loss_ratio):
+            if code != SAFE_HAVEN_ETF and cl_f <= avg_cost * (1.0 - stop_loss_ratio):
                 pending_sells[code] = f"触及 {clean_params['stop_loss_pct']:g}% 硬止损离场"
+                if strategy_id == "etf_rotation":
+                    etf_protective_exit = True
                 continue
-            if strategy_id == "adaptive_alpha":
-                trail_why = _adaptive_chandelier_exit_reason(
-                    cl_f,
-                    pos["avg_adj_cost"],
-                    pos["highest"],
-                    _series_atr(s, t, 14),
-                )
+            if strategy_id in ("adaptive_alpha", "etf_rotation") and code != SAFE_HAVEN_ETF:
+                atr = _series_atr(s, t, 14)
+                trail_why = _adaptive_chandelier_exit_reason(cl_f, avg_cost, highest, atr * scale if atr is not None else None)
                 if trail_why is not None:
                     pending_sells[code] = trail_why
+                    if strategy_id == "etf_rotation":
+                        etf_protective_exit = True
             elif strategy_id == "turtle_breakout":
                 lows10 = [s.adj_low[i] for i in range(max(0, t - 10), t) if s.adj_low[i] is not None]
                 atr_val = pos.get("atr")
@@ -3268,35 +4115,45 @@ def run_portfolio_backtest(
                     atr_val = _series_atr(s, t, 14)
                 if atr_val is None:
                     atr_val = cl_f * 0.025
-                if lows10 and cl_f < min(lows10):
+                else:
+                    atr_val *= scale
+                if lows10 and cl_f < min(lows10) * scale:
                     pending_sells[code] = "跌破10日唐奇安低点止盈/离场"
-                elif cl_f < pos["highest"] - 2.0 * atr_val:
+                elif cl_f < highest - 2.0 * atr_val:
                     pending_sells[code] = "回撤触及 2×ATR 移动止损"
             elif strategy_id == "short_reversal":
                 ma10 = _series_ma(s, t, 10)
-                if cl_f >= pos["avg_adj_cost"] * 1.06:
+                if cl_f >= avg_cost * 1.06:
                     pending_sells[code] = "超跌反弹止盈 (+6%)"
-                elif held_days >= 2 and ma10 is not None and cl_f >= ma10:
+                elif held_days >= 2 and ma10 is not None and cl_f >= ma10 * scale:
                     pending_sells[code] = "均值回归站上MA10止盈"
                 elif held_days >= rebal_days:
                     pending_sells[code] = f"持满 {rebal_days} 个交易日轮换退出"
 
-        # 3c. 仅在调仓日（或 RSRS 翻多立即回补 / 反转突破存在空余仓位时）执行全市场截面打分
+        # ETF 末日预览沿用当日保护退出名单，不再撮合次日订单。
+        if is_last_day:
+            last_day_excl = set(pending_sells)
+            regime, regime_note, latest_ranked = score_at(t, excluded_codes=last_day_excl)
+            break
+
+        # 3c. 仅在调仓日（或 RSRS 翻多立即回补 / ETF 风控离场同步换仓 / 反转突破存在空余仓位时）执行全市场截面打分
         is_daily_entry = strategy_id in ("turtle_breakout", "short_reversal")
+        etf_exit_rebal = strategy_id == "etf_rotation" and etf_protective_exit
         active_count = len([c for c in positions if c not in pending_sells])
         if is_daily_entry:
             if active_count >= max_pos:
                 continue
-        elif not regime_reentry and (t - last_rebal_t) < rebal_days:
+        elif not regime_reentry and not etf_exit_rebal and (t - last_rebal_t) < rebal_days:
             continue
-        if regime_reentry or (t - last_rebal_t) >= rebal_days:
+        if regime_reentry or etf_exit_rebal or (t - last_rebal_t) >= rebal_days:
             last_rebal_t = t
 
-        regime, regime_note, ranked = score_at(t)
+        etf_excl = set(pending_sells.keys()) if (strategy_id == "etf_rotation" and pending_sells) else frozenset()
+        regime, regime_note, ranked = score_at(t, excluded_codes=etf_excl, count_fin=True)
         rank_pos = {item["code"]: idx + 1 for idx, item in enumerate(ranked)}
         if strategy_id == "etf_rotation":
             target_codes = {item["code"] for item in ranked}
-            for code in list(positions.keys()):
+            for code, _ in ordered_positions:
                 if code not in target_codes and code not in pending_sells:
                     pending_sells[code] = "ETF 动量轮动切出"
             total_w = sum(float(it.get("weight_hint", 1.0)) for it in ranked) or 1.0
@@ -3305,10 +4162,11 @@ def run_portfolio_backtest(
                 weight = item["weight_hint"] / total_w
                 if code in positions:
                     if code == SAFE_HAVEN_ETF and code not in pending_sells:
-                        current = positions[code]["adj_units"] * positions[code]["last_mark"]
-                        if equity * weight - current > equity * 0.08:
+                        current = position_units(positions[code]) * positions[code]["last_mark"]
+                        direction = _safe_haven_rebal_dir(equity, weight, current)
+                        if direction > 0:
                             queue_buy(code, weight, item["reason"], None)
-                        elif current - equity * weight > equity * 0.08:
+                        elif direction < 0:
                             pending_trims[code] = (weight, "国债ETF避险减仓释放风险仓位")
                     continue
                 queue_buy(code, weight, item["reason"], None)
@@ -3324,7 +4182,7 @@ def run_portfolio_backtest(
                         ind_k = _series_industry_at(panel.series.get(kc), t)
                         if ind_k is not None:
                             pos_k = positions[kc]
-                            kept_ind_w[ind_k] = kept_ind_w.get(ind_k, 0.0) + (pos_k["adj_units"] * pos_k["last_mark"]) / equity
+                            kept_ind_w[ind_k] = kept_ind_w.get(ind_k, 0.0) + (position_units(pos_k) * pos_k["last_mark"]) / equity
                 pre_capped = [
                     (item["code"], min(item["weight_hint"] / w_sum * (open_slots / max_pos), single_cap))
                     for item in picks
@@ -3344,7 +4202,7 @@ def run_portfolio_backtest(
                     queue_buy(item["code"], weight, why, item.get("atr"))
         else:
             # 截面排名轮动 + 持仓缓冲带（降低无谓换手）
-            for code in list(positions.keys()):
+            for code, _ in ordered_positions:
                 if code in pending_sells:
                     continue
                 rk = rank_pos.get(code)
@@ -3371,7 +4229,7 @@ def run_portfolio_backtest(
                         ind_k = _series_industry_at(panel.series.get(kc), t)
                         if ind_k is not None:
                             pos_k = positions[kc]
-                            kept_ind_w[ind_k] = kept_ind_w.get(ind_k, 0.0) + (pos_k["adj_units"] * pos_k["last_mark"]) / equity
+                            kept_ind_w[ind_k] = kept_ind_w.get(ind_k, 0.0) + (position_units(pos_k) * pos_k["last_mark"]) / equity
                 pre_capped = [
                     (item["code"], min(item["weight_hint"] / weight_sum * (open_slots / max_pos) * exposure_scale, single_cap))
                     for item in picks
@@ -3467,19 +4325,17 @@ def run_portfolio_backtest(
             recent_60d_excess_pct = round(recent_60d_return_pct - r60_b, 2)
     recent_headwind = bool(recent_60d_excess_pct is not None and recent_60d_excess_pct <= -6.0)
 
-    is_etf_strat = spec["asset_class"] == "etf" or eff_pool == "etf_core"
-    covered_symbol_count = sum(
-        1
-        for s_obj in panel.series.values()
-        if (s_obj.is_etf if is_etf_strat else not s_obj.is_etf)
-        and _first_active_univ_index(s_obj) < eff_n_days
-    )
+    pool_codes = set(CORE_ETF_NAMES) if is_etf_strat else {
+        s.code for s in panel.series.values() if not s.is_etf and _first_active_univ_index(s) < eff_n_days
+    }
+    covered_symbol_count = len(pool_codes)
     has_hist_industry = (not is_etf_strat) and any(
         s_obj.industry is not None
         and any(s_obj.industry[idx] is not None for idx in range(start_t, max(start_t, eff_n_days - 1)))
         for s_obj in panel.series.values()
         if not s_obj.is_etf
     )
+    has_hist_financials = fin_eval_stats[1] > 0
     has_surv_bias = False if is_etf_strat else (panel.universe_mode in ("live_active_lookback", "research_static"))
 
     if is_etf_strat:
@@ -3491,6 +4347,8 @@ def run_portfolio_backtest(
     else:
         out_universe_mode = panel.universe_mode
         out_universe_label = panel.universe_label
+    ledger_codes = {trade["code"] for trade in trades} | positions.keys()
+    all_exact_ledger = bool(exact_actions) and (ledger_codes or pool_codes) <= exact_actions.keys()
     bt_result = {
         "strategy_id": strategy_id,
         "strategy_name": spec["name"],
@@ -3501,13 +4359,14 @@ def run_portfolio_backtest(
         "benchmark_code": panel.bench_code,
         "slippage_bps": slippage_bps,
         "fee_version": workbench_v2.FEE_VERSION if restated_fees else "ledger-by-trade-date",
+        "accounting_basis": "cash_and_share_ledger" if all_exact_ledger else "total_return_reinvested",
         "universe_mode": out_universe_mode,
         "universe_label": out_universe_label,
         "has_survivorship_bias": has_surv_bias,
-        "universe_as_of": curve[-1]["date"],
+        "universe_as_of": curve[-1]["date"] if curve else panel.dates[eff_n_days - 1],
         "covered_symbol_count": covered_symbol_count,
-        "period_start": curve[0]["date"],
-        "period_end": curve[-1]["date"],
+        "period_start": panel.dates[start_t],
+        "period_end": panel.dates[eff_n_days - 1],
         "trading_days": trading_days,
         "initial_cash": init_cash,
         "final_equity": round(equity, 2),
@@ -3529,6 +4388,12 @@ def run_portfolio_backtest(
         "recent_headwind": recent_headwind,
         "industry_cap_applied_count": ind_cap_hits,
         "industry_cap_historical_covered": has_hist_industry,
+        "financial_filter_excluded_count": fin_guard_hits_box[0],
+        "financial_filter_evaluated_count": fin_eval_stats[0],
+        "financial_filter_covered_count": fin_eval_stats[1],
+        "financial_filter_historical_covered": has_hist_financials,
+        "incomplete_open_evidence": incomplete_open_evidence,
+        "signals_blocked": last_day_blocked,
         "regime": regime,
         "regime_note": regime_note,
         "equity_curve": curve if _study else _downsample_curve(curve),
@@ -3556,8 +4421,13 @@ def run_portfolio_backtest(
             restated_fees=restated_fees,
             universe_mode=universe_mode,
             include_stress=False,
+            _verified_actions=exact_actions,
+            _panel=base_panel,
+            _pit_panel=pit_panel,
         )
         bt_result["slippage_stress"] = {
+            "incomplete_open_evidence": stress_bt["incomplete_open_evidence"],
+            "signals_blocked": stress_bt["signals_blocked"],
             "slippage_bps": stress_bps,
             "final_equity": stress_bt["final_equity"],
             "total_return_pct": stress_bt["total_return_pct"],
@@ -3568,6 +4438,8 @@ def run_portfolio_backtest(
             "return_drop_pct": round(bt_result["total_return_pct"] - stress_bt["total_return_pct"], 2),
         }
     with _BACKTEST_LOCK:
+        if cache_epoch != _CACHE_EPOCH or _panel is not None:
+            return bt_result
         if len(_BACKTEST_CACHE) >= 128 and bt_cache_key not in _BACKTEST_CACHE:
             _BACKTEST_CACHE.clear()
         _BACKTEST_CACHE[bt_cache_key] = _clone_backtest_result(bt_result)
@@ -3597,7 +4469,10 @@ def build_quant_recommendations(strategies: list[dict], *, reference_capital: fl
     if not math.isfinite(ref_cap) or ref_cap <= 0.0:
         raise ValueError("参考本金须为正的有限数字")
 
-    ready_cards = [c for c in strategies if isinstance(c, dict) and c.get("available") and isinstance(c.get("metrics"), dict)]
+    ready_cards = [
+        c for c in strategies if isinstance(c, dict) and c.get("available") and isinstance(c.get("metrics"), dict)
+        and not c.get("incomplete_open_evidence") and not c["metrics"].get("incomplete_open_evidence")
+    ]
     by_id = {str(c["id"]): c for c in ready_cards}
 
     # 1. 提炼当前市场温度
@@ -3741,8 +4616,12 @@ def _showcase_card_ready(spec: dict, bt: dict) -> dict:
         "plain_guide": _plain_guide_for(spec["id"]),
         "status": "ready",
         "available": True,
+        "incomplete_open_evidence": bool(bt.get("incomplete_open_evidence")),
+        "signals_blocked": bool(bt.get("signals_blocked")),
         "unavailable_reason": None,
         "metrics": {
+            "incomplete_open_evidence": bool(bt.get("incomplete_open_evidence")),
+            "signals_blocked": bool(bt.get("signals_blocked")),
             "period_start": bt["period_start"],
             "period_end": bt["period_end"],
             "trading_days": bt["trading_days"],
@@ -3807,35 +4686,36 @@ def _clone_showcase_card(card: dict) -> dict:
     }
 
 
-def _showcase_cache_store_locked(scope: str, cards: dict[str, dict], ttl: float = 1800.0) -> None:
+def _showcase_cache_store_locked(scope: str, cards: dict[str, dict], ttl: float = 1800.0, *, summaries=None) -> None:
     if not cards:
         return
     now_m = time.monotonic()
     for sc in list(_SHOWCASE_CACHE):
         bucket = _SHOWCASE_CACHE[sc]
-        for sid in [k for k, (exp, _) in bucket.items() if now_m >= exp]:
+        for sid in [k for k, (exp, _, _) in bucket.items() if now_m >= exp]:
             bucket.pop(sid, None)
         if not bucket:
             _SHOWCASE_CACHE.pop(sc, None)
     while len(_SHOWCASE_CACHE) >= _SHOWCASE_CACHE_MAX and scope not in _SHOWCASE_CACHE:
         oldest_sc = min(
             _SHOWCASE_CACHE.items(),
-            key=lambda item: max((exp for exp, _ in item[1].values()), default=0.0),
+            key=lambda item: max((exp for exp, _, _ in item[1].values()), default=0.0),
         )[0]
         _SHOWCASE_CACHE.pop(oldest_sc, None)
     bucket = _SHOWCASE_CACHE.setdefault(scope, {})
     exp = now_m + ttl
     for sid, card in cards.items():
-        bucket[sid] = (exp, _clone_showcase_card(card))
+        bucket[sid] = (exp, _clone_showcase_card(card), summaries.get(sid) if summaries else None)
 
 
 def _showcase_scope(db, feed: market_feed.MarketFeed) -> str:
+    ftok = _feed_cache_token(feed)
     probed = _probe_research_store(db)
     if probed is not None:
-        return f"res:{probed[1]}:{id(feed)}"
+        return f"res:{probed[1]}:{ftok}"
     if db_backend.is_postgres_conn(db):
-        return f"pg_live:{db.dsn}:{id(feed)}"
-    return f"mem_live:{id(feed)}"
+        return f"pg_live:{db.dsn}:{ftok}"
+    return f"mem_live:{ftok}"
 
 
 class _ShortHistory(ValueError):
@@ -3845,10 +4725,33 @@ class _ShortHistory(ValueError):
 def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict]:
     """相同面板的并发总览共用一次计算，只缓存成功卡，手动重试仅补缺失项。"""
     scope = _showcase_scope(db, feed)
+    stamp = _now_iso(feed)
+    with _SHOWCASE_LOCK:
+        summaries = [summary for expiry, _, summary in _SHOWCASE_CACHE.get(scope, {}).values()
+                     if expiry > time.monotonic() and summary and stamp >= summary[0] + " 15:00:00"]
+    if summaries:
+        token = _feed_cache_token(feed)
+        with _PANEL_LOCK:
+            panels = [p for k, (_, p) in _PANEL_CACHE.items()
+                      if k.startswith((f"etf_panel:{token}:", f"live_pool:{token}:"))
+                      and p.dates and stamp >= p.dates[-1] + " 15:00:00"]
+        codes = dict.fromkeys(c for _, closes in summaries for c in closes)
+        codes.update(dict.fromkeys(c for p in panels for c in p.series))
+        try:
+            quotes = feed.batch_quotes(list(codes))
+        except market_feed.MarketDataError:
+            # 不能用上次的核验结论发布推荐，让各来源重新独立取证。
+            with _SHOWCASE_LOCK:
+                _SHOWCASE_CACHE.pop(scope, None)
+        else:
+            if not panels or not _evict_stale_closes(feed, panels[0], quotes, LIVE_STOCK_CHART_LIMIT):
+                stale = _changed_summary_codes(summaries, quotes, stamp)
+                if stale:
+                    _invalidate_live_closes(feed, stale, LIVE_STOCK_CHART_LIMIT)
     with _SHOWCASE_LOCK:
         key = (scope, _CACHE_EPOCH)
         now = time.monotonic()
-        ready = {sid: card for sid, (expiry, card) in _SHOWCASE_CACHE.get(scope, {}).items() if expiry > now}
+        ready = {sid: card for sid, (expiry, card, _) in _SHOWCASE_CACHE.get(scope, {}).items() if expiry > now}
         if len(ready) == len(STRATEGY_SPECS):
             return [_clone_showcase_card(ready[spec["id"]]) for spec in STRATEGY_SPECS]
         flight = _SHOWCASE_INFLIGHT.get(key)
@@ -3866,6 +4769,7 @@ def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict
     cards = []
     computed = {}
     failures = {}
+    computed_summaries = {}
     try:
         for spec in STRATEGY_SPECS:
             sid = spec["id"]
@@ -3876,7 +4780,9 @@ def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict
                 card = _showcase_card_unavailable(spec, failures[source])
             else:
                 try:
-                    result = run_portfolio_backtest(db, sid, pool=spec["default_pool"], feed=feed)
+                    result = run_portfolio_backtest(
+                        db, sid, pool=spec["default_pool"], feed=feed, _close_summaries=computed_summaries,
+                    )
                 except market_feed.MarketDataError as exc:
                     failures[source] = str(exc) or "上游历史行情暂不可用"
                     card = _showcase_card_unavailable(spec, failures[source])
@@ -3887,7 +4793,7 @@ def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict
             cards.append(card)
         with _SHOWCASE_LOCK:
             if key[1] == _CACHE_EPOCH:
-                _showcase_cache_store_locked(scope, computed)
+                _showcase_cache_store_locked(scope, computed, summaries=computed_summaries)
             flight.value = cards
     except BaseException as exc:
         flight.error = exc
@@ -3912,6 +4818,534 @@ def _trading_sessions_between(dates: list[str], start_day: str, end_day: str) ->
     return max(0, int(round(cal_days * 5.0 / 7.0)))
 
 
+def _with_pit_financials(panel: _MarketPanel, res_p: _MarketPanel | None, *, t: int | None = None) -> _MarketPanel:
+    if res_p is None:
+        return panel
+    if t is None:
+        t = len(panel.dates) - 1
+    latest_date = panel.dates[t]
+    idx_r = bisect_right(res_p.dates, latest_date) - 1
+    if idx_r < 0:
+        return panel
+
+    overlay = {}
+    for code, s in panel.series.items():
+        rs = res_p.series.get(code)
+        if rs is None or s.is_etf:
+            continue
+        updates = {}
+        research = rs.reports[idx_r] if rs.reports is not None else None
+        if latest_date > res_p.dates[-1] and res_p.raw_financials:
+            # 行情落后于公告库时，接续最后一根日线之后、截至决策日已披露的更正。
+            for pub, stat, facts in res_p.raw_financials.get(code, ()):
+                if pub > latest_date:
+                    break
+                if pub > res_p.dates[-1]:
+                    research = _research_report(pub, stat, facts).merge(research)
+        live = s.reports[t] if s.reports is not None else None
+        if research and _report_valid(research.stat, research.pub, latest_date):
+            merged = live.merge(research) if live else research
+            if merged != live:
+                updates.update(_report_fields(merged, s.pe[t], s.pb[t]))
+        ind = _series_industry_at(rs, idx_r)
+        eff = rs.ind_eff_date[idx_r] if rs.ind_eff_date is not None else None
+        current = s.ind_eff_date[t] if s.ind_eff_date is not None else None
+        if ind and _valid_stamp(eff) and eff <= latest_date and (not current or current < eff):
+            updates.update(industry=ind, ind_eff_date=eff)
+        if updates:
+            overlay[code] = _updated_series(s, t, updates)
+    return _with_series_overrides(panel, overlay)
+
+
+def _updated_series(s: _Series, t: int, updates: dict) -> _Series:
+    clone = _clone_series_with_universe(s, s.in_universe)
+    for key, value in updates.items():
+        source = getattr(s, key)
+        copied = list(source) if source is not None else [None] * len(s.close)
+        copied[t] = value
+        setattr(clone, key, copied)
+    return clone
+
+
+def _price_delta(left: float, right: float) -> float:
+    # 按十进制行情原值作差，避免 10.002 - 10 被判为超过 0.002。
+    return float(Decimal(str(left)) - Decimal(str(right)))
+
+
+def _close_disagrees(panel: _MarketPanel, code: str, day: str, price: float) -> bool:
+    series = panel.series.get(code)
+    if series is None or not panel.dates or panel.dates[-1] != day or series.close[-1] is None:
+        return False
+    tolerance = 0.0005 if market_feed.is_etf_code(code) else 0.005
+    return abs(_price_delta(series.close[-1], price)) > tolerance
+
+
+def _quote_bounds(code, q, day, panel=None):
+    """先用独立昨收定位价格区间，避免用待核验的成交价反推极值。"""
+    s = panel.series.get(code) if panel else None
+    idx = panel.date_idx.get(day, len(panel.dates)) if panel else 0
+    same_day = s is not None and idx < len(s.close)
+    anchors = (q.get("prev_close"), s.prev_close[idx] if same_day else None,
+               s.close[idx - 1] if s is not None and idx else None)
+    prev = next((p for raw in anchors if (p := _clean_finite(raw)) is not None and 0 < p <= 1e6), None)
+    is_st = bool(q.get("is_st", same_day and s.is_st[idx]))
+    dn, up = market_feed.calc_price_limits(code, prev, is_st=is_st, day=day)
+    if not dn or not up:
+        dn = _clean_finite(q.get("limit_down"))
+        up = _clean_finite(q.get("limit_up"))
+    if dn and up and 0 < dn <= up:
+        return dn - 1e-6, up + 1e-6
+    if prev is None and same_day:
+        prev = _clean_finite(s.close[idx])
+    return (prev * 0.5, prev * 1.5) if prev and prev > 0 else (0, 1e6)
+
+
+def _bounded_price(raw, bounds):
+    value = _clean_finite(raw)
+    if value is not None and 0 < value <= 1e6 and bounds[0] <= value <= bounds[1]:
+        return value
+    return None
+
+
+def _valid_quote_price(code, q, day, panel=None):
+    price = q.get("price")
+    if (q.get("out_of_order") or q.get("corrupt_quote") or q.get("price_backfilled") or q.get("stale_quote")
+            or type(price) not in (int, float) or not 0 < price <= 1e6
+            or round(price, workbench_v2._price_decimals(code)) != price):
+        return None
+    bounds = _quote_bounds(code, q, day, panel)
+    low = _bounded_price(q.get("low"), bounds)
+    high = _bounded_price(q.get("high"), bounds)
+    # 旧 fixture 会只替换正式收盘价，留下旧高低点和涨停价；所有真实行情源一律执行完整边界与高低价自检。
+    if q.get("source") != "fixture" and (
+        not bounds[0] <= price <= bounds[1]
+        or (low is not None and price < low)
+        or (high is not None and price > high)
+    ):
+        return None
+    return float(price)
+
+
+def _prior_bar(feed, panel, code, day):
+    """只取报价日之前的日线，不能让当日行情自证昨收。返回收盘价及是否已前复权。"""
+    s = panel.series.get(code) if panel is not None else None
+    if s is not None:
+        k = bisect_left(panel.dates, day) - 1
+        if k < 0:
+            return None
+        price = _clean_finite(s.close[k])
+        adjusted = bool(s.open_evidence and s.open_evidence[k] == "adjusted_chart")
+    else:
+        get_chart = getattr(feed, "stock_chart", None)
+        if get_chart is None:
+            return None
+        try:
+            chart = get_chart(code, period="day", limit=5)
+        except (market_feed.MarketDataError, ValueError, OSError, KeyError):
+            return None
+        bars = chart.get("bars") if isinstance(chart, dict) else None
+        if not isinstance(bars, list):
+            return None
+        prior = max((b for b in bars if isinstance(b, dict) and _valid_stamp(b.get("date")) and b["date"] < day),
+                    key=lambda b: b["date"], default=None)
+        if prior is None:
+            return None
+        price = _clean_finite(prior.get("close"))
+        adjusted = prior.get("price_basis") == "qfq" or prior.get("adjusted") is True or chart.get("adjusted") is True
+    return (price, adjusted) if price and 0 < price <= 1e6 else None
+
+
+def _prior_close(code, prior, act):
+    if prior is None:
+        return None
+    price, adjusted = prior
+    if act and not adjusted:
+        return workbench_v2._ex_right_price(
+            price, act["bonus_share_per_10"], act["cash_div_per_10"], workbench_v2._price_decimals(code),
+        )
+    return price
+
+
+def _matches_prev_close(code, prev, anchor):
+    return (anchor is not None and prev is not None and 0 < prev <= 1e6
+            and abs(_price_delta(prev, anchor)) <= (0.002 if market_feed.is_etf_code(code) else 0.02))
+
+
+def _historical_prev(panel, code, day):
+    """只从原日线及已核实的同日权益取得昨收。前复权历史已经在当日尺度。"""
+    s = panel.series.get(code) if panel else None
+    if s is None:
+        return None
+    prior = _prior_bar(None, panel, code, day)
+    if prior is not None:
+        return _prior_close(code, prior, panel.close_actions.get((code, day)))
+    t = panel.date_idx.get(day)
+    if t is not None:
+        prev = _clean_finite(s.prev_close[t])
+        if prev and 0 < prev <= 1e6:
+            return prev
+    return None
+
+
+def _verified_close_quote(
+    code: str, q: object, panel: _MarketPanel, day: str, stamp_now: str
+) -> float | None:
+    """盘中时间戳须有同日收盘 K 印证，实时源盘前取得的报价不能自证收盘。"""
+    if not isinstance(q, dict) or q.get("trade_date") != day or not _valid_stamp(day):
+        return None
+    volume = _clean_finite(q.get("volume_lots"))
+    if q.get("volume_unknown") or ("volume_lots" in q and (volume is None or volume < 0)):
+        return None
+    price = _valid_quote_price(code, q, day, panel)
+    if price is None:
+        return None
+    if q.get("source") != "fixture":
+        prev = _clean_finite(q.get("prev_close"))
+        anchor = _historical_prev(panel, code, day)
+        if anchor is None:
+            return None
+        if prev is None:
+            is_index = code in {SIMULATION_INDEX, "sh.000001", "sz.399001", "sz.399006", "sh.000688", "sh.000905"} or (
+                code == panel.bench_code and not market_feed.is_etf_code(code)
+            )
+            if not (is_index and 0.8 * anchor <= price <= 1.2 * anchor):
+                return None
+        elif not _matches_prev_close(code, prev, anchor):
+            return None
+    quoted = q.get("quote_at")
+    fetched = q.get("fetched_at", stamp_now)
+    for stamp in (quoted, fetched, stamp_now):
+        if not isinstance(stamp, str) or len(stamp) != 19:
+            return None
+        try:
+            if datetime.fromisoformat(stamp).isoformat(" ") != stamp:
+                return None
+        except ValueError:
+            return None
+    if quoted[:10] != day or not day + " 09:30:00" <= quoted <= fetched <= stamp_now:
+        return None
+    if (panel.data_source not in ("research_sqlite", "research_pg") and q.get("source") != "fixture"
+            and fetched < day + " 15:00:00"):
+        return None
+    s = panel.series.get(code) if panel.dates and panel.dates[-1] == day else None
+    if q.get("tradable") is False and s is not None and s.tradable[-1]:
+        return None
+    if quoted < day + " 15:00:00":
+        if s is None or s.close[-1] is None or _close_disagrees(panel, code, day, price):
+            return None
+    return price
+
+
+def _close_day(panel, quotes, stamp):
+    days = [panel.dates[-1]]
+    for code, q in quotes.items():
+        if code not in panel.series or not isinstance(q, dict):
+            continue
+        day = q.get("trade_date")
+        if _valid_stamp(day) and day + " 15:00:00" <= stamp:
+            days.append(day)
+    return max(days)
+
+
+def _close_updates(panel, code, q, day, stamp):
+    """驱逐和写时复制共用同一套差异判定。返回空字典表示无可采信的变动。"""
+    s = panel.series.get(code)
+    if s is None:
+        return {}
+    price = _verified_close_quote(code, q, panel, day, stamp)
+    if price is None or q["quote_at"] < day + " 15:00:00":
+        return {}
+    t = len(panel.dates) - 1 + int(day > panel.dates[-1])
+    append = t == len(panel.dates)
+    bounds = _quote_bounds(code, q, day, panel)
+    hi = _bounded_price(q.get("high"), bounds)
+    lo = _bounded_price(q.get("low"), bounds)
+    volume = _clean_finite(q.get("volume_lots"))
+    meta = s.snapshot or {}
+    snap = meta if meta.get("trade_date", meta.get("_fetched_day")) == day else {}
+    pe = _clean_finite(q.get("pe_dynamic"))
+    pb = _clean_finite(q.get("pb"))
+    if pe is None:
+        pe = _clean_finite(snap.get("pe_dynamic"))
+    if pb is None:
+        pb = _clean_finite(snap.get("pb"))
+    if not append:
+        if pe is None:
+            pe = s.pe[t]
+        if pb is None:
+            pb = s.pb[t]
+    facts = _chart_facts(day, {}, (meta, dict(q, _fetched_day=stamp[:10])), pe, pb)
+    if not append:
+        if pe is not None:
+            facts["pe"] = pe
+        if pb is not None:
+            facts["pb"] = pb
+        existing = s.reports[t] if s.reports else None
+        if existing:
+            facts.update(_report_fields(existing.merge(facts.get("reports")), pe, pb))
+        if s.ind_eff_date and (s.ind_eff_date[t] or "") > (facts["ind_eff_date"] or ""):
+            facts.update(industry=s.industry[t], ind_eff_date=s.ind_eff_date[t])
+    if append or s.close[t] is None or (not s.tradable[t] and q.get("tradable") is True):
+        op = _bounded_price(q.get("open"), bounds)
+        prev = _clean_finite(q.get("prev_close"))
+        if (q.get("tradable") is not True or volume is None or volume <= 0
+                or hi is None or lo is None or op is None or not lo <= op <= hi or not lo <= price <= hi
+                or round(op, workbench_v2._price_decimals(code)) != op or not prev or not 0 < prev <= 1e6):
+            return {} if append or s.close[t] is None else {"close": None, "adj_close": None}
+        state = q.get("open_tradable", True)
+        return dict(facts, open=op, adj_open=op, close=price, adj_close=price,
+                    high=hi, adj_high=hi, low=lo, adj_low=lo, prev_close=prev, volume=volume,
+                    turnover=_clean_finite(q.get("turnover_rate")), pe=pe, pb=pb,
+                    is_st=bool(q.get("is_st", snap.get("is_st", False))), tradable=True,
+                    open_tradable=state if type(state) is bool else None, open_evidence="raw")
+
+    # 单侧极值异常只舍弃该侧，原 K 的极值也必须经过同样的尺度校验。
+    op = _bounded_price(s.open[t], bounds)
+    if hi is None or hi < price or (op is not None and hi < op):
+        hi = _bounded_price(s.high[t], bounds)
+    if lo is None or lo > price or (op is not None and lo > op):
+        lo = _bounded_price(s.low[t], bounds)
+    high = max(v for v in (price, op, hi) if v is not None)
+    low = min(v for v in (price, op, lo) if v is not None)
+    updates = {key: value for key, value in facts.items()
+               if value != (getattr(s, key)[t] if getattr(s, key) is not None else None)}
+    if _close_disagrees(panel, code, day, price):
+        updates.update(close=price, adj_close=price)
+    if s.high[t] != high:
+        updates.update(high=high, adj_high=high)
+    if s.low[t] != low:
+        updates.update(low=low, adj_low=low)
+    if volume is not None and volume > 0 and volume != s.volume[t]:
+        updates["volume"] = volume
+    return updates
+
+
+def _changed_summary_codes(summaries, quotes, stamp):
+    stale = set()
+    for day, closes in summaries:
+        for code, (close, traded, suspended) in closes.items():
+            q = quotes.get(code)
+            if not traded or suspended:
+                confirmed = _confirmed_suspension(None, code, q, day, stamp, cached_close=close)
+                if confirmed != suspended or (isinstance(q, dict) and (q.get("volume_unknown") or q.get("stale_quote"))):
+                    stale.add(code)
+                    continue
+            if not isinstance(q, dict):
+                continue
+            if (q.get("trade_date") == day and traded
+                    and (q.get("volume_unknown") or q.get("stale_quote") or q.get("volume_lots") == 0)):
+                stale.add(code)
+                continue
+            quoted = q.get("quote_at")
+            q_day = q.get("trade_date")
+            if (not _valid_stamp(q_day) or q_day < day or not isinstance(quoted, str)
+                    or not q_day + " 15:00:00" <= quoted <= stamp):
+                continue
+            price = _valid_quote_price(code, q, q_day)
+            if price is not None and (q_day > day or price != close):
+                stale.add(code)
+    return stale
+
+
+def _evict_stale_closes(feed, panel: _MarketPanel, quotes: dict[str, dict], limit: int) -> bool:
+    stamp_now = _now_iso(feed)
+    if panel.data_source in ("research_sqlite", "research_pg") or not panel.dates:
+        return False
+    day = _close_day(panel, quotes, stamp_now)
+    if stamp_now < day + " 15:00:00":
+        return False
+    uid = _feed_cache_token(feed).split(":", 1)[0]
+    panel_prefixes = (f"etf_panel:{uid}:", f"live_pool:{uid}:")
+    with _PANEL_LOCK:
+        windows = [cached for key, (_, cached) in _PANEL_CACHE.items()
+                   if key.startswith(panel_prefixes) and cached is not panel]
+    windows.append(panel)
+    stale = set()
+    cache = getattr(feed, "_cache", None)
+    for code, q in quotes.items():
+        if not isinstance(q, dict):
+            continue
+        fetched = q.get("fetched_at")
+        if isinstance(fetched, str) and fetched < day + " 15:00:00":
+            if cache is not None and hasattr(cache, "delete"):
+                cache.delete(f"q:{code}")
+            stale.add(code)
+        elif any(win.dates and win.dates[-1] <= day and _close_updates(win, code, q, day, stamp_now)
+                 for win in windows):
+            stale.add(code)
+    if not stale:
+        return False
+    _invalidate_live_closes(feed, stale, limit, panel)
+    return True
+
+
+def _invalidate_live_closes(feed, stale, limit, panel=None):
+    global _CACHE_EPOCH
+    uid = _feed_cache_token(feed).split(":", 1)[0]
+    panel_prefixes = (f"etf_panel:{uid}:", f"live_pool:{uid}:")
+    cache = getattr(feed, "_cache", None)
+    if cache is not None:
+        prefixes = tuple(f"{kind}:{code}:day:" for code in stale for kind in ("chart", "kline"))
+        if isinstance(cache, market_feed._TTLCache):
+            cache.delete_prefixes(prefixes)
+        else:
+            store = getattr(cache, "_store", {})
+            keys = tuple(store)
+            expired = {key for key in keys if isinstance(key, str) and key.startswith(prefixes)}
+            for code in stale:
+                for size in {limit, 5, 160, 250, 640, LIVE_STOCK_CHART_LIMIT}:
+                    expired.add(f"chart:{code}:day:{size}")
+                    expired.add(f"kline:{code}:day:{size}:qfq")
+            for key in expired:
+                if hasattr(cache, "delete"):
+                    cache.delete(key)
+                else:
+                    store.pop(key, None)
+    # 自动舱、回测、策略卡可能来自不同窗口。按行情源一起失效，并阻止刷新前的任务写回旧结果。
+    stale_seqs = {panel.panel_seq} if panel is not None else set()
+    with _PANEL_LOCK, _SHOWCASE_LOCK:
+        _CACHE_EPOCH += 1
+        for key, (_, cached) in list(_PANEL_CACHE.items()):
+            if cached is panel or key.startswith(panel_prefixes):
+                stale_seqs.add(cached.panel_seq)
+                del _PANEL_CACHE[key]
+        for scope in list(_SHOWCASE_CACHE):
+            # scope 前段可能含 DSN，末尾固定为 UID、自然日、交易阶段和行情日期。
+            parts = scope.rsplit(":", 4)
+            if len(parts) == 5 and parts[1] == uid:
+                del _SHOWCASE_CACHE[scope]
+    with _BACKTEST_LOCK:
+        for key in list(_BACKTEST_CACHE):
+            if key[0] in stale_seqs:
+                del _BACKTEST_CACHE[key]
+
+
+def _confirmed_suspension(panel, code, q, day, stamp, *, cached_close=None):
+    if (not isinstance(q, dict) or q.get("tradable") is not False or q.get("raw_tradable")
+            or q.get("volume_unknown") or _clean_finite(q.get("volume_lots")) != 0):
+        return False
+    if panel is None:
+        # 面板已淘汰时，摘要只用于判断旧证明能否继续沿用，不能批准新停牌。
+        quoted = q.get("quote_at")
+        fetched = q.get("fetched_at", stamp)
+        return (cached_close is not None and q.get("trade_date") == day and isinstance(quoted, str)
+                and isinstance(fetched, str) and day + " 15:00:00" <= quoted <= fetched <= stamp
+                and _valid_quote_price(code, q, day) == cached_close)
+    price = _verified_close_quote(code, q, panel, day, stamp)
+    return (price is not None and q["quote_at"] >= day + " 15:00:00"
+            and not _close_disagrees(panel, code, day, price))
+
+
+def _decision_bar_error(panel, strategy_id, day, *, quotes=None, stamp=None, end_t=None):
+    """逐日核实基准和固定池价格，实时面板另核实决策截止日的停牌证据。"""
+    required = {panel.bench_code}
+    if strategy_id == "etf_rotation":
+        required.update(CORE_ETF_NAMES)
+    t = panel.date_idx.get(day)
+    for code in sorted(required):
+        s = panel.series.get(code)
+        if (t is None or s is None or not (close := _clean_finite(s.close[t])) or not 0 < close <= 1e6
+                or not (adj := _clean_finite(s.adj_close[t])) or adj <= 0):
+            return f"{code} 缺少完整同日日K，暂不结算"
+        if t != (len(panel.dates) - 1 if end_t is None else end_t) or panel.data_source in ("research_sqlite", "research_pg"):
+            continue
+        if s.tradable[t] and (_clean_finite(s.volume[t]) or 0) > 0:
+            continue
+        if quotes is not None:
+            confirmed = _confirmed_suspension(panel, code, quotes.get(code), day, stamp)
+        else:
+            confirmed = t == len(panel.dates) - 1 and code in panel.confirmed_suspensions
+        if not confirmed:
+            return f"{code} 缺少同日收盘估值，零量或停牌状态未核实，暂不结算"
+    return None
+
+
+def _reconcile_post_close_quotes(
+    score_panel: _MarketPanel, quotes: dict[str, dict], stamp_now: str
+) -> _MarketPanel:
+    """全截面缺末日时只允许整列恢复，已有交易日则逐标的写时复制。"""
+    if score_panel.data_source in ("research_sqlite", "research_pg") or not score_panel.dates:
+        return score_panel
+    day = _close_day(score_panel, quotes, stamp_now)
+    if stamp_now < day + " 15:00:00":
+        return score_panel
+    append = day > score_panel.dates[-1]
+    if append and score_panel.bench_code not in score_panel.series:
+        return score_panel
+    overlay = {}
+    for code, s in score_panel.series.items():
+        updates = _close_updates(score_panel, code, quotes.get(code), day, stamp_now)
+        if append:
+            if not updates:
+                return score_panel
+            updates["in_universe"] = s.in_universe[-1]
+            # 同步扩展所有日序列，派生前缀与基准指标随后整体重建。
+            clone = replace(s)
+            for f in fields(s):
+                source = getattr(s, f.name)
+                if f.init and isinstance(source, list):
+                    setattr(clone, f.name, [*source, updates.get(f.name)])
+        elif updates:
+            clone = _updated_series(s, len(score_panel.dates) - 1, updates)
+        else:
+            continue
+        _build_series_prefixes(clone)
+        overlay[code] = clone
+    if append:
+        score_panel = replace(score_panel, dates=[*score_panel.dates, day],
+                              date_idx=score_panel.date_idx | {day: len(score_panel.dates)})
+    aligned = _with_series_overrides(score_panel, overlay)
+    suspended = frozenset(
+        c for c in {aligned.bench_code, *CORE_ETF_NAMES}
+        if c in aligned.series and not aligned.series[c].tradable[-1]
+        and _confirmed_suspension(aligned, c, quotes.get(c), day, stamp_now)
+    )
+    if suspended or suspended != aligned.confirmed_suspensions:
+        return replace(aligned, confirmed_suspensions=suspended, panel_seq=next(_PANEL_SEQ_GEN))
+    return aligned
+
+
+def _aligned_backtest_panel(feed, panel, *, db, strategy_id, pool, actions):
+    stamp = _now_iso(feed)
+    if not panel.dates or stamp < panel.dates[-1] + " 15:00:00":
+        return panel
+    quotes = feed.batch_quotes(list(panel.series))
+    limit = 640 if panel.data_source == "live_etf" else LIVE_STOCK_CHART_LIMIT
+    panel = _with_close_actions(panel, actions, _close_day(panel, quotes, stamp))
+    if _evict_stale_closes(feed, panel, quotes, limit):
+        # 先明确重询，避免重载 ETF 面板时用于补名称的可选询价吞掉本次失败。
+        codes = list(panel.series)
+        quotes = feed.batch_quotes(codes)
+        panel = _resolve_panel(db, strategy_id, pool, feed=feed)
+        if panel.data_source in ("research_sqlite", "research_pg"):
+            return panel
+        if panel.series.keys() != set(codes):
+            quotes = feed.batch_quotes(list(panel.series))
+        stamp = _now_iso(feed)
+        panel = _with_close_actions(panel, actions, _close_day(panel, quotes, stamp))
+    return _reconcile_post_close_quotes(panel, quotes, stamp)
+
+
+def _with_series_overrides(score_panel: _MarketPanel, overlay: dict[str, _Series]) -> _MarketPanel:
+    if not overlay:
+        return score_panel
+    new_series = score_panel.series | overlay
+    if score_panel.bench_code in overlay:
+        rsrs_mod, ma20, ma60 = _compute_benchmark_regime(
+            new_series.get(score_panel.bench_code), len(score_panel.dates)
+        )
+    else:
+        rsrs_mod, ma20, ma60 = score_panel.rsrs_mod, score_panel.bench_ma20, score_panel.bench_ma60
+    return replace(
+        score_panel,
+        series=new_series,
+        rsrs_mod=rsrs_mod,
+        bench_ma20=ma20,
+        bench_ma60=ma60,
+        panel_seq=next(_PANEL_SEQ_GEN),
+    )
+
+
 def _live_signals_for_bot(
     db,
     strategy_id: str,
@@ -3921,29 +5355,67 @@ def _live_signals_for_bot(
     *,
     prev_regime: str,
     feed: market_feed.MarketFeed,
+    verified_actions: dict[str, list[dict]] | None = None,
+    bot_id: int | None = None,
+    history_since: str | None = None,
 ) -> tuple[str, str, str, list[dict], dict[str, dict], float | None, _MarketPanel]:
     """结合实时行情与多日历史面板，计算指定自动策略舱在最新交易日的目标信号与现价映射。"""
     spec = STRATEGY_BY_ID[strategy_id]
-    if spec["asset_class"] == "etf" or pool == "etf_core":
-        panel = _load_etf_panel(feed, limit=250)
-    else:
-        panel = _load_live_stock_panel(feed, pool, extra_codes=held_codes, max_stocks=36, limit=LIVE_STOCK_CHART_LIMIT)
-
-    t = len(panel.dates) - 1
-    latest_date = panel.dates[t]
-    regime, regime_note, ranked = _score_universe_at(panel, t, strategy_id, params, prev_regime=prev_regime)
-
-    # 补充持仓与候选目标的实时最新盘口价
+    etf = spec["asset_class"] == "etf" or pool == "etf_core"
+    limit = 250 if etf else LIVE_STOCK_CHART_LIMIT
     quote_limit = max(12, int(params["max_positions"]) * 2)
-    need_quotes = list(
-        dict.fromkeys([BENCHMARK_CODE, *held_codes, *(it["code"] for it in ranked[:quote_limit])])
-    )
-    quotes = feed.batch_quotes(need_quotes)
-    bench_q = quotes.get(BENCHMARK_CODE)
-    bench_close = float(bench_q["price"]) if (bench_q and bench_q.get("price")) else (
-        float(panel.series[BENCHMARK_CODE].close[-1]) if BENCHMARK_CODE in panel.series and panel.series[BENCHMARK_CODE].close[-1] else None
-    )
-    return latest_date, regime, regime_note, ranked, quotes, bench_close, panel
+    needs_pit = params.get("financial_filter") or params.get("industry_cap_pct", 100) < 99.99
+    pit_panel = _load_research_panel(db) if not etf and needs_pit else None
+    for attempt in range(2):
+        if etf:
+            panel = _load_etf_panel(feed, limit=limit)
+            if history_since and history_since < panel.dates[0] and limit < 640:
+                limit = 640
+                panel = _load_etf_panel(feed, limit=limit)
+        else:
+            panel = _load_live_stock_panel(feed, pool, extra_codes=held_codes, max_stocks=36, limit=limit)
+        # 盘后先核验全截面再评分，避免丢掉新补回的交易日和晚到行情。
+        if etf or _now_iso(feed) >= panel.dates[-1] + " 15:00:00":
+            need_quotes = list(dict.fromkeys([panel.bench_code, *held_codes, *panel.series, *(verified_actions or {})]))
+        else:
+            preview = _with_pit_financials(panel, pit_panel)
+            _, _, picks = _score_universe_at(
+                preview, len(preview.dates) - 1, strategy_id, params, prev_regime=prev_regime,
+            )
+            need_quotes = list(dict.fromkeys([panel.bench_code, *held_codes, *(it["code"] for it in picks[:quote_limit])]))
+        quotes = feed.batch_quotes(need_quotes)
+        if not _evict_stale_closes(feed, panel, quotes, limit) or attempt:
+            break
+    stamp_now = _now_iso(feed)
+    actions = verified_actions or {}
+    close_day = _close_day(panel, quotes, stamp_now)
+    if bot_id is not None:
+        actions = _bot_close_actions(db, bot_id, panel, actions, close_day)
+    panel = _with_close_actions(panel, actions, close_day)
+    score_panel = _reconcile_post_close_quotes(panel, quotes, stamp_now)
+    if etf and actions:
+        score_panel = _with_verified_etf_history(score_panel, actions)
+    score_panel = _with_pit_financials(score_panel, pit_panel)
+    t = len(score_panel.dates) - 1
+    latest_date = score_panel.dates[t]
+    error = _decision_bar_error(score_panel, strategy_id, latest_date)
+    if error:
+        # 保持原择时状态，正式结算在事务内复核并明确报错。
+        regime, regime_note, ranked = prev_regime, error, []
+    else:
+        regime, regime_note, ranked = _score_universe_at(score_panel, t, strategy_id, params, prev_regime=prev_regime)
+    missing_q = [it["code"] for it in ranked[:quote_limit] if it["code"] not in quotes]
+    if missing_q:
+        quotes = dict(quotes)
+        quotes.update(feed.batch_quotes(missing_q))
+    bench_q = quotes.get(score_panel.bench_code)
+    bench_close = _verified_close_quote(score_panel.bench_code, bench_q, score_panel, latest_date, stamp_now)
+    if bench_close is None and score_panel.dates and score_panel.dates[-1] == latest_date:
+        bench = score_panel.series.get(score_panel.bench_code)
+        close = _clean_finite(bench.close[-1]) if bench is not None else None
+        if close is not None and 0 < close <= 1e7:
+            bench_close = close
+    return latest_date, regime, regime_note, ranked, quotes, bench_close, score_panel
 
 
 def _bot_quote_price(code: str, quotes: dict[str, dict], fallback: float) -> tuple[float, bool, str, bool]:
@@ -3957,28 +5429,388 @@ def _bot_quote_price(code: str, quotes: dict[str, dict], fallback: float) -> tup
     return fallback, False, CORE_ETF_NAMES.get(code, code), False
 
 
-def _record_close(db, bot, positions, cycle, stamp: str) -> float:
+def _etf_adjusted_price(price, since, rows):
+    for row in rows:
+        if row["ex_date"] > since:
+            price = workbench_v2._ex_right_price(price, row["bonus_per_10"], row["cash_per_10"], 3)
+    return price
+
+
+def _proportional_factor(panel, s, since, rows):
+    # 从最近的除权日倒推各次除权前收，不能把今天的复权尺度当作当年的原始前收。
+    factor = 1.0
+    for row in reversed(rows):
+        if row["ex_date"] <= since:
+            break
+        k = bisect_left(panel.dates, row["ex_date"]) - 1
+        if k < 0 or not s.close[k] or s.close[k] <= 0:
+            return None
+        ref = s.close[k] / factor
+        prior = ref * (1 + row["bonus_per_10"] / 10) + row["cash_per_10"] / 10
+        factor *= ref / prior
+    return factor
+
+
+def _verify_etf_buy_price(db, bot_id, panel, s, day, applied_rows, *, opened="") -> bool:
+    buys = db.execute(
+        """SELECT trade_date, exec_price FROM v2_quant_orders
+           WHERE bot_id=? AND code=? AND side='buy' AND status='filled' AND trade_date>=? AND trade_date<?
+           ORDER BY trade_date, id""",
+        (bot_id, s.code, opened, day),
+    ).fetchall()
+    checked = False
+    for buy in (buys[:1] + buys[-1:] if len(buys) > 1 else buys):
+        b_day = str(buy["trade_date"])
+        idx = panel.date_idx.get(b_day)
+        if idx is None or not s.open[idx] or s.open[idx] <= 0:
+            continue
+        raw = float(buy["exec_price"])
+        if s.open_evidence and s.open_evidence[idx] == "raw":
+            expected = [raw]
+        else:
+            expected = [_etf_adjusted_price(raw, b_day, applied_rows)]
+            factor = _proportional_factor(panel, s, b_day, applied_rows)
+            if factor is not None:
+                expected.append(raw * factor)
+        if min(abs(_price_delta(px, s.open[idx])) for px in expected) > 0.002:
+            raise market_feed.MarketDataError(
+                f"{s.code} 买入成交价与历史日线存在未核实的折算断层（{b_day}），暂不结算"
+            )
+        checked = True
+    return checked
+
+
+def _verify_previous_etf_nav(db, bot_id, positions, panel, quotes, day, t_prev, ledger, *, independent=frozenset()):
+    nav = db.execute(
+        """SELECT day, market_value, position_count FROM v2_quant_nav
+           WHERE bot_id=? AND day<? AND regime_note<>'目标日开盘模拟' ORDER BY day DESC LIMIT 1""",
+        (bot_id, day),
+    ).fetchone()
+    if nav is None or not nav["position_count"]:
+        return set()
+    nav_day = nav["day"]
+    nav_idx = panel.date_idx.get(nav_day)
+    use_quote_prev = nav_idx is None and (t_prev < 0 or nav_day > panel.dates[t_prev])
+    if nav_idx is None and not use_quote_prev:
+        return set()
+    # 按最近正式净值日反推库存，撤回此后每笔成交和每笔已经交付的份额变化。
+    qty = {code: int(p["quantity"]) for code, p in positions.items()}
+    for row in db.execute(
+        """SELECT code, side, quantity FROM v2_quant_orders
+           WHERE bot_id=? AND trade_date>? AND trade_date<=? AND status='filled'""",
+        (bot_id, nav_day, day),
+    ):
+        code = row["code"]
+        qty[code] = qty.get(code, 0) + (-1 if row["side"] == "buy" else 1) * row["quantity"]
+    for code, rows in ledger.items():
+        for row in rows:
+            delta = row["post_qty"] - row["pre_qty"]
+            delivered = row["ex_date"]
+            if delta > 0:
+                delivered = (row["bonus_posted_at"] or row["share_listing_date"] or delivered)[:10]
+            if delivered > nav_day:
+                qty[code] = qty.get(code, 0) - delta
+    for code, locked in workbench_v2.quant_bot_unlisted_shares(db, bot_id, nav_day).items():
+        qty[code] = qty.get(code, 0) + locked
+    qty = {code: n for code, n in qty.items() if n}
+    if len(qty) != nav["position_count"] or any(n <= 0 for n in qty.values()):
+        return set()
+    # 总市值至多补证一只标的，否则两个未知的折算差额可能恰好相互抵销。
+    # 但若已知总市值与复算结果已经矛盾，仍须立即报出市值断层。
+    unresolved = qty.keys() - independent
+    rounding = 0.0
+    mv = proportional_mv = 0.0
+    for code, n in qty.items():
+        s = panel.series.get(code)
+        price = s.close[nav_idx] if s is not None and nav_idx is not None else None
+        if use_quote_prev or (not price and nav_idx == t_prev):
+            q = quotes.get(code) or {}
+            if q.get("trade_date", day) != day or q.get("stale_quote") or q.get("out_of_order"):
+                return set()
+            price = _clean_finite(q.get("prev_close"))
+            adjusted = True
+        else:
+            adjusted = s is None or not s.open_evidence or s.open_evidence[nav_idx] != "raw"
+        if not price or price <= 0:
+            return set()
+        restored = proportional = price
+        if adjusted:
+            rows = ledger.get(code, ())
+            for row in reversed(rows):
+                if row["ex_date"] > nav_day:
+                    restored = restored * (1 + row["bonus_per_10"] / 10) + row["cash_per_10"] / 10
+                    rounding += n * 0.0005 * (1 + row["bonus_per_10"] / 10)
+            factor = _proportional_factor(panel, s, nav_day, rows) if s else None
+            proportional = price / factor if factor else restored
+        mv += n * restored
+        proportional_mv += n * proportional
+    tolerance = max(0.05, min(qty.values()) * 0.002, rounding)
+    if min(abs(_price_delta(nav["market_value"], round(v, 2))) for v in (mv, proportional_mv)) > tolerance:
+        raise market_feed.MarketDataError(f"{'、'.join(qty)} 历史持仓市值与日线存在未核实的折算断层，暂不结算")
+    if len(unresolved) > 1:
+        return set()
+    return unresolved
+
+
+def _bonus_cycle_start(db, bot_id, code, lot, rows):
+    """旧批次从登记库存倒推至最近一次归零，不能借用更早已清仓周期的高点。"""
+    if lot["bonus_opened_date"]:
+        return lot["bonus_opened_date"]
+    event_day = lot["ex_date"]
+    cutoff = lot["record_date"] or event_day
+    trades = db.execute(
+        """SELECT trade_date, side, quantity FROM v2_quant_orders
+           WHERE bot_id=? AND code=? AND status='filled' AND trade_date<=? AND trade_date<?
+           ORDER BY trade_date DESC, id DESC""",
+        (bot_id, code, cutoff, event_day),
+    )
+    changes = []
+    for row in rows:
+        if row["ex_date"] >= event_day:
+            break
+        delta = row["post_qty"] - row["pre_qty"]
+        posted = (row["bonus_posted_at"] or row["ex_date"])[:10] if delta > 0 else row["ex_date"]
+        if delta and posted <= cutoff and posted < event_day:
+            changes.append((posted, delta))
+    changes.sort()
+    qty = lot["pre_qty"]
+    for trade in trades:
+        while changes and changes[-1][0] > trade["trade_date"]:
+            qty -= changes.pop()[1]
+        qty -= trade["quantity"] if trade["side"] == "buy" else -trade["quantity"]
+        if qty == 0:
+            return trade["trade_date"]
+        if qty < 0:
+            break
+    raise market_feed.MarketDataError(f"{code} 缺少送转原仓建仓依据，暂不结算")
+
+
+def _verify_raw_etf_history(panel, s, opened, end, rows, *, fixture):
+    if not s.open_evidence:
+        return
+    last_valid = None
+    for k in range(bisect_left(panel.dates, opened), end):
+        day, close = panel.dates[k], s.close[k]
+        raw = s.open_evidence[k] == "raw"
+        if last_valid is not None and (raw or (not fixture and s.open_evidence[last_valid] != "raw")):
+            prior = s.close[last_valid]
+            since = panel.dates[last_valid]
+            prior_is_raw = s.open_evidence[last_valid] == "raw"
+            ref = prior
+            if prior_is_raw:
+                for row in rows:
+                    if since < row["ex_date"] <= day:
+                        # 与 _quant_ex_right_terms 的最高价折算使用同一公式及报价精度。
+                        ref = workbench_v2._ex_right_price(ref, row["bonus_per_10"], row["cash_per_10"], 3)
+            prev = s.prev_close[k]
+            dn, up = market_feed.calc_price_limits(s.code, ref, day=day)
+            # raw 图表缺独立昨收时，构造面板会沿用上一根收盘。仍须检查实际价格跨度。
+            inferred = prior_is_raw and prev == prior and ref != prior
+            synthetic = fixture and prev and close and ref == prior and 0.5 * ref <= close <= 1.5 * ref
+            prices = (s.open[k],) if synthetic else (s.open[k], close)
+            if ((raw and prev and not inferred and abs(_price_delta(ref, prev)) > 0.002)
+                    or (dn and up and any(px and not dn - 1e-6 <= px <= up + 1e-6 for px in prices))):
+                raise market_feed.MarketDataError(
+                    f"{s.code} 检测到未核实的除权除息/折算价格断层（{day}），暂不结算"
+                )
+        if close and close > 0:
+            last_valid = k
+
+
+def _verify_etf_high(panel, s, pos, start, end, rows, q, day, at_open):
+    if not panel.dates or start < panel.dates[0]:
+        return
+    highs = []
+    for i in range(bisect_left(panel.dates, start), end):
+        prices = [px for px in (s.open[i], s.high[i], s.close[i]) if px and px > 0]
+        if not prices:
+            continue
+        price, since = max(prices), panel.dates[i]
+        if s.open_evidence and s.open_evidence[i] == "raw":
+            highs.append(_etf_adjusted_price(price, since, rows))
+        else:
+            highs.append(price)
+            factor = _proportional_factor(panel, s, since, rows)
+            if factor:
+                # 比例前复权先还原原价，再按账本逐次扣息、折股。
+                highs.append(_etf_adjusted_price(price / factor, since, rows))
+    if not at_open and pos.get("last_buy_date") == day:
+        highs.extend(v for key in ("open", "price") if (v := _clean_finite(q.get(key))) is not None)
+    if highs and _price_delta(pos["highest_price"], max(highs)) > 0.002:
+        raise market_feed.MarketDataError(f"{s.code} 持仓高点与历史日线存在未核实的折算断层，暂不结算")
+
+
+def _verify_held_etf_basis_continuity(
+    db, bot, positions, panel, quotes, day, *, verified_codes: set[str] | frozenset[str] = frozenset(),
+    at_open: bool = False,
+) -> None:
+    """空事件列表不解释价格跳变。开盘核验的历史窗口不包含当日盘后数据。"""
+    bot_id = bot["id"]
+    held = {c: p for c, p in positions.items() if market_feed.is_etf_code(c)
+            and (p["opened_date"] < day or p.get("entry_reason") == "送转份额上市")}
+    unlisted = workbench_v2.quant_bot_unlisted_shares(db, bot_id, day)
+    if not held and not any(market_feed.is_etf_code(c) for c in unlisted):
+        return
+    ledger = {}
+    for row in db.execute(
+        """SELECT code, ex_date, bonus_per_10, cash_per_10, pre_qty, post_qty, share_listing_date,
+                  record_date, bonus_opened_date, bonus_posted_at, bonus_entitled_qty, bonus_highest_price
+           FROM v2_corp_actions_applied WHERE scope_key=? AND ex_date<=? ORDER BY ex_date""",
+        (f"bot:{bot_id}", day),
+    ):
+        ledger.setdefault(row["code"], []).append(row)
+    for code in unlisted:
+        if code in held or not market_feed.is_etf_code(code):
+            continue
+        lots = [row for row in ledger.get(code, ()) if (row["bonus_entitled_qty"] or 0) > 0
+                and (not row["bonus_posted_at"] or row["bonus_posted_at"][:10] > day)]
+        if not lots or any(row["bonus_highest_price"] is None for row in lots):
+            raise market_feed.MarketDataError(f"{code} 缺少待上市批次依据")
+        held[code] = dict(opened_date=lots[0]["bonus_opened_date"] or _bonus_cycle_start(db, bot_id, code, lots[0], ledger.get(code, ())),
+                          highest_price=max(row["bonus_highest_price"] for row in lots))
+    t_prev = bisect_left(panel.dates, day) - 1
+    end = t_prev + 1 if at_open else bisect_right(panel.dates, day)
+    last_nav_row = db.execute(
+        "SELECT MAX(day) AS d FROM v2_quant_nav WHERE bot_id=? AND day<? AND regime_note<>'目标日开盘模拟'",
+        (bot_id, day),
+    ).fetchone()
+    prev_known_days = [
+        d for d in (
+            bot.get("last_run_date"),
+            last_nav_row["d"] if last_nav_row is not None else None,
+            *(p.get("opened_date") for p in held.values()),
+            *(p.get("last_buy_date") for p in held.values()),
+        )
+        if isinstance(d, str) and d < day
+    ]
+    missing_prev_bar = bool(prev_known_days and (t_prev < 0 or panel.dates[t_prev] < max(prev_known_days)))
+    need_anchor = set()
+    missing_both = set()
+    independent = set()
+    for code, pos in held.items():
+        rows = ledger.get(code, ())
+        opened = pos["opened_date"]
+        if pos.get("entry_reason") == "送转份额上市":
+            lot = next((row for row in reversed(rows) if (row["bonus_entitled_qty"] or 0) > 0
+                        and (row["share_listing_date"] == opened or (row["bonus_posted_at"] or "")[:10] == opened)), None)
+            if lot is None:
+                raise market_feed.MarketDataError(f"{code} 缺少送转原仓依据，暂不结算")
+            opened = _bonus_cycle_start(db, bot_id, code, lot, rows)
+        s = panel.series.get(code)
+        q = quotes.get(code) or {}
+        if q.get("stale_quote") or q.get("out_of_order") or q.get("corrupt_quote") or q.get("trade_date", day) != day:
+            q = {}
+        q_prev = _clean_finite(q.get("prev_close"))
+        if q_prev is not None and not 0 < q_prev <= 1e6:
+            q_prev = None
+        op = _clean_finite(q.get("open"))
+        if (at_open and any(row["ex_date"] == day for row in rows) and not q_prev
+                and not _valid_open_price(code, q.get("open"), None, q.get("limit_down"), q.get("limit_up"), day)):
+            raise market_feed.MarketDataError(f"{code} 当日权益缺少同日昨收或开盘依据，暂不成交")
+        previous = None if missing_prev_bar else (s.close[t_prev] if s is not None and t_prev >= 0 else None)
+        if previous and s.open_evidence and s.open_evidence[t_prev] == "raw":
+            previous = _etf_adjusted_price(previous, panel.dates[t_prev], rows)
+        if previous and q_prev and abs(_price_delta(previous, q_prev)) > 0.002:
+            raise market_feed.MarketDataError(f"{code} 昨收报价与历史日线存在未核实的折算断层（{day}），暂不结算")
+
+        checked_buy = False
+        if s is not None:
+            _verify_raw_etf_history(panel, s, opened, end, rows, fixture=q.get("source") == "fixture")
+            checked_buy = _verify_etf_buy_price(db, bot_id, panel, s, day, rows, opened=opened)
+            # 复买后交付的旧批次会把原仓高点并回新仓。
+            high_start = min([opened] + [
+                row["bonus_opened_date"] or _bonus_cycle_start(db, bot_id, code, row, rows) for row in rows
+                if (row["bonus_entitled_qty"] or 0) > 0 and row["bonus_posted_at"]
+                and pos["opened_date"] <= row["bonus_posted_at"][:10] <= day
+            ])
+            _verify_etf_high(panel, s, pos, high_start, end, rows, q, day, at_open)
+        if (q.get("source") == "fixture" and not checked_buy and missing_prev_bar and q_prev and last_nav_row is not None
+                and isinstance(last_nav_row["d"], str) and last_nav_row["d"] < day):
+            nav_day_d = last_nav_row["d"]
+            nav_buy = db.execute(
+                """SELECT exec_price FROM v2_quant_orders
+                   WHERE bot_id=? AND code=? AND side='buy' AND status='filled' AND trade_date=?
+                   ORDER BY id DESC LIMIT 1""",
+                (bot_id, code, nav_day_d),
+            ).fetchone()
+            if nav_buy is not None and nav_buy["exec_price"]:
+                buy_ref = _etf_adjusted_price(float(nav_buy["exec_price"]), nav_day_d, rows)
+                dn_b, up_b = market_feed.calc_price_limits(code, buy_ref, day=nav_day_d)
+                if dn_b and up_b and dn_b - 1e-6 <= q_prev <= up_b + 1e-6:
+                    checked_buy = True
+
+        if not previous or not q_prev:
+            # 缺一侧昨收时，不能仅凭较早的买价放行当日翻倍。缺日按实际跨过的交易日放宽跨度。
+            prior_idx = t_prev
+            while s is not None and prior_idx >= 0 and not s.close[prior_idx]:
+                prior_idx -= 1
+            if s is not None and prior_idx >= 0:
+                ref = s.close[prior_idx]
+                if s.open_evidence and s.open_evidence[prior_idx] == "raw":
+                    ref = _etf_adjusted_price(ref, panel.dates[prior_idx], rows)
+                ratio = _price_limit_pct(code, False, day)
+                gap = (t_prev - prior_idx) + (1 if missing_prev_bar else 0)
+                close = None if at_open else _clean_finite(q.get("price"))
+                for value, count in ((q_prev, gap), (op, gap + 1), (close, gap + 1)):
+                    if value and not ref * (1 - ratio) ** count - 0.002 <= value <= ref * (1 + ratio) ** count + 0.002:
+                        raise market_feed.MarketDataError(f"{code} 缺少连续昨收且存在未核实的折算断层，暂不结算")
+        if not previous and not q_prev:
+            missing_both.add(code)
+        # 买价只能证明成交，不能给缺少前日 K 的多只 ETF 分别补证昨收。
+        if ((not previous and (q.get("source") != "fixture" or not checked_buy or not q_prev))
+                or (not checked_buy and (not q_prev or opened < panel.dates[0]))):
+            need_anchor.add(code)
+        else:
+            independent.add(code)
+
+    confirmed = _verify_previous_etf_nav(
+        db, bot_id, positions, panel, quotes, day, t_prev, ledger, independent=independent,
+    )
+    # 早于上一交易日的组合净值不能替代个券刚缺失的昨收。
+    if missing_both or need_anchor - confirmed:
+        code = min(missing_both or need_anchor - confirmed)
+        raise market_feed.MarketDataError(f"{code} 缺少历史成交或市值依据，无法排除未核实的折算断层")
+
+
+def _record_close(db, bot, positions, cycle, stamp: str, *, verified_codes=frozenset()) -> float:
     """只用同日收盘证据计算净值和回撤。开盘成交与预算均不写入曲线。"""
-    day, _, regime_note, _, quotes, bench_close, panel = cycle
-    for code in positions:
-        q = quotes.get(code, {})
-        price = q.get('price')
-        if (q.get('trade_date') != day or q.get('out_of_order') or type(price) not in (int, float)
-                or not math.isfinite(price) or price <= 0):
+    day, _, regime_note, _, quotes, _, panel = cycle
+    bot_id = bot["id"]
+    error = _decision_bar_error(panel, bot["strategy_id"], day, quotes=quotes, stamp=stamp)
+    if error or not panel.dates or panel.dates[-1] != day:
+        raise market_feed.MarketDataError(error or f"{day} 缺少完整同日日K，暂不结算")
+    bench_close = panel.series[panel.bench_code].close[-1]
+    quantities = {c: p["quantity"] for c, p in positions.items()}
+    unlisted = workbench_v2.quant_bot_unlisted_shares(db, bot_id, day)
+    for code, locked in unlisted.items():
+        quantities[code] = quantities.get(code, 0) + locked
+    price_by_code = {}
+    values = []
+    for code, quantity in quantities.items():
+        q = quotes.get(code)
+        price = _verified_close_quote(code, q, panel, day, stamp)
+        if price is None:
             raise market_feed.MarketDataError(f'{code} 缺少同日收盘估值，暂不结算')
-        # 部分源只标出开盘时点，此时必须有当日日线收盘价交叉核实。
-        quoted = q.get('quote_at')
-        fetched = q.get('fetched_at', stamp)
-        if (not isinstance(quoted, str) or not isinstance(fetched, str)
-                or not day + ' 09:30:00' <= quoted <= fetched <= stamp
-                or (quoted < day + ' 15:00:00'
-                    and (code not in panel.series or panel.series[code].close[-1] != price))):
-            raise market_feed.MarketDataError(f'{code} 收盘时点待核实，暂不结算')
-    bot_id = bot['id']
+        s = panel.series.get(code)
+        if (not panel.dates or panel.dates[-1] != day or s is None or s.close[-1] is None
+                or (q.get("tradable") is True and not s.tradable[-1])):
+            raise market_feed.MarketDataError(f'{code} 缺少完整同日日K，暂不结算')
+        if _close_disagrees(panel, code, day, price):
+            raise market_feed.MarketDataError(f'{code} 收盘报价与同日日K收盘价不一致，暂不结算')
+        price_by_code[code] = price
+        values.append(quantity * price)
+    _verify_held_etf_basis_continuity(db, bot, positions, panel, quotes, day, verified_codes=verified_codes)
+    if unlisted:
+        workbench_v2.update_quant_bot_unlisted_highs_locked(
+            db, bot_id, day, {c: price_by_code[c] for c in unlisted},
+        )
     initial_cash = bot['initial_cash']
     cash_r = round(bot['cash'], 2)
-    mv_r = round(sum(p['quantity'] * quotes[c]['price'] for c, p in positions.items()), 2)
-    eq_r = round(cash_r + mv_r, 2)
+    mv_r = round(sum(values), 2)
+    rec_div_r = workbench_v2.quant_bot_receivable_dividend(db, bot_id, day)
+    eq_r = round(cash_r + mv_r + rec_div_r, 2)
+    if not all(math.isfinite(v) and 0 <= v < 1e15 for v in (mv_r, eq_r)):
+        raise market_feed.MarketDataError("持仓市值或权益超出有效范围，暂不结算")
     first_nav = db.execute(
         "SELECT benchmark_close FROM v2_quant_nav WHERE bot_id = ? AND benchmark_close IS NOT NULL ORDER BY day ASC LIMIT 1",
         (bot_id,),
@@ -4023,7 +5855,7 @@ def _record_close(db, bot, positions, cycle, stamp: str) -> float:
             round(ret_pct, 2),
             round(bench_close, 4) if bench_close is not None else None,
             round(bench_ret, 2),
-            len(positions),
+            len(quantities),
             regime_note[:160],
         ),
     )
@@ -4100,9 +5932,9 @@ def _unresolved_open(db, bot_id: int, day: str) -> bool:
                       (bot_id, day, day)).fetchone() is not None
 
 
-def _settle_close(db, bot, positions, cycle, stamp: str) -> None:
+def _settle_close(db, bot, positions, cycle, stamp: str, *, verified_codes=frozenset()) -> None:
     """在同一写事务归档收盘、冻结下一期并推进完成日期，含无候选日。"""
-    day, regime, note, *_ = cycle
+    day, regime, *_ = cycle
     if day > stamp[:10] or (day == stamp[:10] and stamp[11:] < '15:00:00'):
         return
     if bot['last_run_date'] is not None and day <= bot['last_run_date']:
@@ -4116,14 +5948,14 @@ def _settle_close(db, bot, positions, cycle, stamp: str) -> None:
         target = None
     if target is not None and stamp >= target + ' 09:30:00':
         return
-    equity = _record_close(db, bot, positions, cycle, stamp)
-    rebalanced = _freeze_next_signals(db, bot, positions, cycle, stamp, target, equity)
+    equity = _record_close(db, bot, positions, cycle, stamp, verified_codes=verified_codes)
+    rebalanced, note = _freeze_next_signals(db, bot, positions, cycle, stamp, target, equity)
     db.execute('''UPDATE v2_quant_bots SET last_run_date=?, last_rebalance_date=?, last_synced_at=?,
                   regime_state=?, regime_note=?, force_rebalance_date=NULL WHERE id=?''',
                (day, day if rebalanced else bot['last_rebalance_date'], stamp, regime, note, bot['id']))
 
 
-def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | None, equity: float) -> bool:
+def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | None, equity: float) -> tuple[bool, str]:
     day, regime, note, ranked, quotes, _, panel = cycle
     params = json.loads(bot['params_json'])
     strategy_id = bot['strategy_id']
@@ -4142,6 +5974,7 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
                  or _trading_sessions_between(panel.dates, bot['last_rebalance_date'], day) >= rebal_days)
     rank_pos = {it['code']: i for i, it in enumerate(ranked, start=1)}
     sells = {}
+    etf_protective_exit = False
     for code, pos in positions.items():
         px = quotes[code]['price']
         if px > pos['highest_price']:
@@ -4152,6 +5985,8 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
             sells[code] = note
         elif code != SAFE_HAVEN_ETF and px <= pos['avg_cost'] * (1 - stop_ratio):
             sells[code] = f"触及 {params['stop_loss_pct']:g}% 硬止损离场"
+            if strategy_id == 'etf_rotation':
+                etf_protective_exit = True
         elif strategy_id == 'short_reversal':
             sessions = _trading_sessions_between(panel.dates, pos['opened_date'], day)
             ma10 = _series_ma(s_hist, t_latest, 10) if s_hist is not None else None
@@ -4171,19 +6006,45 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
             elif atr is None and px <= pos['highest_price'] * (1 - min(0.12, stop_ratio)):
                 sells[code] = '高点回撤触及移动止损'
         else:
+            atr = _series_atr(s_hist, t_latest, 14) if s_hist is not None else None
+            if (atr is not None and s_hist.is_etf and s_hist.adj_close[t_latest]
+                    and s_hist.close[t_latest] is not None):
+                atr *= s_hist.close[t_latest] / s_hist.adj_close[t_latest]
             trail_why = (
                 _adaptive_chandelier_exit_reason(
                     px,
                     pos['avg_cost'],
                     pos['highest_price'],
-                    _series_atr(s_hist, t_latest, 14) if s_hist is not None else None,
+                    atr,
                 )
-                if strategy_id == 'adaptive_alpha'
+                if strategy_id in ('adaptive_alpha', 'etf_rotation') and code != SAFE_HAVEN_ETF
                 else None
             )
             if trail_why is not None:
                 sells[code] = trail_why
-            elif rebal_due and (code not in rank_pos or strategy_id != 'etf_rotation' and rank_pos[code] > rank_buffer):
+                if strategy_id == 'etf_rotation':
+                    etf_protective_exit = True
+
+    if etf_protective_exit:
+        rebal_due = True
+        _, new_note, ranked = _score_universe_at(
+            panel,
+            t_latest,
+            strategy_id,
+            params,
+            prev_regime=bot['regime_state'],
+            excluded_codes=set(sells.keys()),
+        )
+        note = new_note
+        db.execute('UPDATE v2_quant_nav SET regime_note=? WHERE bot_id=? AND day=?',
+                   (note[:160], bot['id'], day))
+        rank_pos = {it['code']: i for i, it in enumerate(ranked, start=1)}
+
+    if rebal_due and strategy_id not in ('short_reversal', 'turtle_breakout'):
+        for code in positions:
+            if code in sells:
+                continue
+            if code not in rank_pos or (strategy_id != 'etf_rotation' and rank_pos[code] > rank_buffer):
                 sells[code] = '定期调仓：不再属于保留区间'
 
     signals = [(c, positions[c]['name'], 'sell', 0, why, False) for c, why in sells.items()]
@@ -4202,8 +6063,16 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
         industry_cap = 1.0 if etf else float(params.get('industry_cap_pct', 100.0)) / 100.0
 
         def _live_industry_of(c: str) -> str | None:
-            q_ind = _clean_classified_industry((quotes.get(c) or {}).get('industry'))
-            return q_ind if q_ind is not None else _series_industry_at(panel.series.get(c), t_latest)
+            panel_ind = _series_industry_at(panel.series.get(c), t_latest)
+            quote = quotes.get(c)
+            if not isinstance(quote, dict):
+                return panel_ind
+            row = dict(quote)
+            row.setdefault("fetched_at", stamp)
+            q_ind, eff = _industry_at(row, day, snapshot=True)
+            series = panel.series.get(c)
+            current = series.ind_eff_date[t_latest] if series and series.ind_eff_date else None
+            return q_ind if eff and (not current or eff > current) else panel_ind
 
         kept_ind_w: dict[str, float] = {}
         if industry_cap < 0.9999 and equity > 0.0:
@@ -4221,10 +6090,10 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
             weight = (item['weight_hint'] / total) * (1.0 if etf else slots / max_pos) * exposure_scale
             side, why = 'buy', item['reason']
             if etf and code == SAFE_HAVEN_ETF and code in positions:
-                diff = weight - positions[code]['quantity'] * quotes[code]['price'] / equity
-                if abs(diff) <= 0.08:
+                direction = _safe_haven_rebal_dir(equity, weight, positions[code]['quantity'] * quotes[code]['price'])
+                if direction == 0:
                     continue
-                if diff < 0:
+                if direction < 0:
                     side, why = 'sell', '国债 ETF 避险减仓'
             elif etf and item not in candidates:
                 continue
@@ -4251,10 +6120,19 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
     for seq, (code, name, side, weight, why, clipped) in enumerate(signals, 1):
         status, explanation = 'pending', decision
         # 收盘只筛除预算连一手都不够的目标，保留原排名与权重，不递补；成交量按次日开盘重算。
-        if side == 'buy' and code in quotes and quotes[code]['price'] is not None:
+        if side == 'buy':
+            ref_px = _verified_close_quote(code, quotes.get(code), panel, day, stamp)
+            if ref_px is None:
+                series = panel.series.get(code)
+                if series is not None and panel.dates and panel.dates[t_latest] == day and series.tradable[t_latest]:
+                    close = _clean_finite(series.close[t_latest])
+                    if close is not None and close > 0:
+                        ref_px = close
             if weight <= 1e-9 and clipped:
                 status, explanation = 'rejected', '单行业仓位已达上限，未再加仓同赛道'
-            elif not _round_buy_qty(code, equity * weight, quotes[code]['price']):
+            elif ref_px is None:
+                status, explanation = 'rejected', '缺少信号日收盘价依据，未进入待执行名单'
+            elif not _round_buy_qty(code, equity * weight, ref_px):
                 status = 'rejected'
                 explanation = '单行业限额后预算不足一手，未进入待执行名单' if clipped else '信号日预算不足一手，未进入待执行名单'
         db.execute('''INSERT INTO v2_quant_signals(bot_id,version,signal_date,available_at,target_date,code,name,
@@ -4263,7 +6141,7 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
                    (bot['id'], bot['execution_version'], day, stamp, target, code, name, side, seq,
                     rank_pos.get(code), weight, bot['params_json'], why, status, explanation,
                     stamp if status == 'rejected' else None))
-    return bool(rebal_due and (regime != 'risk_off' or strategy_id == 'etf_rotation'))
+    return bool(rebal_due and (regime != 'risk_off' or strategy_id == 'etf_rotation')), note
 
 
 def _can_sync_day(bot, day: str) -> bool:
@@ -4304,6 +6182,87 @@ def _due_signals_locked(db, bot, stamp: str) -> list[dict]:
     return signals
 
 
+def _bot_actions(codes, feed, day):
+    actions, coverage = workbench_v2.prefetch_corporate_actions_with_coverage(codes, feed=feed)
+    result = {}
+    for code, acts in actions.items():
+        first, last = coverage.get(code, (None, None))
+        if (last is not None and last < day) or (first is not None and first > day):
+            continue
+        # 空事件只能证明来源成功，不能豁免持仓价格连续性核验。
+        result[code] = [a for a in acts if a["ex_date"] <= day]
+    return result
+
+
+def _bot_entitlement_codes(db, bot_id, day):
+    # 原仓卖清后仍可能分批补报，未交付的应收和送转不限回查期。
+    since = (date.fromisoformat(day) - timedelta(days=60)).isoformat()
+    return [r[0] for r in db.execute(
+        """SELECT code FROM v2_corp_actions_applied WHERE scope_key=? AND
+           (ex_date BETWEEN ? AND ? OR bonus_status='scheduled' OR (bonus_entitled_qty>0 AND bonus_posted_at IS NULL)
+            OR (cash_per_10>0 AND cash_posted_at IS NULL))
+           UNION SELECT code FROM v2_quant_orders WHERE bot_id=? AND status='filled' AND trade_date>=?""",
+        (f"bot:{bot_id}", since, day, bot_id, since),
+    )]
+
+
+def _current_bot_quote(q, day, stamp):
+    if not isinstance(q, dict) or q.get("trade_date") != day:
+        return False
+    quoted = q.get("quote_at") or ""
+    return (isinstance(quoted, str) and quoted <= stamp and not q.get("stale_quote")
+            and not q.get("out_of_order") and not q.get("corrupt_quote"))
+
+
+def _checked_bot_quotes(feed, panel, quotes, actions, day, stamp):
+    checked = {}
+    for code, q in quotes.items():
+        if not _current_bot_quote(q, day, stamp):
+            continue
+        if q.get("source") != "fixture":
+            act = next((a for a in actions.get(code, ()) if a["ex_date"] == day), None)
+            anchor = _prior_close(code, _prior_bar(feed, panel, code, day), act)
+            if not _matches_prev_close(code, _clean_finite(q.get("prev_close")), anchor):
+                continue
+        checked[code] = q
+    return checked
+
+
+def _effective_actions(actions, quotes, day, stamp):
+    # 冻结撮合器会无报价重放，未获核准的当日权益不能被表示成“已查无事件”。
+    result = {}
+    for code, acts in actions.items():
+        q = quotes.get(code)
+        if not _current_bot_quote(q, day, stamp) and any(a["ex_date"] >= day for a in acts):
+            continue
+        result[code] = [a for a in acts if a["ex_date"] <= day]
+    return result
+
+
+def _opening_quotes(codes, quotes, actions, panel, day, stamp):
+    result = {}
+    if panel is not None:
+        panel = _with_close_actions(panel, actions, day)
+    for code in codes:
+        q = quotes.get(code)
+        if not isinstance(q, dict):
+            q = {}
+        prev = _clean_finite(q.get("prev_close"))
+        if not prev or not 0 < prev <= 1e6:
+            prev = _historical_prev(panel, code, day)
+        dn, up = market_feed.calc_price_limits(code, prev, is_st=bool(q.get("is_st")), day=day)
+        if not dn or not up:
+            dn, up = q.get("limit_down"), q.get("limit_up")
+        if (not _current_bot_quote(q, day, stamp)
+                or (code not in actions and not market_feed.is_etf_code(code))
+                or not _valid_open_price(code, q.get("open"), None, dn, up, day)):
+            q = dict(q, open=None, open_tradable=None)
+        else:
+            q = dict(q, limit_down=dn, limit_up=up)
+        result[code] = q
+    return result
+
+
 def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_feed.MarketFeed | None = None) -> dict:
     """开盘按冻结顺序独立入账。所有到期信号有结论后，才允许归档收盘并冻结下一期。"""
     import quant_open
@@ -4320,11 +6279,19 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
 
     needed = [r[0] for r in db.execute("""SELECT code FROM v2_quant_signals WHERE bot_id=? AND status='pending'
               AND (target_date IS NULL OR target_date=?)""", (bot_id, day))]
-    if needed:
-        held = db.execute('SELECT code FROM v2_quant_positions WHERE bot_id=?', (bot_id,))
-        needed = list(dict.fromkeys([*needed, *(r[0] for r in held)]))
+    held_codes = [r[0] for r in db.execute(
+        'SELECT code FROM v2_quant_positions WHERE bot_id=?', (bot_id,))]
+    entitlements = _bot_entitlement_codes(db, bot_id, day)
+    held_codes.extend(workbench_v2.quant_bot_unlisted_shares(db, bot_id, day))
+    needed = list(dict.fromkeys([*needed, *held_codes, *entitlements]))
     quotes = feed.batch_quotes(needed) if needed else {}
-    actions = workbench_v2.prefetch_corporate_actions(needed, feed=feed)
+    actions = _bot_actions(needed, feed, day)
+    open_etf_panel = None
+    if any(market_feed.is_etf_code(c) for c in needed):
+        open_etf_panel = _load_etf_panel(feed, limit=250)
+        if meta["last_run_date"] and meta["last_run_date"] < open_etf_panel.dates[0]:
+            open_etf_panel = _load_etf_panel(feed, limit=640)
+    checked = _checked_bot_quotes(feed, open_etf_panel, quotes, actions, day, stamp)
     notice = None
     ready = False
     with db_backend.transaction(db):
@@ -4335,27 +6302,50 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
             if force_rebalance and stamp[11:] >= '15:00:00' and bot['force_rebalance_date'] != day:
                 db.execute('UPDATE v2_quant_bots SET force_rebalance_date=? WHERE id=?', (day, bot_id))
             signals = _due_signals_locked(db, bot, stamp)
+            positions = _positions_locked(db, bot_id)
+            open_actions = _effective_actions(actions, checked, day, stamp)
+            prior_cash = bot["cash"]
+            bot['cash'] = workbench_v2.apply_quant_bot_corporate_actions_locked(
+                db, bot_id, positions, bot['cash'], day, actions_by_code=open_actions, stamp=stamp, quotes=checked)
+            if open_etf_panel is not None:
+                _verify_held_etf_basis_continuity(
+                    db, bot, positions, open_etf_panel, checked, day, verified_codes=set(open_actions),
+                    at_open=stamp[11:] < "15:00:00")
+            elif (any(market_feed.is_etf_code(c) for c in positions)
+                  or any(market_feed.is_etf_code(c) for c in workbench_v2.quant_bot_unlisted_shares(db, bot_id, day))):
+                raise market_feed.MarketDataError('持仓已变，缺少开盘折算核验依据，请重试')
             if signals:
-                positions = _positions_locked(db, bot_id)
+                # 账本会自行补查已登记的到期批次。若带报价的首次处理仍暂缓，不能无报价重放。
+                deferred = db.execute(
+                    """SELECT code FROM v2_corp_actions_applied WHERE scope_key=? AND ex_date<=?
+                       AND ((bonus_status='scheduled' AND share_listing_date<=?) OR
+                            (cash_per_10>0 AND cash_posted_at IS NULL AND pay_date<=?)) LIMIT 1""",
+                    (f"bot:{bot_id}", day, day, day),
+                ).fetchone()
+                if deferred:
+                    raise market_feed.MarketDataError(f"{deferred['code']} 已登记权益尚未完成交付，暂不成交")
                 before = bot['total_trades']
-                quant_open.execute(db, bot, positions, signals, quotes, actions, stamp=stamp)
+                open_quotes = _opening_quotes(needed, checked, open_actions, open_etf_panel, day, stamp)
+                quant_open.execute(db, bot, positions, signals, open_quotes, open_actions, stamp=stamp)
                 db.execute("""UPDATE v2_quant_bots SET cash=?, realized_pnl=?, total_trades=?, win_trades=?,
                               closed_trades=?, last_synced_at=? WHERE id=?""",
                            (bot['cash'], bot['realized_pnl'], bot['total_trades'], bot['win_trades'],
                             bot['closed_trades'], stamp, bot_id))
                 if bot['total_trades'] > before:
                     notice = workbench_v2.queue_alert(db, 'quant_rebalance', f'quant:{bot_id}:{day}:{bot["total_trades"]}', feed)
-            elif bot['last_synced_at'][:10] < day:
-                # 即使本次只处理了过期信号，也不能让旧工作线程再补上一日的收盘。
-                db.execute('UPDATE v2_quant_bots SET last_synced_at=? WHERE id=?', (stamp, bot_id))
+            elif bot['last_synced_at'][:10] < day or bot['cash'] != prior_cash:
+                db.execute('UPDATE v2_quant_bots SET cash=?, last_synced_at=? WHERE id=?', (bot['cash'], stamp, bot_id))
             ready = stamp[11:] >= '15:00:00' and not _unresolved_open(db, bot_id, day)
     workbench_v2.start_delivery(db, notice, feed)
     if ready:
         held = [r[0] for r in db.execute('SELECT code FROM v2_quant_positions WHERE bot_id=?', (bot_id,))]
+        held = list(dict.fromkeys([*held, *workbench_v2.quant_bot_unlisted_shares(db, bot_id, day)]))
+        closing_actions = _bot_actions(list(dict.fromkeys([*held, *_bot_entitlement_codes(db, bot_id, day)])), feed, day)
         cycle = _live_signals_for_bot(db, bot['strategy_id'], bot['pool'], json.loads(bot['params_json']), held,
-                                      prev_regime=bot['regime_state'], feed=feed)
+                                      prev_regime=bot['regime_state'], feed=feed, verified_actions=closing_actions,
+                                      bot_id=bot_id, history_since=bot["last_run_date"])
         if cycle[0] == day:
-            closing_actions = workbench_v2.prefetch_corporate_actions(held, feed=feed)
+            closing_quotes = _checked_bot_quotes(feed, cycle[-1], cycle[4], closing_actions, day, _now_iso(feed))
             with db_backend.transaction(db):
                 bot = _lock_bot(db, bot_id)
                 stamp = _now_iso(feed)
@@ -4364,9 +6354,11 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
                     if any(not market_feed.is_etf_code(c) and c not in closing_actions for c in positions):
                         raise market_feed.MarketDataError('持仓权益待核实，不生成新信号')
                     bot['cash'] = workbench_v2.apply_quant_bot_corporate_actions_locked(
-                        db, bot_id, positions, bot['cash'], day, actions_by_code=closing_actions, stamp=stamp, quotes=cycle[4])
+                        db, bot_id, positions, bot['cash'], day,
+                        actions_by_code=_effective_actions(closing_actions, closing_quotes, day, stamp),
+                        stamp=stamp, quotes=closing_quotes)
                     db.execute('UPDATE v2_quant_bots SET cash=? WHERE id=?', (bot['cash'], bot_id))
-                    _settle_close(db, bot, positions, cycle, stamp)
+                    _settle_close(db, bot, positions, cycle, stamp, verified_codes=set(closing_actions))
     return get_bot_detail(db, bot_id, feed=feed)
 
 
@@ -4450,14 +6442,13 @@ def _closing_day(db, feed) -> str | None:
 def _extract_live_bot_quote(code, quotes, *, earliest, today):
     """拒绝早于持仓或已确认净值的报价，也不拿无日期的价格计算当前权重。"""
     q = quotes.get(code)
-    if not isinstance(q, dict) or q.get("out_of_order"):
+    if not isinstance(q, dict):
         return None, None
-    price, day = q.get("price"), q.get("trade_date")
-    if type(price) not in (int, float) or not math.isfinite(price) or price <= 0:
+    day = q.get("trade_date")
+    if not _valid_stamp(day) or not earliest <= day <= today:
         return None, None
-    if not isinstance(day, str) or not _valid_stamp(day) or not earliest <= day <= today:
-        return None, None
-    return float(price), day
+    price = _valid_quote_price(code, q, day)
+    return (price, day) if price is not None else (None, None)
 
 
 def _confirmed_bot_valuation(
@@ -4467,6 +6458,7 @@ def _confirmed_bot_valuation(
     pos_rows: list,
     nav_rows: list,
     order_rows: list,
+    receivable_dividend: float = 0.0,
 ) -> dict | None:
     """若最近一条正式收盘净值与当前持仓/现金一致（此后无新成交或持仓变动），返回带日期的已确认估值。"""
     if not nav_rows:
@@ -4480,7 +6472,7 @@ def _confirmed_bot_valuation(
     if not (math.isfinite(nav_cash) and math.isfinite(nav_mv) and math.isfinite(nav_eq) and nav_eq >= 0.0):
         return None
     # 严禁将旧仓位或旧现金余额对应的历史收盘净值冒充当前持仓估值。
-    if nav_cash != cash_r or round(nav_cash + nav_mv, 2) != nav_eq:
+    if nav_cash != cash_r or round(nav_cash + nav_mv + receivable_dividend, 2) != nav_eq:
         return None
     if nav_pos_cnt != len(pos_rows):
         return None
@@ -4510,6 +6502,9 @@ def _format_bot_row(
     order_rows,
     signals,
     today,
+    receivable_dividend: float = 0.0,
+    unlisted_shares: dict[str, int] | None = None,
+    last_ex_dates: dict[str, str] | None = None,
     quotes_error: str | None = None,
     fee_stat: dict | None = None,
 ) -> dict:
@@ -4520,6 +6515,8 @@ def _format_bot_row(
     cash = float(row["cash"])
     cash_r = round(cash, 2)
 
+    unlisted_shares = unlisted_shares or {}
+    last_ex_dates = last_ex_dates or {}
     positions: list[dict] = []
     missing_quote_codes: list[str] = []
     mv = 0.0
@@ -4529,12 +6526,14 @@ def _format_bot_row(
         digits = 3 if is_etf else 2
         qty = int(pr["quantity"])
         avg_cost = float(pr["avg_cost"])
-        earliest = max(str(pr["opened_date"]), str(pr["last_buy_date"]), str(nav_rows[-1]["day"]) if nav_rows else "")
+        locked = unlisted_shares.get(code, 0)
+        earliest = max(str(pr["opened_date"]), str(pr["last_buy_date"]), last_ex_dates.get(code, ""),
+                       str(nav_rows[-1]["day"]) if nav_rows else "")
         px, price_date = _extract_live_bot_quote(code, quotes, earliest=earliest, today=today)
         if px is not None:
-            val = px * qty
+            val = px * (qty + locked)
             mv += val
-            pnl = (px - avg_cost) * qty
+            pnl = (px - avg_cost) * (qty + locked)
             pnl_pct = (px / avg_cost - 1.0) * 100.0 if avg_cost > 0.0 else 0.0
             positions.append(
                 {
@@ -4575,16 +6574,31 @@ def _format_bot_row(
                 }
             )
 
+        if locked:
+            positions[-1]["unlisted_quantity"] = locked
+
+    # 未上市权益单独估值，即使原仓已卖清也不能从资产中消失或变成可卖库存。
+    for code in unlisted_shares.keys() - {p["code"] for p in positions}:
+        earliest = max(last_ex_dates.get(code, ""), str(nav_rows[-1]["day"]) if nav_rows else "")
+        px, _ = _extract_live_bot_quote(code, quotes, earliest=earliest, today=today)
+        if px is None:
+            missing_quote_codes.append(code)
+        else:
+            mv += px * unlisted_shares[code]
+
     confirmed_valuation = _confirmed_bot_valuation(
         initial_cash=initial_cash,
         cash_r=cash_r,
         pos_rows=pos_rows,
         nav_rows=nav_rows,
         order_rows=order_rows,
+        receivable_dividend=receivable_dividend,
     )
+    if confirmed_valuation and any(d > confirmed_valuation["date"] for d in last_ex_dates.values()):
+        confirmed_valuation = None
     if not missing_quote_codes:
         mv_r: float | None = round(mv, 2)
-        equity: float | None = round(cash_r + mv_r, 2)
+        equity: float | None = round(cash_r + mv_r + receivable_dividend, 2)
         total_pnl: float | None = round(equity - initial_cash, 2)
         total_ret: float | None = round((equity / initial_cash - 1.0) * 100.0, 2) if initial_cash > 0.0 else 0.0
         pos_ratio_pct: float | None = round(mv_r / equity * 100.0, 1) if equity > 0.0 else 0.0
@@ -4666,6 +6680,8 @@ def _format_bot_row(
         "params": json.loads(str(row["params_json"])),
         "initial_cash": round(initial_cash, 2),
         "cash": cash_r,
+        "receivable_dividend": receivable_dividend,
+        "unlisted_shares": unlisted_shares,
         "market_value": mv_r,
         "equity": equity,
         "total_pnl": total_pnl,
@@ -4781,8 +6797,26 @@ def _read_bots(db, feed, index_closes, bot_id: int | None = None) -> list[dict]:
                 st["first_trade_date"] = str(r["trade_date"])
                 st["first_day_fee"] = df
         closing_day = _closing_day(db, feed)
+        stamp = _now_iso(feed)
+        today = stamp[:10]
+        receivables = {bid: workbench_v2.quant_bot_receivable_dividend(db, bid, today) for bid in ids}
 
-    codes = list(dict.fromkeys(r['code'] for group in positions.values() for r in group))
+        unlisted = {bid: workbench_v2.quant_bot_unlisted_shares(db, bid, today) for bid in ids}
+        last_ex_dates = {bid: {} for bid in ids}
+        last_actions = {bid: {} for bid in ids}
+        scopes = {f"bot:{bid}": bid for bid in ids}
+        for act in db.execute(
+            f"""SELECT scope_key, code, ex_date, bonus_per_10 AS bonus_share_per_10, cash_per_10 AS cash_div_per_10
+                FROM v2_corp_actions_applied WHERE scope_key IN ({selected}) AND ex_date<=? ORDER BY ex_date""",
+            (*scopes, today),
+        ):
+            bid = scopes[act["scope_key"]]
+            last_ex_dates[bid][act["code"]] = act["ex_date"]
+            last_actions[bid][act["code"]] = act
+
+    codes = list(dict.fromkeys(
+        [r["code"] for group in positions.values() for r in group] + [c for group in unlisted.values() for c in group]
+    ))
     quotes_error: str | None = None
     if codes:
         try:
@@ -4792,8 +6826,31 @@ def _read_bots(db, feed, index_closes, bot_id: int | None = None) -> list[dict]:
             quotes_error = str(exc) or "实时行情暂不可用"
     else:
         quotes = {}
-    today = _now_iso(feed)[:10]
-    return [_format_bot_row(r, quotes, index_closes=index_closes, closing_day=closing_day, today=today,
+    # 各舱共享独立日线，除权依据则必须取自本舱同一账本快照。
+    priors = {}
+    for code in codes:
+        q = quotes.get(code)
+        if not isinstance(q, dict) or q.get("source") == "fixture":
+            continue
+        day = q.get("trade_date")
+        if _valid_stamp(day) and day <= today and _current_bot_quote(q, day, stamp):
+            priors[code] = _prior_bar(feed, None, code, day)
+
+    def valuation_quotes(bid):
+        result = {}
+        for code in {p["code"] for p in positions[bid]} | unlisted[bid].keys():
+            q = quotes.get(code)
+            if not isinstance(q, dict):
+                continue
+            act = last_actions[bid].get(code) if last_ex_dates[bid].get(code) == q.get("trade_date") else None
+            anchor = _prior_close(code, priors.get(code), act)
+            if q.get("source") == "fixture" or _matches_prev_close(code, _clean_finite(q.get("prev_close")), anchor):
+                result[code] = q
+        return result
+
+    return [_format_bot_row(r, valuation_quotes(r["id"]), index_closes=index_closes, closing_day=closing_day, today=today,
+                            receivable_dividend=receivables[r['id']],
+                            unlisted_shares=unlisted[r['id']], last_ex_dates=last_ex_dates[r['id']],
                             pos_rows=positions[r['id']], nav_rows=nav[r['id']],
                             order_rows=orders[r['id']], signals=signals[r['id']],
                             quotes_error=quotes_error, fee_stat=fee_stats[r['id']]) for r in rows]
@@ -4961,11 +7018,25 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None, capita
                         "dashed": True, "values": index_returns})
 
     res_panel = _load_research_panel(db, pool="hs300")
-    research_pools = list(res_panel.available_pools) if res_panel is not None else []
+    research_pool_spans = {}
+    research_etf_span = None
+    if res_panel is not None:
+        for pool in res_panel.available_pools:
+            pool_panel = res_panel if pool == "hs300" else _load_research_panel(db, pool=pool)
+            if pool_panel is not None and (span := _research_stock_span(pool_panel)) is not None:
+                research_pool_spans[pool] = span
+        etf_range = _research_etf_range(res_panel)
+        if etf_range is not None:
+            start, end = etf_range
+            research_etf_span = {"start": res_panel.dates[start], "end": res_panel.dates[end - 1]}
+    research_pools = list(research_pool_spans)
     return {
         "session": manual["session"],
         "pools": [{"id": k, "label": v} for k, v in POOL_LABELS.items() if k != "etf_core"],
         "research_pools": research_pools,
+        "research_pool_spans": research_pool_spans,
+        "research_etf_span": research_etf_span,
+        "research_span": research_pool_spans.get("hs300"),
         "strategies": strategies,
         "recommendations": recommendations,
         "bots": bots,
@@ -5135,12 +7206,7 @@ def _compute_copy_preview(db, parsed: dict, *, feed: market_feed.MarketFeed,
     detail = feed.stock_detail(canon)
     name = str(detail.get("name") or canon)
     raw_px_obj = detail.get("price")
-    has_valid_price = (
-        type(raw_px_obj) in (int, float)
-        and math.isfinite(float(raw_px_obj))
-        and float(raw_px_obj) > 0.0
-        and not detail.get("out_of_order")
-    )
+    has_valid_price = workbench_v2._usable_quote(detail) and not detail.get("price_backfilled")
     raw_px = float(raw_px_obj) if has_valid_price else None
     ref_price = round(raw_px, digits) if raw_px is not None else None
 

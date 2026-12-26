@@ -1045,6 +1045,12 @@ class Audit:
         days = test_quant_auto._weekdays("2026-04-01", 166)
         with patch.object(test_quant_auto, "_weekdays", return_value=days):
             later = test_quant_auto.QuantFakeFeed(extra_day=True)
+        # 保留昨日（day_two）已结算收盘价 3.60，保持两日历史 K 线与昨收自洽。
+        import market_feed
+        later.bars_by_code["sh.510880"][-2]["close"] = 3.60
+        later.bars_by_code["sh.510880"][-1]["previous_close"] = 3.60
+        dn, up = market_feed.calc_price_limits("sh.510880", 3.60, day=later.trade_date)
+        later.quotes["sh.510880"].update(prev_close=3.60, limit_down=dn, limit_up=up)
         qa.sync_bot(self.db, bot["id"], feed=later)
         self.before = guard(self.db)
         detail = qa.get_bot_detail(self.db, bot["id"], feed=later)

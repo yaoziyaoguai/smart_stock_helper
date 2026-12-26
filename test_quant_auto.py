@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
+import copy
 from datetime import date, datetime, timedelta
+import json
 import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import guanshi
@@ -238,6 +242,73 @@ class QuantFakeFeed(market_feed.MarketFeed):
 
     def benchmark_bars(self, limit: int = 160) -> list[dict]:
         return [dict(b) for b in self.bars_by_code[quant_auto.BENCHMARK_CODE][-limit:]]
+
+
+class EtfScenarioFeed(QuantFakeFeed):
+    """只让指定 ETF 有正动量，按传入顺序从强到弱，信号日均收在 10 元。"""
+
+    def __init__(self, *leaders: str, start="2026-06-01"):
+        super().__init__()
+        self.days = _weekdays(start, 132)
+        self.trade_date = self.days[-1]  # 默认 2026-12-01
+        self.now_dt = datetime.fromisoformat(f"{self.trade_date}T15:30:00+08:00")
+        for code, _, _ in quant_auto.CORE_ETFS:
+            slope = (len(leaders) - leaders.index(code)) * 0.01 if code in leaders else 0
+            last = 10 if slope else (100 if code == quant_auto.SAFE_HAVEN_ETF else 5)
+            bars = self.bars_by_code[code] = []
+            for i, day in enumerate(self.days):
+                close = round(last - slope * (len(self.days) - 1 - i), 3)
+                prev = round(close - slope, 3)
+                bars.append(self._bar(day, prev, prev, close))
+            self._quote(code, bars[-1])
+
+    @staticmethod
+    def _bar(day, prev, op, close):
+        prices = [close] if op is None else [op, close]
+        return dict(date=day, previous_close=prev, open=op, close=close,
+                    high=round(max(prices) + 0.005, 3), low=round(min(prices) - 0.005, 3),
+                    price_basis="raw", volume=100_000, tradable=True)
+
+    def _quote(self, code, bar):
+        prev = bar["previous_close"]
+        lo, hi = market_feed.calc_price_limits(code, prev, day=self.trade_date)
+        self.quotes[code].update(trade_date=self.trade_date, quote_at=self.now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                                 price=bar["close"], open=bar["open"], high=bar["high"], low=bar["low"],
+                                 prev_close=prev, limit_down=lo, limit_up=hi)
+
+    def advance(self, closes=None, *, opens=None, previous=None, at="15:30:00"):
+        self.trade_date = _weekdays(self.trade_date, 2)[1]
+        self.days.append(self.trade_date)
+        self.now_dt = datetime.fromisoformat(f"{self.trade_date}T{at}+08:00")
+        for code, _, _ in quant_auto.CORE_ETFS:
+            bars = self.bars_by_code[code]
+            prev = (previous or {}).get(code, bars[-1]["close"])
+            op = (opens or {}).get(code, prev)
+            close = (closes or {}).get(code, prev if op is None else op)
+            bars.append(self._bar(self.trade_date, prev, op, close))
+            self._quote(code, bars[-1])
+
+
+def _settled_etf_holdings(db, *leaders, initial=500_000, rally=(10.70, 11.45), relay=False):
+    """建仓后推进至第 14 日，次日起满足回测长度，仍处于 20 日调仓周期内。"""
+    feed = EtfScenarioFeed(*leaders)
+    params = dict(max_positions=2, rebalance_days=20, single_cap_pct=50, stop_loss_pct=12)
+    bot = quant_auto.create_bot(db, dict(strategy_id="etf_rotation", initial_cash=initial, params=params), feed=feed)
+    for i, price in enumerate([10] * (13 - len(rally)) + list(rally), 1):
+        closes = dict.fromkeys(leaders, price)
+        if relay:
+            # 建仓时没有正动量，之后才成为可接力标的。
+            closes["sh.510500"] = round(5 + i * 0.001, 3)
+        feed.advance(closes)
+        bot = quant_auto.sync_bot(db, bot["id"], feed=feed)
+    return feed, bot
+
+
+def _bot_ledger(db, bot_id):
+    return {
+        table: [tuple(r) for r in db.execute(f"SELECT * FROM {table} WHERE bot_id=?", (bot_id,))]
+        for table in ("v2_quant_nav", "v2_quant_positions", "v2_quant_orders", "v2_quant_signals")
+    }
 
 
 class QuantAutoTests(unittest.TestCase):
@@ -2176,7 +2247,7 @@ class QuantAutoTests(unittest.TestCase):
         def _dropped_bq(codes):
             out = {k: dict(v) for k, v in orig_bq(codes).items()}
             for c, q in out.items():
-                q["price"] = round(float(q["price"]) * 0.92, 3)
+                q["price"] = round(float(q["price"]) * 0.92, 3 if market_feed.is_etf_code(c) else 2)
                 q["trade_date"] = next_feed.trade_date
             return out
 
@@ -2298,7 +2369,8 @@ class QuantAutoTests(unittest.TestCase):
 
     def test_intraday_copy_order_tolerates_micro_tick_blocks_large_move_and_exposes_reason_code_over_http(self):
         from unittest.mock import patch as _patch
-        from test_postgres_auth import _http, _start_test_server
+        from http.client import HTTPResponse
+        from io import BytesIO
 
         feed = QuantFakeFeed(extra_day=True)
         feed.now_dt = feed.now_dt.replace(hour=10, minute=30, second=0)
@@ -2373,15 +2445,27 @@ class QuantAutoTests(unittest.TestCase):
 
             # 4) HTTP 响应必须透传 CopyOrderStaleError.reason_code（保持 400 以便前端自动刷新试算）。
             with _patch("market_feed.default_feed", return_value=feed):
-                port, stop = _start_test_server(self.db_path)
-                self.addCleanup(stop)
-                status, _, _, body = _http(
-                    port,
-                    "POST",
-                    "/api/v2/quant/copy-order",
-                    body={"code": target_code, "side": "buy", "confirm_token": "expired-token-demo"},
-                )
-                self.assertEqual(status, 400)
+                # 保留完整 HTTP 请求解析和响应序列化，仅用内存流替代本机端口。
+                with _patch.object(live_http, "_BoundedThreadingHTTPServer", side_effect=StopIteration) as server:
+                    with self.assertRaises(StopIteration):
+                        live_http.serve(self.db_path, 0, schedule_enabled=False)
+                handler = server.call_args.args[1]
+                payload = json.dumps(dict(code=target_code, side="buy", confirm_token="expired-token-demo")).encode()
+                headers = (b"POST /api/v2/quant/copy-order HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n"
+                           b"Content-Type: application/json\r\nConnection: close\r\n"
+                           + f"Content-Length: {len(payload)}\r\n\r\n".encode())
+                wire = mock.Mock()
+                wire.makefile.return_value = BytesIO(headers + payload)
+                output = BytesIO()
+                wire.sendall.side_effect = output.write
+                handler(wire, ("127.0.0.1", 12345), mock.Mock(server_port=8000))
+                output.seek(0)
+                wire.makefile.return_value = output
+                with HTTPResponse(wire) as response:
+                    response.begin()
+                    self.assertEqual(response.status, 400)
+                    self.assertEqual(response.headers.get_content_type(), "application/json")
+                    body = json.loads(response.read())
                 self.assertEqual(body.get("reason_code"), "expired")
                 self.assertIn("error", body)
 
@@ -2677,6 +2761,2140 @@ class QuantAutoTests(unittest.TestCase):
         self.assertFalse(merged.sample)
         self.assertEqual([r["code"] for r in merged], ["sh.600519", "sh.600036", "sz.000001", "sz.002594"])
         self.assertEqual(merged[1]["name"], "招商银行")
+
+    def test_financial_filter_pit_double_miss_high_debt_cash_bleed_and_sector_exemption(self):
+        """financial_filter：验证业绩双杀、非金融高债失血、金融豁免、严格 pub_date<=signal_date 零前视及默认关闭不变性。"""
+        import sqlite3
+        import research_history
+
+        days = _weekdays("2025-10-01", 110)
+        pub_idx = 82
+        pub_day = days[pub_idx]
+        codes = [
+            ("sh.600001", "双杀高弹性", "电子"),
+            ("sh.600002", "高债失血股", "房地产"),
+            ("sh.600003", "高负债银行", "银行"),
+            ("sh.600004", "稳健制造甲", "机械设备"),
+            ("sh.600005", "稳健制造乙", "电力设备"),
+            ("sh.600006", "稳健消费丙", "食品饮料"),
+        ]
+        # 股票策略允许 financial_filter；ETF 强制关闭
+        self.assertFalse(quant_auto.normalize_strategy_params("low_vol_value", {})["financial_filter"])
+        self.assertTrue(quant_auto.normalize_strategy_params("low_vol_value", {"financial_filter": True})["financial_filter"])
+        self.assertFalse(quant_auto.normalize_strategy_params("etf_rotation", {"financial_filter": True})["financial_filter"])
+
+        with tempfile.TemporaryDirectory() as td:
+            app_p = Path(td) / "app.sqlite3"
+            res_p = Path(td) / "research.sqlite3"
+            with sqlite3.connect(res_p) as rdb:
+                research_history._setup(rdb)
+                rdb.execute("INSERT INTO span(start, end, warmup_start) VALUES (?, ?, ?)", (days[0], days[-1], days[0]))
+                rdb.execute("INSERT INTO build_state(id, pid, status, error, revision) VALUES (1, 0, 'ready', '', 'rev_finguard_1')")
+                week_map: dict[str, list[str]] = {}
+                prev_d = None
+                for d_str in days:
+                    iso_y, iso_w, _ = date.fromisoformat(d_str).isocalendar()
+                    wk = f"{iso_y}-W{iso_w:02d}"
+                    week_map.setdefault(wk, []).append(d_str)
+                    rdb.execute("INSERT INTO calendar(date, previous, week) VALUES (?, ?, ?)", (d_str, prev_d, wk))
+                    prev_d = d_str
+                for wk, wk_days in week_map.items():
+                    anchor = wk_days[0]
+                    rdb.execute("INSERT INTO weeks(week, anchor, stamp) VALUES (?, ?, ?)", (wk, anchor, anchor))
+                    for c_sym, c_name, _ in codes:
+                        rdb.execute("INSERT INTO members(stamp, code, name) VALUES (?, ?, ?)", (anchor, c_sym, c_name))
+
+                bench_bars = _synth_bars(days, start_price=4.0, drift=0.0005, amp=0.003, phase=0.1)
+                for b in bench_bars:
+                    rdb.execute(
+                        research_history.INSERT_BAR,
+                        (b["date"], "sh.510300", b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["amount"], b["volume"], 1.0, 12.0, 1.4, 1, 0),
+                    )
+                for idx_c, (c_sym, c_name, ind_name) in enumerate(codes):
+                    rdb.execute("INSERT INTO symbols(code, done) VALUES (?, 1)", (c_sym,))
+                    rdb.execute(
+                        "INSERT INTO securities(code, name, ipo_date, out_date, security_type, status) VALUES (?, ?, '2018-01-01', '', '1', '1')",
+                        (c_sym, c_name),
+                    )
+                    rdb.execute(
+                        "INSERT INTO industries(code, effective_date, industry, classification, source) VALUES (?, ?, ?, '申万一级', 'baostock')",
+                        (c_sym, days[0], ind_name),
+                    )
+                    # 让 sh.600001 / sh.600002 / sh.600003 在低波估值上排最前，便于精确检验剔除与豁免
+                    amp_v = 0.0012 + idx_c * 0.0008
+                    pe_v = 5.5 + idx_c * 1.5
+                    pb_v = 0.70 + idx_c * 0.25
+                    s_bars = _synth_bars(days, start_price=16.0 + idx_c, drift=0.0008, amp=amp_v, phase=idx_c * 0.2)
+                    for b in s_bars:
+                        rdb.execute(
+                            research_history.INSERT_BAR,
+                            (b["date"], c_sym, b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, 2e9, b["volume"], 1.2, pe_v, pb_v, 1, 0),
+                        )
+
+                # 在 pub_day 披露四表财报：双杀股(-25%, -15%)、非金融高债失血(债82%, 现金流/营收-8%)、银行高负债(债91%, 现金流/营收-12%, 豁免)、健康股
+                fin_rows = [
+                    ("sh.600001", "2025-12-31", pub_day, 8.0, 12.0, 25.0, -25.0, -25.0, -15.0, 0.5, 5.0, 48.0),
+                    ("sh.600002", "2025-12-31", pub_day, 6.0, 10.0, 22.0, -5.0, -5.0, 2.0, -0.4, -8.0, 82.0),
+                    ("sh.600003", "2025-12-31", pub_day, 11.0, 30.0, 45.0, 8.0, 8.0, 6.0, -1.2, -12.0, 91.0),
+                    ("sh.600004", "2025-12-31", pub_day, 14.0, 15.0, 32.0, 18.0, 18.0, 14.0, 1.8, 12.0, 45.0),
+                    ("sh.600005", "2025-12-31", pub_day, 13.0, 14.0, 30.0, 12.0, 12.0, 10.0, 1.5, 9.0, 50.0),
+                    ("sh.600006", "2025-12-31", pub_day, 16.0, 18.0, 40.0, 10.0, 10.0, 8.0, 1.9, 15.0, 38.0),
+                ]
+                for row in fin_rows:
+                    rdb.execute(
+                        """
+                        INSERT INTO financials(
+                            code, stat_date, pub_date, roe_ytd_pct, np_margin_pct, gp_margin_pct,
+                            net_profit_yoy_pct, parent_profit_yoy_pct, revenue_yoy_pct,
+                            ocf_per_share, cfo_to_or_pct, debt_ratio_pct
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        row,
+                    )
+                rdb.commit()
+
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_p) as app_db:
+                workbench_v2.ensure_v2_schema(app_db)
+                panel = quant_auto._load_research_panel(app_db, pool="hs300")
+                self.assertIsNotNone(panel)
+
+                # 1) 严格零前视：pub_day 之前一日绝不触发排雷
+                pre_t = pub_idx - 1
+                for c_sym, _, _ in codes:
+                    self.assertFalse(quant_auto._fails_pit_financial_guard(panel.series[c_sym], pre_t))
+                _, _, pre_scored = quant_auto._score_universe_at(
+                    panel, pre_t, "low_vol_value", {"max_positions": 3, "financial_filter": True}
+                )
+                pre_codes = [r["code"] for r in pre_scored]
+                self.assertIn("sh.600001", pre_codes)
+                self.assertIn("sh.600002", pre_codes)
+
+                # 2) pub_day 当日起：双杀股与非金融高债失血股被剔除，银行高负债被豁免保留
+                self.assertTrue(quant_auto._fails_pit_financial_guard(panel.series["sh.600001"], pub_idx))
+                self.assertTrue(quant_auto._fails_pit_financial_guard(panel.series["sh.600002"], pub_idx))
+                self.assertFalse(quant_auto._fails_pit_financial_guard(panel.series["sh.600003"], pub_idx))
+                self.assertFalse(quant_auto._fails_pit_financial_guard(panel.series["sh.600004"], pub_idx))
+
+                hits_box = [0]
+                _, _, post_scored = quant_auto._score_universe_at(
+                    panel, pub_idx, "low_vol_value",
+                    {"max_positions": 3, "financial_filter": True},
+                    excluded_counter=hits_box,
+                )
+                post_codes = [r["code"] for r in post_scored]
+                self.assertNotIn("sh.600001", post_codes)
+                self.assertNotIn("sh.600002", post_codes)
+                self.assertIn("sh.600003", post_codes)
+                self.assertEqual(hits_box[0], 2)
+
+                # 3) 默认关闭（financial_filter=False）时两只高危股仍正常入选；开启后回测准确披露覆盖与剔除次数
+                bt_off = quant_auto.run_portfolio_backtest(
+                    app_db, "low_vol_value", pool="hs300",
+                    params={"max_positions": 3, "rebalance_days": 5, "market_filter": False, "financial_filter": False},
+                    initial_cash=300_000.0, feed=self.feed,
+                )
+                bt_on = quant_auto.run_portfolio_backtest(
+                    app_db, "low_vol_value", pool="hs300",
+                    params={"max_positions": 3, "rebalance_days": 5, "market_filter": False, "financial_filter": True},
+                    initial_cash=300_000.0, feed=self.feed,
+                )
+                self.assertTrue(bt_on["financial_filter_historical_covered"])
+                self.assertGreater(bt_on["financial_filter_excluded_count"], 0)
+                self.assertEqual(bt_off["financial_filter_excluded_count"], 0)
+                self.assertIn("sh.600001", {s["code"] for s in bt_off["current_signals"]})
+                self.assertNotIn("sh.600001", {s["code"] for s in bt_on["current_signals"]})
+                self.assertNotIn("sh.600002", {s["code"] for s in bt_on["current_signals"]})
+                self.assertIn("sh.600003", {s["code"] for s in bt_on["current_signals"]})
+
+                # 4) get_quant_overview 透出 research_span：6 股局部研究库不满足沪深 300 完整周名单门槛，不得暴露伪可执行跨度
+                ov = quant_auto.get_quant_overview(app_db, feed=self.feed)
+                self.assertIsNone(ov["research_span"])
+                self.assertEqual((bt_on["period_start"], bt_on["period_end"]), (days[len(days) // 4], days[-1]))
+
+                # 5) HTTP POST /api/v2/quant/backtest 透传 start_date 并拦截非法日期
+                seg_start = days[70]
+                bt_http = live_http.dispatch(
+                    app_db,
+                    "POST",
+                    "/api/v2/quant/backtest",
+                    {},
+                    {"strategy_id": "low_vol_value", "pool": "hs300", "initial_cash": 300_000.0, "start_date": seg_start},
+                    feed=self.feed,
+                )
+                self.assertEqual(bt_http["period_start"], seg_start)
+                with self.assertRaises(ValueError):
+                    live_http.dispatch(
+                        app_db,
+                        "POST",
+                        "/api/v2/quant/backtest",
+                        {},
+                        {"strategy_id": "low_vol_value", "pool": "hs300", "start_date": "2025/99/99"},
+                        feed=self.feed,
+                    )
+
+    @contextmanager
+    def _research_fixture(self, days=None):
+        """最小研究库保留真实的 SQLite 读库、财报时间线和各池视图。"""
+        import sqlite3
+        import research_history
+
+        if days is None:
+            days = _weekdays("2025-04-01", 100)
+        with closing(sqlite3.connect(self.db_path.with_name("research.sqlite3"))) as db, db:
+            research_history._setup(db)
+            db.execute("INSERT INTO build_state VALUES (1, 0, 'ready', '', 'audit')")
+            db.execute("INSERT INTO span VALUES (?, ?, ?)", (days[0], days[-1], days[0]))
+            db.executemany("INSERT INTO calendar VALUES (?, ?, ?)", (
+                (day, days[i - 1] if i else None, date.fromisoformat(day).strftime("%G-W%V"))
+                for i, day in enumerate(days)
+            ))
+            db.executemany(research_history.INSERT_BAR, (
+                (day, code, 10, 10.1, 9.9, 10, 10, 10, 1, 2e9, 100_000, 1.2, 8, 1, 1, 0)
+                for code in ("sh.600036", "sh.600900", quant_auto.BENCHMARK_CODE) for day in days
+            ))
+            yield db, days
+
+    @staticmethod
+    def _snapshot(day, **meta):
+        bars = [{"date": d, "close": 10, "volume": 100_000}
+                for d in ((date.fromisoformat(day) - timedelta(days=1)).isoformat(), day)]
+        return quant_auto._build_panel_from_charts(
+            {"sh.600036": ("招商银行", bars, meta)}, bench_code=quant_auto.BENCHMARK_CODE, data_source="live_stock",
+        )
+
+    @staticmethod
+    def _financials(series, t=-1):
+        return (series.fin_stat_date[t], series.profit_yoy[t], series.revenue_yoy[t],
+                series.cfo_to_or[t], series.debt_ratio[t])
+
+    def test_snapshot_requires_published_financials(self):
+        """P0-01：周六披露不能改写周五的收盘信号。"""
+        friday = "2026-11-13"
+        meta = dict(stat_date="2026-09-30", net_profit_yoy=-30, revenue_yoy=-14, cfo_to_or=-5, debt_ratio=90)
+        for pub in (None, "2026-11-14", "2026-11-16", "2026-02-30", friday):
+            with self.subTest(pub_date=pub):
+                stamp = {} if pub is None else {"pub_date": pub}
+                s = self._snapshot(friday, **meta, **stamp).series["sh.600036"]
+                self.assertEqual(self._financials(s, 0), (None,) * 5)
+                expected = ("2026-09-30", -30, -14, -5, 90) if pub == friday else (None,) * 5
+                self.assertEqual(self._financials(s), expected)
+
+    @staticmethod
+    def _friday_feed(now="2026-11-14T10:30:00+08:00"):
+        feed = QuantFakeFeed()
+        feed.days.pop()
+        feed.trade_date = feed.days[-1]
+        feed.now_dt = datetime.fromisoformat(now)
+        for code, bars in feed.bars_by_code.items():
+            bars.pop()
+            bar = bars[-1]
+            feed.quotes[code].update(trade_date=feed.trade_date, quote_at=feed.trade_date + " 15:00:00",
+                                     open=bar["open"], price=bar["close"], high=bar["high"], low=bar["low"],
+                                     prev_close=bars[-2]["close"])
+        return feed
+
+    def _assert_friday_pick(self, feed, expected, strategy="low_vol_value"):
+        payload = dict(strategy_id=strategy, pool="cyb",
+                       params=dict(max_positions=1, market_filter=False, financial_filter=True))
+        preview = quant_auto.run_portfolio_backtest(self.db, **payload, feed=feed)
+        frozen = quant_auto.create_bot(self.db, payload, feed=feed)
+        self.assertEqual(preview["data_source"], "live_pool:cyb")
+        self.assertEqual(preview["period_end"], "2026-11-13")
+        self.assertEqual([s["code"] for s in preview["current_signals"]], [expected])
+        self.assertEqual([(s["signal_date"], s["code"], s["side"]) for s in frozen["pending_signals"]],
+                         [("2026-11-13", expected, "buy")])
+
+    def test_daily_bar_financial_date_alias_cannot_leak_a_future_report(self):
+        for dates, visible in (
+            ({"financial_pub_date": "2026-11-14"}, False),
+            ({"financial_pub_date": "2026-11-14", "pub_date": "2026-11-13"}, False),
+            ({"financial_pub_date": "2026-11-13"}, True),
+        ):
+            with self.subTest(dates=dates):
+                feed = self._friday_feed()
+                feed.bars_by_code["sh.600036"][-1].update(
+                    financial_stat_date="2026-09-30", profit_yoy=-30, revenue_yoy=-14, **dates,
+                )
+                series = quant_auto._load_live_stock_panel(feed, "cyb").series["sh.600036"]
+                self.assertEqual(self._financials(series),
+                                 ("2026-09-30", -30, -14, None, None) if visible else (None,) * 5)
+                self._assert_friday_pick(feed, "sh.601318" if visible else "sh.600036")
+
+    def test_saturday_roe_cannot_change_friday_multifactor_pick(self):
+        for pub, roe, expected in (("2026-11-14", -20, "sh.601899"), ("2026-11-14", 35, "sh.601899"),
+                                   ("2026-11-13", 35, "sh.600036")):
+            with self.subTest(pub=pub, roe=roe):
+                feed = self._friday_feed()
+                feed.quotes["sh.600036"].update(stat_date="2026-09-30", pub_date=pub, roe=roe)
+                self._assert_friday_pick(feed, expected, "multifactor_core")
+
+    def test_unstamped_monday_industry_cannot_reclassify_friday_financials(self):
+        with self._research_fixture(self._friday_feed().days) as (db, _):
+            db.execute("""
+                INSERT INTO financials(code,stat_date,pub_date,cfo_to_or_pct,debt_ratio_pct)
+                VALUES ('sh.600036','2026-09-30','2026-10-28',-5,90)
+            """)
+        for industry, effective in (("银行", False), ("机械设备", False), ("机械设备", True)):
+            with self.subTest(industry=industry, effective=effective):
+                feed = self._friday_feed("2026-11-16T09:20:00+08:00")
+                meta = feed.quotes["sh.600036"]
+                meta["industry"] = industry
+                if effective:
+                    meta["industry_effective_date"] = "2026-11-13"
+                series = quant_auto._load_live_stock_panel(feed, "cyb").series["sh.600036"]
+                self.assertEqual(series.industry[-1], industry if effective else None)
+                self._assert_friday_pick(feed, "sh.601318" if effective else "sh.600036")
+
+    def test_monday_roe_requires_its_own_disclosure_by_friday(self):
+        code, friday = "sh.600036", "2026-11-13"
+        for pub, undated, visible in ((None, False, False), ("2026-11-14", False, False),
+                                      (friday, True, False), (friday, False, True)):
+            with self.subTest(pub=pub, undated=undated):
+                feed = self._friday_feed("2026-11-16T09:20:00+08:00")
+                row = dict(SECUCODE="600036.SH", REPORTDATE="2026-09-30", NOTICE_DATE=pub, WEIGHTAVG_ROE=35)
+                with mock.patch.object(feed, "_get_json", return_value={"result": {"data": [row]}}):
+                    report = feed._fetch_funda_chunk([code])[code]
+                self.assertEqual((report["fin_stat_date"], report["fin_pub_date"]), ("2026-09-30", pub))
+                if undated:
+                    # f37 不能借用同一快照中其他财报字段的披露日。
+                    raw = self._eastmoney_quote(feed, code, f2=10, f5=100_000, f37=35)
+                    self.assertIs(raw["roe_undated"], True)
+                    report.update(roe=raw["roe"], roe_undated=raw["roe_undated"], revenue_yoy=14)
+                s = self._snapshot(friday, _fetched_day="2026-11-16", **report).series[code]
+                self.assertEqual(s.roe[-1], 35 if visible else None)
+                meta = feed.quotes[code]
+                meta.update(report)
+                series = quant_auto._load_live_stock_panel(feed, "cyb").series[code]
+                # 仍可用信号日有效的 PE/PB 推算，不能把周一抓到的无日期 ROE 当成披露值。
+                self.assertAlmostEqual(series.roe[-1], 35 if visible else meta["pb"] / meta["pe_dynamic"] * 100)
+                self._assert_friday_pick(feed, "sh.600036" if visible else "sh.601899", "multifactor_core")
+
+    def test_chart_financials_require_dates_and_expire_after_day_240(self):
+        stat, pub = "2026-03-31", "2026-04-28"
+        facts = dict(profit_yoy=-30, revenue_yoy=-14, roe=10)
+        day = (date.fromisoformat(stat) + timedelta(days=240)).isoformat()
+        for dates in ({}, {"stat_date": stat}, {"pub_date": pub}, {"pub_date": "2025-01-01"}):
+            with self.subTest(dates=dates):
+                self.assertIsNone(quant_auto._chart_financials_at(facts | dates, day))
+        dated = dict(facts, stat_date=stat, pub_date=pub)
+        self.assertIsNotNone(quant_auto._chart_financials_at(dated, day))
+        expired = (date.fromisoformat(stat) + timedelta(days=241)).isoformat()
+        self.assertIsNone(quant_auto._chart_financials_at(dated, expired))
+
+    def test_same_quarter_research_correction_merges_by_field_publication(self):
+        code, quarter = "sh.600036", "2026-09-30"
+        with self._research_fixture(self.feed.days) as (db, _):
+            db.executemany("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct,revenue_yoy_pct,cfo_to_or_pct)
+                VALUES (?,?,?,?,?,?)
+            """, [(code, quarter, "2026-10-20", 20, None, -5),
+                  (code, quarter, "2026-11-11", -30, -14, None)])
+        research = quant_auto._load_research_panel(self.db)
+        for day, expected in (("2026-11-10", (quarter, 10, None, 0, 82)),
+                              ("2026-11-11", (quarter, -30, -14, 0, 82))):
+            with self.subTest(day=day):
+                live = self._snapshot(day, stat_date=quarter, pub_date="2026-10-28",
+                                      net_profit_yoy=10, cfo_to_or=0, debt_ratio=82)
+                merged = quant_auto._with_pit_financials(live, research).series[code]
+                self.assertEqual(self._financials(merged), expected)
+                self.assertIs(quant_auto._fails_pit_financial_guard(merged, 1), day == "2026-11-11")
+                self.assertEqual(self._financials(live.series[code]), (quarter, 10, None, 0, 82))
+
+    def test_new_snapshot_replaces_older_bar_and_only_fills_same_quarter(self):
+        code, quarter = "sh.600036", "2026-09-30"
+        for stat, pub, debt in (("2026-06-30", "2026-08-20", None), (quarter, "2026-10-28", 82)):
+            with self.subTest(stat=stat):
+                feed = self._friday_feed()
+                feed.bars_by_code[code][-1].update(stat_date=stat, pub_date=pub, profit_yoy=10, debt_ratio=82)
+                feed.quotes[code].update(stat_date=quarter, pub_date="2026-11-11",
+                                         net_profit_yoy=-30, revenue_yoy=-14)
+                s = quant_auto._load_live_stock_panel(feed, "cyb").series[code]
+                self.assertEqual(self._financials(s), (quarter, -30, -14, None, debt))
+                self.assertTrue(quant_auto._fails_pit_financial_guard(s, len(s.close) - 1))
+
+    def test_industry_uses_latest_effective_bar_snapshot_or_research(self):
+        code, friday = "sh.600036", "2026-11-13"
+        with self._research_fixture(self._friday_feed().days[:-1]) as (db, _):
+            db.execute("INSERT INTO industries VALUES ('sh.600036','2026-11-12','银行','申万一级','fixture')")
+        research = quant_auto._load_research_panel(self.db)
+        for bar_date, snap_date, live_ind, final_ind in (
+            ("2026-11-16", "2026-11-16", None, "银行"),
+            ("2026-11-10", "2026-11-11", "机械设备", "银行"),
+            ("2026-11-16", friday, "机械设备", "机械设备"),
+            (friday, "2026-11-11", "电力设备", "电力设备"),
+        ):
+            with self.subTest(bar=bar_date, snapshot=snap_date):
+                feed = self._friday_feed()
+                feed.bars_by_code[code][-1].update(industry="电力设备", industry_effective_date=bar_date)
+                feed.quotes[code].update(industry="机械设备", effective_date=snap_date, stat_date="2026-09-30",
+                                         pub_date="2026-10-28", cfo_to_or=-5, debt_ratio=90)
+                live = quant_auto._load_live_stock_panel(feed, "cyb")
+                self.assertEqual(live.series[code].industry[-1], live_ind)
+                s = quant_auto._with_pit_financials(live, research).series[code]
+                self.assertEqual(s.industry[-1], final_ind)
+                self.assertEqual(s.ind_eff_date[-1], "2026-11-12" if final_ind == "银行" else friday)
+                self.assertIs(quant_auto._fails_pit_financial_guard(s, len(s.close) - 1), final_ind != "银行")
+
+    def test_rebuilt_close_keeps_pit_industry_and_financial_guard(self):
+        code = "sh.600036"
+        feed = self._friday_feed()
+        feed.quotes[code].update(industry="机械设备", industry_effective_date=feed.trade_date,
+                                 stat_date="2026-09-30", pub_date="2026-10-28", cfo_to_or=-5, debt_ratio=90)
+        feed.bars_by_code[code].pop()
+        panel = quant_auto._load_live_stock_panel(feed, "cyb")
+        self.assertIsNone(panel.series[code].close[-1])
+        # 正式报价只补价格，排雷事实必须从池快照恢复。
+        q = {key: feed.quotes[code][key] for key in (
+            "trade_date", "quote_at", "price", "prev_close", "open", "high", "low", "volume_lots", "tradable",
+        )}
+        aligned = quant_auto._reconcile_post_close_quotes(panel, {code: q}, quant_auto._now_iso(feed))
+        s = aligned.series[code]
+        self.assertEqual(s.close[-1], q["price"])
+        self.assertEqual((s.industry[-1], s.ind_eff_date[-1]), ("机械设备", feed.trade_date))
+        self.assertEqual(self._financials(s), ("2026-09-30", 18, 14, -5, 90))
+        self.assertTrue(quant_auto._fails_pit_financial_guard(s, len(s.close) - 1))
+
+    def test_financial_age_and_disclosure_order_match_across_all_sources(self):
+        """B-07：同一季度在第 240 天仍可排雷，次日三条路径同时失效。"""
+        code, stat, pub = "sh.600036", "2026-03-31", "2026-04-28"
+        with self._research_fixture(_weekdays("2026-08-03", 85)) as (db, days):
+            db.executemany("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct,revenue_yoy_pct)
+                VALUES (?,?,?,-30,-14)
+            """, [(code, stat, pub), ("sh.600900", "2026-09-30", "2026-09-29")])
+        panel = quant_auto._load_research_panel(self.db)
+        for age in (240, 241):
+            with self.subTest(age=age):
+                day = (date.fromisoformat(stat) + timedelta(days=age)).isoformat()
+                t = panel.date_idx[day]
+                live = self._snapshot(day, stat_date=stat, pub_date=pub, net_profit_yoy=-30, revenue_yoy=-14)
+                merged = quant_auto._with_pit_financials(self._snapshot(day), panel)
+                for series, idx in ((panel.series[code], t), (live.series[code], 1), (merged.series[code], 1)):
+                    self.assertEqual(self._financials(series, idx), (stat, -30, -14, None, None) if age == 240 else (None,) * 5)
+                    self.assertIs(quant_auto._fails_pit_financial_guard(series, idx), age == 240)
+                bt = quant_auto.run_portfolio_backtest(
+                    self.db, "low_vol_value", end_date=day, params={"financial_filter": True, "market_filter": False},
+                    feed=self.feed,
+                )
+                self.assertEqual(bt["data_source"], "research_sqlite")
+                picks = {s["code"] for s in bt["current_signals"]}
+                self.assertIn("sh.600900", picks)
+                self.assertEqual(code in picks, age == 241)
+        invalid = self._snapshot(days[-1], stat_date="2026-09-30", pub_date="2026-09-29",
+                                 net_profit_yoy=-30, revenue_yoy=-14)
+        self.assertEqual(self._financials(invalid.series[code]), (None,) * 5)
+        self.assertIsNone(quant_auto._pit_financial_verdict(panel.series["sh.600900"], len(days) - 1))
+
+    def test_pit_overlay_prefers_new_quarter_and_combines_only_same_quarter(self):
+        with self._research_fixture(self.feed.days) as (db, _):
+            db.execute("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct,revenue_yoy_pct,cfo_to_or_pct)
+                VALUES ('sh.600036','2026-09-30','2026-10-28',-30,-14,0)
+            """)
+        research = quant_auto._load_research_panel(self.db)
+        for stat, profit, debt, expected in (
+            ("2026-06-30", 10, None, ("2026-09-30", -30, -14, 0, None)),
+            ("2026-06-30", 10, 82, ("2026-09-30", -30, -14, 0, None)),
+            ("2026-09-30", -31, 82, ("2026-09-30", -31, -14, 0, 82)),
+        ):
+            with self.subTest(stat=stat, debt=debt):
+                live = self._snapshot("2026-11-13", stat_date=stat, pub_date="2026-10-29",
+                                      net_profit_yoy=profit, debt_ratio=debt)
+                merged = quant_auto._with_pit_financials(live, research).series["sh.600036"]
+                self.assertEqual(self._financials(merged), expected)
+                self.assertTrue(quant_auto._fails_pit_financial_guard(merged, 1))
+                self.assertEqual(self._financials(live.series["sh.600036"]), (stat, profit, None, None, debt))
+
+    def test_research_disclosures_merge_only_within_quarter(self):
+        """P1-08：同季分批披露保留已知字段，换季清空，旧季更正不能倒灌。"""
+        with self._research_fixture() as (db, _):
+            db.executemany("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct,revenue_yoy_pct,
+                                       cfo_to_or_pct,debt_ratio_pct) VALUES ('sh.600036',?,?,?,?,?,?)
+            """, [
+                ("2025-03-31", "2025-04-28", -25, -15, None, None),
+                ("2025-03-31", "2025-04-29", None, None, -5, 82),
+                ("2025-06-30", "2025-07-25", 0, None, None, None),
+                ("2025-03-31", "2025-07-28", None, -20, None, None),
+            ])
+        panel = quant_auto._load_research_panel(self.db)
+        s = panel.series["sh.600036"]
+        for day, expected in (
+            ("2025-04-25", (None,) * 5),
+            ("2025-04-28", ("2025-03-31", -25, -15, None, None)),
+            ("2025-04-29", ("2025-03-31", -25, -15, -5, 82)),
+            ("2025-07-25", ("2025-06-30", 0, None, None, None)),
+            ("2025-07-28", ("2025-06-30", 0, None, None, None)),
+        ):
+            with self.subTest(day=day):
+                self.assertEqual(self._financials(s, panel.date_idx[day]), expected)
+
+    def test_pit_overlay_preserves_report_and_expires_after_240_days(self):
+        """P1-07：整组财务数据只能来自同一报告期，时效从报告期末算起。"""
+        with self._research_fixture() as (db, _):
+            db.execute("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct,revenue_yoy_pct,
+                                       cfo_to_or_pct,debt_ratio_pct)
+                VALUES ('sh.600036','2025-03-31','2025-04-28',2,-14,-5,90)
+            """)
+        research = quant_auto._load_research_panel(self.db)
+        live = self._snapshot("2025-08-15", stat_date="2025-06-30", pub_date="2025-08-14", net_profit_yoy=-30)
+        merged = quant_auto._with_pit_financials(live, research).series["sh.600036"]
+        self.assertEqual(self._financials(merged), ("2025-06-30", -30, None, None, None))
+        self.assertFalse(quant_auto._fails_pit_financial_guard(merged, 1))
+        for age in (240, 241):
+            with self.subTest(age=age):
+                live = self._snapshot((date(2025, 3, 31) + timedelta(days=age)).isoformat())
+                merged = quant_auto._with_pit_financials(live, research).series["sh.600036"]
+                expected = ("2025-03-31", 2, -14, -5, 90) if age == 240 else (None,) * 5
+                self.assertEqual(self._financials(merged), expected)
+                self.assertEqual(self._financials(live.series["sh.600036"]), (None,) * 5)
+
+    def test_pit_industry_exempts_bank_and_unknown(self):
+        """P1-09：相同的高负债和负现金流只排除已确认的非金融行业。"""
+        with self._research_fixture() as (db, _):
+            db.executemany("INSERT INTO industries VALUES ('sh.600036', ?, ?, '申万一级', 'fixture')", [
+                ("2025-05-14", "银行"), ("2025-05-15", "机械设备"),
+            ])
+        research = quant_auto._load_research_panel(self.db)
+        for day, industry, excluded in (("2025-05-13", None, False), ("2025-05-14", "银行", False),
+                                        ("2025-05-15", "机械设备", True)):
+            with self.subTest(day=day):
+                live = self._snapshot(day, stat_date="2025-03-31", pub_date="2025-04-28",
+                                      industry=None, cfo_to_or=-5, debt_ratio=90)
+                s = quant_auto._with_pit_financials(live, research).series["sh.600036"]
+                self.assertEqual(s.industry[-1], industry)
+                self.assertEqual((s.cfo_to_or[-1], s.debt_ratio[-1]), (-5, 90))
+                self.assertIs(quant_auto._fails_pit_financial_guard(s, 1), excluded)
+                self.assertIsNone(live.series["sh.600036"].industry[-1])
+
+    def test_profit_only_is_not_historical_financial_coverage(self):
+        """P2-03：历史只有净利润同比，缺少能判定任一规则的字段组合。"""
+        with self._research_fixture() as (db, _):
+            db.execute("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct)
+                VALUES ('sh.600036','2025-03-31','2025-04-28',-30)
+            """)
+        series = quant_auto._load_research_panel(self.db).series["sh.600036"]
+        self.assertEqual(self._financials(series, 50), ("2025-03-31", -30, None, None, None))
+        result = quant_auto.run_portfolio_backtest(
+            self.db, "low_vol_value", params={"financial_filter": True}, feed=self.feed,
+        )
+        self.assertEqual(result["data_source"], "research_sqlite")
+        self.assertIs(result["financial_filter_historical_covered"], False)
+
+    def test_st_only_disclosures_do_not_count_as_scored_financial_coverage(self):
+        with self._research_fixture() as (db, _):
+            db.execute("UPDATE bars SET is_st=1 WHERE code='sh.600036'")
+            db.execute("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct,revenue_yoy_pct)
+                VALUES ('sh.600036','2025-03-31','2025-04-28',-30,-14)
+            """)
+        panel = quant_auto._load_research_panel(self.db)
+        self.assertTrue(quant_auto._fails_pit_financial_guard(panel.series["sh.600036"], 50))
+        result = quant_auto.run_portfolio_backtest(
+            self.db, "low_vol_value", params={"financial_filter": True, "market_filter": False}, feed=self.feed,
+        )
+        self.assertEqual([s["code"] for s in result["current_signals"]], ["sh.600900"])
+        self.assertGreater(result["financial_filter_evaluated_count"], 0)
+        self.assertEqual(result["financial_filter_excluded_count"], 0)
+        self.assertEqual(result["financial_filter_covered_count"], 0)
+        self.assertIs(result["financial_filter_historical_covered"], False)
+
+    def test_live_pool_preview_and_bot_both_apply_research_financial_guard(self):
+        feed = self._friday_feed()
+        with self._research_fixture(feed.days) as (db, _):
+            db.execute("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct,revenue_yoy_pct)
+                VALUES ('sh.600036','2026-09-30','2026-10-28',-30,-14)
+            """)
+        unfiltered = quant_auto.run_portfolio_backtest(
+            self.db, "low_vol_value", pool="cyb", params={"max_positions": 1, "market_filter": False}, feed=feed,
+        )
+        self.assertEqual([s["code"] for s in unfiltered["current_signals"]], ["sh.600036"])
+        self._assert_friday_pick(feed, "sh.601318")
+
+    def _assert_research_replay(self, db, span, *, pool, mode=None):
+        result = quant_auto.run_portfolio_backtest(
+            db, "etf_rotation" if pool == "etf_core" else "low_vol_value", pool=pool,
+            universe_mode=mode, start_date=span["start"], end_date=span["end"], feed=self.feed,
+        )
+        self.assertEqual(result["data_source"], "research_sqlite")
+        self.assertEqual((result["period_start"], result["period_end"]), (span["start"], span["end"]))
+
+    def test_research_pool_spans_follow_each_first_membership(self):
+        """C-01：沪深 300 先有成分，中证 500 在预热结束后才有成分。"""
+        with self._research_fixture() as (db, days):
+            weeks = db.execute("SELECT week, MIN(date) FROM calendar GROUP BY week ORDER BY week").fetchall()
+            for prefix, start, first, count in (("", 1, 601000, 300), ("zz500_", 8, 602000, 500)):
+                codes = [f"sh.{first + i}" for i in range(count)]
+                db.executemany("""
+                    INSERT INTO bars SELECT date, ?, 10, 10.1, 9.9, 10, 10, 10, 1,
+                                            2e9, 100000, 1.2, 8, 1, 1, 0 FROM calendar
+                """, ((code,) for code in codes))
+                for week, anchor in weeks[start:]:
+                    db.execute(f"INSERT INTO {prefix}weeks VALUES (?, ?, ?)", (week, anchor, anchor))
+                    db.executemany(f"INSERT INTO {prefix}members VALUES (?, ?, ?)",
+                                   ((anchor, code, code) for code in codes))
+        overview = quant_auto.get_quant_overview(self.db, feed=self.feed)
+        warmup = days[len(days) // 4]
+        hs = {"start": max(warmup, weeks[1][1]), "end": days[-1]}
+        zz = {"start": max(warmup, weeks[8][1]), "end": days[-1]}
+        self.assertEqual(overview["research_pool_spans"], {"hs300": hs, "zz500": zz, "csi800": zz})
+        self.assertEqual(overview["research_span"], hs)
+        self.assertIsNone(overview["research_etf_span"])
+        for pool, span in overview["research_pool_spans"].items():
+            for mode in ("weekly", "active36"):
+                with self.subTest(pool=pool, mode=mode):
+                    self._assert_research_replay(self.db, span, pool=pool, mode=mode)
+
+    def test_research_span_excludes_single_member_and_partial_hs300_weeks(self):
+        with self._research_fixture() as (db, days):
+            db.execute("INSERT INTO weeks SELECT week, MIN(date), MIN(date) FROM calendar GROUP BY week")
+            db.execute("INSERT INTO members SELECT stamp, 'sh.600036', '招商银行' FROM weeks")
+            for count in (1, 299):
+                with self.subTest(count=count):
+                    if count == 299:
+                        # 每个成员都给足行情，唯一缺口是周名单少一只。
+                        codes = [f"sh.{601000 + i}" for i in range(298)]
+                        db.executemany("INSERT INTO members SELECT stamp, ?, ? FROM weeks", ((c, c) for c in codes))
+                        db.executemany("""
+                            INSERT INTO bars SELECT date, ?, 10, 10.1, 9.9, 10, 10, 10, 1,
+                                                    2e9, 100000, 1.2, 8, 1, 1, 0 FROM calendar
+                        """, ((c,) for c in codes))
+                    db.commit()
+                    quant_auto.invalidate_quant_caches()
+                    panel = quant_auto._load_research_panel(self.db)
+                    self.assertEqual(panel.member_counts, [count] * len(days))
+                    overview = quant_auto.get_quant_overview(self.db, feed=self.feed)
+                    self.assertIsNone(overview["research_span"])
+                    self.assertNotIn("hs300", overview["research_pool_spans"])
+                    self.assertNotIn("hs300", overview["research_pools"])
+
+    def test_research_etf_span_uses_common_calendar_independent_of_members(self):
+        with self._research_fixture(self.feed.days) as (db, days):
+            db.executemany("""
+                INSERT INTO bars SELECT date, ?, 10, 10.1, 9.9, 10, 10, 10, 1,
+                                        2e9, 100000, 1.2, 8, 1, 1, 0 FROM calendar
+            """, ((code,) for code in quant_auto.CORE_ETF_NAMES if code != quant_auto.BENCHMARK_CODE))
+            db.execute("DELETE FROM bars WHERE code='sh.518880' AND date<?", (days[10],))
+            db.execute("UPDATE bars SET tradable=0 WHERE code='sh.510500' AND date=?", (days[20],))
+            db.execute("UPDATE bars SET adjusted_close=NULL WHERE code='sz.159915' AND date=?", (days[30],))
+            db.execute("DELETE FROM bars WHERE code='sh.511010' AND date>?", (days[-4],))
+            # 首 10 日和预热中的两个无效交易日均不能计入 62 日预热。
+            expected = {"start": days[74], "end": days[-4]}
+            for late_members in (False, True):
+                with self.subTest(late_members=late_members):
+                    if late_members:
+                        db.execute("""INSERT INTO weeks SELECT week, MIN(date), MIN(date)
+                                      FROM calendar WHERE date>=? GROUP BY week""", (days[-25],))
+                        db.execute("INSERT INTO members SELECT stamp, 'sh.600036', '招商银行' FROM weeks")
+                    db.commit()
+                    quant_auto.invalidate_quant_caches()
+                    overview = quant_auto.get_quant_overview(self.db, feed=self.feed)
+                    self.assertEqual(overview["research_etf_span"], expected)
+                    if late_members:
+                        counts = quant_auto._load_research_panel(self.db).member_counts
+                        self.assertEqual(counts, [0] * (len(days) - 25) + [1] * 25)
+                    replay = quant_auto.run_portfolio_backtest(self.db, "etf_rotation", feed=self.feed)
+                    self.assertEqual(replay["data_source"], "research_sqlite")
+                    self.assertEqual((replay["period_start"], replay["period_end"]), (days[74], days[-4]))
+            db.execute("DELETE FROM bars WHERE code='sh.518880' AND date>=?", (days[70],))
+        quant_auto.invalidate_quant_caches()
+        self.assertIsNone(quant_auto.get_quant_overview(self.db, feed=self.feed)["research_etf_span"])
+
+    def test_recommendations_exclude_incomplete_cards_from_ranking_and_weather(self):
+        valid = dict(id="steady_momentum", name="动量", available=True, status="ready", metrics={"regime": "risk_on"})
+        leader = dict(id="adaptive_alpha", name="自适应", available=True, status="ready",
+                      metrics=dict(regime="risk_off", sharpe_ratio=3, calmar_ratio=2.5))
+        recommend = quant_auto.build_quant_recommendations
+        control = recommend([valid, leader])
+        self.assertEqual(control["featured"][0]["strategy_id"], "adaptive_alpha")
+        self.assertEqual(control["market_weather"]["code"], "bear_defensive")
+        for location in ("card", "metrics"):
+            with self.subTest(location=location):
+                incomplete = copy.deepcopy(leader)
+                target = incomplete if location == "card" else incomplete["metrics"]
+                target["incomplete_open_evidence"] = True
+                result = recommend([valid, incomplete])
+                self.assertEqual([item["strategy_id"] for item in result["featured"]], ["steady_momentum"])
+                self.assertEqual(result["market_weather"]["code"], "bull_attack")
+                self.assertEqual(recommend([incomplete])["featured"], [])
+
+    def test_research_etf_span_requires_all_six_funds(self):
+        import sqlite3
+
+        with self._research_fixture(self.feed.days) as (db, days):
+            for code, _, _ in quant_auto.CORE_ETFS:
+                if code != quant_auto.BENCHMARK_CODE:
+                    db.execute("""
+                        INSERT INTO bars SELECT date, ?, 10, 10.1, 9.9, 10, 10, 10, 1,
+                                                2e9, 100000, 1.2, 8, 1, 1, 0 FROM calendar
+                    """, (code,))
+        overview = quant_auto.get_quant_overview(self.db, feed=self.feed)
+        self.assertIsNone(overview["research_span"])
+        span = overview["research_etf_span"]
+        self.assertEqual(span, {"start": days[62], "end": days[-1]})
+        self._assert_research_replay(self.db, span, pool="etf_core")
+        with closing(sqlite3.connect(self.db_path.with_name("research.sqlite3"))) as db, db:
+            db.execute("DELETE FROM bars WHERE code='sh.518880'")
+        quant_auto.invalidate_quant_caches()
+        self.assertIsNone(quant_auto.get_quant_overview(self.db, feed=self.feed)["research_etf_span"])
+
+    def test_no_event_source_and_verified_empty_history_have_identical_etf_replays(self):
+        """B-02 对照组：无权益事件时，提供已核实的空列表不能改变旧回测口径。"""
+        import research_history
+
+        with self._research_fixture(_weekdays("2024-01-02", 755)) as (db, days):
+            for i, (code, _, _) in enumerate(quant_auto.CORE_ETFS):
+                if code == quant_auto.BENCHMARK_CODE:
+                    continue
+                bars = _synth_bars(days, start_price=5, drift=0.0002, amp=0.008, phase=i)
+                db.executemany(research_history.INSERT_BAR, (
+                    (b["date"], code, b["open"], b["high"], b["low"], b["close"],
+                     bars[j - 1]["close"] if j else 5, b["close"], 1, b["amount"], b["volume"], 1, None, None, 1, 0)
+                    for j, b in enumerate(bars)
+                ))
+        baseline = quant_auto.run_portfolio_backtest(self.db, "etf_rotation", slippage_bps=0)
+        self.assertEqual((baseline["data_source"], baseline["trading_days"]), ("research_sqlite", 693))
+        self.assertGreater(baseline["trade_count"], 0)
+        quant_auto.invalidate_quant_caches()
+        verified = quant_auto.run_portfolio_backtest(self.db, "etf_rotation", slippage_bps=0, feed=self.feed)
+        self.assertEqual(verified, baseline)
+
+    def test_partial_weekly_list_cannot_pass_as_a_complete_universe(self):
+        with self._research_fixture() as (db, days):
+            db.execute("INSERT INTO weeks SELECT week, MIN(date), MIN(date) FROM calendar GROUP BY week")
+            db.execute("INSERT INTO members SELECT stamp, 'sh.600036', '招商银行' FROM weeks")
+        result = quant_auto.run_portfolio_backtest(self.db, "low_vol_value", pool="hs300", feed=self.feed)
+        self.assertEqual((result["period_start"], result["period_end"]), (days[25], days[-1]))
+        for mode in ("weekly", "active36"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "沪深300历史周名单不完整"):
+                quant_auto.run_portfolio_backtest(
+                    self.db, "low_vol_value", pool="hs300", universe_mode=mode,
+                    start_date=days[25], end_date=days[-1], feed=self.feed,
+                )
+
+    def test_research_span_absent_without_effective_members(self):
+        """P2-01：空名单、锚点晚于全部行情、静态旧库都没有可用跨度。"""
+        import sqlite3
+
+        with self._research_fixture() as (db, days):
+            db.execute("INSERT INTO weeks SELECT week, '2025-09-01', '2025-09-01' FROM calendar WHERE date=?",
+                       (days[-1],))
+        for case in ("empty", "zero", "static"):
+            with self.subTest(case=case):
+                with closing(sqlite3.connect(self.db_path.with_name("research.sqlite3"))) as db, db:
+                    if case == "zero":
+                        db.execute("INSERT INTO members VALUES ('2025-09-01','sh.600036','招商银行')")
+                    elif case == "static":
+                        db.executescript("DROP TABLE members; DROP TABLE weeks;")
+                quant_auto.invalidate_quant_caches()
+                panel = quant_auto._load_research_panel(self.db)
+                self.assertIsNotNone(panel)
+                if case == "zero":
+                    self.assertEqual(panel.member_counts, [0] * len(days))
+                else:
+                    self.assertEqual(panel.universe_mode, "research_static")
+                overview = quant_auto.get_quant_overview(self.db, feed=self.feed)
+                self.assertEqual(overview["research_pools"], [])
+                self.assertEqual(overview["research_pool_spans"], {})
+                self.assertIsNone(overview["research_span"])
+
+    def _assert_close_blocked(self, feed, before, reason):
+        saved = _bot_ledger(self.db, before["id"])
+        with self.assertRaisesRegex(market_feed.MarketDataError, reason):
+            quant_auto.sync_bot(self.db, before["id"], feed=feed)
+        self.assertEqual(_bot_ledger(self.db, before["id"]), saved)
+        state = self.db.execute("SELECT cash,last_run_date FROM v2_quant_bots WHERE id=?", (before["id"],)).fetchone()
+        self.assertEqual(tuple(state), (before["cash"], before["last_run_date"]))
+
+    def _eastmoney_quote(self, feed, code, **fields):
+        row = dict(f12=code[3:], f13=1, f14=feed.quotes[code]["name"],
+                   f124=int(feed.now_dt.timestamp()), **fields)
+        raw = json.dumps({"data": {"diff": [row]}}).encode()
+        with mock.patch.object(feed, "_http_get", return_value=raw) as http:
+            quote = feed._fetch_quote_chunk([code])[code]
+        http.assert_called_once()
+        self.assertEqual(quote["source"], "eastmoney")
+        return quote
+
+    def test_tencent_below_low_cannot_fund_one_lot(self):
+        gold, bond = "sh.518880", "sh.511010"
+        feed, bot = _settled_etf_holdings(self.db, gold, initial=10_600, rally=(9.40,))
+        feed.advance({gold: 8.79})
+        day, stamp = feed.trade_date, quant_auto._now_iso(feed)
+        parts = [""] * 36
+        parts[1:7] = ["国债ETF", "511010", "99.90", "100", "100", "100000"]
+        parts[30] = day.replace("-", "") + "150000"
+        parts[33:35] = ["100.005", "100"]
+        q = feed._parse_qq_line(bond, "~".join(parts))
+        self.assertEqual((q["source"], q["price"], q["low"]), ("tencent", 99.9, 100))
+        self.assertTrue(q["corrupt_quote"])
+        # 去掉上游判错的两个线索，单靠成交价与最低价的矛盾也必须拒收。
+        q.pop("corrupt_quote")
+        q["tradable"] = True
+        feed.quotes[bond] = q
+        panel = quant_auto._load_etf_panel(feed, limit=250)
+        self.assertIsNone(quant_auto._valid_quote_price(bond, q, day))
+        self.assertIsNone(quant_auto._verified_close_quote(bond, q, panel, day, stamp))
+        self.assertEqual(quant_auto._verified_close_quote(bond, dict(q, price=100), panel, day, stamp), 100)
+        frozen = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+        self.assertEqual(frozen["settled_equity"], 9_990)
+        self.assertEqual([(s["status"], s["decision"]) for s in frozen["signals"]
+                          if s["code"] == bond and s["signal_date"] == day],
+                         [("rejected", "信号日预算不足一手，未进入待执行名单")])
+        feed.advance(opens={bond: 99.80}, at="09:35:00")
+        settled = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+        self.assertEqual([(o["code"], o["side"]) for o in settled["orders"]
+                          if o["trade_date"] == feed.trade_date], [(gold, "sell")])
+        self.assertEqual(settled["cash"], 9_985)
+
+    def test_eastmoney_missing_prev_or_zero_volume_cannot_reprice_nav(self):
+        code = "sh.518880"
+        for fields in (dict(f5=100_000), dict(f5=0, f18=11.45, f15=11.455)):
+            with self.subTest(fields=fields):
+                feed, bot = _settled_etf_holdings(self.db, code)
+                feed.advance({code: 10.40})
+                day, stamp = feed.trade_date, quant_auto._now_iso(feed)
+                q = self._eastmoney_quote(feed, code, f2=1145, f16=10.395, f17=11.45, **fields)
+                self.assertEqual((q["price"], q["prev_close"], q["volume_lots"]),
+                                 (1145, fields.get("f18"), fields["f5"]))
+                if not fields["f5"]:
+                    self.assertTrue(q["corrupt_quote"])
+                    feed.bars_by_code[code][-1]["volume"] = 0
+                # 缺昨收和最高价时，只有面板提供独立的价格锚点。
+                q.pop("corrupt_quote", None)
+                feed.quotes[code] = q
+                panel = quant_auto._load_etf_panel(feed, limit=250)
+                self.assertIsNone(quant_auto._valid_quote_price(code, q, day, panel))
+                self.assertIsNone(quant_auto._verified_close_quote(code, q, panel, day, stamp))
+                aligned = quant_auto._reconcile_post_close_quotes(panel, {code: q}, stamp)
+                self.assertEqual(aligned.series[code].close[-1], 10.40)
+                self._assert_close_blocked(feed, bot, r"sh\.518880.*缺少同日收盘估值")
+
+    def test_outlier_high_preserves_new_valid_low(self):
+        code = "sh.518880"
+        feed = EtfScenarioFeed(code)
+        panel = quant_auto._load_etf_panel(feed, limit=250)
+        original = panel.series[code]
+        self.assertEqual((original.high[-1], original.low[-1]), (10.005, 9.985))
+        q = self._eastmoney_quote(feed, code, f2=10, f5=100_000, f15=999999, f16=9.50, f17=9.99, f18=9.99)
+        self.assertEqual((q["high"], q["low"], q["corrupt_quote"]), (None, 9.50, False))
+        for high in (None, 999999):
+            with self.subTest(high=high):
+                aligned = quant_auto._reconcile_post_close_quotes(
+                    panel, {code: dict(q, high=high)}, quant_auto._now_iso(feed),
+                )
+                s = aligned.series[code]
+                self.assertEqual((s.high[-1], s.low[-1], s.adj_low[-1], s.close[-1]), (10.005, 9.50, 9.50, 10))
+                self.assertEqual(original.low[-1], 9.985)
+
+    def test_eastmoney_backfill_corrupt_price_and_outlier_high_at_close(self):
+        """A-04：用原始东财字段走真实解析，区分展示昨收、异常成交与单个污染极值。"""
+        code = "sh.518880"
+        for price, high in ((None, 11.455), (1145, 11.455), (1e308, 11.455), (10.40, 1145), (10.40, 11.455)):
+            with self.subTest(price=price, high=high):
+                feed, bot = _settled_etf_holdings(self.db, code)
+                feed.advance({code: 10.40})
+                row = dict(f12="518880", f13=1, f14="黄金ETF", f2=price, f5=100_000, f15=high,
+                           f16=10.395, f17=11.45, f18=11.45, f124=int(feed.now_dt.timestamp()))
+                raw = json.dumps({"data": {"diff": [row]}}).encode()
+                with mock.patch.object(feed, "_http_get", return_value=raw) as http:
+                    q = feed._fetch_quote_chunk([code])[code]
+                http.assert_called_once()
+                self.assertEqual(q["source"], "eastmoney")
+                self.assertIs(q["price_backfilled"], price is None)
+                self.assertIs(q["corrupt_quote"], price in (1145, 1e308))
+                self.assertEqual(q["price"], 11.45 if price is None else price)
+                feed.quotes[code] = q
+                panel = quant_auto._load_etf_panel(feed, limit=250)
+                aligned = quant_auto._reconcile_post_close_quotes(panel, {code: q}, quant_auto._now_iso(feed))
+                s = aligned.series[code]
+                self.assertEqual((s.close[-1], s.high[-1]), (10.40, 11.455))
+                self.assertAlmostEqual(quant_auto._series_atr(s, len(aligned.dates) - 1), (0.14 + 1.45 + 1.05) / 14)
+                if price != 10.40:
+                    self._assert_close_blocked(feed, bot, r"sh\.518880.*缺少同日收盘估值")
+                    if price == 1e308:
+                        # 自定义源没有解析器标记，结算入口也必须独立拒收。
+                        q.pop("corrupt_quote")
+                        self._assert_close_blocked(feed, bot, r"sh\.518880.*缺少同日收盘估值")
+                    continue
+                if high == 1145:
+                    self.assertIsNone(q["high"])
+                settled = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+                self.assertEqual(settled["settled_equity"], 509_877.50)
+                sells = [s for s in settled["pending_signals"] if s["side"] == "sell"]
+                self.assertEqual([s["code"] for s in sells], [code])
+                self.assertIn("吊灯", sells[0]["reason"])
+
+    def test_missing_or_zero_volume_bar_requires_complete_close_before_rotation(self):
+        """B-03：黄金触发退出重排，沪深 300 日 K 迟到不能造成第二笔误卖。"""
+        gold, index = "sh.518880", "sh.510300"
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                feed, bot = _settled_etf_holdings(self.db, gold, index)
+                feed.advance({gold: 10.40})
+                if missing:
+                    feed.bars_by_code[index].pop()
+                else:
+                    feed.bars_by_code[index][-1]["volume"] = 0
+                panel = quant_auto._load_etf_panel(feed, limit=250)
+                self.assertFalse(panel.series[index].tradable[-1])
+                q = feed.quotes[index]
+                volume = q.pop("volume_lots")
+                self._assert_close_blocked(feed, bot, r"sh\.510300.*缺少完整同日日K")
+                q["volume_lots"] = volume
+                aligned = quant_auto._reconcile_post_close_quotes(panel, {index: q}, quant_auto._now_iso(feed))
+                s = aligned.series[index]
+                self.assertIs(s.tradable[-1], True)
+                self.assertEqual((s.open[-1], s.high[-1], s.low[-1], s.close[-1], s.volume[-1]),
+                                 (11.45, 11.455, 11.445, 11.45, volume))
+                self.assertFalse(panel.series[index].tradable[-1])
+                settled = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+                self.assertEqual(settled["last_run_date"], feed.trade_date)
+                self.assertEqual([s["code"] for s in settled["pending_signals"] if s["side"] == "sell"], [gold])
+                self.assertEqual({p["code"] for p in settled["positions"]}, {gold, index})
+
+    def _single_etf_holding(self, code):
+        feed = EtfScenarioFeed(code)
+        bot = quant_auto.create_bot(self.db, dict(
+            strategy_id="etf_rotation", initial_cash=500_000,
+            params=dict(max_positions=1, single_cap_pct=100, rebalance_days=1),
+        ), feed=feed)
+        feed.advance()
+        held = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+        self.assertEqual([(p["code"], p["quantity"]) for p in held["positions"]], [(code, 49_800)])
+        return feed, held
+
+    def test_swr_fallback_cannot_turn_missing_or_zero_volume_bar_into_sell(self):
+        code = "sh.518880"
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                feed, held = self._single_etf_holding(code)
+                feed.advance()
+                if missing:
+                    feed.bars_by_code[code].pop()
+                else:
+                    feed.bars_by_code[code][-1]["volume"] = 0
+                fresh = dict(feed.quotes[code], source="tencent")
+                stale = feed._quote_view(fresh, stale=True)
+                self.assertEqual((stale["stale_quote"], stale["raw_tradable"], stale["tradable"]), (True, True, False))
+                feed.quotes[code] = stale
+                self.assertIsNone(quant_auto._valid_quote_price(code, stale, feed.trade_date))
+                reason = "缺少完整同日日K" if missing else "缺少同日收盘估值"
+                self._assert_close_blocked(feed, held, r"sh\.518880.*" + reason)
+                feed.quotes[code] = fresh
+                settled = quant_auto.sync_bot(self.db, held["id"], feed=feed)
+                self.assertEqual(settled["last_run_date"], feed.trade_date)
+                self.assertEqual(settled["pending_signals"], [])
+                self.assertEqual(settled["orders"], held["orders"])
+
+    def test_record_close_requires_benchmark_and_each_core_etf_bar(self):
+        # 空仓也须验证整个决策截面。即使有正式价，缺最高价的报价也不能重建末根。
+        cases = [("rsrs_timing", quant_auto.BENCHMARK_CODE)]
+        cases.extend(("etf_rotation", code) for code in quant_auto.CORE_ETF_NAMES)
+        for strategy, code in cases:
+            with self.subTest(strategy=strategy, code=code):
+                feed = EtfScenarioFeed() if strategy == "etf_rotation" else QuantFakeFeed()
+                feed.bars_by_code[code].pop()
+                feed.quotes[code].update(high=None, quote_at=feed.trade_date + " 15:00:00")
+                with mock.patch.object(quant_auto, "_record_close", wraps=quant_auto._record_close) as record:
+                    with self.assertRaisesRegex(market_feed.MarketDataError, code + " 缺少完整同日日K"):
+                        quant_auto.create_bot(self.db, {"strategy_id": strategy}, feed=feed)
+                record.assert_called_once()
+                day, _, _, _, _, bench, panel = record.call_args.args[3]
+                self.assertEqual(day, feed.trade_date)
+                self.assertIsNone(panel.series[code].close[-1])
+                self.assertIsNotNone(bench)
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_quant_nav").fetchone()[0], 0)
+
+    def test_record_close_requires_separate_index_even_with_all_six_etfs(self):
+        # 默认基准 sh.510300 也在核心池中。单独指定指数，避免仅校验六只基金就能通过。
+        feed = EtfScenarioFeed()
+        feed.now_dt = feed.now_dt.replace(hour=14, minute=58)
+        created = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation"}, feed=feed)
+        bot = self.db.execute("SELECT * FROM v2_quant_bots WHERE id=?", (created["id"],)).fetchone()
+        code, day = quant_auto.SIMULATION_INDEX, feed.trade_date
+        charts = {c: (name, feed.bars_by_code[c], {}) for c, name, _ in quant_auto.CORE_ETFS}
+        charts[code] = ("沪深300指数", [{"date": feed.days[-2], "close": 4000}], {})
+        panel = quant_auto._build_panel_from_charts(charts, bench_code=code, data_source="live_etf")
+        stamp = day + " 15:01:00"
+        quotes = {code: dict(price=3950, trade_date=day, quote_at=day + " 15:00:00", source="tencent")}
+        self.assertEqual(quant_auto._verified_close_quote(code, quotes[code], panel, day, stamp), 3950)
+        cycle = (day, "risk_on", "", [], quotes, 3950, panel)
+        with self.assertRaisesRegex(market_feed.MarketDataError, code + " 缺少完整同日日K"):
+            quant_auto._record_close(self.db, bot, {}, cycle, stamp)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM v2_quant_nav").fetchone()[0], 0)
+
+    def test_bot_valuation_rejects_quote_before_latest_ex_date(self):
+        code = "sh.518880"
+        feed, held = self._single_etf_holding(code)
+        feed.advance({code: 5}, opens={code: 5}, previous={code: 5})
+        previous = dict(feed.quotes[code])
+        feed.advance({code: 2.5}, opens={code: 2.5}, previous={code: 2.5}, at="10:00:00")
+        # 两次折算均已入账，旧价与第一次除权同日，且晚于最近一次正式净值。
+        actions = [dict(ex_date=day, bonus_share_per_10=10, cash_div_per_10=0, share_listing_date=day)
+                   for day in (previous["trade_date"], feed.trade_date)]
+        with guanshi.transaction(self.db):
+            workbench_v2.apply_quant_bot_corporate_actions_locked(
+                self.db, held["id"], {}, held["cash"], feed.trade_date,
+                actions_by_code={code: actions}, stamp=quant_auto._now_iso(feed),
+            )
+        current = feed.quotes[code]
+        feed.quotes[code] = previous
+        stale = quant_auto.get_bot_detail(self.db, held["id"], feed=feed)
+        pos, = stale["positions"]
+        self.assertEqual(pos["quantity"], 4 * 49_800)
+        self.assertEqual((pos["price"], pos["price_date"], pos["market_value"]), (None, None, None))
+        self.assertEqual(stale["missing_quote_codes"], [code])
+        self.assertEqual((stale["valuation_status"], stale["equity"], stale["confirmed_valuation"]),
+                         ("unavailable", None, None))
+        feed.quotes[code] = current
+        live = quant_auto.get_bot_detail(self.db, held["id"], feed=feed)
+        self.assertEqual((live["valuation_status"], live["market_value"]), ("live", 498_000))
+
+    def test_only_holding_waits_for_missing_bar_evidence_then_stays_in_portfolio(self):
+        code = "sh.510300"
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                feed = EtfScenarioFeed(code)
+                bot = quant_auto.create_bot(self.db, dict(
+                    strategy_id="etf_rotation", initial_cash=500_000,
+                    params=dict(max_positions=1, single_cap_pct=100, rebalance_days=1),
+                ), feed=feed)
+                feed.advance()
+                held = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+                self.assertEqual([(p["code"], p["quantity"]) for p in held["positions"]], [(code, 49_800)])
+                feed.advance()
+                if missing:
+                    feed.bars_by_code[code].pop()
+                else:
+                    feed.bars_by_code[code][-1]["volume"] = 0
+                high = feed.quotes[code].pop("high")
+                self._assert_close_blocked(feed, held, r"sh\.510300.*缺少完整同日日K")
+                feed.quotes[code]["high"] = high
+                settled = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+                self.assertEqual(settled["last_run_date"], feed.trade_date)
+                self.assertEqual(settled["orders"], held["orders"])
+                self.assertEqual(settled["pending_signals"], [])
+                self.assertEqual(settled["settled_equity"], held["settled_equity"])
+
+    def test_delete_prefixes_detaches_old_flight_but_releases_waiters(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from functools import partial
+        from threading import Event
+
+        key = "chart:sh.510300:day:640"
+        for method in ("singleflight", "get_or_load"):
+            for finish_old_first in (True, False):
+                with self.subTest(method=method, finish_old_first=finish_old_first), ThreadPoolExecutor(3) as pool:
+                    cache = market_feed._TTLCache()
+                    read = partial(cache.get_or_load, fresh_ttl=60)
+                    old_read = cache.singleflight if method == "singleflight" else read
+                    old_started, joined, new_started = Event(), Event(), Event()
+                    release_old, release_new = Event(), Event()
+
+                    def load(started, release, price):
+                        started.set()
+                        self.assertTrue(release.wait(5))
+                        return price
+
+                    try:
+                        leader = pool.submit(old_read, key, lambda: load(old_started, release_old, 5.000))
+                        self.assertTrue(old_started.wait(5))
+                        # 确认旧等待者已加入同一批请求，再驱逐；限制等待时间以免回归时挂死。
+                        event = cache._inflight[key].event
+                        wait = event.wait
+
+                        def observe_wait():
+                            joined.set()
+                            self.assertTrue(wait(5))
+
+                        with mock.patch.object(event, "wait", observe_wait):
+                            waiter = pool.submit(old_read, key, lambda: self.fail("重复加载旧日 K"))
+                            self.assertTrue(joined.wait(5))
+                            cache.delete_prefixes(("chart:sh.510300:day:",))
+                            fresh = pool.submit(read, key, lambda: load(new_started, release_new, 5.001))
+                            self.assertTrue(new_started.wait(5))
+                            if not finish_old_first:
+                                release_new.set()
+                                self.assertEqual(fresh.result(timeout=5), 5.001)
+                            release_old.set()
+                            self.assertEqual(leader.result(timeout=5), 5.000)
+                            self.assertEqual(waiter.result(timeout=5), 5.000)
+                            self.assertEqual(cache.get(key), None if finish_old_first else 5.001)
+                            release_new.set()
+                            self.assertEqual(fresh.result(timeout=5), 5.001)
+                            self.assertEqual(cache.get(key), 5.001)
+                    finally:
+                        release_old.set()
+                        release_new.set()
+
+    def test_current_short_window_evicts_stale_long_window_for_same_feed(self):
+        code = "sh.510300"
+        for changes in (dict(close=5.001), dict(high=5.12, low=4.88)):
+            with self.subTest(changes=changes):
+                feed, other = EtfScenarioFeed(), EtfScenarioFeed()
+                old = quant_auto._load_etf_panel(feed, limit=640)
+                independent = quant_auto._load_etf_panel(other, limit=640)
+                bar = feed.bars_by_code[code][-1]
+                bar.update(changes)
+                feed._quote(code, bar)
+                feed.quotes[code].update(source="tencent", volume_lots=bar["volume"])
+                current = quant_auto._load_etf_panel(feed, limit=250)
+                quotes = feed.batch_quotes([code])
+                aligned = quant_auto._reconcile_post_close_quotes(current, quotes, quant_auto._now_iso(feed))
+                self.assertIs(aligned, current)
+                self.assertTrue(quant_auto._evict_stale_closes(feed, current, quotes, 250))
+                fresh = quant_auto._load_etf_panel(feed, limit=640)
+                self.assertIsNot(fresh, old)
+                self.assertIs(quant_auto._load_etf_panel(other, limit=640), independent)
+                s = fresh.series[code]
+                self.assertEqual((s.close[-1], s.high[-1], s.low[-1]), (bar["close"], bar["high"], bar["low"]))
+
+    def test_preclose_quote_is_evicted_even_when_chart_agrees(self):
+        code = "sh.510300"
+        for fetched, early in (("14:59:59", True), ("15:00:00", False)):
+            with self.subTest(fetched=fetched):
+                feed = EtfScenarioFeed()
+                feed.now_dt = feed.now_dt.replace(hour=15, minute=0, second=1)
+                day = feed.trade_date
+                panel = quant_auto._load_etf_panel(feed, limit=250)
+                q = dict(feed.quotes[code], source="tencent", volume_lots=100_000,
+                         quote_at=day + " 14:59:59", fetched_at=day + " " + fetched)
+                feed._cache.set(f"q:{code}", q, ttl=4)
+                feed._cache.set(f"chart:{code}:day:250", 5, ttl=15)
+                cached = feed.cached_quotes([code])
+                price = quant_auto._verified_close_quote(code, cached[code], panel, day, quant_auto._now_iso(feed))
+                self.assertEqual(price, None if early else 5)
+                self.assertIs(quant_auto._evict_stale_closes(feed, panel, cached, 250), early)
+                self.assertEqual(feed._cache.get(f"q:{code}"), None if early else q)
+                self.assertEqual(feed._cache.get(f"chart:{code}:day:250"), None if early else 5)
+
+    def test_monday_preopen_reconciles_friday_close_while_chart_lags(self):
+        feed = EtfScenarioFeed(start="2026-05-14")
+        code, bond = "sh.510300", "sh.511010"
+        self.assertEqual(feed.trade_date, "2026-11-13")
+        feed.now_dt = datetime.fromisoformat("2026-11-16T09:20:00+08:00")
+        feed.quotes[code].update(source="tencent", price=5.001, quote_at="2026-11-13 15:00:00")
+        with mock.patch.object(quant_auto, "_reconcile_post_close_quotes",
+                               wraps=quant_auto._reconcile_post_close_quotes) as reconcile:
+            bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation"}, feed=feed)
+        self.assertEqual(reconcile.call_args.args[2], "2026-11-16 09:20:00")
+        self.assertEqual(bot["last_run_date"], "2026-11-13")
+        self.assertEqual([(s["signal_date"], s["code"]) for s in bot["pending_signals"]],
+                         [("2026-11-13", code), ("2026-11-13", bond)])
+        self.assertEqual(feed.bars_by_code[code][-1]["close"], 5)
+        result = quant_auto.run_portfolio_backtest(self.db, "etf_rotation", feed=feed)
+        self.assertEqual([s["code"] for s in result["current_signals"]], [code, bond])
+
+    def test_one_tick_close_refreshes_both_chart_windows_backtest_and_showcase(self):
+        """B-03：5.000 到 5.001 的一个 tick 使动量由零转正，跨窗口不得复用旧目标。"""
+        feed = EtfScenarioFeed()
+        index, bond = "sh.510300", "sh.511010"
+
+        def targets():
+            bt = quant_auto.run_portfolio_backtest(self.db, "etf_rotation", feed=feed)
+            cards = quant_auto.get_quant_overview(self.db, feed=feed)["strategies"]
+            card = next(c for c in cards if c["id"] == "etf_rotation")
+            self.assertEqual(card["current_signals"], bt["current_signals"])
+            return [s["code"] for s in bt["current_signals"]]
+
+        cached = [quant_auto._load_etf_panel(feed, limit=n) for n in (250, 640)]
+        self.assertEqual(targets(), [bond])
+        keys = [key for n in (250, 640) for key in (f"chart:{index}:day:{n}", f"kline:{index}:day:{n}:qfq")]
+        for key in keys:
+            feed._cache.set(key, 5.000, ttl=60)
+        feed.quotes[index]["price"] = 5.001
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation"}, feed=feed)
+        self.assertEqual([s["code"] for s in bot["pending_signals"]], [index, bond])
+        for key in keys:
+            self.assertIsNone(feed._cache.get(key))
+        feed.bars_by_code[index][-1]["close"] = 5.001
+        self.assertEqual(targets(), [index, bond])
+        for n, old in zip((250, 640), cached, strict=True):
+            self.assertEqual(old.series[index].close[-1], 5)
+            fresh = quant_auto._load_etf_panel(feed, limit=n)
+            self.assertIsNot(fresh, old)
+            self.assertEqual(fresh.series[index].close[-1], 5.001)
+
+    def test_invalid_candidate_quote_cannot_bypass_lot_threshold(self):
+        """B-04：真实日 K 为 100 元，9,990 元信号日权益不能按不可信的 99.80 元买一手。"""
+        gold, bond = "sh.518880", "sh.511010"
+        for case in ("undated", "out_of_order", "14:58:00", "15:31:00"):
+            with self.subTest(case=case):
+                feed, bot = _settled_etf_holdings(self.db, gold, initial=10_600, rally=(9.40,))
+                feed.advance({gold: 8.79})
+                q = feed.quotes[bond]
+                q.update(price=99.80, low=99.80)
+                if case == "undated":
+                    q.pop("trade_date")
+                elif case == "out_of_order":
+                    q["out_of_order"] = True
+                else:
+                    q["quote_at"] = f"{feed.trade_date} {case}"
+                frozen = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+                self.assertEqual(frozen["settled_equity"], 9_990)
+                self.assertEqual([(s["status"], s["decision"]) for s in frozen["signals"]
+                                  if s["code"] == bond and s["signal_date"] == feed.trade_date],
+                                 [("rejected", "信号日预算不足一手，未进入待执行名单")])
+                q.pop("out_of_order", None)
+                feed.advance(opens={bond: 99.80}, at="09:35:00")
+                settled = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+                self.assertEqual([(o["code"], o["side"]) for o in settled["orders"]
+                                  if o["trade_date"] == feed.trade_date], [(gold, "sell")])
+                self.assertEqual(settled["cash"], 9_985)
+
+    def test_stale_benchmark_quote_uses_same_day_chart_in_nav(self):
+        feed = EtfScenarioFeed()
+        feed.quotes[quant_auto.BENCHMARK_CODE].update(
+            price=4.90, trade_date=feed.days[-2], quote_at=feed.days[-2] + " 15:00:00",
+        )
+        bot = quant_auto.create_bot(self.db, {"strategy_id": "etf_rotation"}, feed=feed)
+        row = self.db.execute("SELECT benchmark_close FROM v2_quant_nav WHERE bot_id=? AND day=?",
+                              (bot["id"], feed.trade_date)).fetchone()
+        self.assertEqual(row["benchmark_close"], 5.00)
+
+    def test_close_refreshes_atr_even_when_daily_chart_lags(self):
+        """P1-03：相同实例跨收盘，14:58 的 ATR 会误卖，收盘后应按新的真实波幅继续持仓。"""
+        code = "sh.518880"
+        for lagging in (False, True):
+            with self.subTest(lagging=lagging):
+                feed, bot = _settled_etf_holdings(self.db, code)
+                pos = self.db.execute("SELECT avg_cost, highest_price FROM v2_quant_positions WHERE bot_id=? AND code=?",
+                                      (bot["id"], code)).fetchone()
+                self.assertEqual(pos["highest_price"], 11.45)
+                feed.advance(at="14:58:00")
+                token = quant_auto._feed_cache_token(feed)
+                warm = quant_auto._load_etf_panel(feed, limit=250)
+                t = len(warm.dates) - 1
+                old_atr = quant_auto._series_atr(warm.series[code], t)
+                # 14 根日 K 每根有 0.01 的额外振幅，两次上涨共 1.45，尾盘再跌 0.37。
+                self.assertAlmostEqual(old_atr, (0.14 + 1.45) / 14)
+                self.assertIsNotNone(quant_auto._adaptive_chandelier_exit_reason(11.08, pos["avg_cost"], 11.45, old_atr))
+
+                feed.now_dt = feed.now_dt.replace(hour=15, minute=1)
+                feed.quotes[code].update(price=11.08, low=11.075, quote_at=feed.trade_date + " 15:00:00")
+                if not lagging:
+                    feed.bars_by_code[code][-1].update(close=11.08, low=11.075)
+                self.assertNotEqual(quant_auto._feed_cache_token(feed), token)
+                with mock.patch.object(quant_auto, "_adaptive_chandelier_exit_reason",
+                                       wraps=quant_auto._adaptive_chandelier_exit_reason) as trail:
+                    settled = quant_auto.sync_bot(self.db, bot["id"], feed=feed)
+                trail.assert_called_once()
+                price, cost, high, atr = trail.call_args.args
+                self.assertEqual((price, cost, high), (11.08, pos["avg_cost"], 11.45))
+                self.assertAlmostEqual(atr, (0.14 + 1.45 + 0.37) / 14)
+                self.assertEqual(settled["last_run_date"], feed.trade_date)
+                self.assertEqual(settled["pending_signals"], [])
+                self.assertEqual(warm.series[code].close[-1], 11.45)
+                self.assertAlmostEqual(quant_auto._series_atr(warm.series[code], t), old_atr)
+
+    def test_feed_cache_token_isolates_slots_and_shallow_copies(self):
+        """P2-05：不可持久绑定的源不能复用旧缓存，浅拷贝也要分配独立身份。"""
+        class Slotted:
+            __slots__ = ("__weakref__",)
+
+        class Unhashable(Slotted):
+            __slots__ = ()
+            __hash__ = None
+
+        class NoWeakRef:
+            __slots__ = ()
+
+        class UnhashableNoWeakRef(NoWeakRef):
+            __slots__ = ()
+            __hash__ = None
+
+        token = quant_auto._feed_cache_token
+        feed = self.feed
+        original = token(feed)
+        clone = copy.copy(feed)
+        self.assertNotEqual(original, token(clone))
+        self.assertEqual(original, token(feed))
+        classes = (Slotted, Unhashable, NoWeakRef, UnhashableNoWeakRef)
+        sources = [feed, clone] + [cls() for cls in classes for _ in range(2)]
+        self.assertEqual(len({token(source) for source in sources}), len(sources))
+        # 让两个短命对象报告同一地址，避免依赖 GC 恰好复用内存。
+        for cls in (NoWeakRef, UnhashableNoWeakRef):
+            with self.subTest(source=cls.__name__), mock.patch.object(quant_auto, "id", return_value=1, create=True):
+                self.assertNotEqual(token(cls()), token(cls()))
+
+    def test_financial_filter_and_backtest_start_types(self):
+        """P2-02：字符串和整数不能作为布尔值，空白和数字不能作为起始日期。"""
+        for value in ("false", 0):
+            with self.subTest(financial_filter=value), self.assertRaisesRegex(ValueError, "financial_filter"):
+                quant_auto.normalize_strategy_params("low_vol_value", {"financial_filter": value})
+        for value in ("   ", 123):
+            with self.subTest(start_date=value), self.assertRaisesRegex(ValueError, "起始日期"):
+                quant_auto.run_portfolio_backtest(self.db, "low_vol_value", start_date=value, feed=self.feed)
+
+    def test_http_backtest_rejects_non_string_start_without_coercion(self):
+        """P2-02：进程内执行真实 POST 处理器，核对原始类型和 HTTP 400，不绑定端口。"""
+        from http.client import HTTPMessage
+        from io import BytesIO
+        import json
+
+        # Handler 定义在 serve 内部，在创建监听器之前截取该类。
+        with mock.patch.object(live_http, "_BoundedThreadingHTTPServer", side_effect=StopIteration) as server:
+            with self.assertRaises(StopIteration):
+                live_http.serve(self.db_path, 0, schedule_enabled=False)
+        handler = server.call_args.args[1]
+        for value in (123, ["2025-01-02"]):
+            with self.subTest(start_date=value):
+                body = json.dumps({"strategy_id": "low_vol_value", "start_date": value}).encode()
+                req = handler.__new__(handler)
+                req.server = mock.Mock(server_port=8000)
+                req.command, req.path = "POST", "/api/v2/quant/backtest"
+                req.headers = HTTPMessage()
+                req.headers["Host"] = "localhost:8000"
+                req.headers["Content-Type"] = "application/json"
+                req.headers["Content-Length"] = str(len(body))
+                req.rfile = BytesIO(body)
+                req.as_json = mock.Mock()
+                with (mock.patch.object(market_feed, "default_feed", return_value=self.feed),
+                      mock.patch.object(quant_auto, "run_portfolio_backtest", wraps=quant_auto.run_portfolio_backtest) as run):
+                    req.do_POST()
+                run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs["start_date"], value)
+                req.as_json.assert_called_once_with(400, {"error": "回测起始日期格式须为 YYYY-MM-DD"})
+
+    def test_chandelier_without_atr_reports_fixed_drawdown(self):
+        """P2-04：缺少 ATR 时，触线原因要与实际的固定回撤阈值一致。"""
+        reason = quant_auto._adaptive_chandelier_exit_reason
+        self.assertEqual(reason(10, 10, 11.4, None), "移动锁利：高点回撤触及 8.5% 吊灯保护线")
+        self.assertIsNone(reason(11.4 * 0.915, 10, 11.4, None))
+
+    def test_r3_scaled_price_and_prev_close_cannot_reprice_nav(self):
+        """R3-P0-01：成交价与昨收一起放大百倍时，报价自身的涨跌幅仍然正常。"""
+        code = "sh.518880"
+        feed, held = self._single_etf_holding(code)
+        feed.advance()
+        day, stamp = feed.trade_date, quant_auto._now_iso(feed)
+        panel = quant_auto._load_etf_panel(feed, limit=250)
+        self.assertEqual(panel.series[code].close[-2:], [10.0, 10.0])
+        good = dict(feed.quotes[code], source="tencent")
+        self.assertEqual(quant_auto._verified_close_quote(code, good, panel, day, stamp), 10.0)
+        tencent = dict(code=code, source="tencent", price=1000, prev_close=1000, trade_date=day,
+                       quote_at=stamp, volume_lots=100_000, tradable=True)
+        eastmoney = self._eastmoney_quote(feed, code, f2=1000, f18=1000, f5=100_000)
+        for q in (tencent, eastmoney):
+            with self.subTest(source=q["source"]):
+                feed.quotes[code] = q
+                self.assertEqual((q["price"], q["prev_close"]), (1000, 1000))
+                self.assertIsNone(quant_auto._verified_close_quote(code, q, panel, day, stamp))
+                self.assertEqual(quant_auto._close_updates(panel, code, q, day, stamp), {})
+                aligned = quant_auto._reconcile_post_close_quotes(panel, {code: q}, stamp)
+                self.assertEqual((panel.series[code].close[-1], aligned.series[code].close[-1]), (10.0, 10.0))
+                self._assert_close_blocked(feed, held, r"sh\.518880.*缺少同日收盘估值")
+
+    def test_r3_inverted_high_low_inside_limits_is_corrupt(self):
+        """R3-P0-01：高低价都在涨跌停范围内，倒置仍须拒收。"""
+        check = market_feed._validate_parsed_quote
+        self.assertFalse(check(10.5, 10.0, 10.5, 9.5, 9.0, 11.0, has_trades=True)["corrupt_quote"])
+        inverted = check(10.5, 10.0, 9.5, 10.5, 9.0, 11.0, has_trades=True)
+        self.assertIs(inverted["corrupt_quote"], True)
+        self.assertIs(inverted["tradable"], False)
+
+    def test_r3_eight_swr_refreshes_share_queued_quote_without_deadlock(self):
+        """R3-P1-01：八个详情刷新占满 SWR 池后，必须能接管同池排队的报价。"""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from time import monotonic
+
+        cache = market_feed._TTLCache(bg_executor=market_feed._SWR_EXECUTOR)
+        keys = [f"detail:{i}" for i in range(8)]
+        for key in keys:
+            cache.set(key, 5.000, ttl=0, stale_ttl=60)
+        batch = "bq:sh.510300"
+        load_quote = mock.Mock(return_value=5.001)
+        busy = Barrier(9, action=lambda: cache.refresh_async(batch, load_quote), timeout=5)
+        joined = Barrier(8, timeout=5)
+        wait = cache._wait_flight
+
+        def wait_together(key, flight):
+            # 接管者须等到其余七人也已取得同一任务，避免快速命中掩盖等待路径。
+            joined.wait()
+            return wait(key, flight)
+
+        def refresh_detail():
+            busy.wait()
+            return cache.get_or_load(batch, lambda: self.fail("重复发起批量询价"), fresh_ttl=60)
+
+        def read_detail(key):
+            return cache.get_or_load(key, refresh_detail, fresh_ttl=60)
+
+        deadline = monotonic() + 5
+        with mock.patch.object(cache, "_wait_flight", wait_together), ThreadPoolExecutor(8) as callers:
+            try:
+                self.assertEqual(list(callers.map(read_detail, keys, timeout=5)), [5.000] * 8)
+                flights = [cache._inflight[key] for key in keys]
+                busy.wait(timeout=deadline - monotonic())
+                for key, flight in zip(keys, flights, strict=True):
+                    self.assertTrue(flight.event.wait(deadline - monotonic()), f"{key} 刷新超时")
+                    self.assertIsNone(flight.error)
+                    self.assertEqual(cache.get(key), 5.001)
+                self.assertLessEqual(monotonic(), deadline)
+                load_quote.assert_called_once_with()
+            finally:
+                # 回归时也要释放共享池的等待者，不能让后续用例失去工作线程。
+                busy.abort()
+                joined.abort()
+                pending = cache._inflight.get(batch)
+                if pending is not None:
+                    pending.event.set()
+
+    def test_r3_finish_flight_respects_max_entries(self):
+        """R3-P1-02：冷加载完成写入也要逐次遵守容量，包括禁用缓存。"""
+        for capacity in (0, 1, 3):
+            with self.subTest(capacity=capacity):
+                cache = market_feed._TTLCache(max_entries=capacity)
+                for i in range(6):
+                    key = f"detail:{i}"
+                    self.assertEqual(cache.get_or_load(key, lambda: i, fresh_ttl=60), i)
+                    self.assertLessEqual(len(cache._data), capacity)
+                    self.assertEqual(cache.get(key), i if capacity else None)
+                self.assertEqual(set(cache._data), {f"detail:{i}" for i in range(6 - capacity, 6)})
+
+    @contextmanager
+    def _paused_market_request(self, payload, request):
+        """在首个 HTTP 请求已发出、尚未解析响应时允许调用方驱逐缓存。"""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        started, release = Event(), Event()
+
+        def http_get(url, *, timeout):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return json.dumps({"data": payload}).encode()
+
+        feed = market_feed.MarketFeed(http_get=http_get, clock=lambda: self.feed.now_dt)
+        with ThreadPoolExecutor(1) as pool:
+            old = pool.submit(request, feed)
+            try:
+                self.assertTrue(started.wait(5))
+                yield feed, old
+            finally:
+                release.set()
+
+    def test_r3_evicted_inflight_quote_cannot_repopulate_cache(self):
+        """R3-P2-06：单独驱逐 q 键时，未结束的批量询价仍可返回，但失去写权。"""
+        code = "sh.600036"
+        key = f"q:{code}"
+        row = dict(f12=code[3:], f13=1, f14="招商银行", f2=10, f18=10, f5=100_000,
+                   f124=int(self.feed.now_dt.timestamp()))
+        for evict, fresh in ((False, None), (True, None), (True, {"price": 10.01})):
+            with self.subTest(evict=evict, fresh=fresh):
+                with self._paused_market_request({"diff": [row]}, lambda f: f.batch_quotes([code])) as (feed, old):
+                    if evict:
+                        feed._cache.delete_prefixes((key,))
+                    if fresh is not None:
+                        feed._cache.set(key, fresh, ttl=60)
+                self.assertEqual(old.result()[code]["price"], 10)
+                if evict:
+                    self.assertEqual(feed._cache.inspect(key), ("miss", None) if fresh is None else ("fresh", fresh))
+                else:
+                    self.assertEqual(feed.cached_quotes([code])[code]["price"], 10)
+
+    def test_r3_evicted_inflight_kline_cannot_repopulate_returns(self):
+        """R3-P2-07：不同日线窗口共享收益，直接驱逐收益或驱逐行情都须撤销旧写权。"""
+        code = "sh.600036"
+        key = f"ret:{code}"
+        lines = [f"{day},10,{close},11,10,100000,1e8,10,0,0,1"
+                 for day, close in zip(self.feed.days[-6:], [10] * 5 + [11], strict=True)]
+        for prefix in (None, key, f"chart:{code}:day:", f"kline:{code}:day:640:"):
+            for fresh in (None, {"chg_5d": 1.0}):
+                if prefix is None and fresh is not None:
+                    continue
+                with self.subTest(prefix=prefix, fresh=fresh):
+                    with self._paused_market_request({"klines": lines}, lambda f: f.stock_chart(code)) as (feed, old):
+                        if prefix is not None:
+                            cache = feed._ret_cache if prefix == key else feed._cache
+                            cache.delete_prefixes((prefix,))
+                        if fresh is not None:
+                            feed._ret_cache.set(key, fresh, ttl=60)
+                    self.assertEqual(old.result()["bars"][-1]["close"], 11)
+                    expected = {"chg_5d": 10.0} if prefix is None else fresh
+                    self.assertEqual(feed._ret_cache.inspect(key),
+                                     ("miss", None) if expected is None else ("fresh", expected))
+
+    @staticmethod
+    def _matched_etf_feed():
+        # 消除原夹具中快照和日 K 的成交量差异，确保只有收盘价可以触发驱逐。
+        feed = EtfScenarioFeed()
+        for code in quant_auto.CORE_ETF_NAMES:
+            feed.quotes[code]["volume_lots"] = feed.bars_by_code[code][-1]["volume"]
+        return feed
+
+    def test_r3_showcase_rechecks_close_after_panel_capacity_eviction(self):
+        """R3-P1-03：原面板已被挤出缓存，策略卡仍须用末日摘要发现一跳价差。"""
+        feed = self._matched_etf_feed()
+        code, bond = "sh.510300", "sh.511010"
+        sid = "etf_rotation"
+        scope = quant_auto._showcase_scope(self.db, feed)
+
+        def targets():
+            card, = quant_auto._strategy_showcase_metrics(self.db, feed=feed)
+            return [s["code"] for s in card["current_signals"]]
+
+        with (mock.patch.object(quant_auto, "STRATEGY_SPECS", (quant_auto.STRATEGY_BY_ID[sid],)),
+              mock.patch.object(quant_auto, "_PANEL_CACHE_MAX", 1)):
+            self.assertEqual(targets(), [bond])
+            old_key, = quant_auto._PANEL_CACHE
+            old_card = quant_auto._SHOWCASE_CACHE[scope][sid]
+            day, closes = old_card[2]
+            self.assertEqual((day, closes[code]), (feed.trade_date, (5.000, True, False)))
+            quant_auto._load_etf_panel(self.feed)
+            self.assertNotIn(old_key, quant_auto._PANEL_CACHE)
+            self.assertIs(quant_auto._SHOWCASE_CACHE[scope][sid], old_card)
+
+            with mock.patch.object(quant_auto, "run_portfolio_backtest", wraps=quant_auto.run_portfolio_backtest) as run:
+                self.assertEqual(targets(), [bond])
+                run.assert_not_called()
+                feed.quotes[code]["price"] = 5.001
+                feed.bars_by_code[code][-1]["close"] = 5.001
+                self.assertEqual(targets(), [code, bond])
+                run.assert_called_once()
+            day, closes = quant_auto._SHOWCASE_CACHE[scope][sid][2]
+            self.assertEqual((day, closes[code]), (feed.trade_date, (5.001, True, False)))
+
+    def test_r3_aligned_backtest_resolves_panel_again_after_eviction(self):
+        """R3-P1-04：前一日成交量也有修订，仅将新收盘报价覆盖到旧面板无法得到它。"""
+        feed = self._matched_etf_feed()
+        code = "sh.510300"
+        old = quant_auto._load_etf_panel(feed)
+        feed.bars_by_code[code][-2]["volume"] = 123_456
+        feed.bars_by_code[code][-1]["close"] = 5.001
+        feed.quotes[code].update(price=5.001, source="tencent")
+        with mock.patch.object(quant_auto, "_resolve_panel", wraps=quant_auto._resolve_panel) as resolve:
+            aligned = quant_auto._aligned_backtest_panel(
+                feed, old, db=self.db, strategy_id="etf_rotation", pool="etf_core", actions={},
+            )
+        resolve.assert_called_once_with(self.db, "etf_rotation", "etf_core", feed=feed)
+        self.assertEqual((old.series[code].volume[-2], old.series[code].close[-1]), (100_000, 5.000))
+        self.assertEqual((aligned.series[code].volume[-2], aligned.series[code].close[-1]), (123_456, 5.001))
+
+    def test_r3_research_probe_requires_ready_status_and_revision(self):
+        """R3-P1-10：即便 bars 完整且有数据，未完成构建的研究库也不得被选中。"""
+        with self._research_fixture() as (db, _):
+            db.commit()
+            self.assertEqual(quant_auto._probe_research_store(self.db)[2], "audit")
+            for status, revision in (("collecting", "audit"), ("paused", "audit"), ("ready", "")):
+                with self.subTest(status=status, revision=revision):
+                    db.execute("UPDATE build_state SET status=?, revision=? WHERE id=1", (status, revision))
+                    db.commit()
+                    self.assertIsNone(quant_auto._probe_research_store(self.db))
+
+    def test_r3_undated_f37_cannot_borrow_fundamental_publication_date(self):
+        """R3-P1-07 / P2-R3-01：财报仅披露营收增速，不能同时为快照 ROE 补日期。"""
+        code = "sh.600036"
+        feed = self._friday_feed()
+        item = dict(code=code, **market_feed._snapshot_roe(35))
+        funda = dict(fin_stat_date="2026-09-30", fin_pub_date="2026-10-28", revenue_yoy=14, roe=None)
+        with (mock.patch.object(feed, "_enable_datacenter_funda", True),
+              mock.patch.object(feed, "batch_fundamentals", return_value={code: funda}) as fetch):
+            feed._enrich_items_meta([item])
+        fetch.assert_called_once_with([code])
+        self.assertEqual((item["roe"], item["fin_pub_date"]), (35, "2026-10-28"))
+        self.assertIs(item["roe_undated"], True)
+        series = self._snapshot(feed.trade_date, **item).series[code]
+        self.assertEqual(series.revenue_yoy[-1], 14)
+        self.assertIsNone(series.roe[-1])
+        feed.quotes[code].update(item)
+        self._assert_friday_pick(feed, "sh.601899", "multifactor_core")
+
+    @staticmethod
+    def _copy_benchmark_days_to_core_etfs(db):
+        db.executemany("""
+            INSERT INTO bars SELECT date, ?, 10, 10.1, 9.9, 10, 10, 10, 1,
+                                    2e9, 100000, 1.2, 8, 1, 1, 0 FROM bars WHERE code=?
+        """, ((code, quant_auto.BENCHMARK_CODE) for code in quant_auto.CORE_ETF_NAMES
+              if code != quant_auto.BENCHMARK_CODE))
+
+    def test_r3_etf_warmup_ignores_leading_stock_history(self):
+        """C-01：同一段 100 日 ETF 行情应独立预热 25 日。"""
+        days = _weekdays("2025-01-02", 300)
+        etf_days = days[200:]
+        with self._research_fixture(days) as (db, _):
+            db.execute("DELETE FROM bars WHERE code=? AND date<?", (quant_auto.BENCHMARK_CODE, etf_days[0]))
+            self._copy_benchmark_days_to_core_etfs(db)
+            for leading in (200, 0):
+                with self.subTest(leading=leading):
+                    if not leading:
+                        db.execute("DELETE FROM bars WHERE date<?", (etf_days[0],))
+                    db.commit()
+                    quant_auto.invalidate_quant_caches()
+                    panel = quant_auto._load_research_panel(self.db)
+                    self.assertEqual(len(panel.dates), leading + 100)
+                    start, end = quant_auto._research_etf_range(panel)
+                    self.assertEqual((panel.dates[start], panel.dates[end - 1]), (etf_days[25], etf_days[-1]))
+
+    def test_r3_etf_range_rejects_42_day_quote_gap(self):
+        """R3-P2-03：末日孤立的一根行情不能把前段回测延伸过 42 日空洞。"""
+        with self._research_fixture(_weekdays("2025-01-02", 120)) as (db, days):
+            db.execute("DELETE FROM bars WHERE code=? AND date BETWEEN ? AND ?",
+                       (quant_auto.BENCHMARK_CODE, days[77], days[118]))
+            self._copy_benchmark_days_to_core_etfs(db)
+        panel = quant_auto._load_research_panel(self.db)
+        self.assertEqual(panel.dates, days)
+        self.assertEqual(quant_auto._research_etf_range(panel), (22, 77))
+        self._assert_research_replay(self.db, {"start": days[22], "end": days[76]}, pool="etf_core")
+        with self.assertRaises(quant_auto._ShortHistory):
+            quant_auto.run_portfolio_backtest(
+                self.db, "etf_rotation", pool="etf_core", feed=self.feed,
+                start_date=days[77], end_date=days[118],
+            )
+
+    def test_waveh_raw_high_low_inversions_across_four_quote_entries(self):
+        """G4 #2：先判原始高低价矛盾，单侧异常但不倒挂时保留成交价。"""
+        code = "sh.600036"
+        now = self.feed.now_dt
+        for high, low, corrupt in ((8, 12, True), (8, 10, True), (10, 12, True),
+                                   (9.5, 10.5, True), (13, 9.5, False)):
+            row = dict(f12=code[3:], f13=1, f14="招商银行", f2=10, f17=10, f18=10,
+                       f15=high, f16=low, f5=100_000, f124=int(now.timestamp()))
+            detail = dict(f58=row["f14"], f43=10, f46=10, f60=10, f44=high, f45=low,
+                          f47=row["f5"], f86=row["f124"])
+            parts = [""] * 36
+            parts[1:7] = [row["f14"], code[3:], "10", "10", "10", "100000"]
+            parts[30] = now.strftime("%Y%m%d%H%M%S")
+            parts[33:35] = [str(high), str(low)]
+
+            def http_get(url, *, timeout):
+                if "qt/stock/get" in url:
+                    data = detail
+                elif "ulist.np/get" in url or "qt/clist/get" in url:
+                    data = {"diff": [row], "total": 1}
+                else:
+                    self.fail(url)
+                return json.dumps({"data": data}).encode()
+
+            feed = market_feed.MarketFeed(http_get=http_get, clock=lambda: now)
+            for entry, quote in (
+                ("_parse_qq_line", feed._parse_qq_line(code, "~".join(parts))),
+                ("_fetch_quote_chunk", feed._fetch_quote_chunk([code])[code]),
+                ("stock_detail", feed.stock_detail(code)),
+                ("pool_snapshot", feed.pool_snapshot("active")[0]),
+            ):
+                with self.subTest(entry=entry, high=high, low=low):
+                    self.assertEqual((quote["prev_close"], quote["open"]), (10, 10))
+                    self.assertIs(quote["corrupt_quote"], corrupt)
+                    self.assertIs(quote["tradable"], not corrupt)
+                    if not corrupt:
+                        self.assertEqual((quote["price"], quote["high"], quote["low"]), (10, None, 9.5))
+
+    @classmethod
+    def _suspended_etf_feed(cls, code):
+        feed = cls._matched_etf_feed()
+        feed.bars_by_code[code][-1].update(volume=0, tradable=False)
+        feed.quotes[code].update(volume_lots=0, tradable=False)
+        return feed
+
+    def test_waveh_suspension_changes_panel_seq_and_backtest_key(self):
+        """G4 #3：先验证面板换代，再固定序号，单独验证回测缓存区分停牌证据。"""
+        from dataclasses import replace
+
+        code = "sh.518880"
+        feed = self._suspended_etf_feed(code)
+        panel = quant_auto._load_etf_panel(feed)
+        stamp = quant_auto._now_iso(feed)
+        quotes = feed.batch_quotes(list(panel.series))
+        confirmed = quant_auto._reconcile_post_close_quotes(panel, quotes, stamp)
+        self.assertEqual(confirmed.confirmed_suspensions, {code})
+        self.assertNotEqual(confirmed.panel_seq, panel.panel_seq)
+        quotes[code].update(volume_unknown=True, volume_lots=None)
+        lost = quant_auto._reconcile_post_close_quotes(confirmed, quotes, stamp)
+        self.assertFalse(lost.confirmed_suspensions)
+        self.assertNotEqual(lost.panel_seq, confirmed.panel_seq)
+
+        with mock.patch.object(quant_auto, "_aligned_backtest_panel", return_value=confirmed) as align:
+            result = quant_auto.run_portfolio_backtest(self.db, "etf_rotation", feed=feed)
+            self.assertEqual([s["code"] for s in result["current_signals"]], ["sh.511010"])
+            key, = quant_auto._BACKTEST_CACHE
+            self.assertEqual(key[:2], (confirmed.panel_seq, (code,)))
+            align.return_value = replace(lost, panel_seq=confirmed.panel_seq)
+            with self.assertRaisesRegex(market_feed.MarketDataError, "零量或停牌状态未核实"):
+                quant_auto.run_portfolio_backtest(self.db, "etf_rotation", feed=feed)
+
+    def test_waveh_showcase_rechecks_same_price_after_volume_evidence_loss(self):
+        """G4 #3 / G2 P1-06：停牌证明或正量证据失效时，同价策略卡也要立即重算。"""
+        sid = "etf_rotation"
+        with (mock.patch.object(quant_auto, "STRATEGY_SPECS", (quant_auto.STRATEGY_BY_ID[sid],)),
+              mock.patch.object(quant_auto, "_PANEL_CACHE_MAX", 1)):
+            for suspended, stale, evict in ((True, False, False), (True, True, True), (False, False, True)):
+                with self.subTest(suspended=suspended, stale=stale, evict=evict):
+                    code = "sh.518880" if suspended else "sh.510300"
+                    feed = self._suspended_etf_feed(code) if suspended else self._matched_etf_feed()
+                    scope = quant_auto._showcase_scope(self.db, feed)
+                    card, = quant_auto._strategy_showcase_metrics(self.db, feed=feed)
+                    self.assertEqual(card["status"], "ready")
+                    day, closes = quant_auto._SHOWCASE_CACHE[scope][sid][2]
+                    self.assertEqual((day, closes[code]), (feed.trade_date, (5.0, not suspended, suspended)))
+                    if evict:
+                        key, = quant_auto._PANEL_CACHE
+                        quant_auto._load_etf_panel(self.feed)
+                        self.assertNotIn(key, quant_auto._PANEL_CACHE)
+                    with mock.patch.object(quant_auto, "run_portfolio_backtest",
+                                           wraps=quant_auto.run_portfolio_backtest) as run:
+                        self.assertEqual(quant_auto._strategy_showcase_metrics(self.db, feed=feed), [card])
+                        run.assert_not_called()
+                        feed.bars_by_code[code][-1].update(volume=0, tradable=False)
+                        if stale:
+                            feed.quotes[code]["stale_quote"] = True
+                        else:
+                            feed.quotes[code].update(volume_unknown=True, volume_lots=None, tradable=False)
+                        blocked, = quant_auto._strategy_showcase_metrics(self.db, feed=feed)
+                        run.assert_called_once()
+                    self.assertEqual(blocked["status"], "unavailable")
+                    self.assertIn("零量或停牌状态未核实", blocked["unavailable_reason"])
+                    self.assertNotIn(sid, quant_auto._SHOWCASE_CACHE.get(scope, {}))
+
+    def test_waveh_etf_calendar_keeps_market_wide_gap_and_rejects_crossing_it(self):
+        """G4 #5：全部标的同时缺 K，也不能把空洞两端拼成连续交易日。"""
+        with self._research_fixture(_weekdays("2025-01-02", 120)) as (db, days):
+            self._copy_benchmark_days_to_core_etfs(db)
+            db.execute("DELETE FROM bars WHERE date BETWEEN ? AND ?", (days[77], days[118]))
+        panel = quant_auto._load_research_panel(self.db)
+        self.assertEqual(panel.dates, days)
+        self.assertEqual(panel.series[quant_auto.BENCHMARK_CODE].close[77:119], [None] * 42)
+        self.assertEqual(quant_auto._research_etf_range(panel), (22, 77))
+        self.assertIsNone(quant_auto._research_etf_range(panel, req_start=22, req_end=120))
+        with self.assertRaises(quant_auto._ShortHistory):
+            quant_auto.run_portfolio_backtest(
+                self.db, "etf_rotation", feed=self.feed, start_date=days[22], end_date=days[119],
+            )
+
+    def test_waveh_etf_single_missing_bar_rewarms_complete_tail(self):
+        """G2 P2-01 / G4 #10：下标 70 处缺价，后续 129 日可独立预热 62 日。"""
+        with self._research_fixture(_weekdays("2025-01-02", 200)) as (db, days):
+            self._copy_benchmark_days_to_core_etfs(db)
+            db.execute("DELETE FROM bars WHERE code=? AND date=?", (quant_auto.BENCHMARK_CODE, days[70]))
+        panel = quant_auto._load_research_panel(self.db)
+        self.assertEqual(quant_auto._research_etf_range(panel), (133, 200))
+        result = quant_auto.run_portfolio_backtest(self.db, "etf_rotation", feed=self.feed)
+        self.assertEqual((result["period_start"], result["period_end"], result["trading_days"]),
+                         (days[133], days[199], 67))
+        self._assert_research_replay(self.db, {"start": days[140], "end": days[199]}, pool="etf_core")
+
+    def test_waveh_etf_explicit_range_before_later_gap(self):
+        """G4 #10：默认选最新一段，显式请求仍可回放缺口前已经预热的完整区间。"""
+        with self._research_fixture(_weekdays("2025-01-02", 250)) as (db, days):
+            self._copy_benchmark_days_to_core_etfs(db)
+            db.execute("DELETE FROM bars WHERE code='sh.518880' AND date BETWEEN ? AND ?",
+                       (days[121], days[127]))
+        panel = quant_auto._load_research_panel(self.db)
+        self.assertEqual(quant_auto._research_etf_range(panel), (190, 250))
+        self._assert_research_replay(self.db, {"start": days[62], "end": days[110]}, pool="etf_core")
+
+    def test_waveh_pit_corrections_after_last_bar_follow_publication_day(self):
+        """G4 #6：同季更正在披露当日生效，不能提前采用下一次更正。"""
+        code = "sh.600036"
+        with self._research_fixture(self._friday_feed().days[:-1]) as (db, _):
+            db.executemany("""
+                INSERT INTO financials(code,stat_date,pub_date,net_profit_yoy_pct,revenue_yoy_pct)
+                VALUES ('sh.600036','2026-09-30',?,?,?)
+            """, [("2026-10-28", 4, 3), ("2026-11-13", -30, -14), ("2026-11-16", 0, 5)])
+        pit = quant_auto._load_research_panel(self.db)
+        self.assertEqual(pit.dates[-1], "2026-11-12")
+        for target, pub, profit, revenue in (
+            ("2026-11-12", "2026-10-28", 4, 3),
+            ("2026-11-13", "2026-11-13", -30, -14),
+            ("2026-11-15", "2026-11-13", -30, -14),
+            ("2026-11-16", "2026-11-16", 0, 5),
+        ):
+            with self.subTest(target=target):
+                s = quant_auto._with_pit_financials(self._snapshot(target), pit).series[code]
+                self.assertEqual(s.fin_pub_date[-1], pub)
+                self.assertEqual(self._financials(s), ("2026-09-30", profit, revenue, None, None))
+                self.assertIs(quant_auto._fails_pit_financial_guard(s, 1), profit < 0)
+        self.assertEqual(self._financials(pit.series[code]), ("2026-09-30", 4, 3, None, None))
+
+    def test_waveh_bot_detail_checks_independent_previous_close(self):
+        """G4 #8：现价与昨收同时放大，报价本身自洽，持仓估值仍须核对历史。"""
+        code = "sh.518880"
+        feed, held = self._single_etf_holding(code)
+        self.assertEqual(feed.bars_by_code[code][-2]["close"], 10)
+        for price in (10, 1000):
+            with self.subTest(price=price):
+                q = self._eastmoney_quote(feed, code, f2=price, f18=price, f5=100_000)
+                self.assertEqual((q["price"], q["prev_close"]), (price, price))
+                self.assertIs(q["corrupt_quote"], False)
+                self.assertIs(q["tradable"], True)
+                feed.quotes[code] = q
+                # 即使当日 K 也给出同一价格，仍只能用报价日之前的收盘核实昨收。
+                feed.bars_by_code[code][-1]["close"] = price
+                detail = quant_auto.get_bot_detail(self.db, held["id"], feed=feed)
+                pos, = detail["positions"]
+                if price == 10:
+                    self.assertIs(detail["valuation_degraded"], False)
+                    self.assertEqual((detail["valuation_status"], pos["price"]), ("live", 10))
+                else:
+                    self.assertIs(detail["valuation_degraded"], True)
+                    self.assertEqual(detail["valuation_status"], "stale_confirmed")
+                    self.assertEqual(detail["missing_quote_codes"], [code])
+                    self.assertEqual((pos["price"], pos["market_value"], detail["equity"]), (None, None, None))
+                    self.assertEqual(detail["confirmed_valuation"]["equity"], held["equity"])
+
+    def test_waveh_industry_cap_without_financial_filter_in_backtest_and_bot(self):
+        """G4 #14：实时快照没有行业，研究库只有行业，两个入口仍须按同一行业限额控仓。"""
+        feed = self._friday_feed()
+        codes = ("sh.600036", "sh.600900")
+        feed.pool_rows = [feed.quotes[c] for c in codes]
+        for row in feed.pool_rows:
+            row.pop("industry")
+        with self._research_fixture(feed.days) as (db, _):
+            db.executemany("INSERT INTO industries VALUES (?, ?, '银行', '申万一级', 'fixture')",
+                           [(code, feed.trade_date) for code in codes])
+        params = dict(financial_filter=False, market_filter=False, max_positions=2,
+                      single_cap_pct=50, industry_cap_pct=45)
+        payload = dict(strategy_id="low_vol_value", pool="cyb", params=params)
+        with mock.patch.object(quant_auto, "_load_research_panel", wraps=quant_auto._load_research_panel) as load:
+            preview = quant_auto.run_portfolio_backtest(self.db, **payload, feed=feed)
+            load.assert_called_once_with(self.db)
+            load.reset_mock()
+            bot = quant_auto.create_bot(self.db, payload, feed=feed)
+            load.assert_called_once_with(self.db)
+        self.assertEqual(preview["data_source"], "live_pool:cyb")
+        self.assertEqual({s["code"]: s["target_weight_pct"] for s in preview["current_signals"]},
+                         dict.fromkeys(codes, 22.5))
+        self.assertEqual({s["code"]: s["weight"] for s in bot["pending_signals"] if s["side"] == "buy"},
+                         dict.fromkeys(codes, 0.225))
+
+    def test_waveh_close_updates_refresh_valuation_and_implied_roe_together(self):
+        """G4 #15：报价的 PE、PB 与收盘价一起覆盖旧日 K，推算 ROE 必须使用同一组值。"""
+        code = "sh.600036"
+        feed = self.feed
+        day, stamp = feed.trade_date, quant_auto._now_iso(feed)
+        bars = [dict(date=d, open=10, close=10, high=10.5, low=9.5, volume=100_000, pe_ttm=10, pb=1)
+                for d in feed.days[-2:]]
+        panel = quant_auto._build_panel_from_charts(
+            {code: ("招商银行", bars, {})}, bench_code=quant_auto.BENCHMARK_CODE, data_source="live_stock",
+        )
+        for price, pb, roe in ((10, 1, 5), (10.2, 1.6, 8)):
+            with self.subTest(price=price, pb=pb):
+                q = self._eastmoney_quote(feed, code, f2=price, f18=10, f5=100_000, f115=20, f23=pb)
+                updates = quant_auto._close_updates(panel, code, q, day, stamp)
+                self.assertEqual((updates["pe"], updates["roe"]), (20, roe))
+                if price != 10:
+                    self.assertEqual((updates["close"], updates["pb"]), (price, pb))
+                s = quant_auto._reconcile_post_close_quotes(panel, {code: q}, stamp).series[code]
+                self.assertEqual((s.close[-1], s.adj_close[-1], s.pe[-1], s.pb[-1], s.roe[-1]),
+                                 (price, price, 20, pb, roe))
+        original = panel.series[code]
+        self.assertEqual((original.close[-1], original.pe[-1], original.pb[-1], original.roe[-1]), (10, 10, 1, 10))
+
+    def test_waveh_full_swr_and_io_pools_share_queued_quote_without_deadlock(self):
+        """G4 #7：8 个 SWR 等待 IO 分页，24 个 IO 则等待同一笔排在 SWR 队尾的报价。"""
+        from threading import Barrier
+        from time import monotonic
+
+        swr = market_feed._DaemonThreadPoolExecutor(8, "waveh-swr")
+        io = market_feed._DaemonThreadPoolExecutor(24, "waveh-io")
+        cache = market_feed._TTLCache(bg_executor=swr)
+        batch = "bq:sh.510300"
+        load = mock.Mock(return_value=5.001)
+        busy = Barrier(8 + 24 + 1, action=lambda: cache.refresh_async(batch, load), timeout=5)
+        joined = Barrier(24, timeout=5)
+        wait = cache._wait_flight
+
+        def wait_together(key, flight):
+            # 全部 IO 都取到同一个 flight 后再放行，避免首个请求完成过早。
+            joined.wait()
+            return wait(key, flight)
+
+        def read_quote():
+            busy.wait()
+            return cache.singleflight(batch, lambda: self.fail("IO 重复发起询价"))
+
+        def refresh_pool():
+            page = io.submit(lambda: "new")
+            busy.wait()
+            return page.result(timeout=5)
+
+        keys = [f"pool:{i}" for i in range(8)]
+        deadline = monotonic() + 5
+        with mock.patch.object(cache, "_wait_flight", wait_together):
+            try:
+                readers = [io.submit(read_quote) for _ in range(24)]
+                for key in keys:
+                    cache.set(key, "old", ttl=0, stale_ttl=60)
+                    self.assertEqual(cache.get_or_load(key, refresh_pool, fresh_ttl=60), "old")
+                refreshes = [cache._inflight[key] for key in keys]
+                busy.wait(timeout=deadline - monotonic())
+                for reader in readers:
+                    self.assertEqual(reader.result(timeout=deadline - monotonic()), 5.001)
+                for key, flight in zip(keys, refreshes, strict=True):
+                    self.assertTrue(flight.event.wait(deadline - monotonic()), key)
+                    self.assertIsNone(flight.error)
+                    self.assertEqual(cache.get(key), "new")
+                self.assertLessEqual(monotonic(), deadline)
+                load.assert_called_once_with()
+            finally:
+                busy.abort()
+                joined.abort()
+                pending = cache._inflight.get(batch)
+                if pending is not None:
+                    pending.event.set()
+                io.shutdown()
+                swr.shutdown()
+
+    def _waveh_quote_payload(self, code, *prices):
+        rows = [dict(f12=code[3:], f13=1, f14="样例", f2=p, f18=10, f5=100_000,
+                     f124=int(self.feed.now_dt.timestamp())) for p in prices]
+        return json.dumps({"data": {"diff": rows}}).encode()
+
+    def _waveh_queued_feed(self, payload):
+        feed = market_feed.MarketFeed(http_get=mock.Mock(return_value=payload), clock=lambda: self.feed.now_dt,
+                                      time_fn=mock.Mock(return_value=0))
+        feed._cache._bg = mock.Mock()
+        feed._cache._bg.submit_bg.return_value = True
+        return feed
+
+    def _take_queued_refresh(self, feed, key):
+        """保留入队时的任务和等待者，允许测试在加载器开始前驱逐缓存。"""
+        flight = feed._cache._inflight[key]
+        submit = feed._cache._bg.submit_bg
+        submit.assert_called_once()
+        task, = submit.call_args.args
+        submit.reset_mock()
+
+        def run():
+            task()
+            self.assertTrue(flight.event.is_set())
+            self.assertIsNone(flight.error)
+            return flight.value
+
+        return run
+
+    def test_waveh_queued_quote_refresh_cannot_repopulate_or_overwrite_after_eviction(self):
+        """G2 P1-05 / G4 #11：旧 SWR 可向原等待者交付报价，但不能回填或覆盖新价。"""
+        code = "sh.600036"
+        key = f"q:{code}"
+        for clear in (False, True):
+            for replace in (False, True):
+                with self.subTest(clear=clear, replace=replace):
+                    feed = self._waveh_queued_feed(self._waveh_quote_payload(code, 10))
+                    feed._cache.set(key, dict(code=code, price=9.9), ttl=0, stale_ttl=30)
+                    self.assertTrue(feed.batch_quotes([code])[code]["stale_quote"])
+                    run = self._take_queued_refresh(feed, f"bq:{code}")
+                    if clear:
+                        feed._cache.clear()
+                    else:
+                        feed._cache.delete(key)
+                    fresh = dict(code=code, price=10.5)
+                    if replace:
+                        feed._cache.set(key, fresh, ttl=60)
+                    self.assertEqual(run()[code]["price"], 10)
+                    self.assertEqual(feed._cache.inspect(key), ("fresh", fresh) if replace else ("miss", None))
+
+    def test_waveh_queued_cold_tail_batch_loses_write_access_and_new_request_is_independent(self):
+        """G4 #11：第 56 只股票仍在 IO 队列中时驱逐，新请求不得加入旧批次。"""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        head = [f"sh.{600100 + i}" for i in range(55)]
+        code = "sh.600519"
+        for clear in (False, True):
+            with (self.subTest(clear=clear), ThreadPoolExecutor(1) as io,
+                  mock.patch.object(market_feed, "_IO_EXECUTOR", io)):
+                release = Event()
+                io.submit(release.wait, 5)
+
+                def http_get(url, *, timeout):
+                    if "1.600100" not in url:
+                        return self._waveh_quote_payload(code, 10 if release.is_set() else 10.5)
+                    self.assertIn(f"bq:{code}", feed._cache._inflight)
+                    if clear:
+                        feed._cache.clear()
+                    else:
+                        feed._cache.delete(f"q:{code}")
+                    self.assertNotIn(f"bq:{code}", feed._cache._inflight)
+                    self.assertEqual(feed.batch_quotes([code])[code]["price"], 10.5)
+                    release.set()
+                    rows = [dict(f12=c[3:], f13=1, f2=10, f18=10, f5=100_000,
+                                 f124=int(self.feed.now_dt.timestamp())) for c in head]
+                    return json.dumps({"data": {"diff": rows}}).encode()
+
+                feed = market_feed.MarketFeed(http_get=http_get, clock=lambda: self.feed.now_dt)
+                try:
+                    result = feed.batch_quotes([*head, code])
+                finally:
+                    release.set()
+                self.assertEqual(result[code]["price"], 10)
+                self.assertEqual(feed.cached_quotes([code])[code]["price"], 10.5)
+
+    def _waveh_stale_chart(self, code):
+        def payload(last):
+            lines = [f"{day},10,{close},11,10,100000,1e8,10,0,0,1"
+                     for day, close in zip(self.feed.days[-6:], [10] * 5 + [last], strict=True)]
+            return json.dumps({"data": {"klines": lines}}).encode()
+
+        feed = self._waveh_queued_feed(payload(10))
+        feed.stock_chart(code)
+        self.assertEqual(feed._ret_cache.get(f"ret:{code}"), {"chg_5d": 0.0})
+        feed._time.return_value = 16  # 图表和日 K 同时进入 SWR 窗口，收益仍新鲜。
+        feed._http_get.return_value = payload(11)
+        self.assertEqual(feed.stock_chart(code)["bars"][-1]["close"], 10)
+        return feed, self._take_queued_refresh(feed, f"chart:{code}:day:160")
+
+    def test_waveh_queued_chart_and_kline_cannot_restore_evicted_returns(self):
+        """G2 P1-05 / G4 #11：外层图表或内层日 K 排队期间发生的驱逐都要约束收益回写。"""
+        code = "sh.600036"
+        chart, kline, ret = f"chart:{code}:day:160", f"kline:{code}:day:160:qfq", f"ret:{code}"
+        for outer, target in ((True, "clear"), (True, kline), (False, "clear"), (False, kline),
+                              (False, "prefix"), (False, chart), (False, ret)):
+            with self.subTest(outer=outer, target=target):
+                feed, refresh = self._waveh_stale_chart(code)
+                if not outer:
+                    refresh()
+                    refresh = self._take_queued_refresh(feed, kline)
+                if target == "clear":
+                    feed._cache.clear()
+                elif target == "prefix":
+                    feed._cache.delete_prefixes((f"kline:{code}:day:",))
+                elif target == ret:
+                    feed._ret_cache.delete(ret)
+                else:
+                    feed._cache.delete(target)
+                feed._ret_cache.set(ret, {"chg_5d": 2.0}, ttl=60)
+                result = refresh()
+                bars = result["bars"] if outer else result
+                self.assertEqual(bars[-1]["close"], 11)
+                self.assertEqual(feed._ret_cache.get(ret), {"chg_5d": 2.0})
+                if target in ("clear", "prefix", kline):
+                    self.assertEqual(feed._cache.inspect(kline), ("miss", None))
+                if target in ("clear", chart):
+                    self.assertEqual(feed._cache.inspect(chart), ("miss", None))
+
+    def test_waveh_normal_chart_refresh_preserves_inflight_kline_return_write(self):
+        """G4 #12：日 K 已取得写权，外层图表先用旧 K 正常写入，随后新 K 仍须更新收益。"""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        code = "sh.600036"
+        feed, refresh_chart = self._waveh_stale_chart(code)
+        started, release = Event(), Event()
+
+        def fetch(url, *, timeout):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return feed._http_get.return_value
+
+        def start_kline(task):
+            nonlocal worker
+            worker = pool.submit(task)
+            self.assertTrue(started.wait(5))
+            return True
+
+        worker = None
+        feed._http_get.side_effect = fetch
+        feed._cache._bg.submit_bg.side_effect = start_kline
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                refresh_chart()
+                chart = feed._cache.get(f"chart:{code}:day:160")
+                self.assertEqual(chart["bars"][-1]["close"], 10)
+                self.assertEqual(feed._ret_cache.get(f"ret:{code}"), {"chg_5d": 0.0})
+            finally:
+                release.set()
+            self.assertIsNotNone(worker)
+            worker.result(timeout=5)
+        self.assertEqual(feed._cache.get(f"kline:{code}:day:160:qfq")[-1]["close"], 11)
+        self.assertEqual(feed._ret_cache.get(f"ret:{code}"), {"chg_5d": 10.0})
+
+    def test_waveh_duplicate_quote_rows_keep_response_and_cache_consistent(self):
+        """G4 #13：同批次、同时间戳最后一条为异常值时，缓存也不能恢复为可交易。"""
+        code = "sh.600036"
+        for last, corrupt in ((10.01, False), (1000, True)):
+            with self.subTest(last=last):
+                feed = self._waveh_queued_feed(self._waveh_quote_payload(code, 10, last))
+                quote = feed.batch_quotes([code])[code]
+                self.assertEqual(quote["price"], last)
+                self.assertIs(quote["corrupt_quote"], corrupt)
+                self.assertIs(quote["tradable"], not corrupt)
+                self.assertEqual(feed.cached_quotes([code])[code], quote)
+                self.assertEqual(feed.batch_quotes([code])[code], quote)
+                feed._http_get.assert_called_once()
+
+    def test_wavej_live_stock_panel_and_copy_preview_reject_corrupt_quotes(self):
+        """J1 P1 #1 / P2 #1 / J4 P2 #3：实时股票池与跟单预演拒绝损坏快照，亏损 PE 不残留正 ROE。"""
+        from datetime import datetime
+        from unittest import mock
+
+        bad_code = "sz.300001"
+        good_codes = [f"sz.3000{i:02d}" for i in range(2, 42)]
+        corrupt = dict(
+            code=bad_code, name="异常创业", price=9999.0, prev_close=10.0,
+            corrupt_quote=True, out_of_order=False, tradable=False,
+            amount_yuan=9e10, pe_dynamic=4.0, pb=0.6, turnover_rate=3.0,
+            trade_date="2026-12-10", is_st=False,
+        )
+        items = [corrupt] + [
+            dict(
+                code=c, name=c, price=20.0, prev_close=20.0,
+                corrupt_quote=False, out_of_order=False, tradable=True,
+                amount_yuan=float(1e8 - idx * 1e5), pe_dynamic=45.0, pb=5.5,
+                turnover_rate=1.5, trade_date="2026-12-10", is_st=False,
+            )
+            for idx, c in enumerate(good_codes)
+        ]
+        bars = [
+            dict(date=f"2026-12-{d:02d}", open=20.0, high=20.5, low=19.5, close=20.0,
+                 previous_close=20.0, volume=10000.0, tradable=True, price_basis="qfq")
+            for d in range(1, 11)
+        ]
+
+        class _PoolFeed:
+            trade_date = "2026-12-10"
+            def _now(self):
+                return datetime(2026, 12, 10, 15, 30, 0, tzinfo=market_feed.SHANGHAI)
+            def pool_snapshot(self, pool):
+                return list(items)
+            def batch_quotes(self, codes):
+                m = {it["code"]: dict(it) for it in items}
+                return {c: m[c] for c in codes if c in m}
+            def stock_chart(self, code, period="day", limit=160):
+                return {"bars": [dict(b) for b in bars], "adjusted": True}
+            def stock_detail(self, code):
+                return dict(corrupt, tradable=True)
+            def market_overview(self):
+                return {
+                    "trade_date": "2026-12-10",
+                    "indices": [],
+                    "session": market_feed.session_info(self._now(), latest_trade_date="2026-12-10"),
+                }
+            def benchmark_bars(self, limit=60):
+                return [dict(b) for b in bars]
+
+        feed = _PoolFeed()
+        quant_auto.invalidate_quant_caches()
+        panel = quant_auto._load_live_stock_panel(feed, "cyb", max_stocks=36)
+        self.assertNotIn(bad_code, panel.series)
+        self.assertIn(good_codes[35], panel.series)
+
+        # 持仓股即使当日快照损坏仍须拉取历史日K，但损坏估值绝不注入面板末日。
+        panel_held = quant_auto._load_live_stock_panel(feed, "cyb", extra_codes=[bad_code], max_stocks=5)
+        self.assertIn(bad_code, panel_held.series)
+        s = panel_held.series[bad_code]
+        self.assertIsNone(s.pe[-1])
+        self.assertIsNone(s.pb[-1])
+        self.assertIsNone(s.roe[-1])
+
+        # 跟单试算同样过滤 corrupt_quote，绝不透出脏参考价或放行跟单。
+        preview = quant_auto.preview_copy_signal_to_manual(
+            self.db,
+            {"strategy_id": "low_vol_value", "code": bad_code, "side": "buy", "target_weight": 0.2},
+            feed=feed,
+        )
+        self.assertFalse(preview["can_submit"])
+        self.assertIsNone(preview["ref_price"])
+        self.assertEqual(preview["block_code"], "missing_quote")
+
+        # J4 P2 #3：亏损 PE 不残留旧正 ROE。
+        self.assertIsNone(quant_auto._chart_facts("2026-12-10", {}, (), -5.0, 1.6)["roe"])
 
 
 if __name__ == "__main__":

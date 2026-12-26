@@ -8,11 +8,12 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import tempfile
 import threading
-import time
 import unittest
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 from urllib.parse import quote
 
@@ -24,47 +25,66 @@ import live_ledger
 import live_research
 import llm_provider
 import research_history
+import workbench_v2
 from scripts import migrate_sqlite_to_pg
 from test_guanshi import snapshot as make_snapshot
 
 
 def _start_test_server(db_target, *, public_origin=None, hithink=None):
-    """在临时随机本机端口启动 live_http.serve 后台线程并返回 (port, base_stop_fn)。"""
-    from http.server import ThreadingHTTPServer
-
+    """启动 live_http.serve，返回本机端口（禁止监听时返回进程内服务）和停止函数。"""
     holder = {}
     ready = threading.Event()
-    orig_init = ThreadingHTTPServer.__init__
+    done = threading.Event()
 
-    def spy_init(self, server_address, RequestHandlerClass, bind_and_activate=True):
-        orig_init(self, server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
-        holder["server"] = self
-        ready.set()
+    class TestServer(live_http._BoundedThreadingHTTPServer):
+        def server_bind(self):
+            try:
+                super().server_bind()
+            except PermissionError:
+                # 禁止监听时由 socketpair 直接交给原线程池和 Handler，跳过 TCP 专属选项。
+                self.server_port = 0
+                self.RequestHandlerClass.disable_nagle_algorithm = False
+                self.server_activate = lambda: None
+                self.shutdown = done.set
+
+        def serve_forever(self):
+            holder["server"] = self
+            ready.set()
+            if self.server_port:
+                super().serve_forever()
+            else:
+                done.wait()
 
     def run():
-        ThreadingHTTPServer.__init__ = spy_init
-        try:
-            live_http.serve(db_target, 0, host="127.0.0.1", public_origin=public_origin, hithink=hithink)
-        finally:
-            ThreadingHTTPServer.__init__ = orig_init
+        live_http.serve(db_target, 0, host="127.0.0.1", public_origin=public_origin, hithink=hithink)
 
     t = threading.Thread(target=run, daemon=True)
-    t.start()
-    assert ready.wait(timeout=5), "测试 HTTP 服务启动超时"
+    with patch.object(live_http, "_BoundedThreadingHTTPServer", TestServer):
+        t.start()
+        assert ready.wait(timeout=5), "测试 HTTP 服务启动超时"
     server = holder["server"]
-    # 等待 serve_forever 就绪。
-    time.sleep(0.05)
 
     def stop():
         server.shutdown()
         t.join(timeout=3)
 
-    return server.server_port, stop
+    return server.server_port or server, stop
+
+
+def _http_connection(port):
+    if isinstance(port, int):
+        return HTTPConnection("127.0.0.1", port, timeout=10)
+    server = port
+    conn = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+    conn.sock, peer = socket.socketpair()
+    conn.sock.settimeout(conn.timeout)
+    server.process_request(peer, ("127.0.0.1", 0))
+    return conn
 
 
 def _http(port, method, path, *, body=None, headers=None):
-    conn = HTTPConnection("127.0.0.1", port, timeout=10)
-    req_headers = {"Host": f"127.0.0.1:{port}"}
+    conn = _http_connection(port)
+    req_headers = {"Host": f"127.0.0.1:{conn.port}"}
     if headers:
         req_headers.update(headers)
     payload = None
@@ -101,6 +121,109 @@ def temporary_workspace(test, dsn):
     return schema
 
 
+def _seed_sync_source(path):
+    """发布一个交易日，便于在同步中修改单个值而不影响行数。"""
+    with closing(sqlite3.connect(path)) as db, db:
+        research_history._setup(db)
+        db.execute("INSERT INTO span VALUES('2026-12-03','2026-12-03','2026-12-03')")
+        db.execute("INSERT INTO calendar VALUES('2026-12-03','2026-12-02','2026-11-30')")
+        db.execute("INSERT INTO weeks VALUES('2026-11-30','2026-12-03','2026-11-30')")
+        db.execute("INSERT INTO members VALUES('2026-11-30','sh.600000','浦发银行')")
+        for code in ("sh.510300", "sh.600000"):
+            db.execute("INSERT INTO symbols VALUES(?,1)", (code,))
+            db.execute(research_history.INSERT_BAR,
+                       ("2026-12-03", code, 10, 10.5, 9.8, 10.2, 10, 10.2, 1, 1e8, 1e7, 1.2, 12, 1.1, 1, 0))
+        research_history._publish(db)
+        return research_history.coverage(db)
+
+
+def _seed_preserved_ledger(db, *, source):
+    """两边的手动持仓不同，自动舱同号且同日持有同一证券的权益。"""
+    workbench_v2.ensure_v2_schema(db)
+    name, code, cash, sequence = (
+        ("源舱", "sh.600036", 810000, 3) if source else ("目标舱", "sz.000001", 920000, 7)
+    )
+    stamp = "2026-12-03 10:00:00"
+    with db_backend.transaction(db):
+        db.execute("UPDATE v2_account SET cash=?, fill_sequence=? WHERE id=1", (cash, sequence))
+        db.execute(
+            """INSERT INTO v2_positions(code, name, quantity, locked_date, corp_baseline_date, avg_cost, updated_at)
+               VALUES(?, '手动持仓', 100, '2026-12-02', '2026-12-02', 10, ?)""", (code, stamp),
+        )
+        db.execute(
+            """INSERT INTO v2_orders(id, code, name, side, order_type, quantity, status, submitted_at, submitted_trade_date)
+               VALUES(?, ?, '手动委托', 'sell', 'market', 100, 'pending', ?, '2026-12-03')""", (sequence, code, stamp),
+        )
+        db.execute(
+            """INSERT INTO v2_corp_actions_applied(scope_key, code, ex_date, pre_qty, post_qty, applied_at)
+               VALUES('manual', ?, '2026-12-03', 100, 120, ?)""", (code, stamp),
+        )
+        db.execute(
+            """INSERT INTO v2_quant_bots(id, name, strategy_id, status, pool, initial_cash, cash, params_json,
+                       started_date, last_synced_at, peak_equity, created_at, execution_version)
+               VALUES(1, ?, 'etf_rotation', 'active', 'etf_core', 1000000, ?, '{}',
+                      '2026-11-16', ?, 1000000, '2026-11-16 09:30:00', 'open-v2')""", (name, cash, stamp),
+        )
+        if not source:
+            db.execute(
+                """INSERT INTO v2_corp_actions_applied(scope_key, code, ex_date, pre_qty, post_qty, applied_at)
+                   VALUES('bot:1', 'sh.600000', '2026-12-03', 500, 550, ?)""", (stamp,),
+            )
+            return
+        # 第一笔仍待上市、未付现，第二笔已过账，两笔合起来覆盖全部 28 列。
+        columns = workbench_v2.CORP_ACTIONS_APPLIED_COLUMNS
+        db.executemany(
+            f"INSERT INTO v2_corp_actions_applied({','.join(columns)}) VALUES({','.join('?' for _ in columns)})",
+            [
+                ("bot:1", "sh.600000", "浦发银行", "2026-12-03", 2, 1.25, 100, 100, 0, "10送2派1.25", stamp,
+                 "2026-12-02", "2026-12-07", 100, "stock_events", stamp, None, None, None,
+                 "2026-12-08", "2026-12-02", 20, "scheduled", None, 205.25, 12.75, 9.5, "2026-11-16"),
+                ("bot:1", "sh.600519", "贵州茅台", "2026-12-01", 1, 3, 200, 220, 60, "10送1派3",
+                 "2026-12-01 10:00:00", "2026-11-30", "2026-12-02", 200, "stock_events", "2026-12-01 10:00:00",
+                 "2026-12-02 11:00:00", 2, 6000, "2026-12-02", "2026-11-30", 20, "credited",
+                 "2026-12-02 09:30:00", None, None, None, None),
+            ],
+        )
+
+
+def _check_preserved_migration(test, dst, schema, migrate):
+    path = Path(test.enterContext(tempfile.TemporaryDirectory())) / "personal.sqlite3"
+    with patch.object(auth_service, "bootstrap_from_env"):
+        app.initialize(path)
+    with closing(app.connect(path)) as src:
+        _seed_preserved_ledger(src, source=True)
+        incoming = [dict(r) for r in src.execute("SELECT * FROM v2_corp_actions_applied WHERE scope_key='bot:1'")]
+    test.assertEqual([len(r) for r in incoming], [28, 28])
+    _seed_preserved_ledger(dst, source=False)
+
+    def rows(table):
+        return [dict(r) for r in dst.execute(f"SELECT * FROM {table}")]
+
+    manual = {table: rows(table) for table in ("v2_account", "v2_positions", "v2_orders")}
+    original = rows("v2_corp_actions_applied")
+    mapped_id = None
+    for attempt in (1, 2):
+        with test.subTest(attempt=attempt):
+            report = migrate(path)
+            test.assertEqual(report["user_schema"], schema)
+            test.assertEqual(report["v2_account_ledger"], "target_preserved")
+            test.assertEqual(report["personal"]["v2_corp_actions_applied"], 4)
+            for table, before in manual.items():
+                test.assertEqual(rows(table), before, table)
+            bots = rows("v2_quant_bots")
+            test.assertEqual(len(bots), 2)
+            ids = {r["name"]: r["id"] for r in bots}
+            test.assertEqual(ids["目标舱"], 1)
+            if attempt == 1:
+                mapped_id = ids["源舱"]
+                test.assertNotEqual(mapped_id, 1)
+            test.assertEqual(ids["源舱"], mapped_id)
+            expected = [dict(r, scope_key=f"bot:{mapped_id}") for r in incoming]
+            test.assertCountEqual(rows("v2_corp_actions_applied"), original + expected)
+            test.assertEqual(workbench_v2.quant_bot_unlisted_shares(dst, mapped_id, "2026-12-03"), {"sh.600000": 20})
+            test.assertEqual(workbench_v2.quant_bot_receivable_dividend(dst, mapped_id, "2026-12-03"), 12.5)
+
+
 class TestDbBackendHelpers(unittest.TestCase):
     def test_translate_sql_handles_literals_and_percent(self):
         sql = "SELECT * FROM t WHERE a = ? AND b LIKE '%?%' AND c = 'it''s ? %' AND d = ?"
@@ -128,6 +251,158 @@ class TestDbBackendHelpers(unittest.TestCase):
         for bad in ("user_1; DROP TABLE archives", "public", "user_abc", "pg_catalog"):
             with self.assertRaises(ValueError):
                 db_backend.validate_schema_name(bad, user_only=True)
+
+    def test_corp_actions_applied_migration_columns(self):
+        """P1-R3-03 / R3-P1-14：迁移清单与工作台的 28 列同名、同序。"""
+        tables = {table: cols for table, cols, _ in migrate_sqlite_to_pg.PERSONAL_TABLES}
+        columns = tables["v2_corp_actions_applied"]
+        self.assertEqual(columns, workbench_v2.CORP_ACTIONS_APPLIED_COLUMNS)
+        self.assertEqual(len(columns), 28)
+        self.assertEqual(columns[-4:], (
+            "bonus_cost_basis", "bonus_highest_price", "bonus_stop_price", "bonus_opened_date",
+        ))
+
+    def test_waveh_target_preserved_remaps_bot_actions_sqlite(self):
+        """G3 #3.1：用 SQLite 执行 migrate 的账本判断、迁移顺序、舱号映射和冲突处理。"""
+        target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "target.sqlite3"
+        with patch.object(auth_service, "bootstrap_from_env"):
+            app.initialize(target)
+
+        class SqliteTarget(sqlite3.Connection):
+            def execute(self, sql, params=()):
+                if sql.startswith("LOCK TABLE "):
+                    return None
+                return super().execute(sql, params)
+
+        def migrate(path):
+            # 单连接事务代替 PG 表锁，目标库挂在 public，跳过无关的共享表和 PG 序列。
+            adapter = sqlite3.connect(":memory:", factory=SqliteTarget, isolation_level=None)
+            adapter.execute("ATTACH DATABASE ? AS public", (str(target),))
+            with (
+                patch.object(db_backend, "connect", return_value=adapter),
+                patch.object(db_backend, "init_pg_core"),
+                patch.object(auth_service, "ensure_auth_schema"),
+                patch.object(migrate_sqlite_to_pg, "PUBLIC_SHARED_TABLES", ()),
+                patch.object(migrate_sqlite_to_pg, "_reset_sequence"),
+            ):
+                return migrate_sqlite_to_pg.migrate("sqlite-adapter", personal_db=path)
+
+        with closing(app.connect(target)) as dst:
+            _check_preserved_migration(self, dst, "public", migrate)
+
+    def test_wavej_migrate_remaps_existing_bots_without_manual_ledger_and_survives_deleted_id1(self):
+        """J2 P1 #2/#3：未动手动账本但目标已有自动舱时仍须重映射防串账，删除原 id=1 后重跑保持幂等不撞唯一键。"""
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src_path, dst_path = tmp / "src.sqlite3", tmp / "dst.sqlite3"
+        with patch.object(auth_service, "bootstrap_from_env"):
+            app.initialize(src_path)
+            app.initialize(dst_path)
+
+        stamp = "2026-12-03 10:00:00"
+        for db_path, name, code in ((src_path, "源舱", "sh.600519"), (dst_path, "目标舱", "sh.510300")):
+            with closing(app.connect(db_path)) as conn:
+                workbench_v2.ensure_v2_schema(conn)
+                with db_backend.transaction(conn):
+                    conn.execute(
+                        """INSERT INTO v2_quant_bots(id, name, strategy_id, status, pool, initial_cash, cash, params_json,
+                                   started_date, last_synced_at, peak_equity, created_at, execution_version)
+                           VALUES(1, ?, 'etf_rotation', 'active', 'etf_core', 1000000, 900000, '{}',
+                                  '2026-11-16', ?, 1000000, '2026-11-16 09:30:00', 'open-v2')""",
+                        (name, stamp),
+                    )
+                    conn.execute(
+                        """INSERT INTO v2_quant_positions(bot_id, code, name, quantity, avg_cost, opened_date, last_buy_date, highest_price)
+                           VALUES(1, ?, ?, 100, 10.0, '2026-11-16', '2026-11-16', 10.0)""",
+                        (code, name),
+                    )
+                    conn.execute(
+                        """INSERT INTO v2_quant_signals(id, bot_id, version, signal_date, available_at, code, name, side,
+                                   seq, weight, params_json, reason, status)
+                           VALUES(1, 1, 'open-v2', '2026-12-03', ?, ?, ?, 'buy', 1, 0.5, '{}', 'test', 'pending')""",
+                        (stamp, code, name),
+                    )
+
+        class SqliteTarget(sqlite3.Connection):
+            def execute(self, sql, params=()):
+                if sql.startswith("LOCK TABLE "):
+                    return None
+                return super().execute(sql, params)
+
+        def run_migrate():
+            adapter = sqlite3.connect(":memory:", factory=SqliteTarget, isolation_level=None)
+            adapter.execute("ATTACH DATABASE ? AS public", (str(dst_path),))
+            with (
+                patch.object(db_backend, "connect", return_value=adapter),
+                patch.object(db_backend, "init_pg_core"),
+                patch.object(auth_service, "ensure_auth_schema"),
+                patch.object(migrate_sqlite_to_pg, "PUBLIC_SHARED_TABLES", ()),
+                patch.object(migrate_sqlite_to_pg, "_reset_sequence"),
+            ):
+                return migrate_sqlite_to_pg.migrate("sqlite-adapter", personal_db=src_path)
+
+        run_migrate()
+        with closing(app.connect(dst_path)) as dst:
+            bots = {r["name"]: r["id"] for r in dst.execute("SELECT id, name FROM v2_quant_bots")}
+            self.assertEqual(set(bots), {"目标舱", "源舱"})
+            self.assertNotEqual(bots["目标舱"], bots["源舱"])
+            pos_by_bot = {r["bot_id"]: r["code"] for r in dst.execute("SELECT bot_id, code FROM v2_quant_positions")}
+            self.assertEqual(pos_by_bot, {bots["目标舱"]: "sh.510300", bots["源舱"]: "sh.600519"})
+            # 删除目标原 id=1 信号后再次重跑迁移，源舱已迁入信号须匹配异号原记录而不重复插 id=1 撞唯一约束。
+            with db_backend.transaction(dst):
+                dst.execute("DELETE FROM v2_quant_signals WHERE id = 1")
+        run_migrate()
+        with closing(app.connect(dst_path)) as dst:
+            sigs = [dict(r) for r in dst.execute("SELECT id, bot_id, code FROM v2_quant_signals ORDER BY id")]
+            self.assertEqual(len(sigs), 1)
+            self.assertEqual(sigs[0]["code"], "sh.600519")
+
+    def test_sync_sqlite_research_reads_one_read_only_snapshot(self):
+        """R3-P1-15：查完覆盖率后另一个连接发布新版，复制仍须读取原快照。"""
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "research.sqlite3"
+        original = _seed_sync_source(path)
+        coverage = research_history.coverage
+
+        def publish_after_coverage(src):
+            self.assertTrue(src.in_transaction)
+            cov = coverage(src)
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                src.execute("UPDATE bars SET close=close WHERE 0")
+            with closing(sqlite3.connect(path)) as writer, writer:
+                writer.execute("UPDATE bars SET close=10.4")
+                research_history._publish(writer)
+                self.assertNotEqual(coverage(writer)["revision"], original["revision"])
+            return cov
+
+        # 只替代目标端，检查 SQLite 实际交给 COPY 和批量插入的数据。
+        pg = MagicMock(spec=db_backend.PgConnection)
+        pg._conn = MagicMock()
+        with (
+            patch.object(research_history, "coverage", side_effect=publish_after_coverage) as read,
+            patch.object(db_backend, "advisory_lock"),
+            patch.object(db_backend, "connect", return_value=pg),
+            patch.object(research_history, "_verify_research_sync", side_effect=lambda dst, cov: cov),
+        ):
+            research_history.sync_sqlite_research_to_pg(path, "postgresql:///test")
+        read.assert_called_once()
+        cursor = pg._conn.cursor.return_value.__enter__.return_value
+        copy = cursor.copy.return_value.__enter__.return_value
+        closes = [call.args[0][research_history.COLUMNS.index("close")] for call in copy.write_row.call_args_list]
+        self.assertEqual(closes, [10.2, 10.2])
+        states = [rows for (sql, rows), _ in pg.executemany.call_args_list if "research.build_state" in sql]
+        self.assertEqual(states, [[(1, None, "ready", None, original["revision"])]])
+
+    def test_verify_research_sync_rejects_tampering_with_unchanged_metadata(self):
+        """R3-P1-15：行数和复制来的版本都匹配，也必须独立校验目标内容。"""
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "research.sqlite3"
+        source = _seed_sync_source(path)
+        with closing(sqlite3.connect(path)) as target:
+            research_history._verify_research_sync(target, source)
+            target.execute("UPDATE bars SET close=10.4 WHERE code='sh.600000'")
+            self.assertEqual(research_history.coverage(target), source)
+            changed = research_history._revision(target)
+            self.assertNotEqual(changed, source["revision"])
+            with self.assertRaisesRegex(RuntimeError, f"recomputed={changed}"):
+                research_history._verify_research_sync(target, source)
 
     def test_research_sync_tables_and_pg_ddl_cover_zz500_and_new_financial_cols(self):
         sync_map = {t: cols for t, cols, _ in research_history.RESEARCH_SYNC_TABLES}
@@ -655,15 +930,15 @@ class TestAuthHttpFlowSqlite(unittest.TestCase):
         self.assertEqual(st_html, 200)
         self.assertEqual(hdrs_html.get("cache-control"), "no-store")
 
-        conn = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn = _http_connection(self.port)
         try:
             conn.request(
                 "POST",
                 "/api/v2/quant/backtest",
                 body=b'{"strategy_id":"etf_rotation","initial_cash":NaN}',
                 headers={
-                    "Host": f"127.0.0.1:{self.port}",
-                    "Origin": f"http://127.0.0.1:{self.port}",
+                    "Host": f"127.0.0.1:{conn.port}",
+                    "Origin": f"http://127.0.0.1:{conn.port}",
                     "Content-Type": "application/json",
                     "Cookie": cookie,
                     "X-CSRF-Token": csrf,
@@ -910,6 +1185,49 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
         finally:
             stop()
 
+    def test_waveh_target_preserved_remaps_bot_actions_pg(self):
+        """G3 #3.1：管理员已有手动账本时，重复迁移只给源舱重映射权益。"""
+        email, password = "preserved@example.invalid", "MigratePassword!123"
+        with closing(app.connect(self.dsn)) as db:
+            owner = auth_service.ensure_admin_user(db, email=email, password=password)
+
+        def migrate(path):
+            return migrate_sqlite_to_pg.migrate(
+                self.dsn, personal_db=path, admin_email=email, admin_password=password,
+            )
+
+        with closing(app.connect(self.dsn, user_schema=owner["schema_name"])) as dst:
+            _check_preserved_migration(self, dst, owner["schema_name"], migrate)
+
+    def test_migrate_sqlite_to_pg_preserves_bonus_fields(self):
+        """P1-R3-03 / R3-P1-14：迁入个人空间后仍能恢复待上市送股的成本与风控信息。"""
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "personal.sqlite3"
+        app.initialize(path)
+        bonus = (205.25, 12.75, 9.5, "2026-11-16")
+        with closing(app.connect(path)) as src:
+            workbench_v2.ensure_v2_schema(src)
+            src.execute(
+                """INSERT INTO v2_corp_actions_applied(
+                       scope_key, code, name, ex_date, bonus_per_10, pre_qty, post_qty, applied_at,
+                       share_listing_date, bonus_entitled_qty, bonus_status,
+                       bonus_cost_basis, bonus_highest_price, bonus_stop_price, bonus_opened_date)
+                   VALUES('bot:1', 'sh.600000', '浦发银行', '2026-12-03', 2, 100, 100, '2026-12-03T10:00:00+08:00',
+                          '2026-12-04', 20, 'scheduled', ?, ?, ?, ?)""",
+                bonus,
+            )
+        result = migrate_sqlite_to_pg.migrate(
+            self.dsn, personal_db=path, admin_email="bonus@example.invalid", admin_password="MigratePassword!123",
+        )
+        self.assertEqual(result["personal"]["v2_corp_actions_applied"], 1)
+        with closing(app.connect(self.dsn, user_schema=result["user_schema"])) as dst:
+            row = dst.execute(
+                """SELECT bonus_cost_basis, bonus_highest_price, bonus_stop_price, bonus_opened_date
+                   FROM v2_corp_actions_applied
+                   WHERE scope_key='bot:1' AND code='sh.600000' AND ex_date='2026-12-03'"""
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(tuple(row), bonus)
+
     def test_migrate_sqlite_to_pg_roundtrip_and_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -1090,6 +1408,37 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual((int(chk[0]), int(chk[1])), (1, 0))
 
+    def test_sync_sqlite_research_to_pg_rolls_back_tampered_data(self):
+        """R3-P1-15：目标行数和版本元数据未变，内容被篡改时仍须回滚到上一版。"""
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "research.sqlite3"
+        original = _seed_sync_source(path)
+        research_history.sync_sqlite_research_to_pg(path, self.dsn)
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute("UPDATE bars SET close=10.4 WHERE code='sh.600000'")
+            research_history._publish(writer)
+            updated = research_history.coverage(writer)
+        self.assertNotEqual(updated["revision"], original["revision"])
+        copy_table = research_history._copy_sqlite_research_table
+
+        def tamper_after_copy(src, dst, table, columns):
+            self.assertTrue(src.in_transaction)
+            count = copy_table(src, dst, table, columns)
+            if table == "members":
+                dst.execute("UPDATE research.members SET name='篡改' WHERE code='sh.600000'")
+            return count
+
+        with (
+            patch.object(research_history, "_copy_sqlite_research_table", side_effect=tamper_after_copy),
+            self.assertRaisesRegex(RuntimeError, "recomputed=") as error,
+        ):
+            research_history.sync_sqlite_research_to_pg(path, self.dsn)
+        self.assertIn(updated["revision"], str(error.exception))
+        with closing(research_history.open_research(self.dsn)) as target:
+            self.assertEqual(research_history.coverage(target)["revision"], original["revision"])
+            self.assertEqual(research_history._revision(target), original["revision"])
+            self.assertEqual(target.execute("SELECT name FROM members").fetchone()[0], "浦发银行")
+            self.assertEqual(target.execute("SELECT close FROM bars WHERE code='sh.600000'").fetchone()[0], 10.2)
+
     def test_sync_sqlite_research_to_pg_with_enrichment_and_etf_backtest(self) -> None:
         """验证 SQLite 研究库（含 6 核心 ETF + PIT 行业 + PIT 季报）原子替换同步至 PG 且驱动 ETF/行业上限回测。"""
         from datetime import date, timedelta
@@ -1175,7 +1524,8 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                 self.assertEqual(etf_bt["universe_mode"], "etf_fixed")
                 self.assertFalse(etf_bt["has_survivorship_bias"])
                 self.assertEqual(etf_bt["covered_symbol_count"], 6)
-                self.assertEqual(etf_bt["period_start"], start_d)
+                # ETF 按 6 只核心基金共同日历 + 预热期独立起算，不受沪深 300 成分启用日 start_d 拖延。
+                self.assertEqual(etf_bt["period_start"], days[len(days) // 4])
 
                 aa_bt = quant_auto.run_portfolio_backtest(
                     pg_db, "adaptive_alpha", pool="hs300", params={"industry_cap_pct": 45.0}, initial_cash=500_000.0

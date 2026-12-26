@@ -650,6 +650,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         raw_lb = body.get("lookback_days")
         if raw_lb is not None and (type(raw_lb) is not int or raw_lb < 40):
             raise ValueError("回测区间 lookback_days 须为不小于 40 的整数")
+        raw_start = body.get("start_date")
         raw_end = body.get("end_date", body.get("as_of"))
         return quant_auto.run_portfolio_backtest(
             db,
@@ -659,6 +660,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             initial_cash=body.get("initial_cash", workbench_v2.DEFAULT_INITIAL_CASH),
             universe_mode=body.get("universe_mode"),
             lookback_days=raw_lb,
+            start_date=None if raw_start in (None, "") else raw_start,
             end_date=str(raw_end) if raw_end not in (None, "") else None,
             include_stress=True,
             feed=feed,

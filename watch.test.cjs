@@ -368,11 +368,15 @@ function simulationView() {
   const section = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
   const scope = {};
   runInNewContext([
+    "'use strict';",
     section('const HTML_ESCAPE_MAP', 'function renderRichText'),
     section('function normalizeCodeClient', 'function sortScreenerRows'),
     section('function fmtNum', 'function showToast'),
-    section('function fmtExcess', '/* ==================== 页面 1'),
+    section('function renderDualCurveSvg', '/* ==================== 页面 1'),
     section('function tradeDisclosure', 'function openQuantBotModal'),
+    section('let cachedActiveBotCount', 'let cachedAiPaidEngine'),
+    section('function buildQuantPeriodPresets', 'let quantCopyDialogSeq'),
+    section('function mountQuantAutoDom', 'async function fetchOptionalStock'),
   ].join('\n'), scope);
   return scope;
 }
@@ -1140,7 +1144,7 @@ test('阶段三：20/50/100 万快捷本金、大盘温度推荐栏、看盘关�
   assert.doesNotMatch(liveSrc,/\[3,5,10\]\.map\(/);
   assert.match(liveSrc,/cashField\.value = \(Tonight\.amount\(\) \?\? 500000\) \/ 10000;/);
   // 旗舰策略默认止损 8.5% 需与输入框 step 对齐，避免 reportValidity 拦截自动试跑
-  assert.match(liveSrc,/id="qbt-stop" min="3" max="35" step="0\.5" value="\$\{dp\.stop_loss_pct\}"/);
+  assert.match(liveSrc,/id="qbt-stop" min="3" max="35" step="0\.5" value="\$\{escapeHtml\(dp\.stop_loss_pct\)\}"/);
   assert.equal((8.5-3)/0.5%1,0);
   assert.match(liveSrc,/function openQuantBacktestModal\(strategyCard, pools, onBotCreated, useBudget = false, prefillCash = null\)/);
   assert.match(liveSrc,/openQuantBacktestModal\(st, quantData\.pools \|\| \[\], refreshQuantInPlace, false, 500000\);/);
@@ -1317,4 +1321,382 @@ test('阶段三返修 R2：j/k 切行释放旧焦点并保留后台刷新高亮�
   assert.equal(next('2026-12-24'),'2026-12-25');
   assert.equal(next('2026-12-25'),'2026-12-28','周五顺延至下周一');
   assert.equal(next('2026-09-30'),'2026-10-08','国庆固定休市日顺延');
+});
+
+function renderQuantStrategyCards(strategies) {
+  const ctx = Object.assign(simulationView(), {
+    byId: () => null, renderTradeModeBarHtml: () => '', bindTradeModeBar() {},
+  });
+  const screen = {querySelectorAll: () => []};
+  ctx.mountQuantAutoDom(screen, 1, {
+    session: {}, bots: [], arena: {dates: [], series: [], leaderboard: []}, strategies,
+    recommendations: {
+      market_weather: {label: '震荡'},
+      featured: strategies.map(st => ({strategy_id: st.id, badge: '当前行情首选'})),
+    },
+  });
+  return screen.innerHTML;
+}
+
+test('量化策略卡：顶层或指标缺开盘证据时提示风险并排除默认推荐', () => {
+  const card = {
+    id: 'value', name: '价值<精选>', status: 'ready', available: true,
+    plain_guide: {suitable_for: '长期持有'},
+  };
+  for (const [top, nested] of [[true, false], [false, true]]) {
+    const html = renderQuantStrategyCards([{
+      ...card, incomplete_open_evidence: top,
+      metrics: {incomplete_open_evidence: nested, annual_return_pct: 0, max_drawdown_pct: 2, trade_count: 0},
+    }]);
+    assert.match(html, /data-qstrat-id="value" data-qstrat-status="incomplete"/);
+    assert.match(html, /历史开盘证据待补齐/);
+    assert.match(html, /收益与回撤仅供参考/);
+    assert.match(html, /不参与默认推荐/);
+    assert.match(html, /价值&lt;精选&gt;/);
+    assert.match(html, /data-qstrat-bt="value"/);
+    assert.doesNotMatch(html, /data-qrec-id|data-qrec-try|当前行情首选|data-qstrat-rec-badge|q-card-suitable/);
+  }
+
+  const unavailable = renderQuantStrategyCards([{...card, available: false, incomplete_open_evidence: true}]);
+  assert.match(unavailable, /data-qstrat-status="incomplete"/);
+  assert.match(unavailable, /历史开盘证据待补齐/);
+  assert.match(unavailable, /data-qstrat-bt="value" disabled/);
+  assert.match(unavailable, /data-qstrat-start="value" disabled/);
+  assert.doesNotMatch(unavailable, /data-qrec-id/);
+});
+
+test('量化策略卡：末日开盘证据待核验时，空信号不代表避险空仓', () => {
+  const card = {id: 'timing', name: '择时', current_signals: []};
+  for (const fields of [
+    {incomplete_open_evidence: true, signals_blocked: true, metrics: {position_ratio_pct: 50.1}},
+    {signals_blocked: true, metrics: {position_ratio_pct: 0}},
+    {metrics: {signals_blocked: true}},
+    {metrics: {incomplete_open_evidence: true, position_ratio_pct: 50.1}},
+    {metrics: {regime_note: '<待核验>，暂停生成新信号'}},
+  ]) {
+    const html = renderQuantStrategyCards([{...card, ...fields}]);
+    assert.match(html, /data-qstrat-status="incomplete"/);
+    assert.match(html, /历史开盘证据待补齐/);
+    assert.match(html, /开盘证据待核验，暂停生成新信号/);
+    assert.doesNotMatch(html, /当前避险空仓|<待核验>|data-qstrat-rec-badge/);
+  }
+});
+
+test('量化策略卡：主动空仓仍显示避险空仓，历史缺口本身不阻塞本期信号', () => {
+  for (const incomplete_open_evidence of [false, true]) {
+    const html = renderQuantStrategyCards([{
+      id: 'timing', name: '择时', current_signals: [], incomplete_open_evidence,
+      metrics: {position_ratio_pct: 0},
+    }]);
+    assert.match(html, /当前避险空仓/);
+    assert.doesNotMatch(html, /暂停生成新信号/);
+  }
+});
+
+test('量化策略卡：完整卡无开盘警示，混排时保留完整卡推荐与试跑入口', () => {
+  const ready = {id: 'trend', name: '趋势', metrics: {trade_count: 0}, plain_guide: {suitable_for: '顺势跟踪'}};
+  const html = renderQuantStrategyCards([ready]);
+  assert.match(html, /data-qstrat-id="trend" data-qstrat-status="ready"/);
+  assert.doesNotMatch(html, /data-qstrat-status="incomplete"|历史开盘证据待补齐/);
+
+  const mixed = renderQuantStrategyCards([{id: 'gap', metrics: {incomplete_open_evidence: true}}, ready]);
+  assert.doesNotMatch(mixed, /data-qrec-id="gap"|data-qrec-try="gap"|data-qstrat-rec-badge="gap"/);
+  assert.match(mixed, /data-qrec-id="trend"/);
+  assert.match(mixed, /data-qrec-try="trend"/);
+  assert.match(mixed, /data-qstrat-rec-badge="trend"/);
+  assert.match(mixed, /适合：顺势跟踪/);
+});
+
+async function openQuantTestModal(assetClass, overview, result = {}) {
+  const body = {};
+  const form = {querySelectorAll: () => [], reportValidity: () => true};
+  const period = {
+    set innerHTML(html) {
+      this.options = Array.from(html.matchAll(/<option value="([^"]*)"/g), m => ({value: m[1]}));
+      this.value = this.options[0].value;
+    },
+  };
+  const resBox = {
+    dataset: {}, focus() {},
+    set innerHTML(html) {
+      this.html = html;
+      this.copyButtons = Array.from(html.matchAll(/data-q-copy="([^"]*)" data-q-w="([^"]*)"/g),
+        ([, qCopy, qW]) => ({dataset: {qCopy, qW}}));
+    },
+    get innerHTML() { return this.html; },
+    querySelectorAll(selector) { return selector === '[data-q-copy]' ? this.copyButtons : []; },
+  };
+  const runBtn = {isConnected: true};
+  const launchBtn = {isConnected: true};
+  const fields = {
+    'quant-bt-modal': {hidden: false}, 'quant-bt-title': {}, 'quant-bt-body': body,
+    'qbt-form': form, 'qbt-period': period, 'qbt-result': resBox,
+    'qbt-run-btn': runBtn, 'qbt-launch-btn': launchBtn, 'qbt-budget-origin': {}, 'qbt-scope-hint': {},
+  };
+  const requests = [];
+  const ctx = Object.assign(simulationView(), {
+    byId: id => fields[id], Tonight: {amount: () => null}, modalCloseHooks: new Map(),
+    renderTradeModeBarHtml: () => '', bindTradeModeBar() {}, displayError: err => err.message,
+    openModalEl() {
+      period.innerHTML = /<select id="qbt-period">(.*?)<\/select>/s.exec(body.innerHTML)[1];
+      if (body.innerHTML.includes('id="qbt-pool"')) {
+        fields['qbt-pool'] = {value: 'zz500'};
+        fields['qbt-scope'] = {value: ''};
+        fields['qbt-range'] = {};
+      }
+      for (const [tag, id] of body.innerHTML.matchAll(/<input [^>]*id="(qbt-[^"]+)"[^>]*>/g)) {
+        const value = /value="([^"]*)"/.exec(tag)?.[1];
+        fields[id] = {value, valueAsNumber: Number(value), validity: {valid: true}, checked: tag.includes('checked')};
+      }
+    },
+    async api(url, method, data) {
+      requests.push({url, method, data});
+      assert.equal(url, '/api/v2/quant/backtest');
+      assert.equal(method, 'POST');
+      return {params: data.params, period_start: '2025-01-02', period_end: '2026-12-25', trade_count: 0, ...result};
+    },
+  });
+  ctx.mountQuantAutoDom({querySelectorAll: () => []}, 1, {
+    session: {}, bots: [], arena: {dates: [], series: [], leaderboard: []}, ...overview,
+  });
+  ctx.openQuantBacktestModal({
+    id: assetClass === 'etf' ? 'etf_rotation' : 'low_vol_value', asset_class: assetClass, default_pool: 'zz500',
+    default_params: {max_positions: 5, rebalance_days: 10, single_cap_pct: 25, stop_loss_pct: 8, market_filter: true},
+  }, [{id: 'zz500'}, {id: 'hs300'}, {id: 'cyb'}]);
+  // 弹窗自动发起首次回测，等异步响应和 finally 都完成后再检查结果。
+  assert.equal(resBox.dataset.outcome, 'pending');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fields['quant-bt-modal'].hidden, false);
+  assert.equal(runBtn.disabled, false);
+  assert.equal(resBox.dataset.outcome, result.incomplete_open_evidence ? 'incomplete' : 'ready', resBox.innerHTML);
+  return {fields, form, period, requests, html: body.innerHTML, resBox, runBtn, launchBtn};
+}
+
+test('量化回测弹窗：回测时间段快捷切换与 PIT 财报排雷保护契约', async () => {
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+
+  // 1. 提取 buildQuantPeriodPresets 在独立 VM 验证 10 年跨度、3 年跨度与无跨度退化
+  const fnStart = liveSrc.indexOf('function buildQuantPeriodPresets(');
+  const fnEnd = liveSrc.indexOf('\nfunction openQuantBacktestModal(', fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart, '应定位 buildQuantPeriodPresets');
+  const vm = {};
+  runInNewContext(liveSrc.slice(fnStart, fnEnd) + '\n;this.__fn = buildQuantPeriodPresets;', vm);
+
+  const tenYr = vm.__fn({start: '2015-01-05', end: '2026-12-25'});
+  assert.equal(tenYr[0].value, '');
+  assert.ok(tenYr.some(o => o.value === 'lb:242'));
+  assert.ok(tenYr.some(o => o.value === 'sd:2018-01-02'));
+  assert.ok(tenYr.some(o => o.value === 'sd:2021-02-18'));
+  assert.ok(tenYr.some(o => o.value === 'sd:2025-01-02'));
+  assert.ok(tenYr.some(o => o.value === 'sd:2026-01-05'));
+
+  const threeYr = vm.__fn({start: '2023-12-01', end: '2026-12-25'});
+  assert.deepEqual(Array.from(threeYr, o => o.value), ['', 'lb:242', 'sd:2025-01-02', 'sd:2026-01-05']);
+
+  const noSpan = vm.__fn(null);
+  assert.deepEqual(Array.from(noSpan, o => o.value), ['', 'lb:242']);
+
+  // 2. DOM 控件、默认不发送冗余字段、财报排雷仅在股票策略透传并展示结果说明
+  assert.match(liveSrc, /id="qbt-period"/);
+  assert.match(liveSrc, /id="qbt-finguard"/);
+  assert.match(liveSrc, /const finGuardEl = byId\('qbt-finguard'\);\s*\n\s*if \(finGuardEl && finGuardEl\.checked\) params\.financial_filter = true;/);
+  assert.match(liveSrc, /if \(periodVal\.startsWith\('lb:'\)\) \{\s*\n\s*reqPayload\.lookback_days = parseInt\(periodVal\.slice\(3\), 10\);\s*\n\s*\} else if \(periodVal\.startsWith\('sd:'\)\) \{\s*\n\s*reqPayload\.start_date = periodVal\.slice\(3\);/);
+  assert.match(liveSrc, /cachedQuantResearchSpan = \(quantData\.research_span && typeof quantData\.research_span === 'object'\) \? quantData\.research_span : null;/);
+  assert.match(liveSrc, /财报排雷保护（剔除业绩双杀与高债失血）/);
+
+  // 3. 按池缓存随会话清空，弹窗切池时仅在可选区间变化后重绘。
+  assert.match(liveSrc, /let cachedQuantResearchPoolSpans = \{\};/);
+  const resetSrc = liveSrc.match(/function resetClientSessionState\(\) \{.*?\n\}/s)[0];
+  assert.match(resetSrc, /cachedQuantResearchPoolSpans = \{\};/);
+  assert.match(resetSrc, /cachedQuantResearchEtfSpan = null;/);
+  assert.match(resetSrc, /cachedQuantHasPoolSpans = false;/);
+  assert.match(liveSrc, /cachedQuantResearchPoolSpans = cachedQuantHasPoolSpans \? quantData\.research_pool_spans : \{\};/);
+  const modalSrc = liveSrc.slice(fnEnd, liveSrc.indexOf('\n}', fnEnd) + 2);
+  assert.match(modalSrc, /const mfilterEl = byId\('qbt-mfilter'\);/);
+  assert.match(modalSrc, /market_filter: mfilterEl \? Boolean\(mfilterEl\.checked\) : Boolean\(dp\.market_filter\),/);
+
+  const longSpan = {start: '2015-01-05', end: '2026-12-25'};
+  const overview = {
+    research_pools: ['hs300', 'zz500'], research_span: longSpan, research_etf_span: longSpan,
+    research_pool_spans: {hs300: longSpan, zz500: {start: '2023-12-01', end: '2026-12-25'}},
+  };
+  const stock = await openQuantTestModal('stock', overview);
+  const values = period => period.options.map(o => o.value);
+  assert.doesNotMatch(stock.html, /sd:2018-01-02/, '首次渲染就应使用默认股票池的跨度');
+  assert.deepEqual(values(stock.period), Array.from(threeYr, o => o.value));
+  assert.equal(stock.period.value, '');
+  assert.equal('start_date' in stock.requests[0].data, false);
+  assert.equal('lookback_days' in stock.requests[0].data, false);
+  assert.equal('financial_filter' in stock.requests[0].data.params, false);
+  const initialOptions = stock.period.options;
+  stock.period.value = 'sd:2025-01-02';
+  stock.form.oninput();
+  assert.equal(stock.period.options, initialOptions);
+  stock.fields['qbt-pool'].value = 'hs300';
+  stock.form.oninput();
+  assert.deepEqual(values(stock.period), Array.from(tenYr, o => o.value));
+  assert.equal(stock.period.value, 'sd:2025-01-02');
+  stock.period.value = 'sd:2018-01-02';
+  stock.fields['qbt-pool'].value = 'zz500';
+  stock.form.oninput();
+  assert.equal(stock.period.value, '');
+  stock.fields['qbt-pool'].value = 'cyb';
+  stock.form.oninput();
+  assert.deepEqual(values(stock.period), ['', 'lb:242']);
+
+  // 4. 股票策略读取实际勾选值，ETF 不渲染大盘开关并保留策略默认值。
+  stock.fields['qbt-mfilter'].checked = false;
+  stock.form.onsubmit({preventDefault() {}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stock.resBox.dataset.outcome, 'ready');
+  assert.equal(stock.requests.at(-1).data.params.market_filter, false);
+  const etf = await openQuantTestModal('etf', overview);
+  assert.doesNotMatch(etf.html, /qbt-mfilter|大盘风控过滤|弱市自动避险|qbt-finguard/);
+  assert.equal(etf.requests[0].data.params.market_filter, true);
+  assert.deepEqual(values(etf.period), Array.from(tenYr, o => o.value));
+});
+
+test('量化回测弹窗：研究池日期预设按当前池的完整周名单截止日提交', async () => {
+  const overview = {
+    research_pools: ['zz500', 'hs300'],
+    research_pool_spans: {
+      zz500: {start: '2024-08-01', end: '2025-07-30'},
+      hs300: {start: '2024-08-01', end: '2025-07-31'},
+    },
+  };
+  const result = {period_end: '2025-07-30', universe_mode: 'pit_weekly'};
+  const {fields, form, period, runBtn, requests, resBox} = await openQuantTestModal('stock', overview, result);
+  assert.equal('end_date' in requests[0].data, false);
+  assert.ok(period.options.some(o => o.value === 'sd:2025-01-02'));
+  period.value = 'sd:2025-01-02';
+  fields['qbt-scope'].value = 'weekly';
+  form.oninput();
+  await runBtn.onclick();
+  assert.equal(resBox.dataset.outcome, 'ready');
+  assert.equal(requests.at(-1).data.start_date, '2025-01-02');
+  assert.equal(requests.at(-1).data.end_date, '2025-07-30');
+
+  // 两池预设选项相同，切池后要更新截止日。
+  fields['qbt-pool'].value = 'hs300';
+  fields['qbt-scope'].value = 'active36';
+  Object.assign(result, {period_end: '2025-07-31', universe_mode: 'pit_active36'});
+  form.oninput();
+  await runBtn.onclick();
+  assert.equal(resBox.dataset.outcome, 'ready');
+  assert.equal(requests.at(-1).data.start_date, '2025-01-02');
+  assert.equal(requests.at(-1).data.end_date, '2025-07-31');
+
+  fields['qbt-pool'].value = 'cyb';
+  form.oninput();
+  await runBtn.onclick();
+  assert.equal(period.value, '');
+  assert.equal('start_date' in requests.at(-1).data, false);
+  assert.equal('end_date' in requests.at(-1).data, false);
+});
+
+test('量化回测弹窗：空信号表格区分目标日开盘证据阻塞与择时空仓', async () => {
+  for (const flags of [
+    {signals_blocked: true, incomplete_open_evidence: true},
+    {signals_blocked: true},
+    {incomplete_open_evidence: true},
+  ]) {
+    const {resBox} = await openQuantTestModal('stock', {}, {...flags, current_signals: []});
+    assert.match(resBox.innerHTML, /<td [^>]*>目标日开盘证据待核验，暂停生成新信号<\/td>/);
+    assert.doesNotMatch(resBox.innerHTML, /当前处于择时避险空仓状态，暂无买入信号/);
+  }
+  const {resBox} = await openQuantTestModal('stock', {}, {current_signals: []});
+  assert.match(resBox.innerHTML, /当前处于择时避险空仓状态，暂无买入信号/);
+});
+
+test('量化回测弹窗：缺失目标日开盘证据时保留结果，阻止跟单和建舱', async () => {
+  const result = {
+    incomplete_open_evidence: true,
+    current_signals: [{code: 'sh.600519', name: '标的<甲>', price: 1200, target_weight_pct: 20, reason: '入选'}],
+    slippage_stress: {slippage_bps: 15, total_return_pct: 0, max_drawdown_pct: 2, return_drop_pct: 1, incomplete_open_evidence: true},
+  };
+  const {resBox, runBtn, launchBtn, requests} = await openQuantTestModal('stock', {}, result);
+  assert.equal(resBox.dataset.outcome, 'incomplete');
+  assert.equal(launchBtn.disabled, true);
+  assert.match(resBox.innerHTML, /^\s*<[^>]+role="alert"[^>]*>(?:<b>)?历史区间内存在缺失的目标日开盘证据，部分调仓未能按完整开盘依据核验；补齐行情前暂不开放按此结果直接跟单或启动自动模拟舱。/);
+  assert.match(resBox.innerHTML, /标的&lt;甲&gt;/);
+  assert.match(resBox.innerHTML, /<span class="flat">开盘证据待补齐<\/span>/);
+  assert.doesNotMatch(resBox.innerHTML, /data-q-copy/);
+  assert.match(resBox.innerHTML, /滑点压力测试.*（含不完整开盘证据）/);
+  // 绕过浏览器的 disabled 直接调用处理函数，确认没有可提交的回测配置。
+  await launchBtn.onclick();
+  assert.deepEqual(requests.map(r => [r.method, r.url]), [['POST', '/api/v2/quant/backtest']]);
+
+  result.incomplete_open_evidence = false;
+  await runBtn.onclick();
+  assert.equal(resBox.dataset.outcome, 'ready');
+  assert.equal(launchBtn.disabled, false);
+  assert.match(resBox.innerHTML, /data-q-copy="sh\.600519"/);
+  assert.equal(typeof resBox.copyButtons[0].onclick, 'function');
+  assert.match(resBox.innerHTML, /（含不完整开盘证据）/);
+  assert.doesNotMatch(resBox.innerHTML, /role="alert"/);
+
+  result.incomplete_open_evidence = true;
+  await runBtn.onclick();
+  assert.equal(resBox.copyButtons.length, 0);
+  assert.equal(launchBtn.disabled, true);
+  await launchBtn.onclick();
+  assert.ok(!requests.some(r => r.url === '/api/v2/quant/bots'), '不能沿用上一次完整回测的配置');
+});
+
+test('量化回测弹窗：ETF 与缺少独立跨度的股票池不借用沪深 300 起算日', async () => {
+  const hs300 = {start: '2023-12-01', end: '2026-12-25'};
+  const legacy = {research_pools: ['hs300', 'zz500'], research_span: hs300};
+  const overview = {...legacy, research_pool_spans: {hs300}, research_etf_span: null};
+  const values = view => view.period.options.map(o => o.value);
+  const basic = ['', 'lb:242'];
+  const hsPresets = [...basic, 'sd:2025-01-02', 'sd:2026-01-05'];
+  const stock = await openQuantTestModal('stock', overview);
+  assert.doesNotMatch(stock.html, /sd:/);
+  assert.deepEqual(values(stock), basic);
+  stock.fields['qbt-pool'].value = 'hs300';
+  stock.form.oninput();
+  assert.deepEqual(values(stock), hsPresets);
+  stock.period.value = 'sd:2025-01-02';
+  stock.fields['qbt-pool'].value = 'zz500';
+  stock.form.oninput();
+  assert.deepEqual(values(stock), basic);
+  assert.equal(stock.period.value, '');
+  assert.deepEqual(values(await openQuantTestModal('etf', overview)), basic);
+  const etf = await openQuantTestModal('etf', {
+    ...overview, research_etf_span: {start: '2025-08-01', end: '2026-12-25'},
+  });
+  assert.deepEqual(values(etf), [...basic, 'sd:2026-01-05']);
+  assert.deepEqual(values(await openQuantTestModal('etf', legacy)), basic);
+  assert.deepEqual(values(await openQuantTestModal('stock', legacy)), hsPresets);
+  assert.deepEqual(values(await openQuantTestModal('stock', {...legacy, research_pool_spans: {}})), basic);
+});
+
+test('量化回测弹窗：财报排雷按实际覆盖披露，起算日推迟时提示请求日期与实际日期', async () => {
+  const overview = {research_pool_spans: {zz500: {start: '2023-12-01', end: '2026-12-25'}}};
+  const result = {financial_filter_historical_covered: false, period_start: '2025-02-06'};
+  const {fields, form, period, resBox, runBtn, requests} = await openQuantTestModal('stock', overview, result);
+  assert.doesNotMatch(resBox.innerHTML, /财报排雷保护|请求自/);
+  assert.ok(period.options.some(o => o.value === 'sd:2025-01-02'));
+  period.value = 'sd:2025-01-02';
+  fields['qbt-finguard'].checked = true;
+  form.oninput();
+  await runBtn.onclick();
+  assert.equal(requests.at(-1).data.start_date, '2025-01-02');
+  assert.equal(requests.at(-1).data.params.financial_filter, true);
+  assert.equal(resBox.dataset.outcome, 'ready');
+  const note = /<div class="q-regime-note"[^>]*>(.*?)<\/div>/s.exec(resBox.innerHTML)[1];
+  assert.match(note, /当前历史面板缺少可判定的逐期披露财报，为防前视偏差未做历史猜测；仅在本地研究库或带有效披露日的行情源覆盖近 240 日财报时，最新信号与自动模拟舱才会执行排雷。/);
+  assert.match(note, /（请求自 2025-01-02 起算，按指标预热与有效行情实际自 2025-02-06 起算）/);
+
+  Object.assign(result, {
+    period_start: '2025-01-02', financial_filter_historical_covered: true,
+    financial_filter_covered_count: 8, financial_filter_evaluated_count: 12, financial_filter_excluded_count: 0,
+  });
+  await runBtn.onclick();
+  assert.doesNotMatch(resBox.innerHTML, /请求自/);
+  assert.match(resBox.innerHTML, /历史回测调仓共核验 8\/12 股次可判定财报，剔除高危标的 0 股次（金融行业自动豁免高负债规则）。/);
+  delete result.financial_filter_evaluated_count;
+  await runBtn.onclick();
+  assert.match(resBox.innerHTML, /历史回测调仓共剔除高危标的 0 股次/);
+  assert.doesNotMatch(resBox.innerHTML, /共核验|undefined/);
 });

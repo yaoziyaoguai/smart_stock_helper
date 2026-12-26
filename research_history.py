@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import http.client
 import json
 import logging
 import math
 import os
 import sqlite3
-import sys
 import time as py_time
-import urllib.error
 import urllib.parse
 import urllib.request
 from bisect import bisect_left
@@ -47,6 +46,7 @@ FINANCIAL_COLUMNS = (
     "ocf_per_share", "cfo_to_or_pct", "debt_ratio_pct",
 )
 ENRICHMENT_STATE_COLUMNS = ("code", "scope", "through_date", "updated_at")
+EASTMONEY_FINANCIAL_SCOPE = "financials_eastmoney_v6"
 RESEARCH_SYNC_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("build_state", ("id", "pid", "status", "error", "revision"), "id"),
     ("extension", ("id", "pid", "target", "status", "error"), "id"),
@@ -162,11 +162,11 @@ def _seed(db, api, start, end, *, include_zz500=False):
         if tuple(span) != (start, end):
             raise ValueError("研究库区间与本次请求不同，请另建数据库")
         if include_zz500:
-            with db:
-                if _zz500_totals(db)[0] == 0:
-                    db.execute(
-                        "INSERT INTO zz500_weeks(week,anchor) SELECT week,anchor FROM weeks ON CONFLICT(week) DO NOTHING"
-                    )
+            with db_backend.transaction(db):
+                db.execute(
+                    "INSERT INTO zz500_weeks(week, anchor) SELECT week, anchor FROM weeks WHERE 1 = 1 "
+                    "ON CONFLICT(week) DO NOTHING"
+                )
                 db.executemany(
                     "INSERT INTO symbols(code) VALUES(?) ON CONFLICT(code) DO NOTHING",
                     ((c,) for c in CORE_ETF_CODES),
@@ -177,7 +177,7 @@ def _seed(db, api, start, end, *, include_zz500=False):
     if not research or research[0] < 121:
         raise ValueError("研究日期范围缺少足够的交易日和预热日历")
     first = research[0] - 120
-    with db:
+    with db_backend.transaction(db):
         db.execute("INSERT INTO span VALUES(?,?,?)", (start, end, trading[first]))
         for i in range(first, len(trading)):
             day = trading[i]
@@ -417,7 +417,7 @@ def _publish(db):
     db.execute(
         """
         INSERT INTO build_state VALUES(1,NULL,'ready',NULL,?)
-        ON CONFLICT(id) DO UPDATE SET status='ready', revision=excluded.revision, pid=NULL
+        ON CONFLICT(id) DO UPDATE SET status='ready', revision=excluded.revision, pid=NULL, error=NULL
         """,
         (revision,),
     )
@@ -593,8 +593,31 @@ def _sync_securities(db, api):
         save(batch)
 
 
+@contextmanager
+def _build_transaction(db, published):
+    if published:
+        # 扩池时各任务使用保存点，避免 SQLite 的内层提交提前暴露新名单或行情。
+        with db_backend.transaction(db):
+            yield
+        return
+    with db:
+        db.execute(
+            """
+            INSERT INTO build_state VALUES(1,?,'collecting',NULL,NULL)
+            ON CONFLICT(id) DO UPDATE SET pid=excluded.pid, status=excluded.status, error=NULL, revision=NULL
+            """,
+            (os.getpid(),),
+        )
+    try:
+        yield
+    except BaseException as error:
+        with db:
+            db.execute("UPDATE build_state SET status='interrupted',error=?,pid=NULL WHERE id=1", (str(error),))
+        raise
+
+
 def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, max_items=None, universe="hs300"):
-    """每完成一周名单或一个证券即提交。中断或上游报错后使用同样参数继续。"""
+    """初建逐项提交以支持断点续建。已发布库扩池须一次完成，否则保留原版本。"""
     if universe not in ("hs300", "csi800"):
         raise ValueError(f"不支持的股票池：{universe}")
     if max_items is not None and (type(max_items) is not int or max_items < 1):
@@ -604,62 +627,54 @@ def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, m
         existing = db.execute('SELECT start,"end" FROM span').fetchone()
         if existing is not None and tuple(existing) != (start, end):
             raise ValueError("研究库区间与本次请求不同，请另建数据库")
+        w, wd, s, sd = _totals(db)
         zw, zwd = _zz500_totals(db)
         use_zz500 = (universe == "csi800") or (zw > 0)
-        published = db.execute("SELECT revision FROM build_state WHERE id=1 AND status='ready'").fetchone()
-        if published and (not use_zz500 or (zw > 0 and zwd == zw)):
+        need_zz500_work = use_zz500 and (zw == 0 or zw != w or zwd < zw)
+        published = db.execute(
+            "SELECT 1 FROM build_state WHERE id=1 AND status='ready' AND revision <> ''"
+        ).fetchone() is not None
+        if published and not need_zz500_work:
             return coverage(db)
-        with db:
-            db.execute(
-                """
-                INSERT INTO build_state VALUES(1,?,'collecting',NULL,NULL)
-                ON CONFLICT(id) DO UPDATE SET pid=excluded.pid, status=excluded.status, error=excluded.error, revision=excluded.revision
-                """,
-                (os.getpid(),),
-            )
-        try:
-            w, wd, s, sd = _totals(db)
-            need_zz500_work = zwd < zw or (use_zz500 and zw == 0)
+        with _build_transaction(db, published):
+            sealed = existing is not None and w > 0 and wd == w and not need_zz500_work and sd == s
             missing_meta = db.execute("""
                 SELECT 1 FROM symbols s LEFT JOIN securities sec ON sec.code=s.code
                 WHERE sec.code IS NULL LIMIT 1
             """).fetchone() is not None
-            if existing is None or wd < w or need_zz500_work or sd < s or (max_items is None and missing_meta):
+            if not sealed or (max_items is None and missing_meta):
                 with bs_source._session() as api:
-                    if existing is None or wd < w or need_zz500_work or sd < s:
+                    if not sealed:
                         _build_jobs(db, api, start, end, max_items, include_zz500=use_zz500)
-                    w2, wd2, s2, sd2 = _totals(db)
-                    zw2, zwd2 = _zz500_totals(db)
-                    if max_items is None and wd2 == w2 and zwd2 == zw2 and (not use_zz500 or zw2 > 0) and sd2 == s2:
+                        w, wd, s, sd = _totals(db)
+                        zw, zwd = _zz500_totals(db)
+                        sealed = w > 0 and w == wd and zw == zwd and (not use_zz500 or zw == w) and s == sd
+                    if sealed and (published or max_items is None):
                         _sync_securities(db, api)
-            week, wdone, symbols, sdone = _totals(db)
-            zweek, zwdone = _zz500_totals(db)
-            sealed = week == wdone and zweek == zwdone and (not use_zz500 or zweek > 0) and symbols == sdone
-            with db:
-                if sealed:
+            if sealed:
+                with db_backend.transaction(db):
                     _publish(db)
-                else:
-                    db.execute("UPDATE build_state SET status='paused',revision=NULL,pid=NULL WHERE id=1")
-        finally:
-            error = sys.exc_info()[1]
-            if error is not None:
+            elif published:
+                # max_items 耗尽时也不能把未完成的扩池数据留在原版本下。
+                db.rollback()
+            else:
                 with db:
-                    db.execute("UPDATE build_state SET status='interrupted',error=?,pid=NULL WHERE id=1", (str(error),))
-        return coverage(db)
+                    db.execute("UPDATE build_state SET status='paused',revision=NULL,pid=NULL WHERE id=1")
+            return coverage(db)
 
 
 def _build_jobs(db, api, start, end, max_items, *, include_zz500=False):
     tasks = 0
     _seed(db, api, start, end, include_zz500=include_zz500)
     for week, day in db.execute("SELECT week,anchor FROM weeks WHERE stamp IS NULL ORDER BY week").fetchall():
-        with db:
+        with db_backend.transaction(db):
             _store_members(db, api, week, day)
         tasks += 1
         if tasks == max_items:
             return
     if include_zz500 or _zz500_totals(db)[0] > 0:
         for week, day in db.execute("SELECT week,anchor FROM zz500_weeks WHERE stamp IS NULL ORDER BY week").fetchall():
-            with db:
+            with db_backend.transaction(db):
                 _store_zz500_members(db, api, week, day)
             tasks += 1
             if tasks == max_items:
@@ -672,7 +687,7 @@ def _build_jobs(db, api, start, end, max_items, *, include_zz500=False):
         if not rows:
             sec = _fetch_security(api, code)
             if sec is not None and sec[3] != "" and sec[3] <= end:
-                with db:
+                with db_backend.transaction(db):
                     db.execute(
                         """
                         INSERT INTO securities(code,name,ipo_date,out_date,security_type,status) VALUES(?,?,?,?,?,?)
@@ -688,7 +703,7 @@ def _build_jobs(db, api, start, end, max_items, *, include_zz500=False):
                     return
                 continue
             raise bs_source.DataUnavailable(f"未取得 {code} 在研究期内的任何行情")
-        with db:
+        with db_backend.transaction(db):
             db.executemany(INSERT_BAR, rows)
             db.execute("UPDATE symbols SET done=1 WHERE code=?", (code,))
         tasks += 1
@@ -860,7 +875,7 @@ def _closed_date(value):
 
 
 def extend_research(path, through):
-    """逐批追加已收盘的交易日。每五日原子发布一次，失败仍可读取上一个完整版本。"""
+    """本次追加的交易日全部成功后再发布，失败仍可读取原版本。"""
     _closed_date(through)
     with _research_session(path, require_existing=True) as db:
         _setup(db)
@@ -877,22 +892,20 @@ def extend_research(path, through):
                 (os.getpid(), through),
             )
         try:
-            with bs_source._session() as api:
-                begin = (date.fromisoformat(old_end) + timedelta(days=1)).isoformat()
-                days = bs_source._calendar(api, begin, through)
-                for i in range(0, len(days), 5):
-                    with db:
-                        for day in days[i:i+5]:
-                            _append_day(db, api, day)
-                        _publish(db)
-            with db:
+            with db_backend.transaction(db):
+                with bs_source._session() as api:
+                    begin = (date.fromisoformat(old_end) + timedelta(days=1)).isoformat()
+                    days = bs_source._calendar(api, begin, through)
+                    for day in days:
+                        _append_day(db, api, day)
+                if days:
+                    _publish(db)
                 db.execute("UPDATE extension SET status='ready',pid=NULL WHERE id=1")
-        finally:
-            error = sys.exc_info()[1]
-            if error is not None:
-                with db:
-                    db.execute("UPDATE extension SET status='interrupted',pid=NULL,error=? WHERE id=1", (str(error),))
-        return coverage(db)
+                return coverage(db)
+        except BaseException as error:
+            with db:
+                db.execute("UPDATE extension SET status='interrupted',pid=NULL,error=? WHERE id=1", (str(error),))
+            raise
 
 
 def _expected_factor_at(events, day):
@@ -1175,6 +1188,12 @@ def iter_sessions(db, start=None, end=None, *, bars_by_date=None):
                     rec = ftimeline[fpos]
                     cand_key = (rec[1], rec[0])
                     if best is None or cand_key >= best[0]:
+                        # 同季 F10 补充披露可能不含主表字段，换季后不能沿用。
+                        if best is not None and rec[1] == best[1][1]:
+                            rec = rec[:2] + tuple(
+                                value if value is not None else previous
+                                for value, previous in zip(rec[2:], best[1][2:])
+                            )
                         best = (cand_key, rec)
                     fpos += 1
                 fin_cursor[code] = fpos
@@ -1511,6 +1530,45 @@ def _to_eastmoney_secucode(code: str) -> str | None:
     return None
 
 
+def _parse_eastmoney_financial_page(payload, context):
+    if not isinstance(payload, dict):
+        raise bs_source.DataUnavailable(f"{context} 响应结构异常")
+    if payload.get("success") is False:
+        if payload.get("code") in (9201, "9201"):
+            return [], 1
+        raise bs_source.DataUnavailable(f"{context} 接口异常 code={payload.get('code')}")
+    if "result" in payload and payload["result"] is None:
+        return [], 1
+    result = payload.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+        raise bs_source.DataUnavailable(f"{context} 数据结构异常")
+    try:
+        pages = max(1, int(result.get("pages") or 1))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise bs_source.DataUnavailable(f"{context} 页数异常") from exc
+    return [row for row in result["data"] if isinstance(row, dict)], pages
+
+
+def _eastmoney_financial_page(url, report, stat_date, page):
+    """区分正常空结果与采集失败，避免把缺页的季报或 F10 标记为已补齐。"""
+    context = f"东财 {report} stat_date={stat_date} page={page}"
+    for attempt in range(3):
+        try:
+            payload = _eastmoney_get_json(url, timeout=12.0)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            if attempt == 2:
+                raise bs_source.DataUnavailable(f"{context} 拉取失败") from exc
+        else:
+            rows, pages = _parse_eastmoney_financial_page(payload, context)
+            raw_res = payload.get("result") if isinstance(payload, dict) else None
+            has_non_dict_data = isinstance(raw_res, dict) and bool(raw_res.get("data")) and not rows
+            if not has_non_dict_data and (rows or (page == 1 and pages <= 1)):
+                return rows, pages
+            if attempt == 2:
+                raise bs_source.DataUnavailable(f"{context} 重试后仍为空页")
+        py_time.sleep(0.1 * (attempt + 1))
+
+
 def _fetch_eastmoney_f10_metrics(
     stat_date: str,
     target_codes: set[str],
@@ -1525,7 +1583,6 @@ def _fetch_eastmoney_f10_metrics(
             pairs.append((code, sec))
     if not pairs:
         return {}
-    logger = logging.getLogger("guanshi.research_history")
     by_code: dict[str, dict[str, tuple[float | None, float | None]]] = {}
     for offset in range(0, len(pairs), 45):
         chunk = pairs[offset : offset + 45]
@@ -1536,42 +1593,14 @@ def _fetch_eastmoney_f10_metrics(
         total_pages = 1
         while page <= total_pages:
             url = _EASTMONEY_F10_MAIN_URL.format(filter_q=filter_q, page=page)
-            payload = None
-            last_exc: Exception | None = None
-            for attempt in range(3):
-                try:
-                    payload = _eastmoney_get_json(url, timeout=12.0)
-                    last_exc = None
-                    break
-                except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
-                    last_exc = exc
-                    if attempt < 2:
-                        py_time.sleep(0.1 * (attempt + 1))
-            if last_exc is not None or not isinstance(payload, dict):
-                logger.warning("东财 F10 指标拉取失败 stat_date=%s page=%d err=%s", stat_date, page, last_exc)
-                break
-            result = payload.get("result")
-            if result is None:
-                if payload.get("success") is False and payload.get("code") not in (9201, "9201", None):
-                    logger.warning(
-                        "东财 F10 指标接口异常 stat_date=%s page=%d code=%s msg=%s",
-                        stat_date, page, payload.get("code"), payload.get("message"),
-                    )
-                break
-            if not isinstance(result, dict):
-                logger.warning("东财 F10 指标结构异常 stat_date=%s page=%d", stat_date, page)
-                break
+            rows, pages = _eastmoney_financial_page(url, "F10", stat_date, page)
             if page == 1:
-                try:
-                    total_pages = max(1, int(result.get("pages") or 1))
-                except (TypeError, ValueError):
-                    total_pages = 1
-            rows = result.get("data")
-            if not isinstance(rows, list) or not rows:
+                total_pages = pages
+            if not rows:
+                if total_pages > 1:
+                    raise bs_source.DataUnavailable(f"东财 F10 stat_date={stat_date} page={page} 缺页")
                 break
             for item in rows:
-                if not isinstance(item, dict):
-                    continue
                 code = _map_eastmoney_secucode(item.get("SECUCODE"))
                 if code is None or code not in target_codes:
                     continue
@@ -1592,7 +1621,12 @@ def _fetch_eastmoney_f10_metrics(
                 cfo_pct = (cfo_ratio * 100.0) if cfo_ratio is not None else None
                 if debt is None and cfo_pct is None:
                     continue
-                by_code.setdefault(code, {})[pub_date] = (debt, cfo_pct)
+                disclosures = by_code.setdefault(code, {})
+                prev_debt, prev_cfo = disclosures.get(pub_date, (None, None))
+                disclosures[pub_date] = (
+                    debt if debt is not None else prev_debt,
+                    cfo_pct if cfo_pct is not None else prev_cfo,
+                )
             page += 1
     return {
         code: [(pub, vals[0], vals[1]) for pub, vals in sorted(pub_map.items())]
@@ -1607,7 +1641,6 @@ def _fetch_eastmoney_quarter_financials(
     """按报告期并发分页拉取东方财富公开财报，严校披露日并映射为完整 FINANCIAL_COLUMNS。"""
     if not stat_dates or not target_codes:
         return {}
-    logger = logging.getLogger("guanshi.research_history")
 
     def _fetch_one_quarter(stat_date: str) -> dict[str, list[dict]]:
         quarter_rows: dict[str, list[dict]] = {}
@@ -1615,43 +1648,14 @@ def _fetch_eastmoney_quarter_financials(
         total_pages = 1
         while page <= total_pages:
             url = _EASTMONEY_FIN_URL.format(stat_date=stat_date, page=page)
-            payload = None
-            last_exc: Exception | None = None
-            for attempt in range(3):
-                try:
-                    payload = _eastmoney_get_json(url, timeout=12.0)
-                    last_exc = None
-                    break
-                except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
-                    last_exc = exc
-                    if attempt < 2:
-                        py_time.sleep(0.1 * (attempt + 1))
-            if last_exc is not None or not isinstance(payload, dict):
-                logger.warning("东财季报拉取失败 stat_date=%s page=%d err=%s", stat_date, page, last_exc)
-                return {}
-            result = payload.get("result")
-            if result is None:
-                # 东财对尚无数据的报告期返回 result=None（如 code=9201），视为该季空结果。
-                if payload.get("success") is False and payload.get("code") not in (9201, "9201", None):
-                    logger.warning(
-                        "东财季报接口返回异常 stat_date=%s page=%d code=%s msg=%s",
-                        stat_date, page, payload.get("code"), payload.get("message"),
-                    )
-                break
-            if not isinstance(result, dict):
-                logger.warning("东财季报结构异常 stat_date=%s page=%d", stat_date, page)
-                return {}
+            rows, pages = _eastmoney_financial_page(url, "季报", stat_date, page)
             if page == 1:
-                try:
-                    total_pages = max(1, int(result.get("pages") or 1))
-                except (TypeError, ValueError):
-                    total_pages = 1
-            rows = result.get("data")
-            if not isinstance(rows, list) or not rows:
+                total_pages = pages
+            if not rows:
+                if total_pages > 1:
+                    raise bs_source.DataUnavailable(f"东财 季报 stat_date={stat_date} page={page} 缺页")
                 break
             for item in rows:
-                if not isinstance(item, dict):
-                    continue
                 code = _map_eastmoney_secucode(item.get("SECUCODE"))
                 if code is None or code not in target_codes:
                     continue
@@ -1690,25 +1694,23 @@ def _fetch_eastmoney_quarter_financials(
         if quarter_rows:
             f10_map = _fetch_eastmoney_f10_metrics(stat_date, set(quarter_rows.keys()))
             for code, recs in quarter_rows.items():
-                f_list = f10_map.get(code, ())
-                if not f_list:
-                    continue
-                for rec in recs:
-                    p = rec["pub_date"]
-                    best_debt = None
-                    best_cfo = None
-                    for f_pub, debt_val, cfo_val in f_list:
-                        if f_pub <= p:
-                            if debt_val is not None:
-                                best_debt = debt_val
-                            if cfo_val is not None:
-                                best_cfo = cfo_val
-                        else:
-                            break
-                    if best_debt is not None:
-                        rec["debt_ratio_pct"] = best_debt
-                    if best_cfo is not None:
-                        rec["cfo_to_or_pct"] = best_cfo
+                # 只合并同日披露，跨日继承交给读取端按字段披露日处理，避免覆盖中间的更正。
+                by_pub = {rec["pub_date"]: rec for rec in recs}
+                for f_pub, debt_val, cfo_val in f10_map.get(code, ()):
+                    if f_pub < stat_date or (debt_val is None and cfo_val is None):
+                        continue
+                    rec = by_pub.get(f_pub)
+                    if rec is None:
+                        rec = {
+                            **dict.fromkeys(FINANCIAL_COLUMNS),
+                            "code": code, "stat_date": stat_date, "pub_date": f_pub,
+                        }
+                        by_pub[f_pub] = rec
+                        recs.append(rec)
+                    if debt_val is not None:
+                        rec["debt_ratio_pct"] = debt_val
+                    if cfo_val is not None:
+                        rec["cfo_to_or_pct"] = cfo_val
         return quarter_rows
 
     merged: dict[str, dict[tuple[str, str], dict]] = {}
@@ -1726,6 +1728,26 @@ def _fetch_eastmoney_quarter_financials(
         code: [bucket[k] for k in sorted(bucket)]
         for code, bucket in merged.items()
     }
+
+
+def _upsert_eastmoney_financials(db, fin_upsert: str, items: list[dict]) -> None:
+    # 旧版会把 F10 值复制到同季后续披露日。仅清理严格晚于来源披露日（pub_date > ?）的同值副本，
+    # 不覆盖当日及中间披露日已有的 BaoStock 独立披露/更正，跨日继承由 PIT 读取端处理。
+    db.executemany(
+        """
+        UPDATE financials SET
+            debt_ratio_pct = NULLIF(debt_ratio_pct, ?),
+            cfo_to_or_pct = NULLIF(cfo_to_or_pct, ?)
+        WHERE code=? AND stat_date=? AND pub_date>?
+          AND (debt_ratio_pct IS NOT NULL OR cfo_to_or_pct IS NOT NULL)
+        """,
+        (
+            (r["debt_ratio_pct"], r["cfo_to_or_pct"],
+             r["code"], r["stat_date"], r["pub_date"])
+            for r in items if r["debt_ratio_pct"] is not None or r["cfo_to_or_pct"] is not None
+        ),
+    )
+    db.executemany(fin_upsert, (tuple(item[col] for col in FINANCIAL_COLUMNS) for item in items))
 
 
 def enrich_research(
@@ -1750,11 +1772,6 @@ def enrich_research(
 
         pending_etfs: list[str] = []
         if etfs:
-            with db:
-                db.executemany(
-                    "INSERT INTO symbols(code, done) VALUES(?, 0) ON CONFLICT(code) DO NOTHING",
-                    ((c,) for c in CORE_ETF_CODES),
-                )
             for c in CORE_ETF_CODES:
                 row = db.execute("SELECT done FROM symbols WHERE code=?", (c,)).fetchone()
                 has_start = db.execute(
@@ -1798,8 +1815,8 @@ def enrich_research(
         em_done = {
             r[0]
             for r in db.execute(
-                "SELECT code FROM enrichment_state WHERE scope='financials_eastmoney_v3' AND through_date>=?",
-                (end,),
+                "SELECT code FROM enrichment_state WHERE scope=? AND through_date>=?",
+                (EASTMONEY_FINANCIAL_SCOPE, end),
             ).fetchall()
         }
         pending_ind = [c for c in stock_codes if c not in ind_done] if industries else []
@@ -1824,8 +1841,10 @@ def enrich_research(
         """
         fin_col_sql = ",".join(FINANCIAL_COLUMNS)
         fin_placeholders = ",".join("?" for _ in FINANCIAL_COLUMNS)
+        # 除重建的 F10 指标外，显式东财补齐只填空列，已有披露的非空值（含零）优先。
+        first, second = ("financials", "excluded") if financial_source == "eastmoney" else ("excluded", "financials")
         fin_update_sql = ", ".join(
-            f"{c}=COALESCE(excluded.{c}, financials.{c})"
+            f"{c}=COALESCE({first}.{c}, {second}.{c})"
             for c in FINANCIAL_COLUMNS
             if c not in ("code", "stat_date", "pub_date")
         )
@@ -1839,7 +1858,13 @@ def enrich_research(
                 through_date=excluded.through_date, updated_at=excluded.updated_at
         """
 
-        try:
+        # 补齐数据、完成标记和版本同批提交，任一步异常都保留上一次发布。
+        with db_backend.transaction(db):
+            if pending_etfs:
+                db.executemany(
+                    "INSERT INTO symbols(code, done) VALUES(?, 0) ON CONFLICT(code) DO NOTHING",
+                    ((c,) for c in pending_etfs),
+                )
             bar_bounds: dict[str, tuple[str, str]] = {}
             ipo_map: dict[str, str] = {}
             if pending_ind or pending_fin:
@@ -1866,7 +1891,7 @@ def enrich_research(
                     target_fin = target_fin[: max(0, max_items - tasks)]
                 stat_dates = [_quarter_end_iso(y, q) for y, q in all_quarters]
                 em_by_code = _fetch_eastmoney_quarter_financials(stat_dates, set(target_fin)) if target_fin else {}
-                em_fin_tuples: list[tuple] = []
+                em_items: list[dict] = []
                 em_state_rows: list[tuple] = []
                 for code in target_fin:
                     _first_d, last_d = bar_bounds[code]
@@ -1878,22 +1903,20 @@ def enrich_research(
                         if item["stat_date"] <= last_d and (not ipo_floor or item["stat_date"] >= ipo_floor)
                     ]
                     if filtered:
-                        for item in filtered:
-                            em_fin_tuples.append(tuple(item[col] for col in FINANCIAL_COLUMNS))
+                        em_items.extend(filtered)
                         em_state_rows.append((code, "financials", end, now_iso))
-                        em_state_rows.append((code, "financials_eastmoney_v3", end, now_iso))
+                        em_state_rows.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                         tasks += 1
                     elif code in fin_done:
                         # 退市或东财缺失但本地已有 BaoStock 季报：保留原记录，标记东财补齐轮已核查。
-                        em_state_rows.append((code, "financials_eastmoney_v3", end, now_iso))
+                        em_state_rows.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                     else:
                         fallback_fin_outer.append(code)
-                if em_fin_tuples or em_state_rows:
-                    with db:
-                        if em_fin_tuples:
-                            db.executemany(fin_upsert, em_fin_tuples)
-                        if em_state_rows:
-                            db.executemany(state_upsert, em_state_rows)
+                if em_items or em_state_rows:
+                    if em_items:
+                        _upsert_eastmoney_financials(db, fin_upsert, em_items)
+                    if em_state_rows:
+                        db.executemany(state_upsert, em_state_rows)
                     dirty = True
                 em_prefetched = True
 
@@ -1908,9 +1931,8 @@ def enrich_research(
                         rows = list(_read_prices(api, etf_code, warmup, end, trading))
                         if not rows:
                             raise bs_source.DataUnavailable(f"未取得核心 ETF {etf_code} 在研究期内的任何行情")
-                        with db:
-                            db.executemany(bar_upsert, rows)
-                            db.execute("UPDATE symbols SET done=1 WHERE code=?", (etf_code,))
+                        db.executemany(bar_upsert, rows)
+                        db.execute("UPDATE symbols SET done=1 WHERE code=?", (etf_code,))
                         dirty = True
                         tasks += 1
                         if max_items is not None and tasks >= max_items:
@@ -1972,10 +1994,9 @@ def enrich_research(
                                 if check_dates[-1] != last_d:
                                     check_dates.append(last_d)
                                 transitions = _collect_industry_transitions(api, code, check_dates)
-                            with db:
-                                if transitions:
-                                    db.executemany(ind_upsert, transitions)
-                                db.execute(state_upsert, (code, "industry", end, now_iso))
+                            if transitions:
+                                db.executemany(ind_upsert, transitions)
+                            db.execute(state_upsert, (code, "industry", end, now_iso))
                             dirty = True
                             tasks += 1
 
@@ -1993,8 +2014,16 @@ def enrich_research(
                                 fallback_fin = target_fin
                                 if use_eastmoney and target_fin:
                                     stat_dates = [_quarter_end_iso(y, q) for y, q in all_quarters]
-                                    em_by_code = _fetch_eastmoney_quarter_financials(stat_dates, set(target_fin))
-                                    em_fin_tuples = []
+                                    try:
+                                        em_by_code = _fetch_eastmoney_quarter_financials(stat_dates, set(target_fin))
+                                    except bs_source.DataUnavailable:
+                                        if financial_source != "auto":
+                                            raise
+                                        logging.getLogger("guanshi.research_history").warning(
+                                            "东财财报采集失败，改用 BaoStock 补齐", exc_info=True,
+                                        )
+                                        em_by_code = {}
+                                    em_items = []
                                     em_done_states = []
                                     fallback_fin = []
                                     for code in target_fin:
@@ -2007,20 +2036,18 @@ def enrich_research(
                                             if item["stat_date"] <= last_d and (not ipo_floor or item["stat_date"] >= ipo_floor)
                                         ]
                                         if filtered:
-                                            for item in filtered:
-                                                em_fin_tuples.append(tuple(item[col] for col in FINANCIAL_COLUMNS))
+                                            em_items.extend(filtered)
                                             em_done_states.append((code, "financials", end, now_iso))
-                                            em_done_states.append((code, "financials_eastmoney_v3", end, now_iso))
+                                            em_done_states.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                                         elif code in fin_done:
-                                            em_done_states.append((code, "financials_eastmoney_v3", end, now_iso))
+                                            em_done_states.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                                         else:
                                             fallback_fin.append(code)
-                                    if em_fin_tuples or em_done_states:
-                                        with db:
-                                            if em_fin_tuples:
-                                                db.executemany(fin_upsert, em_fin_tuples)
-                                            if em_done_states:
-                                                db.executemany(state_upsert, em_done_states)
+                                    if em_items or em_done_states:
+                                        if em_items:
+                                            _upsert_eastmoney_financials(db, fin_upsert, em_items)
+                                        if em_done_states:
+                                            db.executemany(state_upsert, em_done_states)
                                         dirty = True
                                         tasks += len(target_fin) - len(fallback_fin)
 
@@ -2042,19 +2069,16 @@ def enrich_research(
                                     for q_rows in rows_by_yq.values()
                                     for item in q_rows
                                 ]
-                                with db:
-                                    if fin_tuples:
-                                        db.executemany(fin_upsert, fin_tuples)
-                                    db.execute(state_upsert, (code, "financials", end, now_iso))
-                                    if financial_source == "eastmoney":
-                                        db.execute(state_upsert, (code, "financials_eastmoney_v3", end, now_iso))
+                                if fin_tuples:
+                                    db.executemany(fin_upsert, fin_tuples)
+                                db.execute(state_upsert, (code, "financials", end, now_iso))
+                                if financial_source == "eastmoney":
+                                    db.execute(state_upsert, (code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                                 dirty = True
                                 tasks += 1
-        finally:
             if dirty:
-                with db:
-                    _publish(db)
-        return coverage(db)
+                _publish(db)
+            return coverage(db)
 
 
 def _quote_col(col: str) -> str:
@@ -2094,6 +2118,26 @@ def _copy_sqlite_research_table(
     return total
 
 
+def _verify_research_sync(pg_res, src_cov):
+    # build_state 也来自复制，须在目标事务提交前用实际数据重算版本。
+    try:
+        pg_cov = coverage(pg_res)
+        recomputed_rev = _revision(pg_res)
+    except ValueError as exc:
+        raise RuntimeError(f"PostgreSQL 研究库同步校验失败：{exc}") from exc
+    if (
+        pg_cov.get("status") != "ready"
+        or pg_cov.get("rows") != src_cov.get("rows")
+        or pg_cov.get("revision") != src_cov.get("revision")
+        or recomputed_rev != pg_cov.get("revision")
+    ):
+        raise RuntimeError(
+            f"PostgreSQL 研究库同步校验失败：source=({src_cov.get('rows')},{src_cov.get('revision')}) "
+            f"pg=({pg_cov.get('rows')},{pg_cov.get('revision')}) recomputed={recomputed_rev}"
+        )
+    return pg_cov
+
+
 def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
     """将已就绪的本地 SQLite 研究库在单一 PostgreSQL 事务内原子替换同步至 research.* 并核对版本指纹。"""
     src_path = Path(source_sqlite).expanduser().resolve()
@@ -2101,14 +2145,19 @@ def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
         raise ValueError(f"未找到源研究库文件：{src_path}")
     if not db_backend.is_postgres_target(pg_target):
         raise ValueError("目标必须是 PostgreSQL 连接")
-    ro_uri = src_path.as_uri() + ("?mode=ro&immutable=1" if not Path(str(src_path) + "-wal").exists() else "?mode=ro")
+    # 源库可能并发发布，不能用 immutable 绕过锁；所有读取共用首次查询建立的快照。
+    ro_uri = src_path.as_uri() + "?mode=ro"
     with closing(sqlite3.connect(ro_uri, uri=True, timeout=30)) as rsrc:
         rsrc.row_factory = sqlite3.Row
-        src_cov = coverage(rsrc)
-        if src_cov.get("status") != "ready":
-            raise ValueError("源 SQLite 研究库尚未就绪，拒绝同步至 PostgreSQL")
-        with db_backend.advisory_lock(pg_target, db_backend.RESEARCH_LOCK_KEY, non_blocking=False):
-            with closing(db_backend.connect(pg_target, research=True)) as pg:
+        rsrc.execute("BEGIN")
+        try:
+            src_cov = coverage(rsrc)
+            if src_cov.get("status") != "ready":
+                raise ValueError("源 SQLite 研究库尚未就绪，拒绝同步至 PostgreSQL")
+            with (
+                db_backend.advisory_lock(pg_target, db_backend.RESEARCH_LOCK_KEY, non_blocking=False),
+                closing(db_backend.connect(pg_target, research=True)) as pg,
+            ):
                 db_backend.init_pg_research(pg)
                 bar_col_sql = ", ".join(COLUMNS)
                 with db_backend.transaction(pg):
@@ -2126,23 +2175,15 @@ def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
                                 copy.write_row(tuple(row))
                     for table, cols, _conflict in RESEARCH_SYNC_TABLES:
                         _copy_sqlite_research_table(rsrc, pg, table, cols)
+                    pg_cov = _verify_research_sync(pg, src_cov)
                     max_rev_id = pg.execute("SELECT MAX(id) FROM research.revision_notes").fetchone()[0]
                     if max_rev_id is None:
                         pg.execute("SELECT setval(pg_get_serial_sequence('research.revision_notes', 'id'), 1, false)")
                     else:
                         pg.execute("SELECT setval(pg_get_serial_sequence('research.revision_notes', 'id'), ?, true)", (int(max_rev_id),))
+        finally:
+            rsrc.rollback()
 
-    with closing(open_research(pg_target)) as pg_res:
-        pg_cov = coverage(pg_res)
-    if (
-        pg_cov.get("status") != "ready"
-        or pg_cov.get("rows") != src_cov.get("rows")
-        or pg_cov.get("revision") != src_cov.get("revision")
-    ):
-        raise RuntimeError(
-            f"PostgreSQL 研究库同步校验失败：source=({src_cov.get('rows')},{src_cov.get('revision')}) "
-            f"pg=({pg_cov.get('rows')},{pg_cov.get('revision')})"
-        )
     return {
         "status": "ready",
         "start": pg_cov.get("start"),

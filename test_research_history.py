@@ -1,12 +1,15 @@
 from contextlib import closing, nullcontext
 from datetime import date, timedelta
+from http.client import IncompleteRead
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import provider_baostock as source
+import quant_auto
 import research_history as h
 from test_provider_baostock import Result
 
@@ -556,6 +559,66 @@ class HistoryTests(unittest.TestCase):
             with self.assertRaises(source.DataUnavailable):
                 source._zz500_members(ZZMock(bad_pool), day, [THU, FRI, MON])
 
+    def test_ready_hs300_expands_to_csi800_in_place(self):
+        """X-01：在同一份已发布的 SQLite 库上补种中证 500 周表。"""
+        base = h.build_research(self.path, THU, MON, universe="hs300")
+        self.assertEqual((base["status"], base["has_zz500"]), ("ready", False))
+        self.assertTrue(base["revision"])
+        zz = "sz.002001"
+
+        def zz_members(api, day, dates):
+            return {zz: "中证500成分"}, "2024-12-09" if day < MON else MON
+
+        with patch.object(source, "_zz500_members", side_effect=zz_members):
+            expanded = h.build_research(self.path, THU, MON, universe="csi800")
+        self.assertNotEqual(expanded["revision"], base["revision"])
+        with closing(h.open_research(self.path)) as db:
+            current = h.coverage(db)
+            self.assertEqual((current["status"], current["revision"]), ("ready", expanded["revision"]))
+            self.assertEqual((current["zz500_weeks_done"], current["zz500_weeks_total"]), (2, 2))
+            self.assertEqual((current["core_etfs_ready"], current["zz500_unexplained_member_bars"]), (6, 0))
+            self.assertEqual([tuple(r) for r in db.execute("SELECT stamp,code FROM members ORDER BY stamp")],
+                             [("2024-12-09", A), (MON, B)])
+            self.assertEqual([tuple(r) for r in db.execute("SELECT stamp,code FROM zz500_members ORDER BY stamp")],
+                             [("2024-12-09", zz), (MON, zz)])
+            self.assertEqual([r[0] for r in db.execute(
+                "SELECT date FROM bars WHERE code=? AND date>=? ORDER BY date", (zz, THU)
+            )], [THU, FRI, MON])
+
+    def _published_rows(self, revision):
+        # 从独立连接逐表核对已发布数据，extension 允许单独记录失败。
+        with closing(h.open_research(self.path)) as db:
+            current = h.coverage(db)
+            self.assertTrue(revision)
+            self.assertEqual((current["status"], current["revision"], current["end"]), ("ready", revision, FRI))
+            return {
+                table: [tuple(r) for r in db.execute(f"SELECT * FROM {table} ORDER BY 1,2")]
+                for table in ("span", "calendar", "weeks", "members", "zz500_weeks", "zz500_members",
+                              "symbols", "bars", "securities", "quality", "gap_notes", "revision_notes",
+                              "industries", "financials", "enrichment_state")
+            }
+
+    def test_failed_csi800_expansion_preserves_ready_hs300(self):
+        base = h.build_research(self.path, THU, FRI, universe="hs300")
+        before = self._published_rows(base["revision"])
+        zz = "sz.002001"
+        self.vendor.fail = zz
+        with patch.object(source, "_zz500_members", return_value=({zz: "中证500成分"}, "2024-12-09")):
+            with self.assertRaisesRegex(source.DataUnavailable, "行情中断"):
+                h.build_research(self.path, THU, FRI, universe="csi800")
+        self.assertEqual(self._published_rows(base["revision"]), before)
+
+    def test_failed_multiday_extension_preserves_ready_hs300(self):
+        base = h.build_research(self.path, THU, FRI, universe="hs300")
+        before = self._published_rows(base["revision"])
+        # 第一天已写入调仓和行情，第二天中断时整批都要回滚。
+        with patch.object(self.vendor, "query_daily_history_k_AStock", side_effect=[
+            Result([quote(A, MON), quote(B, MON)]), source.DataUnavailable("次日行情中断"),
+        ]):
+            with self.assertRaisesRegex(source.DataUnavailable, "次日行情中断"):
+                h.extend_research(self.path, "2024-12-17")
+        self.assertEqual(self._published_rows(base["revision"]), before)
+
     def test_csi800_build_coverage_delisting_lag_and_extend_research(self):
         """验证 universe='csi800' 分批断点构建、退市 0 行兜底、覆盖率统计、续更中证 500 与 300-only 指纹兼容。"""
         zz_keep = "sz.002001"
@@ -732,6 +795,266 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(cov2["industry_symbols"], 26)
             self.assertEqual({c for c, _ in v2.single_calls}, set(codes))
 
+    def test_eastmoney_late_f10_disclosure_enters_pit_on_its_own_day(self):
+        """B-08：主表先披露，次日 F10 才能触发高债失血，不能丢失主表指标。"""
+        stat, main_day, f10_day = "2026-09-30", "2026-10-28", "2026-10-29"
+
+        def response(url, *, timeout):
+            if "RPT_LICO_FN_CPD" in url:
+                row = dict(REPORTDATE=stat, NOTICE_DATE=main_day, SJLTZ=0, YSTZ=12)
+            else:
+                self.assertIn("RPT_F10_FINANCE_MAINFINADATA", url)
+                row = dict(REPORT_DATE=stat, NOTICE_DATE=f10_day, ZCFZL=82, JYXJLYYSR=-0.05)
+            return {"success": True, "result": {"pages": 1, "data": [dict(row, SECUCODE="600000.SH")]}}
+
+        with patch.object(h, "_eastmoney_get_json", side_effect=response):
+            rows = h._fetch_eastmoney_quarter_financials([stat], {A})[A]
+        self.assertEqual([(r["code"], r["stat_date"], r["pub_date"]) for r in rows],
+                         [(A, stat, main_day), (A, stat, f10_day)])
+        self.assertEqual([{k: r[k] for k in h.FINANCIAL_COLUMNS[3:] if r[k] is not None} for r in rows], [
+            {"net_profit_yoy_pct": 0, "parent_profit_yoy_pct": 0, "revenue_yoy_pct": 12},
+            {"debt_ratio_pct": 82, "cfo_to_or_pct": -5},
+        ])
+        with closing(sqlite3.connect(":memory:")) as db:
+            h._setup(db)
+            db.executemany(h.INSERT_BAR, (
+                (day, A, 10, 11, 9, 10, 10, 10, 1, 2e9, 100000, 1, 8, 1, 1, 0)
+                for day in trading("2026-08-03", "2026-11-13")
+            ))
+            db.execute("INSERT INTO industries VALUES (?, ?, '机械设备', '申万一级', 'fixture')", (A, stat))
+            db.executemany(f"INSERT INTO financials VALUES ({','.join(':' + k for k in h.FINANCIAL_COLUMNS)})", rows)
+            bundle = quant_auto._stream_research_bundle_from_cursor(
+                db.execute, table_prefix="", has_securities=False, has_member_tables=False,
+                has_industries=True, has_financials=True, has_financial_ext_cols=True,
+                data_source="research_sqlite", revision="late-f10",
+            )
+        panel = bundle.get("hs300")
+        s = panel.series[A]
+        for day, expected, rejected in (
+            ("2026-10-27", (None, None, None, None), False),
+            (main_day, (0, 12, None, None), False),
+            (f10_day, (0, 12, 82, -5), True),
+            ("2026-11-13", (0, 12, 82, -5), True),
+        ):
+            with self.subTest(day=day):
+                t = panel.date_idx[day]
+                self.assertEqual((s.profit_yoy[t], s.revenue_yoy[t], s.debt_ratio[t], s.cfo_to_or[t]), expected)
+                self.assertIs(quant_auto._fails_pit_financial_guard(s, t), rejected)
+
+    def test_eastmoney_sparse_f10_preserves_intervening_debt_correction(self):
+        """R3-P1-08：F10 后续只披露现金流，不能把旧负债率带到更正日之后。"""
+        stat = "2026-09-30"
+        first, corrected, late = "2026-10-29", "2026-10-30", "2026-11-02"
+        with patch.object(source, "_members", return_value=({A: "浦发"}, "2026-10-26")):
+            h.build_research(self.path, first, late)
+        # 主表已有更正值，东财季报仅补同一披露日的其他字段。
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO financials(code,stat_date,pub_date,debt_ratio_pct) VALUES(?,?,?,50)",
+                       (A, stat, corrected))
+            h._publish(db)
+
+        def response(url, *, timeout):
+            if stat not in url:
+                return {"success": True, "result": None}
+            if "RPT_LICO_FN_CPD" in url:
+                rows = [dict(REPORTDATE=stat, NOTICE_DATE=corrected, YSTZ=12)]
+            else:
+                self.assertIn("RPT_F10_FINANCE_MAINFINADATA", url)
+                rows = [dict(REPORT_DATE=stat, NOTICE_DATE=first, ZCFZL=82),
+                        dict(REPORT_DATE=stat, NOTICE_DATE=late, JYXJLYYSR=-0.05)]
+            return {"success": True, "result": {"pages": 1, "data": [dict(r, SECUCODE="600000.SH") for r in rows]}}
+
+        with patch.object(h, "_eastmoney_get_json", side_effect=response):
+            cov = h.enrich_research(self.path, etfs=False, industries=False, financial_source="eastmoney")
+        with closing(h.open_research(self.path)) as db:
+            rows = db.execute(
+                "SELECT pub_date,debt_ratio_pct,cfo_to_or_pct FROM financials "
+                "WHERE code=? AND stat_date=? ORDER BY pub_date", (A, stat),
+            )
+            self.assertEqual([tuple(r) for r in rows], [(first, 82, None), (corrected, 50, None), (late, None, -5)])
+            panel = quant_auto._stream_research_bundle_from_cursor(
+                db.execute, table_prefix="", has_securities=True, has_member_tables=True,
+                has_financials=True, has_financial_ext_cols=True, data_source="research_sqlite", revision=cov["revision"],
+            ).get("hs300")
+        series = panel.series[A]
+        for day, expected in ((first, (82, None)), (corrected, (50, None)), (late, (50, -5))):
+            with self.subTest(day=day):
+                t = panel.date_idx[day]
+                self.assertEqual((series.debt_ratio[t], series.cfo_to_or[t]), expected)
+
+    def test_waveh_eastmoney_v3_v4_upgrade_matches_fresh_v6_and_pit(self):
+        """G2 P1-07 / G3 #3.2：清除跨日复制的负债率，保留独立更正与退市股原始财报。"""
+        stat, first, corrected, late = "2026-09-30", "2026-10-29", "2026-10-30", "2026-11-02"
+        delisted = "sh.600837"
+
+        def response(url, *, timeout):
+            if stat not in url:
+                return {"success": True, "result": None}
+            if "RPT_LICO_FN_CPD" in url:
+                rows = [dict(REPORTDATE=stat, NOTICE_DATE=corrected, YSTZ=12)]
+            else:
+                self.assertIn("RPT_F10_FINANCE_MAINFINADATA", url)
+                rows = [dict(REPORT_DATE=stat, NOTICE_DATE=first, ZCFZL=82),
+                        dict(REPORT_DATE=stat, NOTICE_DATE=late, JYXJLYYSR=-0.05)]
+            return {"success": True, "result": {"pages": 1, "data": [dict(r, SECUCODE="600000.SH") for r in rows]}}
+
+        def build_and_enrich(version):
+            path = Path(self.tmp) / ("fresh.db" if version is None else f"v{version}.db")
+            with patch.object(source, "_members", return_value=({A: "浦发", delisted: "海通"}, "2026-10-26")):
+                h.build_research(path, first, late)
+            # 新旧库共享独立披露。只有旧库预先写入东财结果和错误副本。
+            rows = [(A, stat, corrected, 50.0, -5.0), (delisted, stat, late, 82.0, -5.0)]
+            scopes = ["financials"]
+            if version is not None:
+                rows.extend([(A, stat, first, 82.0, None), (A, stat, late, 82.0, -5.0)])
+                scopes.append(f"financials_eastmoney_v{version}")
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("INSERT INTO securities VALUES(?, '海通', '2000-01-01', '2026-11-03', '1', '0')",
+                           (delisted,))
+                db.executemany(
+                    "INSERT INTO financials(code,stat_date,pub_date,debt_ratio_pct,cfo_to_or_pct) VALUES(?,?,?,?,?)",
+                    rows,
+                )
+                db.executemany("INSERT INTO enrichment_state VALUES(?,?,?,?)", [
+                    (code, scope, late, "2026-11-02T16:00:00+08:00") for code in (A, delisted) for scope in scopes
+                ])
+                h._publish(db)
+
+            with (
+                patch.object(h, "_eastmoney_get_json", side_effect=response),
+                patch.object(source, "_session", side_effect=AssertionError("不得登录 BaoStock")),
+            ):
+                cov = h.enrich_research(path, etfs=False, industries=False, financial_source="eastmoney")
+            with closing(h.open_research(path)) as db:
+                self.assertEqual([tuple(r) for r in db.execute(
+                    "SELECT code,through_date FROM enrichment_state WHERE scope='financials_eastmoney_v6' ORDER BY code"
+                )], [(A, late), (delisted, late)])
+                financials = [dict(r) for r in db.execute("SELECT * FROM financials ORDER BY code,stat_date,pub_date")]
+                self.assertEqual([(r["code"], r["pub_date"], r["debt_ratio_pct"], r["cfo_to_or_pct"])
+                                  for r in financials], [
+                    (A, first, 82.0, None), (A, corrected, 50.0, -5.0), (A, late, None, -5.0),
+                    (delisted, late, 82.0, -5.0),
+                ])
+                panel = quant_auto._stream_research_bundle_from_cursor(
+                    db.execute, table_prefix="", has_securities=True, has_member_tables=True,
+                    has_financials=True, has_financial_ext_cols=True, data_source="research_sqlite",
+                    revision=cov["revision"],
+                ).get("hs300")
+            s = panel.series[A]
+            indices = [panel.date_idx[day] for day in (first, corrected, late)]
+            pit = [(s.debt_ratio[t], s.cfo_to_or[t]) for t in indices]
+            self.assertEqual(pit, [(82.0, None), (50.0, -5.0), (50.0, -5.0)])
+            return financials, pit, cov["revision"]
+
+        fresh = build_and_enrich(None)
+        for version in (3, 4):
+            with self.subTest(version=version):
+                self.assertEqual(build_and_enrich(version), fresh)
+
+    def test_eastmoney_missing_middle_page_retries_without_completion_marker(self):
+        """R3-P2-04：季报或 F10 连续三次缺第 2 页，都不能标记为已补齐。"""
+        self._assert_eastmoney_middle_page_failure(lambda: [])
+
+    def test_waveh_eastmoney_null_middle_page_retries_without_completion_marker(self):
+        """G3 #3.3：仅有 null 元素的中间页没有有效记录。"""
+        self._assert_eastmoney_middle_page_failure(lambda: [None])
+
+    def test_waveh_eastmoney_incomplete_read_retries_without_completion_marker(self):
+        """G3 #3.3：连接中断重试耗尽后统一报告数据不可用。"""
+        def truncated():
+            raise IncompleteRead(b'{"result":', 100)
+
+        self._assert_eastmoney_middle_page_failure(truncated)
+
+    def _assert_eastmoney_middle_page_failure(self, second_page):
+        stat = "2024-09-30"
+        for report in ("RPT_LICO_FN_CPD", "RPT_F10_FINANCE_MAINFINADATA"):
+            with self.subTest(report=report):
+                path = Path(self.tmp) / f"{report}.db"
+                h.build_research(path, THU, FRI)
+                requested = []
+
+                def response(url, *, timeout):
+                    if stat not in url:
+                        return {"success": True, "result": None}
+                    query = parse_qs(urlsplit(url).query)
+                    name = query["reportName"][0]
+                    page = int(query["pageNumber"][0])
+                    if name == report:
+                        requested.append(page)
+                    row = dict(SECUCODE="600000.SH", NOTICE_DATE="2024-10-29")
+                    if name == "RPT_LICO_FN_CPD":
+                        row.update(REPORTDATE=stat, YSTZ=12)
+                    else:
+                        row.update(REPORT_DATE=stat, ZCFZL=82)
+                    pages = 3 if name == report else 1
+                    return {"success": True, "result": {"pages": pages, "data": second_page() if page == 2 else [row]}}
+
+                with (
+                    patch.object(h, "_eastmoney_get_json", side_effect=response),
+                    patch.object(h.py_time, "sleep"),
+                    self.assertRaisesRegex(source.DataUnavailable, "page=2"),
+                ):
+                    h.enrich_research(path, etfs=False, industries=False, financial_source="eastmoney")
+                self.assertEqual(requested, [1, 2, 2, 2])
+                with closing(h.open_research(path)) as db:
+                    self.assertIsNone(db.execute("SELECT 1 FROM enrichment_state WHERE scope LIKE 'financials%'").fetchone())
+                    self.assertIsNone(db.execute("SELECT 1 FROM financials").fetchone())
+
+    def test_eastmoney_v3_backfills_late_f10_once_and_preserves_existing_values(self):
+        """B-08：同一截止日的 v3 库仍需补录晚到披露，当前东财版本完成后重跑不再请求。"""
+        stat, main_day, f10_day = "2024-09-30", "2024-10-28", "2024-10-29"
+        h.build_research(self.path, THU, FRI)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO financials(code,stat_date,pub_date,roe_ytd_pct,net_profit_yoy_pct) "
+                "VALUES(?,?,?,9.5,0)", (A, stat, main_day),
+            )
+            db.executemany(
+                "INSERT INTO enrichment_state VALUES(?,?,?,?)",
+                [(A, scope, FRI, "2024-12-13T16:00:00+08:00") for scope in ("financials", "financials_eastmoney_v3")],
+            )
+            h._publish(db)
+            old_revision = h.coverage(db)["revision"]
+
+        def response(url, *, timeout):
+            if stat not in url:
+                return {"success": True, "result": None}
+            if "RPT_LICO_FN_CPD" in url:
+                # 故意与存量 ROE 和零增长冲突，只有空列可以补写。
+                row = dict(REPORTDATE=stat, NOTICE_DATE=main_day, WEIGHTAVG_ROE=35, SJLTZ=8, YSTZ=12)
+            else:
+                self.assertIn("RPT_F10_FINANCE_MAINFINADATA", url)
+                row = dict(REPORT_DATE=stat, NOTICE_DATE=f10_day, ZCFZL=82, JYXJLYYSR=-0.05)
+            return {"success": True, "result": {"pages": 1, "data": [dict(row, SECUCODE="600000.SH")]}}
+
+        def financial_rows():
+            with closing(h.open_research(self.path)) as db:
+                self.assertEqual([tuple(r) for r in db.execute(
+                    "SELECT code,through_date FROM enrichment_state WHERE scope=?", (h.EASTMONEY_FINANCIAL_SCOPE,),
+                )], [(A, FRI)])
+                return [tuple(r) for r in db.execute(
+                    "SELECT code,stat_date,pub_date,roe_ytd_pct,net_profit_yoy_pct,revenue_yoy_pct,"
+                    "debt_ratio_pct,cfo_to_or_pct FROM financials ORDER BY pub_date"
+                )]
+
+        options = dict(etfs=False, industries=False, financials=True, financial_source="eastmoney")
+        self.session.reset_mock()
+        with patch.object(h, "_eastmoney_get_json", side_effect=response) as fetch:
+            upgraded = h.enrich_research(self.path, **options)
+            self.assertNotEqual(upgraded["revision"], old_revision)
+            rows = financial_rows()
+            self.assertEqual(rows, [
+                (A, stat, main_day, 9.5, 0, 12, None, None),
+                (A, stat, f10_day, None, None, None, 82, -5),
+            ])
+            fetch.reset_mock()
+            repeated = h.enrich_research(self.path, **options)
+            fetch.assert_not_called()
+            self.assertEqual(repeated["revision"], upgraded["revision"])
+            self.assertEqual(financial_rows(), rows)
+        self.session.assert_not_called()
+
     def test_hybrid_eastmoney_and_baostock_fallback_financials(self):
         """验证东财并发财报（含脏披露日过滤/新列/合法零值）+ 退市股 BaoStock 兜底（现金流与负债率）及旧表升级。"""
         active_code = A  # sh.600000 -> 600000.SH
@@ -790,7 +1113,7 @@ class HistoryTests(unittest.TestCase):
                 return {
                     "success": True,
                     "result": {
-                        "pages": 2,
+                        "pages": 1,
                         "data": [
                             {
                                 # 合法行（含合法 0 值与 ocf_per_share）
@@ -823,8 +1146,6 @@ class HistoryTests(unittest.TestCase):
                         ],
                     },
                 }
-            if "2024-09-30" in url and "pageNumber=2" in url:
-                return {"success": True, "result": {"pages": 2, "data": []}}
             return {"success": False, "code": 9201, "result": None}
 
         # 1) 验证旧版 13 列 SQLite financials 表经 _setup 幂等补齐 3 列
@@ -1027,3 +1348,51 @@ class HistoryTests(unittest.TestCase):
             self.assertAlmostEqual(d[0], 15.2, places=4)
             self.assertAlmostEqual(d[1], 12.0, places=4)
             self.assertAlmostEqual(d[2], 65.0, places=4)
+
+    def test_wavej_eastmoney_v6_preserves_same_day_baostock_and_rejects_page1_null_data(self):
+        """J2 P1 #1 / P2 #2：v6 清理仅作用于 pub_date > ? 保留当日 BaoStock 独立值；首页 [None] 重试抛错。"""
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        h._setup(db)
+        cols = h.FINANCIAL_COLUMNS
+        fin_upsert = (
+            f"INSERT INTO financials({','.join(cols)}) VALUES({','.join('?' for _ in cols)}) "
+            "ON CONFLICT(code, stat_date, pub_date) DO UPDATE SET "
+            + ", ".join(
+                f"{col}=COALESCE(financials.{col}, excluded.{col})"
+                for col in cols if col not in ("code", "stat_date", "pub_date")
+            )
+        )
+        base = dict.fromkeys(cols)
+        db.executemany(
+            f"INSERT INTO financials({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
+            [
+                tuple({**base, "code": "sh.600000", "stat_date": "2026-09-30", "pub_date": "2026-10-29",
+                       "debt_ratio_pct": 60.0, "cfo_to_or_pct": 10.0}[k] for k in cols),
+                tuple({**base, "code": "sh.600000", "stat_date": "2026-09-30", "pub_date": "2026-11-02",
+                       "debt_ratio_pct": 50.0, "cfo_to_or_pct": None}[k] for k in cols),
+                tuple({**base, "code": "sh.600000", "stat_date": "2026-09-30", "pub_date": "2026-11-05",
+                       "debt_ratio_pct": 82.0, "cfo_to_or_pct": None}[k] for k in cols),
+            ],
+        )
+        h._upsert_eastmoney_financials(db, fin_upsert, [
+            {**base, "code": "sh.600000", "stat_date": "2026-09-30", "pub_date": "2026-10-29",
+             "debt_ratio_pct": 82.0, "cfo_to_or_pct": None},
+            {**base, "code": "sh.600000", "stat_date": "2026-09-30", "pub_date": "2026-11-02",
+             "debt_ratio_pct": None, "cfo_to_or_pct": -5.0},
+        ])
+        got = db.execute(
+            "SELECT pub_date, debt_ratio_pct, cfo_to_or_pct FROM financials ORDER BY pub_date"
+        ).fetchall()
+        self.assertEqual(got, [
+            ("2026-10-29", 60.0, 10.0),
+            ("2026-11-02", 50.0, -5.0),
+            ("2026-11-05", None, -5.0 if False else None),
+        ])
+        with (
+            patch.object(h, "_eastmoney_get_json", return_value={"success": True, "result": {"pages": 1, "data": [None]}}) as gj,
+            patch.object(h.py_time, "sleep"),
+        ):
+            with self.assertRaises(h.bs_source.DataUnavailable):
+                h._eastmoney_financial_page("http://example.invalid", "F10", "2026-09-30", 1)
+            self.assertEqual(gj.call_count, 3)

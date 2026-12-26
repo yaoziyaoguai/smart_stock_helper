@@ -24,6 +24,7 @@ import personal_records
 import db_backend
 import llm_provider
 import research_history
+import workbench_v2
 
 # 按外键依赖顺序排列，确保迁移无约束冲突。
 PUBLIC_SHARED_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
@@ -72,7 +73,14 @@ PERSONAL_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("v2_trade_plans", ("id", "plan_date", "target_date", "price_basis_date", "source_snapshot_id", "code", "name", "direction", "trigger_price", "stop_price", "quantity", "rationale", "linked_order_id", "outcome_status", "outcome_note", "verification_json", "created_at"), "id"),
     ("v2_ai_cache", ("cache_key", "trade_date", "model", "source", "content", "created_at"), "cache_key"),
     ("v2_conditional_orders", ("id", "code", "name", "side", "cond_type", "oco_group_id", "parent_order_id", "source_snapshot_id", "trigger_price", "trail_pct", "extreme_price", "last_ratchet_date", "attached_stop_price", "order_price_mode", "quantity", "linked_plan_id", "triggered_order_id", "status", "expire_date", "note", "trigger_note", "created_at", "updated_at"), "id"),
-    ("v2_corp_actions_applied", ("scope_key", "code", "name", "ex_date", "bonus_per_10", "cash_per_10", "pre_qty", "post_qty", "cash_credited", "plan_text", "applied_at", "record_date", "pay_date", "entitled_qty", "cash_confirmation_source", "cash_confirmed_at", "cash_posted_at", "cash_fill_sequence", "cash_cost_reduction_cents", "share_listing_date", "share_record_date", "bonus_entitled_qty", "bonus_status", "bonus_posted_at"), "scope_key, code, ex_date"),
+    ("v2_corp_actions_applied", getattr(workbench_v2, "CORP_ACTIONS_APPLIED_COLUMNS", (
+        "scope_key", "code", "name", "ex_date", "bonus_per_10", "cash_per_10", "pre_qty", "post_qty",
+        "cash_credited", "plan_text", "applied_at", "record_date", "pay_date", "entitled_qty",
+        "cash_confirmation_source", "cash_confirmed_at", "cash_posted_at", "cash_fill_sequence",
+        "cash_cost_reduction_cents", "share_listing_date", "share_record_date", "bonus_entitled_qty",
+        "bonus_status", "bonus_posted_at", "bonus_cost_basis", "bonus_highest_price", "bonus_stop_price",
+        "bonus_opened_date",
+    )), "scope_key, code, ex_date"),
     ("v2_alert_settings", ("id", "enabled", "channel_type", "webhook_url", "secret_token", "notify_order_fill", "notify_cond_trigger", "notify_price_alert", "notify_stop_warning", "notify_quant_rebalance", "updated_at"), "id"),
     ("v2_alert_logs", ("id", "dedup_key", "category", "title", "body", "status", "error_msg", "created_at", "target_hash", "event_key", "attempts", "attempted_at", "lease_until", "next_attempt_at", "expires_at", "attempt_history", "read_at", "handled_at"), "id"),
     ("v2_job_health", ("job", "checked_at", "status", "requested", "valid", "missing", "consecutive_misses", "last_success_at", "reason"), "job"),
@@ -111,7 +119,7 @@ UPSERT_SEED_TABLES = frozenset({"auto_ledgers", "manual_account", "v2_account", 
 
 V2_ACCOUNT_TABLES = (
     "v2_account", "v2_positions", "v2_position_events", "v2_orders", "v2_equity_curve",
-    "v2_corp_actions_applied", "v2_trade_plans", "v2_conditional_orders",
+    "v2_trade_plans", "v2_conditional_orders",
 )
 
 SERIAL_TABLES: dict[str, tuple[str, ...]] = {
@@ -129,6 +137,66 @@ def _sqlite_has_table(conn: sqlite3.Connection, table: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
 
+def _quant_id_map(dst, schema: str, table: str, columns: tuple[str, ...], rows: list[list]) -> dict[int, int]:
+    # 已有舱可能和源舱同号。重跑时按创建信息识别已迁入的舱，不依赖会变化的现金和状态。
+    keys = {
+        "v2_quant_bots": ("name", "strategy_id", "pool", "initial_cash", "params_json", "started_date",
+                          "created_at", "execution_version"),
+        "v2_quant_orders": columns[1:],
+        "v2_quant_signals": ("bot_id", "signal_date", "version", "code", "side", "seq"),
+    }[table]
+    fields = [c for c in keys if c in columns]
+    indexes = [columns.index(c) for c in fields]
+    source = {r[0]: tuple(r[i] for i in indexes) for r in rows}
+    dst.execute(f"LOCK TABLE {schema}.{table} IN SHARE ROW EXCLUSIVE MODE")
+    select_cols = ", ".join(("id", *fields))
+    existing = {r[0]: tuple(r[1:]) for r in dst.execute(
+        f"SELECT {select_cols} FROM {schema}.{table} ORDER BY id DESC"
+    )}
+    # 先匹配目标中已有同业务键记录（同号优先，再复用异号），剩余新记录才尝试保留原号或分配新号。
+    mapping = {i: i for i, key in source.items() if i in existing and existing[i] == key}
+    available: dict[tuple, list[int]] = {}
+    for i, key in existing.items():
+        if i not in mapping:
+            available.setdefault(key, []).append(i)
+    used = set(existing)
+    next_id = max(max(source), max(existing, default=0)) + 1
+    for i in sorted(source.keys() - mapping.keys()):
+        matches = available.get(source[i])
+        if matches:
+            mapping[i] = matches.pop()
+        elif i not in used:
+            mapping[i] = i
+            used.add(i)
+        else:
+            mapping[i] = next_id
+            used.add(next_id)
+            next_id += 1
+    return mapping
+
+
+def _remap_quant_rows(dst, schema, table, columns, rows, quant_ids):
+    def remap(field, parent):
+        if field not in columns:
+            return
+        idx = columns.index(field)
+        ids = quant_ids.get(parent, {})
+        for row in rows:
+            old_id = row[idx]
+            if old_id is not None:
+                if old_id not in ids:
+                    raise ValueError(f"{table}.{field}={old_id} 缺少对应的源记录 {parent}")
+                row[idx] = ids[old_id]
+
+    # 先换算外键，再按目标舱识别订单和信号。前身舱需要本表的完整映射。
+    remap("bot_id", "v2_quant_bots")
+    remap("order_id", "v2_quant_orders")
+    if "id" in columns:
+        quant_ids[table] = _quant_id_map(dst, schema, table, columns, rows)
+        remap("id", table)
+        remap("predecessor_id", table)
+
+
 def _copy_table(
     src: sqlite3.Connection,
     dst: db_backend.PgConnection,
@@ -137,6 +205,8 @@ def _copy_table(
     table: str,
     columns: tuple[str, ...],
     conflict_cols: str | None,
+    quant_ids: dict[str, dict[int, int]] | None = None,
+    preserve_manual_actions: bool = False,
 ) -> int:
     if not _sqlite_has_table(src, table):
         return 0
@@ -145,7 +215,31 @@ def _copy_table(
     if not eff_cols:
         return 0
     col_sql = ", ".join(_quote_col(c) for c in eff_cols)
-    rows = [tuple(r) for r in src.execute(f"SELECT {col_sql} FROM {table}")]
+    select = f"SELECT {col_sql} FROM {table}"
+    if quant_ids is not None and table == "v2_corp_actions_applied":
+        # 手动账本与自动舱共用权益表：始终按舱号映射重映射 bot:*，仅在保留目标手动账本时跳过非 bot:* 记录。
+        bot_id_map = quant_ids.get("v2_quant_bots", {})
+        query = select + " WHERE scope_key LIKE 'bot:%'" if preserve_manual_actions else select
+        rows = []
+        for scope, *values in src.execute(query):
+            if isinstance(scope, str) and scope.startswith("bot:"):
+                raw_id = scope.removeprefix("bot:")
+                old_id = int(raw_id) if raw_id.isdigit() else None
+                if old_id is not None and scope == f"bot:{old_id}" and old_id in bot_id_map:
+                    rows.append((f"bot:{bot_id_map[old_id]}", *values))
+                elif not preserve_manual_actions and not bot_id_map:
+                    # 源库无 v2_quant_bots 行时（如单表迁移测试）保留原 scope_key。
+                    rows.append((scope, *values))
+                else:
+                    raise ValueError(f"权益记录缺少对应的源自动舱：{scope}")
+            else:
+                rows.append((scope, *values))
+    elif quant_ids is not None and table.startswith("v2_quant_"):
+        rows = [list(r) for r in src.execute(select)]
+        if rows:
+            _remap_quant_rows(dst, schema, table, eff_cols, rows, quant_ids)
+    else:
+        rows = [tuple(r) for r in src.execute(select)]
     if not rows:
         return 0
 
@@ -279,10 +373,15 @@ def migrate(
                             preserved_tables = V2_ACCOUNT_TABLES
                             report["v2_account_ledger"] = "target_preserved"
 
-                    for table, cols, conflict in PERSONAL_TABLES:
+                    # 目标即便未动手动账本也可能已存在自动舱，始终启用舱号重映射并延后迁移混合权益表。
+                    quant_ids: dict[str, dict[int, int]] = {}
+                    personal_tables = sorted(PERSONAL_TABLES, key=lambda spec: spec[0] == "v2_corp_actions_applied")
+                    for table, cols, conflict in personal_tables:
                         count = 0
                         if table not in preserved_tables:
-                            count = _copy_table(src, pg, schema=target_schema, table=table, columns=cols, conflict_cols=conflict)
+                            count = _copy_table(src, pg, schema=target_schema, table=table, columns=cols,
+                                                conflict_cols=conflict, quant_ids=quant_ids,
+                                                preserve_manual_actions=bool(preserved_tables))
                         pg_count = int(pg.execute(f"SELECT COUNT(*) FROM {target_schema}.{table}").fetchone()[0])
                         if pg_count < count:
                             raise RuntimeError(f"表 {target_schema}.{table} 迁移行数不足：{pg_count} < {count}")

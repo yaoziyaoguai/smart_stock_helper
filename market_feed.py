@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 from concurrent.futures import CancelledError
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import date, datetime, time as day_time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import functools
@@ -213,7 +214,7 @@ def calc_price_limits(
     day: str | None = None,
 ) -> tuple[float | None, float | None]:
     """按交易所四舍五入（ROUND_HALF_UP）与最小报价单位（ETF 0.001 / 股票 0.01）计算涨跌停价。"""
-    if prev_close is None or not math.isfinite(prev_close) or prev_close <= 0.0:
+    if prev_close is None or isinstance(prev_close, bool) or not 0 < prev_close <= 1e7:
         return None, None
     return _calc_limits_cached(
         prev_close,
@@ -328,10 +329,13 @@ def _from_em_secucode(secucode: str) -> str | None:
 
 
 def _num(val) -> float | None:
-    if val is None or val == "" or val == "-":
+    if val is None or isinstance(val, bool) or val == "" or val == "-":
         return None
     if isinstance(val, (int, float)):
-        f = float(val)
+        try:
+            f = float(val)
+        except OverflowError:
+            return None
         return None if (math.isnan(f) or math.isinf(f)) else f
     if isinstance(val, str):
         s = val.strip()
@@ -420,6 +424,9 @@ class _DaemonFuture:
         if self._exc is not None:
             raise self._exc
         return self._result
+
+
+_FLIGHT_LOCAL = threading.local()
 
 
 class _DaemonThreadPoolExecutor:
@@ -527,12 +534,16 @@ _IO_EXECUTOR = _DaemonThreadPoolExecutor(max_workers=24, thread_name_prefix="gua
 
 
 class _SingleFlight:
-    __slots__ = ("event", "value", "error")
+    __slots__ = ("event", "value", "error", "started", "loader", "ttl_resolver", "start_epoch")
 
-    def __init__(self) -> None:
+    def __init__(self, loader=None, ttl_resolver=None, *, start_epoch: int, started: bool = False) -> None:
         self.event = threading.Event()
         self.value: object = None
         self.error: BaseException | None = None
+        self.started = started
+        self.loader = loader
+        self.ttl_resolver = ttl_resolver
+        self.start_epoch = start_epoch
 
 
 class _TTLCache:
@@ -545,6 +556,13 @@ class _TTLCache:
         self._max_entries = max_entries
         self._data: dict[str, tuple[float, float, object]] = {}
         self._inflight: dict[str, _SingleFlight] = {}
+        self._gen = 0
+        self._pending_gen: dict[str, int] = {}
+        self._epoch: int = 0
+        self._clear_epoch: int = 0
+        self._key_inv_epoch: dict[str, int] = {}
+        self._prefix_inv_epoch: dict[str, int] = {}
+        self._on_invalidate = None
 
     def get(self, key: str):
         now_t = self._time()
@@ -573,94 +591,247 @@ class _TTLCache:
             self._data.pop(key, None)
             return "miss", None
 
+    def _put_locked(self, key: str, value: object, ttl: float, now: float, stale_ttl: float | None = None) -> None:
+        if self._max_entries <= 0:
+            return
+        window = max(ttl, stale_ttl) if stale_ttl is not None and stale_ttl > 0.0 else ttl
+        entry = (now + ttl, now + window, value)
+        if len(self._data) >= self._max_entries and key not in self._data:
+            expired = [k for k, v in self._data.items() if now >= v[1]]
+            for k in expired:
+                self._data.pop(k)
+            while len(self._data) >= self._max_entries:
+                oldest = next(iter(self._data))
+                self._data.pop(oldest)
+                self._pending_gen.pop(oldest, None)
+        self._data[key] = entry
+
+    def snapshot_epoch(self) -> int:
+        with self._lock:
+            return self._epoch
+
+    def _flight_epoch(self) -> int | None:
+        # 行情与收益缓存各有独立的代次，不能跨缓存比较。
+        if getattr(_FLIGHT_LOCAL, "cache", None) is self:
+            return _FLIGHT_LOCAL.start_epoch
+        return None
+
+    def _is_invalidated_since(self, key: str, start_epoch: int) -> bool:
+        # 调用方持锁，判断和登记写权或回写必须原子完成。
+        if self._epoch == start_epoch:
+            return False
+        return (
+            self._clear_epoch > start_epoch
+            or self._key_inv_epoch.get(key, 0) > start_epoch
+            or any(epoch > start_epoch and key.startswith(prefix)
+                   for prefix, epoch in self._prefix_inv_epoch.items())
+        )
+
+    def _invalidate_key_locked(self, key: str) -> None:
+        self._gen += 1
+        self._epoch += 1
+        self._key_inv_epoch.pop(key, None)
+        self._key_inv_epoch[key] = self._epoch
+        if len(self._key_inv_epoch) > 4096:
+            # 丢弃历史后，无法再证明更早的任务有效，保守拒绝其回写。
+            oldest = next(iter(self._key_inv_epoch))
+            self._clear_epoch = max(self._clear_epoch, self._key_inv_epoch.pop(oldest))
+        self._pending_gen.pop(key, None)
+        self._inflight.pop(key, None)
+        if key.startswith("q:"):
+            symbol = key[2:]
+            for batch in tuple(self._inflight):
+                if batch.startswith("bq:") and symbol in batch[3:].split(","):
+                    del self._inflight[batch]
+
     def set(self, key: str, value: object, ttl: float, stale_ttl: float | None = None, *, should_replace=None) -> None:
         now_t = self._time()
-        fresh_exp = now_t + ttl
-        stale_exp = (now_t + max(ttl, stale_ttl)) if (stale_ttl is not None and stale_ttl > 0.0) else fresh_exp
         with self._lock:
             if should_replace is not None:
                 hit = self._data.get(key)
                 if hit is not None and now_t < hit[0] and not should_replace(hit[2]):
                     return
-            if len(self._data) >= self._max_entries and key not in self._data:
-                expired = [k for k, v in self._data.items() if now_t >= v[1]]
-                for k in expired:
-                    self._data.pop(k, None)
-                while len(self._data) >= self._max_entries:
-                    self._data.pop(next(iter(self._data)), None)
-            self._data[key] = (fresh_exp, stale_exp, value)
+            self._invalidate_key_locked(key)
+            self._put_locked(key, value, ttl, now_t, stale_ttl)
+
+    def capture_gen(self, key: str, *, start_epoch: int | None = None) -> int:
+        # 新请求取得该键的写权，显式写入或驱逐会撤销它，即使键还没有缓存值。
+        if start_epoch is None:
+            start_epoch = self._flight_epoch()
+        with self._lock:
+            self._gen += 1
+            # 失效任务仍可向旧等待者返回结果，但不能抢走新请求的写权。
+            if start_epoch is None or not self._is_invalidated_since(key, start_epoch):
+                self._pending_gen[key] = self._gen
+            return self._gen
+
+    @contextmanager
+    def pending_writes(self, keys, *, start_epoch: int | None = None):
+        # 只保留在途请求的代次。缺报、加载异常或驱逐后也不积累历史键。
+        versions = {key: self.capture_gen(key, start_epoch=start_epoch) for key in keys}
+        try:
+            yield versions
+        finally:
+            with self._lock:
+                for key, version in versions.items():
+                    if self._pending_gen.get(key) == version:
+                        del self._pending_gen[key]
+
+    def set_if_gen(self, key: str, value: object, ttl: float, expected_gen: int, stale_ttl: float | None = None) -> bool:
+        return self.set_since_epoch(key, value, ttl, self._flight_epoch(), stale_ttl, expected_gen=expected_gen)
+
+    def set_since_epoch(self, key: str, value: object, ttl: float, start_epoch: int | None,
+                        stale_ttl: float | None = None, *, expected_gen: int | None = None) -> bool:
+        now = self._time()
+        with self._lock:
+            if self._max_entries <= 0 or (expected_gen is not None and self._pending_gen.get(key) != expected_gen):
+                return False
+            if start_epoch is not None and self._is_invalidated_since(key, start_epoch):
+                return False
+            # 同一批可能重复返回同一标的，写权由 pending_writes 退出时统一释放。
+            self._put_locked(key, value, ttl, now, stale_ttl)
+            return True
 
     def delete(self, key: str) -> None:
         with self._lock:
+            self._invalidate_key_locked(key)
             self._data.pop(key, None)
+            if self._on_invalidate is not None:
+                self._on_invalidate((key,))
+
+    def delete_prefixes(self, prefixes: tuple[str, ...]) -> None:
+        with self._lock:
+            self._gen += 1
+            self._epoch += 1
+            for prefix in prefixes:
+                self._prefix_inv_epoch.pop(prefix, None)
+                self._prefix_inv_epoch[prefix] = self._epoch
+                if len(self._prefix_inv_epoch) > 4096:
+                    oldest_p = next(iter(self._prefix_inv_epoch))
+                    self._clear_epoch = max(self._clear_epoch, self._prefix_inv_epoch.pop(oldest_p))
+            if any("q:".startswith(p) or p.startswith("q:") for p in prefixes):
+                for batch in tuple(self._inflight):
+                    if batch.startswith("bq:"):
+                        del self._inflight[batch]
+            for mapping in (self._data, self._inflight, self._pending_gen):
+                for key in tuple(mapping):
+                    if key.startswith(prefixes):
+                        mapping.pop(key)
+            if self._on_invalidate is not None:
+                self._on_invalidate(prefixes)
 
     def clear(self) -> None:
         with self._lock:
+            self._gen += 1
+            self._epoch += 1
+            self._clear_epoch = self._epoch
+            self._key_inv_epoch.clear()
+            self._prefix_inv_epoch.clear()
+            self._pending_gen.clear()
             self._data.clear()
+            self._inflight.clear()
+            if self._on_invalidate is not None:
+                self._on_invalidate(("",))
 
-    def singleflight(self, key: str, loader):
+    def _finish_flight(self, key: str, flight: _SingleFlight, *, value=None, error=None, entry=None) -> None:
         with self._lock:
-            flight = self._inflight.get(key)
-            if flight is not None:
-                is_leader = False
-            else:
-                flight = _SingleFlight()
-                self._inflight[key] = flight
-                is_leader = True
+            # 驱逐前的等待者仍需收到结果，但旧任务不能回写缓存或移除同键的新任务。
+            if self._inflight.get(key) is flight:
+                if entry is not None and not self._is_invalidated_since(key, flight.start_epoch):
+                    self._pending_gen.pop(key, None)
+                    self._put_locked(key, value, *entry)
+                del self._inflight[key]
+            flight.value = value
+            flight.error = error
+            flight.event.set()
 
-        if not is_leader:
-            flight.event.wait()
-            if flight.error is not None:
-                raise flight.error
-            return flight.value
+    def _run_flight(self, key: str, flight: _SingleFlight, loader, ttl_resolver=None):
+        previous_cache = getattr(_FLIGHT_LOCAL, "cache", None)
+        previous_epoch = getattr(_FLIGHT_LOCAL, "start_epoch", None)
+        try:
+            _FLIGHT_LOCAL.cache = self
+            _FLIGHT_LOCAL.start_epoch = flight.start_epoch
+            try:
+                loaded = loader()
+            finally:
+                _FLIGHT_LOCAL.cache = previous_cache
+                _FLIGHT_LOCAL.start_epoch = previous_epoch
+            entry = None
+            if ttl_resolver is not None:
+                write_t = self._time()
+                f_ttl, s_ttl = ttl_resolver(loaded)
+                entry = (f_ttl, write_t, s_ttl)
+            self._finish_flight(key, flight, value=loaded, entry=entry)
+        except BaseException as exc:
+            self._finish_flight(key, flight, error=exc)
+            raise
+        return loaded
+
+    def _claim_flight(self, flight: _SingleFlight) -> bool:
+        with self._lock:
+            if flight.started:
+                return False
+            flight.started = True
+            return True
+
+    def _wait_flight(self, key: str, flight: _SingleFlight):
+        # 任一等待者均可接管排队任务，避免 SWR 与 IO 两个满载的池互等。
+        if self._claim_flight(flight):
+            return self._run_flight(key, flight, flight.loader, flight.ttl_resolver)
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.value
+
+    def _submit_refresh(self, key: str, flight: _SingleFlight, loader, ttl_resolver=None) -> None:
+        def _bg_task() -> None:
+            if not self._claim_flight(flight):
+                return
+            try:
+                self._run_flight(key, flight, loader, ttl_resolver)
+            except (MarketDataError, HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError, json.JSONDecodeError):
+                # 异常已传给同批等待者，后台失败时保留原有缓存。
+                return
 
         try:
-            loaded = loader()
+            submitted = self._bg.submit_bg(_bg_task)
         except BaseException as exc:
-            with self._lock:
-                flight.error = exc
-                self._inflight.pop(key, None)
-                flight.event.set()
+            if self._claim_flight(flight):
+                self._finish_flight(key, flight, error=exc)
             raise
+        if not submitted and self._claim_flight(flight):
+            message = "后台重验队列繁忙" if ttl_resolver is not None else "后台刷新队列繁忙"
+            self._finish_flight(key, flight, error=MarketDataError(message))
 
+    def singleflight(self, key: str, loader, *, executor=None):
         with self._lock:
-            flight.value = loaded
-            self._inflight.pop(key, None)
-            flight.event.set()
-        return loaded
+            flight = self._inflight.get(key)
+            is_leader = flight is None
+            if flight is None:
+                flight = _SingleFlight(loader, start_epoch=self._epoch, started=executor is None)
+                self._inflight[key] = flight
+
+        # 冷请求的尾批也先登记再排入 IO 池，排队期间可被驱逐或接管。
+        if executor is not None:
+            try:
+                return executor.submit(self._wait_flight, key, flight)
+            except BaseException as exc:
+                if is_leader and self._claim_flight(flight):
+                    self._finish_flight(key, flight, error=exc)
+                raise
+        if not is_leader:
+            return self._wait_flight(key, flight)
+
+        return self._run_flight(key, flight, loader)
 
     def refresh_async(self, key: str, loader) -> None:
         with self._lock:
             if key in self._inflight:
                 return
-            flight = _SingleFlight()
+            flight = _SingleFlight(loader, start_epoch=self._epoch)
             self._inflight[key] = flight
 
-        def _bg_task() -> None:
-            try:
-                loaded = loader()
-            except (MarketDataError, HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError, json.JSONDecodeError) as exc:
-                with self._lock:
-                    flight.error = exc
-                    self._inflight.pop(key, None)
-                    flight.event.set()
-                return
-            except BaseException as exc:
-                with self._lock:
-                    flight.error = exc
-                    self._inflight.pop(key, None)
-                    flight.event.set()
-                raise
-            with self._lock:
-                flight.value = loaded
-                self._inflight.pop(key, None)
-                flight.event.set()
-
-        if not self._bg.submit_bg(_bg_task):
-            with self._lock:
-                flight.error = MarketDataError("后台刷新队列繁忙")
-                self._inflight.pop(key, None)
-                flight.event.set()
+        self._submit_refresh(key, flight, loader)
 
     def get_or_load(
         self,
@@ -672,6 +843,7 @@ class _TTLCache:
         ttl_resolver=None,
     ):
         eff_stale = stale_ttl if stale_ttl is not None else max(fresh_ttl * 6.0, 30.0)
+        resolve = ttl_resolver if ttl_resolver is not None else lambda _: (fresh_ttl, eff_stale)
         now_t = self._time()
         bg_flight: _SingleFlight | None = None
         sync_flight: _SingleFlight | None = None
@@ -679,7 +851,10 @@ class _TTLCache:
         stale_value: object = None
         has_stale = False
 
+        parent_epoch = self._flight_epoch()
         with self._lock:
+            # 外层图表排队期间若日线已被驱逐，旧调用只能读取结果，不能重新登记日线刷新。
+            invalidated = parent_epoch is not None and self._is_invalidated_since(key, parent_epoch)
             hit = self._data.get(key)
             if hit is not None:
                 fresh_exp, stale_exp, cached_val = hit
@@ -688,8 +863,8 @@ class _TTLCache:
                 if now_t < stale_exp:
                     stale_value = cached_val
                     has_stale = True
-                    if key not in self._inflight:
-                        bg_flight = _SingleFlight()
+                    if not invalidated and key not in self._inflight:
+                        bg_flight = _SingleFlight(loader, resolve, start_epoch=self._epoch)
                         self._inflight[key] = bg_flight
                 else:
                     self._data.pop(key, None)
@@ -699,70 +874,22 @@ class _TTLCache:
                 if existing is not None:
                     sync_flight = existing
                     is_leader = False
-                else:
-                    sync_flight = _SingleFlight()
+                elif not invalidated:
+                    sync_flight = _SingleFlight(loader, resolve, start_epoch=self._epoch, started=True)
                     self._inflight[key] = sync_flight
                     is_leader = True
 
         if has_stale:
             if bg_flight is not None:
-                def _bg_revalidate() -> None:
-                    assert bg_flight is not None
-                    try:
-                        loaded = loader()
-                    except (MarketDataError, HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError, json.JSONDecodeError) as exc:
-                        with self._lock:
-                            bg_flight.error = exc
-                            self._inflight.pop(key, None)
-                            bg_flight.event.set()
-                        return
-                    except BaseException as exc:
-                        with self._lock:
-                            bg_flight.error = exc
-                            self._inflight.pop(key, None)
-                            bg_flight.event.set()
-                        raise
-                    write_t = self._time()
-                    f_ttl, s_ttl = ttl_resolver(loaded) if ttl_resolver is not None else (fresh_ttl, eff_stale)
-                    s_win = max(f_ttl, s_ttl) if s_ttl > 0.0 else f_ttl
-                    with self._lock:
-                        self._data[key] = (write_t + f_ttl, write_t + s_win, loaded)
-                        bg_flight.value = loaded
-                        self._inflight.pop(key, None)
-                        bg_flight.event.set()
-
-                if not self._bg.submit_bg(_bg_revalidate):
-                    with self._lock:
-                        bg_flight.error = MarketDataError("后台重验队列繁忙")
-                        self._inflight.pop(key, None)
-                        bg_flight.event.set()
+                self._submit_refresh(key, bg_flight, loader, resolve)
             return stale_value
 
-        assert sync_flight is not None
+        if sync_flight is None:
+            return loader()
         if not is_leader:
-            sync_flight.event.wait()
-            if sync_flight.error is not None:
-                raise sync_flight.error
-            return sync_flight.value
+            return self._wait_flight(key, sync_flight)
 
-        try:
-            loaded = loader()
-        except BaseException as exc:
-            with self._lock:
-                sync_flight.error = exc
-                self._inflight.pop(key, None)
-                sync_flight.event.set()
-            raise
-
-        write_t = self._time()
-        f_ttl, s_ttl = ttl_resolver(loaded) if ttl_resolver is not None else (fresh_ttl, eff_stale)
-        s_win = max(f_ttl, s_ttl) if s_ttl > 0.0 else f_ttl
-        with self._lock:
-            self._data[key] = (write_t + f_ttl, write_t + s_win, loaded)
-            sync_flight.value = loaded
-            self._inflight.pop(key, None)
-            sync_flight.event.set()
-        return loaded
+        return self._run_flight(key, sync_flight, loader, resolve)
 
 
 _SSL_LOCK = threading.Lock()
@@ -1093,11 +1220,124 @@ def _em_quote_stamp(value) -> str | None:
     return _shanghai_stamp(datetime.fromtimestamp(seconds, SHANGHAI))
 
 
-def _open_tradable(raw_open: float | None, quote_at: str) -> bool | None:
+def _open_tradable(raw_open: float | None, quote_at: str | None) -> bool | None:
     # 双源均直接提供未复权今开；有开盘记录才可核算。缺值不证明停牌，日累计量也不证明开盘可交易。
-    if quote_at[11:] >= '09:30:00' and raw_open is not None and raw_open > 0:
+    if quote_at and quote_at[11:] >= '09:30:00' and raw_open is not None and raw_open > 0:
         return True
     return None
+
+
+def _validate_open_price(
+    raw_open: object, prev_close: float | None, lim_dn: float | None, lim_up: float | None,
+    quote_at: str | None, *, require_prev_close: bool = True,
+) -> tuple[float | None, bool | None]:
+    # 今开只能用开盘时已有的价格边界核验，不能依赖随后产生的盘口和成交量。
+    open_p = _num(raw_open)
+    if open_p is None or not 0 < open_p <= 1e7:
+        return None, None
+    if require_prev_close and (prev_close is None or not 0 < prev_close <= 1e7):
+        return None, None
+    if lim_dn is not None and lim_up is not None and 0 < lim_dn <= lim_up:
+        if not lim_dn - 1e-6 <= open_p <= lim_up + 1e-6:
+            return None, None
+    return open_p, _open_tradable(open_p, quote_at)
+
+
+def _quote_limits(
+    code: str, prev_close: float | None, is_st: bool, day: str,
+    lim_dn: float | None, lim_up: float | None,
+) -> tuple[float | None, float | None]:
+    if lim_dn is not None and lim_up is not None and 0 < lim_dn <= lim_up:
+        return lim_dn, lim_up
+    calc_dn, calc_up = calc_price_limits(code, prev_close, is_st=is_st, day=day)
+    if lim_dn is None or lim_dn <= 0:
+        lim_dn = calc_dn
+    if lim_up is None or lim_up <= 0:
+        lim_up = calc_up
+    if lim_dn is not None and lim_up is not None and lim_dn > lim_up:
+        return calc_dn, calc_up
+    return lim_dn, lim_up
+
+
+def _validate_parsed_quote(
+    raw_price: object, prev_close: float | None, high_p: float | None, low_p: float | None,
+    lim_dn: float | None, lim_up: float | None, *, has_trades: bool, require_prev_close: bool = True,
+    volume_unknown: bool = False,
+) -> dict:
+    # _num 会将非有限数也转为 None，只有源端明确缺报时才允许用昨收展示。
+    missing = raw_price is None or (isinstance(raw_price, str) and raw_price.strip() in ("", "-"))
+    price = _num(raw_price)
+    lower, upper = 0.0, 1e7
+    if lim_dn is not None and lim_up is not None and 0 < lim_dn <= lim_up:
+        lower, upper = lim_dn - 1e-6, lim_up + 1e-6
+
+    def _valid(p: float | None) -> bool:
+        return p is not None and 0 < p <= 1e7 and lower <= p <= upper
+
+    # 清洗越界极值前先保留原始报价中的矛盾，避免丢失倒置或倒挂证据。
+    inverted_hl = high_p is not None and low_p is not None and high_p < low_p - 1e-6
+    price_outside_hl = (
+        (high_p is not None and price is not None and high_p < price - 1e-6)
+        or (low_p is not None and price is not None and low_p > price + 1e-6)
+    )
+    if inverted_hl or not _valid(high_p):
+        high_p = None
+    if inverted_hl or not _valid(low_p):
+        low_p = None
+
+    valid_prev = prev_close is not None and 0 < prev_close <= 1e7
+    bad_prev = require_prev_close and not valid_prev
+    if price is None:
+        corrupt = inverted_hl or not missing or (prev_close is not None and not valid_prev)
+    else:
+        zero_vol_mismatch = not has_trades and not volume_unknown and (
+            prev_close is None or abs(price - prev_close) > 1e-6
+        )
+        corrupt = bad_prev or inverted_hl or price_outside_hl or zero_vol_mismatch or not _valid(price)
+    return {
+        "price": (prev_close if valid_prev else None) if missing else price,
+        "price_backfilled": missing and valid_prev,
+        "corrupt_quote": corrupt,
+        "high": high_p,
+        "low": low_p,
+        "tradable": price is not None and not corrupt and has_trades,
+    }
+
+
+def _parse_quote_fields(
+    raw_price: object, prev_close: float | None, raw_high: object, raw_low: object,
+    lim_dn: float | None, lim_up: float | None, *, raw_open: object, quote_at: str | None,
+    raw_volume: object, volume_divisor: int = 1, require_prev_close: bool = True, preserve_zero_open: bool = False,
+) -> dict:
+    open_p, open_tradable = _validate_open_price(
+        raw_open, prev_close, lim_dn, lim_up, quote_at, require_prev_close=require_prev_close,
+    )
+    volume = _num(raw_volume)
+    unknown = raw_volume is None or (isinstance(raw_volume, str) and raw_volume.strip() in ("", "-"))
+    prices = _validate_parsed_quote(
+        raw_price, prev_close, _num(raw_high), _num(raw_low), lim_dn, lim_up,
+        has_trades=volume is not None and volume > 0, volume_unknown=unknown,
+        require_prev_close=require_prev_close,
+    )
+    volume_lots = None
+    if volume is not None and volume >= 0:
+        lots = volume / volume_divisor
+        # 腾讯科创板按股上报，正成交量不足半手时不能舍入成确认零量。
+        volume_lots = lots if 0 < lots <= 0.5 else round(lots)
+    elif not unknown:
+        prices["corrupt_quote"] = True
+    if (preserve_zero_open and open_p is None and prev_close is not None
+            and 0 < prev_close <= 1e7 and _num(raw_open) == 0):
+        prices["_zero_open"] = True
+    return {
+        **prices,
+        "open": open_p,
+        "open_tradable": open_tradable,
+        "volume_lots": volume_lots,
+        "volume_unknown": unknown,
+        "stale_quote": False,
+        "raw_tradable": prices["tradable"],
+    }
 
 
 def quote_is_fresh(q: dict, now: datetime, *, max_age_seconds: int = 180) -> bool:
@@ -1338,7 +1578,28 @@ _SHARED_CONS_CACHE = _TTLCache()
 _SHARED_FUNDA_CACHE = _TTLCache()
 _SHARED_RET_CACHE = _TTLCache()
 
-_FUNDA_FIELDS = ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy")
+_FUNDA_FIELDS = ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "fin_stat_date", "fin_pub_date")
+
+
+def _invalidate_returns(ret_cache: _TTLCache, prefixes: tuple[str, ...]) -> None:
+    # 同一证券各个日线窗口共享一份收益，原始键可能已过期或尚未首次写入。
+    affected = set()
+    for prefix in prefixes:
+        for kind in ("chart:", "kline:"):
+            if kind.startswith(prefix):
+                ret_cache.delete_prefixes(("ret:",))
+                return
+            if prefix.startswith(kind):
+                code, _, period = prefix[len(kind):].partition(":")
+                if "day:".startswith(period) or period.startswith("day:"):
+                    affected.add(f"ret:{code}")
+    if affected:
+        ret_cache.delete_prefixes(tuple(affected))
+
+
+def _snapshot_roe(raw_f37: object) -> dict:
+    roe = _num(raw_f37)
+    return {"roe": roe, "roe_undated": roe is not None, "fin_stat_date": None, "fin_pub_date": None}
 
 
 def _compute_bar_returns(bars: list[dict]) -> dict[str, float]:
@@ -1386,6 +1647,7 @@ class MarketFeed:
         self._enable_datacenter_funda = self._uses_default_http if enable_datacenter_funda is None else bool(enable_datacenter_funda)
         self._funda_cache = _SHARED_FUNDA_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
         self._ret_cache = _SHARED_RET_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
+        self._cache._on_invalidate = functools.partial(_invalidate_returns, self._ret_cache)
         self._sector_name_map = _QQ_SECTOR_NAME_MAP if self._uses_default_http else dict(_QQ_SECTOR_NAME_MAP)
 
     def _now(self) -> datetime:
@@ -1477,13 +1739,9 @@ class MarketFeed:
         if len(parts) < 36 or not parts[1]:
             return None
         name = parts[1].strip()
-        price = _num(parts[3])
         prev_close = _num(parts[4])
-        open_p = _num(parts[5])
         change = _num(parts[31])
         pct_change = _num(parts[32])
-        high_p = _num(parts[33])
-        low_p = _num(parts[34])
         amount_yuan = None
         if "/" in parts[35]:
             seg = parts[35].split("/")
@@ -1502,18 +1760,29 @@ class MarketFeed:
             return None
         quote_at = _shanghai_stamp(quoted)
         trade_date = quote_at[:10]
+        is_st = "ST" in name.upper() or "退" in name
+        limit_down = limit_up = None
+        if not is_index:
+            limit_down, limit_up = _quote_limits(
+                code, prev_close, is_st, trade_date,
+                _num(parts[48]) if len(parts) > 48 else None,
+                _num(parts[47]) if len(parts) > 47 else None,
+            )
+        prices = _parse_quote_fields(
+            parts[3], prev_close, parts[33], parts[34], limit_down, limit_up,
+            raw_open=parts[5], quote_at=quote_at, raw_volume=parts[6],
+            volume_divisor=100 if code.startswith("sh.68") else 1, require_prev_close=not is_index,
+        )
         if is_index:
             return {
                 "code": code,
                 "name": name,
-                "price": price,
+                **prices,
                 "change": change,
                 "pct_change": pct_change,
                 "turnover_yi": round(amount_yuan / 1e8, 2) if amount_yuan is not None else None,
                 "trade_date": trade_date,
             }
-        vol_raw = _num(parts[6])
-        volume_lots = round(vol_raw / 100.0) if (vol_raw is not None and code.startswith("sh.68")) else (round(vol_raw) if vol_raw is not None else 0)
         turnover_rate = _num(parts[38]) if len(parts) > 38 else None
         # 腾讯行情第 52 位为与东财一致的动态市盈率，短格式样本回退第 39 位
         pe_52 = _num(parts[52]) if len(parts) > 52 else None
@@ -1521,28 +1790,16 @@ class MarketFeed:
         float_mv_yi = _num(parts[44]) if len(parts) > 44 else None
         total_mv_yi = _num(parts[45]) if len(parts) > 45 else None
         pb = _num(parts[46]) if len(parts) > 46 else None
-        limit_up = _num(parts[47]) if len(parts) > 47 else None
-        limit_down = _num(parts[48]) if len(parts) > 48 else None
         vol_ratio = _num(parts[49]) if len(parts) > 49 else None
-        is_st = "ST" in name.upper() or "退" in name
-        tradable = price is not None and price > 0 and vol_raw is not None and vol_raw > 0
-        if limit_up is None or limit_down is None:
-            calc_dn, calc_up = calc_price_limits(code, prev_close, is_st=is_st, day=trade_date)
-            limit_down = limit_down if limit_down is not None else calc_dn
-            limit_up = limit_up if limit_up is not None else calc_up
         return {
             "code": code,
             "name": name,
             "board": board_name(code),
             "industry": "—",
-            "price": price,
-            "open": open_p,
-            "high": high_p,
-            "low": low_p,
+            **prices,
             "prev_close": prev_close,
             "change": change,
             "pct_change": pct_change,
-            "volume_lots": volume_lots,
             "amount_yuan": amount_yuan,
             "turnover_rate": turnover_rate,
             "volume_ratio": vol_ratio,
@@ -1551,6 +1808,8 @@ class MarketFeed:
             "pe_dynamic": pe_dyn,
             "pb": pb,
             "roe": None,
+            "fin_stat_date": None,
+            "fin_pub_date": None,
             "gross_margin": None,
             "revenue_yi": None,
             "revenue_yoy": None,
@@ -1558,8 +1817,6 @@ class MarketFeed:
             "total_mv_yi": total_mv_yi,
             "float_mv_yi": float_mv_yi,
             "is_st": is_st,
-            "tradable": tradable,
-            "open_tradable": _open_tradable(open_p, quote_at),
             "trade_date": trade_date,
             "quote_at": quote_at,
             "fetched_at": _shanghai_stamp(self._now()),
@@ -1569,9 +1826,14 @@ class MarketFeed:
     def _quote_view(self, quote: dict, *, stale: bool = False) -> dict:
         # 返回副本而非改写缓存：历史价仍可查看，逆序或过期报价不能用于触发。
         view = dict(quote)
+        # 东财批量与详情接口沿用 0 表示尚无开盘记录，仅在对外视图保留该标记。
+        if view.pop("_zero_open", False):
+            view["open"] = 0.0
         code = quote["code"]
         stamp = quote.get("quote_at")
-        if stale or stamp is None or ("fetched_at" in quote and stamp > quote["fetched_at"]):
+        view["stale_quote"] = stale or bool(quote.get("stale_quote"))
+        view.setdefault("raw_tradable", bool(quote.get("tradable", False)))
+        if view["stale_quote"] or stamp is None or ("fetched_at" in quote and stamp > quote["fetched_at"]):
             view["tradable"] = False
             view["open_tradable"] = None
             return view
@@ -1585,6 +1847,10 @@ class MarketFeed:
         return view
 
     def _fetch_quote_chunk(self, chunk: list[str]) -> dict[str, dict]:
+        with self._cache.pending_writes(f"q:{c}" for c in chunk) as versions:
+            return self._fetch_quote_sources(chunk, versions)
+
+    def _fetch_quote_sources(self, chunk: list[str], versions: dict[str, int]) -> dict[str, dict]:
         chunk_out: dict[str, dict] = {}
         try:
             secids = ",".join(_to_em_secid(c) for c in chunk)
@@ -1602,14 +1868,7 @@ class MarketFeed:
                 if canon is None:
                     continue
                 name = str(r.get("f14", "")).strip()
-                price = _num(r.get("f2"))
                 prev_c = _num(r.get("f18"))
-                if price is None and prev_c is None:
-                    continue
-                eff_p = price if price is not None else prev_c
-                vol_lots_raw = _num(r.get("f5"))
-                vol_lots = round(vol_lots_raw) if vol_lots_raw is not None else 0
-                open_p = _num(r.get("f17"))
                 total_mv = _num(r.get("f20"))
                 float_mv = _num(r.get("f21"))
                 pe_ttm = _num(r.get("f115"))
@@ -1620,23 +1879,25 @@ class MarketFeed:
                 t_date = quote_at[:10]
                 is_st = "ST" in name.upper() or "退" in name
                 lim_dn, lim_up = calc_price_limits(canon, prev_c, is_st=is_st, day=t_date)
+                prices = _parse_quote_fields(
+                    r.get("f2"), prev_c, r.get("f15"), r.get("f16"), lim_dn, lim_up,
+                    raw_open=r.get("f17"), quote_at=quote_at, raw_volume=r.get("f5"), preserve_zero_open=True,
+                )
+                if prices["price"] is None and not prices["corrupt_quote"]:
+                    continue
                 ind_raw = r.get("f100")
                 parsed = {
                     "code": canon,
                     "name": name,
                     "board": board_name(canon),
                     "industry": str(ind_raw).strip() if ind_raw not in (None, "", "-") else "—",
-                    "price": eff_p,
-                    "open": open_p,
-                    "high": _num(r.get("f15")),
-                    "low": _num(r.get("f16")),
+                    **prices,
                     "prev_close": prev_c,
                     "change": _num(r.get("f4")),
                     "pct_change": _num_or(r.get("f3"), 0.0),
                     "chg_5d": _num(r.get("f109")),
                     "chg_60d": _num(r.get("f24")),
                     "ytd_chg": _num(r.get("f25")),
-                    "volume_lots": vol_lots,
                     "amount_yuan": _num(r.get("f6")),
                     "turnover_rate": _num(r.get("f8")),
                     "volume_ratio": _num(r.get("f10")),
@@ -1644,7 +1905,7 @@ class MarketFeed:
                     "limit_down": lim_dn,
                     "pe_dynamic": pe_dyn if pe_dyn is not None else pe_ttm,
                     "pb": _num(r.get("f23")),
-                    "roe": _num(r.get("f37")),
+                    **_snapshot_roe(r.get("f37")),
                     "gross_margin": None,
                     "revenue_yi": None,
                     "revenue_yoy": None,
@@ -1652,28 +1913,37 @@ class MarketFeed:
                     "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
                     "float_mv_yi": round(float_mv / 1e8, 2) if float_mv is not None else None,
                     "is_st": is_st,
-                    "tradable": price is not None and price > 0 and vol_lots > 0,
-                    "open_tradable": _open_tradable(open_p, quote_at),
                     "trade_date": t_date,
                     "quote_at": quote_at,
                     "fetched_at": _shanghai_stamp(self._now()),
                     "source": "eastmoney",
                 }
-                self._cache.set(f"q:{canon}", parsed, ttl=4.0, stale_ttl=30.0)
+                key = f"q:{canon}"
+                self._cache.set_if_gen(key, parsed, ttl=4.0, expected_gen=versions[key], stale_ttl=30.0)
                 chunk_out[canon] = parsed
         except MarketDataError:
-            return self._fetch_tencent_chunk(chunk)
+            return self._fetch_tencent_chunk(chunk, versions=versions)
         missing = [c for c in chunk if c not in chunk_out]
         if missing:
             try:
-                chunk_out.update(self._fetch_tencent_chunk(missing))
+                chunk_out.update(self._fetch_tencent_chunk(missing, versions=versions))
             except MarketDataError:
                 if not chunk_out:
                     raise
                 # 一个分支失败只标记它缺报的代码，其他代码仍有可用的主源证据。
         return chunk_out
 
-    def _fetch_tencent_chunk(self, chunk: list[str]) -> dict[str, dict]:
+    def _fetch_tencent_chunk(self, chunk: list[str], *, versions: dict[str, int] | None = None) -> dict[str, dict]:
+        # 主源请求期间如已发生驱逐，切换到备用源时仍须使用原批次的代次。
+        guard = nullcontext(versions) if versions is not None else self._cache.pending_writes(f"q:{c}" for c in chunk)
+        with guard as generations:
+            quotes = self._load_tencent_quotes(chunk)
+            for canon, parsed in quotes.items():
+                key = f"q:{canon}"
+                self._cache.set_if_gen(key, parsed, ttl=4.0, expected_gen=generations[key], stale_ttl=30.0)
+            return quotes
+
+    def _load_tencent_quotes(self, chunk: list[str]) -> dict[str, dict]:
         chunk_out: dict[str, dict] = {}
         q_str = ",".join(_to_qq_symbol(c) for c in chunk)
         raw = self._http_get(f"https://qt.gtimg.cn/q={q_str}", timeout=6.0)
@@ -1694,8 +1964,6 @@ class MarketFeed:
                 chunk_out[canon] = parsed
         if chunk_out:
             self._enrich_items_meta(list(chunk_out.values()), fetch_funda=self._enable_datacenter_funda)
-            for canon, parsed in chunk_out.items():
-                self._cache.set(f"q:{canon}", parsed, ttl=4.0, stale_ttl=30.0)
         return chunk_out
 
     def cached_quotes(self, codes):
@@ -1739,10 +2007,11 @@ class MarketFeed:
             return results
 
         chunks = [missing[i : i + 55] for i in range(0, len(missing), 55)]
-        def fetch(chunk):
-            return self._cache.singleflight(f"bq:{','.join(chunk)}", lambda: self._fetch_quote_chunk(chunk))
+        def fetch(chunk, *, executor=None):
+            return self._cache.singleflight(f"bq:{','.join(chunk)}", lambda: self._fetch_quote_chunk(chunk),
+                                            executor=executor)
 
-        tail_futs = [_IO_EXECUTOR.submit(fetch, ch) for ch in chunks[1:]]
+        tail_futs = [fetch(ch, executor=_IO_EXECUTOR) for ch in chunks[1:]]
         failure = None
         for future in [None, *tail_futs]:
             try:
@@ -2031,7 +2300,7 @@ class MarketFeed:
         url = (
             "https://datacenter-web.eastmoney.com/api/data/v1/get?"
             "reportName=RPT_LICO_FN_CPD"
-            "&columns=SECUCODE,WEIGHTAVG_ROE,XSMLL,YSTZ,SJLTZ,BOARD_NAME"
+            "&columns=SECUCODE,WEIGHTAVG_ROE,XSMLL,YSTZ,SJLTZ,BOARD_NAME,REPORTDATE,NOTICE_DATE,UPDATE_DATE"
             f"&filter={quote(filter_expr, safe='()=')}"
             f"&pageSize={max(80, len(chunk) + 10)}"
         )
@@ -2050,6 +2319,8 @@ class MarketFeed:
             raw_b = r.get("BOARD_NAME")
             rec = {
                 "industry": str(raw_b).strip() if raw_b not in (None, "", "-") else None,
+                "fin_stat_date": _first_iso_date(r, "REPORTDATE"),
+                "fin_pub_date": _first_iso_date(r, "NOTICE_DATE", "UPDATE_DATE"),
                 "roe": _num(r.get("WEIGHTAVG_ROE")),
                 "gross_margin": _num(r.get("XSMLL")),
                 "revenue_yoy": _num(r.get("YSTZ")),
@@ -2133,9 +2404,22 @@ class MarketFeed:
                 continue
             if item.get("industry") in (None, "", "—") and funda.get("industry"):
                 item["industry"] = funda["industry"]
-            for key in _FUNDA_FIELDS:
-                if item.get(key) is None and funda.get(key) is not None:
-                    item[key] = funda[key]
+            if funda.get("fin_pub_date") is not None:
+                # 详情快照中的增速、毛利率没有披露日，不能填补这份财报的空项。
+                for key in _FUNDA_FIELDS:
+                    if key != "roe":
+                        item[key] = funda.get(key)
+                if funda.get("roe") is not None:
+                    item["roe"] = funda["roe"]
+                    item.pop("roe_undated", None)
+                elif item.get("roe") is not None:
+                    item["roe_undated"] = True
+            elif item.get("fin_pub_date") is None:
+                for key in _FUNDA_FIELDS:
+                    if item.get(key) is None and funda.get(key) is not None:
+                        item[key] = funda[key]
+                if item.get("roe") is not None:
+                    item["roe_undated"] = True
 
     def cached_day_chart(self, code: str, limit: int = 160) -> dict | None:
         canon = normalize_symbol(code)
@@ -2190,10 +2474,7 @@ class MarketFeed:
                 if not isinstance(d, dict) or not d.get("f58"):
                     raise MarketDataError(f"未查到股票 {canon} 的实时行情")
                 name = str(d["f58"]).strip()
-                price = _num(d.get("f43"))
                 prev_close = _num(d.get("f60"))
-                vol_lots_raw = _num(d.get("f47"))
-                vol_lots = round(vol_lots_raw) if vol_lots_raw is not None else 0
                 amt = _num(d.get("f48"))
                 total_mv = _num(d.get("f116"))
                 float_mv = _num(d.get("f117"))
@@ -2203,8 +2484,11 @@ class MarketFeed:
                     raise MarketDataError("东财详情缺少行情时点")
                 trade_date = quote_at[:10]
                 is_st = "ST" in name.upper() or "退" in name
-                open_p = _num(d.get("f46"))
-                tradable = price is not None and price > 0 and vol_lots > 0
+                lim_dn, lim_up = _quote_limits(canon, prev_close, is_st, trade_date, _num(d.get("f52")), _num(d.get("f51")))
+                prices = _parse_quote_fields(
+                    d.get("f43"), prev_close, d.get("f44"), d.get("f45"), lim_dn, lim_up,
+                    raw_open=d.get("f46"), quote_at=quote_at, raw_volume=d.get("f47"), preserve_zero_open=True,
+                )
                 raw_ind = d.get("f127")
                 return {
                     "code": canon,
@@ -2214,22 +2498,18 @@ class MarketFeed:
                     "quote_at": quote_at,
                     "fetched_at": _shanghai_stamp(self._now()),
                     "source": "eastmoney",
-                    "price": price if price is not None else prev_close,
-                    "open": open_p,
-                    "high": _num(d.get("f44")),
-                    "low": _num(d.get("f45")),
+                    **prices,
                     "prev_close": prev_close,
                     "change": _num(d.get("f169")),
                     "pct_change": _num(d.get("f170")),
-                    "volume_lots": vol_lots,
                     "amount_yuan": amt,
                     "turnover_rate": _num(d.get("f168")),
                     "volume_ratio": _num(d.get("f50")),
-                    "limit_up": _num(d.get("f51")),
-                    "limit_down": _num(d.get("f52")),
+                    "limit_up": lim_up,
+                    "limit_down": lim_dn,
                     "pe_dynamic": _num(d.get("f162")),
                     "pb": _num(d.get("f167")),
-                    "roe": _num(d.get("f173")),
+                    **_snapshot_roe(d.get("f173")),
                     "gross_margin": _num(d.get("f186")),
                     "revenue_yi": round(rev / 1e8, 2) if rev is not None else None,
                     "revenue_yoy": _num(d.get("f184")),
@@ -2237,17 +2517,13 @@ class MarketFeed:
                     "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
                     "float_mv_yi": round(float_mv / 1e8, 2) if float_mv is not None else None,
                     "is_st": is_st,
-                    "tradable": tradable,
-                    "open_tradable": _open_tradable(open_p, quote_at),
                     "trade_date": trade_date,
                 }
             except MarketDataError:
                 batch = self.batch_quotes([canon])
                 if canon not in batch:
                     raise MarketDataError(f"无法获取 {canon} 的实时行情，请检查代码是否正确")
-                fallback = dict(batch[canon])
-                self._enrich_items_meta([fallback], fetch_funda=self._enable_datacenter_funda)
-                return fallback
+                return dict(batch[canon])
 
         def _load_and_enrich() -> dict:
             detail = _load()
@@ -2260,15 +2536,21 @@ class MarketFeed:
         return self._quote_view(res, stale=state == "stale")
 
     def _fetch_raw_kline(
-        self, canon: str, period: str, limit: int, *, is_index: bool = False, unadjusted: bool = False
+        self, canon: str, period: str, limit: int, *, is_index: bool = False, unadjusted: bool = False,
+        ret_epoch: int | None = None,
     ) -> list[dict]:
         klt_map = {"day": "101", "week": "102", "month": "103"}
         if period not in klt_map:
             raise ValueError("K 线周期须为 intraday、day、week 或 month")
         basis = "index_close" if is_index else "raw" if unadjusted else "qfq"
         cache_key = f"kline:{canon}:{period}:{limit}:{basis}"
+        # 收益由多个日线窗口共享，须在日线入队前记录收益缓存自己的失效代次。
+        if period != "day" or basis != "qfq":
+            ret_epoch = None
+        elif ret_epoch is None:
+            ret_epoch = self._ret_cache.snapshot_epoch()
 
-        def _load() -> list[dict]:
+        def _fetch_bars() -> list[dict]:
             bars: list[dict] = []
             try:
                 secid = _to_em_secid(canon, is_index=is_index)
@@ -2350,11 +2632,31 @@ class MarketFeed:
                     )
             if not bars:
                 raise MarketDataError(f"未查到 {canon} 的历史 K 线")
-            if not is_index and period == "day" and not unadjusted:
+            return bars
+
+        def _load() -> list[dict]:
+            if ret_epoch is None:
+                return _fetch_bars()
+            ret_key = f"ret:{canon}"
+            # 图表正常刷新不撤销日线写权，显式驱逐图表由 _invalidate_returns 联动。
+            with self._cache.pending_writes((cache_key,)) as sources, ExitStack() as writes:
+                # 先锁行情再登记收益，已失效的日线不能撤销其他窗口正在使用的写权。
+                returns = None
+                with self._cache._lock:
+                    if self._cache._pending_gen.get(cache_key) == sources[cache_key]:
+                        returns = writes.enter_context(self._ret_cache.pending_writes((ret_key,), start_epoch=ret_epoch))
+                bars = _fetch_bars()
+                if returns is None:
+                    return bars
                 rets = _compute_bar_returns(bars)
                 if rets:
-                    self._ret_cache.set(f"ret:{canon}", rets, ttl=1800.0, stale_ttl=21600.0)
-            return bars
+                    with self._cache._lock:
+                        if self._cache._pending_gen.get(cache_key) == sources[cache_key]:
+                            self._ret_cache.set_since_epoch(
+                                ret_key, rets, ttl=1800.0, start_epoch=ret_epoch,
+                                expected_gen=returns[ret_key], stale_ttl=21600.0,
+                            )
+                return bars
 
         res = self._cache.get_or_load(cache_key, _load, fresh_ttl=15.0, stale_ttl=120.0)
         return list(res)
@@ -2455,9 +2757,10 @@ class MarketFeed:
             raise ValueError("K 线周期须为 intraday、day、week 或 month")
 
         chart_key = f"chart:{canon}:{period}:{limit}"
+        ret_epoch = self._ret_cache.snapshot_epoch() if period == "day" else None
 
         def _load_chart() -> dict:
-            raw_bars = self._fetch_raw_kline(canon, period, limit, is_index=False)
+            raw_bars = self._fetch_raw_kline(canon, period, limit, ret_epoch=ret_epoch)
             enriched = quant_v2.enrich_bars(raw_bars)
             return {
                 "code": canon,
@@ -2735,7 +3038,13 @@ class MarketFeed:
                         {
                             "ex_date": ex_date,
                             "record_date": _valid_iso_date(r.get("EQUITY_RECORD_DATE")),
-                            "share_listing_date": None,
+                            "pay_date": _first_iso_date(
+                                r, "PAY_CASH_DATE", "BONUS_PAY_DATE", "CASH_PAY_DATE", "DIVIDEND_PAY_DATE", "PAY_DATE",
+                            ),
+                            "share_listing_date": _first_iso_date(
+                                r, "BONUS_LISTING_DATE", "SHARE_LISTING_DATE", "BONUS_SHARE_LISTING_DATE",
+                                "BONUS_IT_LISTING_DATE", "LISTING_DATE",
+                            ),
                             "report_date": rep_date,
                             "bonus_share_per_10": round(float(bonus_10), 6),
                             "cash_div_per_10": round(float(cash_10), 6),
@@ -3096,9 +3405,10 @@ class MarketFeed:
             prev_c = q["prev_close"]
             if (price is None or price <= 0.0) and (prev_c is None or prev_c <= 0.0):
                 continue
-            if (price is None or price <= 0.0) and prev_c is not None and prev_c > 0.0:
+            if price is None and not q.get("corrupt_quote") and prev_c is not None and prev_c > 0.0:
                 q = dict(q)
                 q["price"] = prev_c
+                q["price_backfilled"] = True
                 q["tradable"] = False
             items.append(q)
 
@@ -3119,7 +3429,9 @@ class MarketFeed:
             if not codes:
                 return []
             quotes = self.batch_quotes(codes)
-            return PoolSnapshot([quotes[c] for c in codes if c in quotes], expected=len(codes))
+            rows = [quotes[c] for c in codes if c in quotes]
+            self._enrich_items_meta(rows, fetch_funda=self._enable_datacenter_funda)
+            return PoolSnapshot(rows, expected=len(codes))
 
         if norm_pool == "csi800":
             fut_500 = _IO_EXECUTOR.submit(self.pool_snapshot, "zz500")
@@ -3149,7 +3461,7 @@ class MarketFeed:
                 spec = POOL_DEFS[norm_pool]
                 fs = spec["fs"]
                 pages = int(spec["pages"])
-            fields = "f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115"
+            fields = "f12,f13,f14,f2,f3,f4,f5,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f24,f25,f37,f100,f109,f115,f124"
 
             page_size = 100
             def _fetch_page(pn: int) -> tuple[list[dict], int | None]:
@@ -3177,6 +3489,7 @@ class MarketFeed:
 
             parsed: list[dict] = []
             seen: set[str] = set()
+            snapshot_day = self._now().date().isoformat()
             for r in raw_rows:
                 c6 = str(r.get("f12", "")).strip()
                 mkt = r.get("f13")
@@ -3187,18 +3500,19 @@ class MarketFeed:
                     continue
                 seen.add(canon)
                 name = str(r.get("f14", "")).strip()
-                price = _num(r.get("f2"))
                 prev_c = _num(r.get("f18"))
-                if price is None and prev_c is None:
-                    continue
-                eff_price = price if price is not None else prev_c
-                vol_lots = _num(r.get("f5"))
-                open_p = _num(r.get("f17"))
                 total_mv = _num(r.get("f20"))
                 pe_ttm = _num(r.get("f115"))
                 pe_dyn = _num(r.get("f9"))
                 is_st = "ST" in name.upper() or "退" in name
-                tradable = price is not None and price > 0 and ((vol_lots is not None and vol_lots > 0) or (open_p is not None and open_p > 0))
+                quote_at = _em_quote_stamp(r.get("f124"))
+                lim_dn, lim_up = calc_price_limits(canon, prev_c, is_st=is_st, day=quote_at[:10] if quote_at else snapshot_day)
+                prices = _parse_quote_fields(
+                    r.get("f2"), prev_c, r.get("f15"), r.get("f16"), lim_dn, lim_up,
+                    raw_open=r.get("f17"), quote_at=quote_at, raw_volume=r.get("f5"),
+                )
+                if prices["price"] is None and not prices["corrupt_quote"]:
+                    continue
                 raw_ind = r.get("f100")
                 ind_name = str(raw_ind).strip() if raw_ind not in (None, "", "-") else "—"
                 if bcode is not None and ind_name != "—":
@@ -3209,28 +3523,23 @@ class MarketFeed:
                         "name": name,
                         "board": board_name(canon),
                         "industry": ind_name,
-                        "price": eff_price,
-                        "open": open_p,
-                        "high": _num(r.get("f15")),
-                        "low": _num(r.get("f16")),
+                        **prices,
                         "prev_close": prev_c,
                         "change": _num(r.get("f4")),
                         "pct_change": _num_or(r.get("f3"), 0.0),
                         "chg_5d": _num(r.get("f109")),
                         "chg_60d": _num(r.get("f24")),
                         "ytd_chg": _num(r.get("f25")),
-                        "volume_lots": round(vol_lots) if vol_lots is not None else 0,
                         "amount_yuan": _num(r.get("f6")),
                         "turnover_rate": _num(r.get("f8")),
                         "volume_ratio": _num(r.get("f10")),
                         "pe_dynamic": pe_dyn if pe_dyn is not None else pe_ttm,
                         "pb": _num(r.get("f23")),
-                        "roe": _num(r.get("f37")),
+                        **_snapshot_roe(r.get("f37")),
                         "revenue_yoy": None,
                         "net_profit_yoy": None,
                         "total_mv_yi": round(total_mv / 1e8, 2) if total_mv is not None else None,
                         "is_st": is_st,
-                        "tradable": tradable,
                     }
                 )
             if not parsed:
@@ -3273,6 +3582,26 @@ def _valid_iso_date(raw: object) -> str | None:
     except ValueError:
         return None
     return s if d.isoformat() == s else None
+
+
+def _first_iso_date(row: dict, *keys: str) -> str | None:
+    # 东财也返回带时分秒的日期，不能只截取前十位而接受损坏的后缀。
+    for key in keys:
+        raw = row.get(key)
+        if not isinstance(raw, str):
+            continue
+        value = raw.strip()
+        if len(value) > 10:
+            if value[10] not in (" ", "T"):
+                continue
+            try:
+                datetime.fromisoformat(value)
+            except ValueError:
+                continue
+        day = _valid_iso_date(value)
+        if day is not None:
+            return day
+    return None
 
 
 def _parse_em_lift_row(r: object, *, today_d: date) -> dict | None:
