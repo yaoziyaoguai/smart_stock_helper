@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -47,6 +47,7 @@ CORE_ETF_ROLES = {code: role for code, _, role in CORE_ETFS}
 POOL_LABELS = {
     "hs300": "沪深300",
     "zz500": "中证500",
+    "csi800": "中证800",
     "cyb": "创业板",
     "etf_core": "6大跨资产ETF",
 }
@@ -481,7 +482,75 @@ class _MarketPanel:
     universe_label: str = "当前活跃股近似回看（含幸存者偏差）"
     revision: str = ""
     member_counts: list[int] | None = None
+    expected_members: int = 300
+    available_pools: tuple[str, ...] = ("hs300",)
     panel_seq: int = field(default_factory=lambda: next(_PANEL_SEQ_GEN))
+
+
+@dataclass(slots=True)
+class _ResearchPanelBundle:
+    """同一研究库 revision 共享只读行情/前缀/行业/财务数组，按池派生独立只读视图与独立 panel_seq。"""
+    panels: dict[str, _MarketPanel]
+
+    def get(self, pool: str) -> _MarketPanel | None:
+        return self.panels.get(pool)
+
+
+def _clone_series_with_universe(src: _Series, in_universe: list[bool]) -> _Series:
+    """浅拷贝标的时序对象：共享所有只读行情/前缀/行业/财务数组，仅替换独立的 in_universe 与首有效日索引。"""
+    cloned = _Series(
+        code=src.code,
+        name=src.name,
+        is_etf=src.is_etf,
+        open=src.open,
+        high=src.high,
+        low=src.low,
+        close=src.close,
+        adj_close=src.adj_close,
+        adj_open=src.adj_open,
+        adj_high=src.adj_high,
+        adj_low=src.adj_low,
+        prev_close=src.prev_close,
+        volume=src.volume,
+        turnover=src.turnover,
+        pe=src.pe,
+        pb=src.pb,
+        roe=src.roe,
+        tradable=src.tradable,
+        is_st=src.is_st,
+        in_universe=in_universe,
+        open_evidence=src.open_evidence,
+        open_tradable=src.open_tradable,
+        amount=src.amount,
+        industry=src.industry,
+        profit_yoy=src.profit_yoy,
+        revenue_yoy=src.revenue_yoy,
+    )
+    cloned._p_ready = src._p_ready
+    cloned._p_ac_sum = src._p_ac_sum
+    cloned._p_ac_cnt = src._p_ac_cnt
+    cloned._p_ret_sum = src._p_ret_sum
+    cloned._p_ret_sq = src._p_ret_sq
+    cloned._p_ret_cnt = src._p_ret_cnt
+    cloned._p_gain_sum = src._p_gain_sum
+    cloned._p_loss_sum = src._p_loss_sum
+    cloned._p_tr_sum = src._p_tr_sum
+    cloned._p_tr_cnt = src._p_tr_cnt
+    cloned._p_vol_sum = src._p_vol_sum
+    cloned._p_vol_cnt = src._p_vol_cnt
+    cloned._p_turn_sum = src._p_turn_sum
+    cloned._p_turn_cnt = src._p_turn_cnt
+    ac = src.adj_close
+    isfinite = math.isfinite
+    first_u = 10**9
+    for idx_u, ok_u in enumerate(in_universe):
+        if ok_u:
+            cl_v = ac[idx_u]
+            if cl_v is not None and isfinite(cl_v) and cl_v > 0.0:
+                first_u = idx_u
+                break
+    cloned._first_univ_t = first_u
+    return cloned
 
 
 def invalidate_quant_caches() -> None:
@@ -1016,19 +1085,20 @@ def _valid_stamp(value: str) -> bool:
         return False
 
 
-def _stream_research_panel_from_cursor(
+def _stream_research_bundle_from_cursor(
     exec_raw,
     *,
     table_prefix: str,
     has_securities: bool,
     has_member_tables: bool,
+    has_zz500_tables: bool = False,
     has_amount: bool = True,
     has_industries: bool = False,
     has_financials: bool = False,
     data_source: str,
     revision: str,
-) -> _MarketPanel | None:
-    """以只读元组游标流式构建历史研究面板：零 fetchall 全表驻留、零 ORDER BY 临时排序缓冲。"""
+) -> _ResearchPanelBundle | None:
+    """以只读元组游标流式构建多池历史研究面板包：单次读库共享行情/前缀/行业/财务数组，按池派生只读视图。"""
     date_cur = exec_raw(f"SELECT DISTINCT date FROM {table_prefix}bars ORDER BY date ASC")
     try:
         dates = [str(r[0]) for r in date_cur if r[0]]
@@ -1056,6 +1126,14 @@ def _stream_research_panel_from_cursor(
                     names.setdefault(str(r[0]), str(r[1]))
         finally:
             mem_name_cur.close()
+    if has_zz500_tables:
+        z_name_cur = exec_raw(f"SELECT code, MAX(name) FROM {table_prefix}zz500_members GROUP BY code")
+        try:
+            for r in z_name_cur:
+                if r[0] and r[1]:
+                    names.setdefault(str(r[0]), str(r[1]))
+        finally:
+            z_name_cur.close()
     for etf_code, etf_name in CORE_ETF_NAMES.items():
         names.setdefault(etf_code, etf_name)
 
@@ -1074,6 +1152,22 @@ def _stream_research_panel_from_cursor(
             has_pit_members = probe_cur.fetchone() is not None
         finally:
             probe_cur.close()
+
+    has_zz500_members = False
+    if has_zz500_tables:
+        z_probe_cur = exec_raw(
+            f"""
+            SELECT 1
+            FROM {table_prefix}calendar d
+            JOIN {table_prefix}zz500_weeks w ON w.week = d.week
+            JOIN {table_prefix}zz500_members m ON m.stamp = w.stamp
+            LIMIT 1
+            """
+        )
+        try:
+            has_zz500_members = z_probe_cur.fetchone() is not None
+        finally:
+            z_probe_cur.close()
 
     series_map: dict[str, _Series] = {}
     amount_col = ", amount" if has_amount else ""
@@ -1171,7 +1265,11 @@ def _stream_research_panel_from_cursor(
         bar_cur.close()
 
     member_counts = [0] * n_days if has_pit_members else None
+    hs300_seen_by_day: list[set[str]] | None = (
+        [set() for _ in range(n_days)] if (has_pit_members and has_zz500_members) else None
+    )
     if has_pit_members:
+        assert member_counts is not None
         mem_cur = exec_raw(
             f"""
             SELECT d.date, m.code, w.stamp, w.anchor
@@ -1182,7 +1280,7 @@ def _stream_research_panel_from_cursor(
         )
         try:
             for m_row in mem_cur:
-                day, stamp, anchor = str(m_row[0]), str(m_row[2]), str(m_row[3])
+                day, code_m, stamp, anchor = str(m_row[0]), str(m_row[1]), str(m_row[2]), str(m_row[3])
                 if not _valid_stamp(anchor) or not _valid_stamp(day):
                     raise ValueError("历史周名单锚点或日期无效")
                 if day < anchor:
@@ -1193,11 +1291,49 @@ def _stream_research_panel_from_cursor(
                 if member_counts[idx] == 0 and (stamp > anchor or not _valid_stamp(stamp)):
                     raise ValueError(f"{day} 周名单日期无效或晚于信号日")
                 member_counts[idx] += 1
-                s = series_map.get(str(m_row[1]))
+                if hs300_seen_by_day is not None:
+                    hs300_seen_by_day[idx].add(code_m)
+                s = series_map.get(code_m)
                 if s is not None:
                     s.in_universe[idx] = True
         finally:
             mem_cur.close()
+
+    zz500_member_counts: list[int] | None = [0] * n_days if has_zz500_members else None
+    zz500_univ_by_code: dict[str, list[bool]] = {}
+    zz500_seen_by_day: list[set[str]] | None = [set() for _ in range(n_days)] if has_zz500_members else None
+    if has_zz500_members:
+        assert zz500_member_counts is not None and zz500_seen_by_day is not None
+        z_cur = exec_raw(
+            f"""
+            SELECT d.date, m.code, w.stamp, w.anchor
+            FROM {table_prefix}calendar d
+            JOIN {table_prefix}zz500_weeks w ON w.week = d.week
+            JOIN {table_prefix}zz500_members m ON m.stamp = w.stamp
+            """
+        )
+        try:
+            for m_row in z_cur:
+                day, code_m, stamp, anchor = str(m_row[0]), str(m_row[1]), str(m_row[2]), str(m_row[3])
+                if not _valid_stamp(anchor) or not _valid_stamp(day):
+                    raise ValueError("中证500历史周名单锚点或日期无效")
+                if day < anchor:
+                    continue  # 首周早于研究起点的预热数据只用于指标。
+                idx = date_idx.get(day)
+                if idx is None:
+                    continue
+                if zz500_member_counts[idx] == 0 and (stamp > anchor or not _valid_stamp(stamp)):
+                    raise ValueError(f"{day} 中证500周名单日期无效或晚于信号日")
+                zz500_member_counts[idx] += 1
+                zz500_seen_by_day[idx].add(code_m)
+                if code_m in series_map:
+                    arr_z = zz500_univ_by_code.get(code_m)
+                    if arr_z is None:
+                        arr_z = [False] * n_days
+                        zz500_univ_by_code[code_m] = arr_z
+                    arr_z[idx] = True
+        finally:
+            z_cur.close()
 
     if has_industries:
         ind_cur = exec_raw(
@@ -1274,9 +1410,42 @@ def _stream_research_panel_from_cursor(
 
     bench = series_map.get(BENCHMARK_CODE)
     rsrs_mod, ma20, ma60 = _compute_benchmark_regime(bench, n_days)
+
+    has_zz500_active = bool(
+        has_zz500_members
+        and zz500_member_counts is not None
+        and any(c > 0 for c in zz500_member_counts)
+    )
+    csi800_member_counts: list[int] | None = None
+    has_csi800_active = False
+    if (
+        has_zz500_active
+        and has_pit_members
+        and member_counts is not None
+        and zz500_member_counts is not None
+        and hs300_seen_by_day is not None
+        and zz500_seen_by_day is not None
+    ):
+        csi800_member_counts = [
+            len(hs300_seen_by_day[i] | zz500_seen_by_day[i])
+            if (member_counts[i] > 0 and zz500_member_counts[i] > 0)
+            else 0
+            for i in range(n_days)
+        ]
+        has_csi800_active = any(c > 0 for c in csi800_member_counts)
+
+    avail_list: list[str] = []
+    if has_pit_members:
+        avail_list.append("hs300")
+    if has_zz500_active:
+        avail_list.append("zz500")
+        if has_csi800_active:
+            avail_list.append("csi800")
+    available_pools = tuple(avail_list)
+
     u_mode = "pit_weekly" if has_pit_members else "research_static"
     u_label = "沪深300历史周名单" if has_pit_members else "历史研究库静态样本池"
-    return _MarketPanel(
+    hs300_panel = _MarketPanel(
         dates=dates,
         date_idx=date_idx,
         series=series_map,
@@ -1289,11 +1458,103 @@ def _stream_research_panel_from_cursor(
         universe_label=u_label,
         revision=revision,
         member_counts=member_counts,
+        expected_members=300,
+        available_pools=available_pools,
     )
+    panels: dict[str, _MarketPanel] = {"hs300": hs300_panel}
+
+    if has_zz500_active and zz500_member_counts is not None:
+        zz500_series: dict[str, _Series] = {}
+        for code_s, s_obj in series_map.items():
+            if s_obj.is_etf:
+                z_univ = [True] * n_days
+            else:
+                existing_z = zz500_univ_by_code.get(code_s)
+                z_univ = existing_z if existing_z is not None else [False] * n_days
+            zz500_series[code_s] = _clone_series_with_universe(s_obj, z_univ)
+        panels["zz500"] = _MarketPanel(
+            dates=dates,
+            date_idx=date_idx,
+            series=zz500_series,
+            bench_code=BENCHMARK_CODE,
+            data_source=data_source,
+            rsrs_mod=rsrs_mod,
+            bench_ma20=ma20,
+            bench_ma60=ma60,
+            universe_mode="pit_weekly",
+            universe_label="中证500历史周名单",
+            revision=revision,
+            member_counts=zz500_member_counts,
+            expected_members=500,
+            available_pools=available_pools,
+        )
+
+    if has_csi800_active and csi800_member_counts is not None:
+        csi800_series: dict[str, _Series] = {}
+        for code_s, s_obj in series_map.items():
+            if s_obj.is_etf:
+                c_univ = [True] * n_days
+            else:
+                h_arr = s_obj.in_universe
+                z_arr = zz500_univ_by_code.get(code_s)
+                if z_arr is None:
+                    c_univ = [h_arr[i] and csi800_member_counts[i] > 0 for i in range(n_days)]
+                else:
+                    c_univ = [(h_arr[i] or z_arr[i]) and csi800_member_counts[i] > 0 for i in range(n_days)]
+            csi800_series[code_s] = _clone_series_with_universe(s_obj, c_univ)
+        panels["csi800"] = _MarketPanel(
+            dates=dates,
+            date_idx=date_idx,
+            series=csi800_series,
+            bench_code=BENCHMARK_CODE,
+            data_source=data_source,
+            rsrs_mod=rsrs_mod,
+            bench_ma20=ma20,
+            bench_ma60=ma60,
+            universe_mode="pit_weekly",
+            universe_label="中证800历史周名单",
+            revision=revision,
+            member_counts=csi800_member_counts,
+            expected_members=800,
+            available_pools=available_pools,
+        )
+
+    return _ResearchPanelBundle(panels=panels)
 
 
-def _load_research_panel(db) -> _MarketPanel | None:
-    """从 PostgreSQL research.* 或同目录只读 SQLite research.sqlite3 流式载入沪深300历史周成分无前视面板（带 Singleflight 防并发风暴）。"""
+def _stream_research_panel_from_cursor(
+    exec_raw,
+    *,
+    table_prefix: str,
+    has_securities: bool,
+    has_member_tables: bool,
+    has_zz500_tables: bool = False,
+    has_amount: bool = True,
+    has_industries: bool = False,
+    has_financials: bool = False,
+    data_source: str,
+    revision: str,
+) -> _MarketPanel | None:
+    """以只读元组游标流式构建历史研究面板（兼容单池调用，默认返回沪深300视图）。"""
+    bundle = _stream_research_bundle_from_cursor(
+        exec_raw,
+        table_prefix=table_prefix,
+        has_securities=has_securities,
+        has_member_tables=has_member_tables,
+        has_zz500_tables=has_zz500_tables,
+        has_amount=has_amount,
+        has_industries=has_industries,
+        has_financials=has_financials,
+        data_source=data_source,
+        revision=revision,
+    )
+    return bundle.get("hs300") if bundle is not None else None
+
+
+def _load_research_panel(db, pool: str = "hs300") -> _MarketPanel | None:
+    """从 PostgreSQL research.* 或同目录只读 SQLite research.sqlite3 流式载入多池历史周成分无前视面板（带 Singleflight 防并发风暴）。"""
+    if pool not in ("hs300", "zz500", "csi800"):
+        return None
     probed = _probe_research_store(db)
     if probed is None:
         return None
@@ -1304,7 +1565,10 @@ def _load_research_panel(db) -> _MarketPanel | None:
     with _PANEL_LOCK:
         hit = _PANEL_CACHE.get(cache_key)
         if hit is not None and now_m < hit[0]:
-            return hit[1]  # type: ignore[return-value]
+            cached_obj = hit[1]
+            if isinstance(cached_obj, _ResearchPanelBundle):
+                return cached_obj.get(pool)
+            return cached_obj if pool == "hs300" else None  # type: ignore[return-value]
         flight = _PANEL_INFLIGHT.get(cache_key)
         if flight is None:
             flight = _PanelFlight()
@@ -1315,7 +1579,10 @@ def _load_research_panel(db) -> _MarketPanel | None:
         flight.event.wait()
         if flight.error is not None:
             raise flight.error
-        return flight.value  # type: ignore[return-value]
+        res_obj = flight.value
+        if isinstance(res_obj, _ResearchPanelBundle):
+            return res_obj.get(pool)
+        return res_obj if pool == "hs300" else None  # type: ignore[return-value]
 
     try:
         if is_pg:
@@ -1333,7 +1600,8 @@ def _load_research_panel(db) -> _MarketPanel | None:
                 for r in db.execute(
                     """
                     SELECT table_name FROM information_schema.tables
-                    WHERE table_schema = 'research' AND table_name IN ('securities', 'calendar', 'weeks', 'members', 'industries', 'financials')
+                    WHERE table_schema = 'research'
+                      AND table_name IN ('securities', 'calendar', 'weeks', 'members', 'zz500_weeks', 'zz500_members', 'industries', 'financials')
                     """
                 ).fetchall()
             }
@@ -1347,11 +1615,12 @@ def _load_research_panel(db) -> _MarketPanel | None:
                 ).fetchone()
                 is not None
             )
-            panel = _stream_research_panel_from_cursor(
+            bundle = _stream_research_bundle_from_cursor(
                 exec_fn,
                 table_prefix="research.",
                 has_securities="securities" in meta_tbls,
                 has_member_tables={"calendar", "weeks", "members"}.issubset(meta_tbls),
+                has_zz500_tables={"calendar", "zz500_weeks", "zz500_members"}.issubset(meta_tbls),
                 has_amount=has_amount,
                 has_industries="industries" in meta_tbls,
                 has_financials="financials" in meta_tbls,
@@ -1369,11 +1638,12 @@ def _load_research_panel(db) -> _MarketPanel | None:
                     str(r[1]) == "amount"
                     for r in rdb.execute("PRAGMA table_info(bars)").fetchall()
                 )
-                panel = _stream_research_panel_from_cursor(
+                bundle = _stream_research_bundle_from_cursor(
                     lambda sql: rdb.execute(sql),
                     table_prefix="",
                     has_securities="securities" in meta_tbls,
                     has_member_tables={"calendar", "weeks", "members"}.issubset(meta_tbls),
+                    has_zz500_tables={"calendar", "zz500_weeks", "zz500_members"}.issubset(meta_tbls),
                     has_amount=has_amount,
                     has_industries="industries" in meta_tbls,
                     has_financials="financials" in meta_tbls,
@@ -1388,17 +1658,17 @@ def _load_research_panel(db) -> _MarketPanel | None:
         raise
 
     with _PANEL_LOCK:
-        if panel is not None:
-            _cache_put(_PANEL_CACHE, cache_key, panel, 900.0, _PANEL_CACHE_MAX)
-        flight.value = panel
+        if bundle is not None:
+            _cache_put(_PANEL_CACHE, cache_key, bundle, 900.0, _PANEL_CACHE_MAX)
+        flight.value = bundle
         _PANEL_INFLIGHT.pop(cache_key, None)
         flight.event.set()
-    return panel
+    return bundle.get(pool) if bundle is not None else None
 
 
-def _load_research_pg_panel(db) -> _MarketPanel | None:
+def _load_research_pg_panel(db, pool: str = "hs300") -> _MarketPanel | None:
     """兼容旧函数名：统一委托至支持 PostgreSQL 与只读 SQLite 的 _load_research_panel。"""
-    return _load_research_panel(db)
+    return _load_research_panel(db, pool=pool)
 
 
 _UNCLASSIFIED_INDUSTRIES = frozenset(
@@ -1758,8 +2028,8 @@ def _resolve_panel(db, strategy_id: str, pool: str, *, feed: market_feed.MarketF
         ):
             return res_panel
         return _load_etf_panel(feed)
-    if pool == "hs300" and not extra_codes:
-        res_panel = _load_research_panel(db)
+    if pool in ("hs300", "zz500", "csi800") and not extra_codes:
+        res_panel = _load_research_panel(db, pool=pool)
         if res_panel is not None:
             return res_panel
     return _load_live_stock_panel(feed, pool, extra_codes=extra_codes)
@@ -1890,10 +2160,18 @@ def _check_history_range(panel: _MarketPanel, start: int, end: int, require_amou
     """与选股实验室共用完整周名单和最低九成行情覆盖要求，避免把缺失误当空仓。"""
     benchmark = panel.series.get(panel.bench_code)
     stocks = [s for s in panel.series.values() if not s.is_etf]
+    expected = int(getattr(panel, "expected_members", 300))
     for t in range(start, end):
         day = panel.dates[t]
-        if panel.member_counts[t] != 300:
-            raise ValueError(f"{day} 沪深300历史周名单不完整，无法比较")
+        cnt_t = panel.member_counts[t]
+        if expected == 300:
+            if cnt_t != 300:
+                raise ValueError(f"{day} 沪深300历史周名单不完整，无法比较")
+            min_observed = 270
+        else:
+            if abs(cnt_t - expected) > 5:
+                raise ValueError(f"{day} {panel.universe_label}不完整（{cnt_t}/{expected}），无法比较")
+            min_observed = int(cnt_t * 0.9)
         price = benchmark.adj_close[t] if benchmark is not None else None
         if price is None or not math.isfinite(price) or price <= 0:
             raise ValueError(f"{day} 缺少基准收盘价，无法比较")
@@ -1908,7 +2186,7 @@ def _check_history_range(panel: _MarketPanel, start: int, end: int, require_amou
                 amt = stock.amount[t] if stock.amount is not None else None
                 if amt is None or not math.isfinite(amt) or amt <= 0:
                     raise ValueError(f"{day} {stock.code} 缺少有效原始成交额，无法比较")
-        if observed < 270:
+        if observed < min_observed:
             raise ValueError(f"{day} 有效行情不足九成，无法比较")
 
 
@@ -2494,6 +2772,7 @@ def run_portfolio_backtest(
     params: dict | None = None,
     initial_cash: float = 1_000_000.0,
     lookback_days: int | None = None,
+    start_date: str | None = None,
     end_date: str | None = None,
     slippage_bps: float = SLIPPAGE_BPS,
     feed: market_feed.MarketFeed | None = None,
@@ -2516,8 +2795,8 @@ def run_portfolio_backtest(
             raise ValueError("不支持的样本范围口径，仅支持默认、weekly 或 active36")
         if _study is not None:
             raise ValueError(f"研究分支不支持叠加 {universe_mode} 口径")
-        if spec["asset_class"] == "etf" or eff_pool != "hs300":
-            raise ValueError(f"{universe_mode} 口径仅支持沪深300股票策略")
+        if spec["asset_class"] == "etf" or eff_pool not in ("hs300", "zz500", "csi800"):
+            raise ValueError(f"{universe_mode} 口径仅支持沪深300/中证500/中证800股票策略")
     explicit_pit_mode = universe_mode in ("weekly", "active36")
     active36_mode = universe_mode == "active36"
     clean_params = normalize_strategy_params(strategy_id, params)
@@ -2526,6 +2805,19 @@ def run_portfolio_backtest(
     init_cash = round(float(initial_cash), 2)
     if not (10_000.0 <= init_cash <= 100_000_000.0):
         raise ValueError("回测初始资金须在 1万–1亿元之间")
+
+    clean_start_date: str | None = None
+    if start_date is not None:
+        if not isinstance(start_date, str):
+            raise ValueError("回测起始日期格式须为 YYYY-MM-DD")
+        sd_txt = start_date.strip()
+        if sd_txt:
+            try:
+                if len(sd_txt) != 10 or date.fromisoformat(sd_txt).isoformat() != sd_txt:
+                    raise ValueError
+            except ValueError as exc:
+                raise ValueError("回测起始日期格式须为 YYYY-MM-DD") from exc
+            clean_start_date = sd_txt
 
     clean_end_date: str | None = None
     if end_date is not None and str(end_date).strip():
@@ -2537,10 +2829,13 @@ def run_portfolio_backtest(
             raise ValueError("回测截止日期格式须为 YYYY-MM-DD") from exc
         clean_end_date = ed_txt
 
+    if clean_start_date is not None and clean_end_date is not None and clean_start_date > clean_end_date:
+        raise ValueError("回测起始日期不能晚于截止日期")
+
     if explicit_pit_mode:
-        panel = _load_research_panel(db)
+        panel = _load_research_panel(db, pool=eff_pool)
         if panel is None or panel.universe_mode != "pit_weekly" or panel.member_counts is None:
-            raise ValueError(f"{universe_mode} 回测需要本地完整沪深300历史周名单研究面板，不支持联网回退")
+            raise ValueError(f"{universe_mode} 回测需要本地完整{POOL_LABELS[eff_pool]}历史周名单研究面板，不支持联网回退")
     else:
         feed = feed or market_feed.default_feed()
         panel = _study.panel if _study else _resolve_panel(db, strategy_id, eff_pool, feed=feed)
@@ -2553,6 +2848,8 @@ def run_portfolio_backtest(
         # 研究库开头可能只有指标预热数据；显式周名单与跨资产 ETF 三年研究统一从有效区间首日开始。
         first_pit = next((i for i in range(eff_n_days) if panel.member_counts[i] > 0), eff_n_days)
         start_t = max(start_t, first_pit)
+    if clean_start_date is not None:
+        start_t = max(start_t, bisect_left(panel.dates, clean_start_date))
     if type(lookback_days) is int and lookback_days >= 40:
         start_t = max(start_t, eff_n_days - lookback_days)
     if eff_n_days - start_t < 15:
@@ -3252,6 +3549,7 @@ def run_portfolio_backtest(
             params=clean_params,
             initial_cash=init_cash,
             lookback_days=lookback_days,
+            start_date=clean_start_date,
             end_date=clean_end_date,
             slippage_bps=stress_bps,
             feed=feed,
@@ -4662,9 +4960,12 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None, capita
     series_list.append({"key": "benchmark", "label": "沪深300指数（000300）", "color": "#8b98b0",
                         "dashed": True, "values": index_returns})
 
+    res_panel = _load_research_panel(db, pool="hs300")
+    research_pools = list(res_panel.available_pools) if res_panel is not None else []
     return {
         "session": manual["session"],
         "pools": [{"id": k, "label": v} for k, v in POOL_LABELS.items() if k != "etf_core"],
+        "research_pools": research_pools,
         "strategies": strategies,
         "recommendations": recommendations,
         "bots": bots,

@@ -129,6 +129,60 @@ class TestDbBackendHelpers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 db_backend.validate_schema_name(bad, user_only=True)
 
+    def test_research_sync_tables_and_pg_ddl_cover_zz500_and_new_financial_cols(self):
+        sync_map = {t: cols for t, cols, _ in research_history.RESEARCH_SYNC_TABLES}
+        mig_map = {t: cols for t, cols, _ in migrate_sqlite_to_pg.RESEARCH_TABLES}
+        for table_map in (sync_map, mig_map):
+            self.assertEqual(table_map["zz500_weeks"], ("week", "anchor", "stamp"))
+            self.assertEqual(table_map["zz500_members"], ("stamp", "code", "name"))
+            self.assertTrue({"ocf_per_share", "cfo_to_or_pct", "debt_ratio_pct"}.issubset(set(table_map["financials"])))
+
+        # 用轻量 mock 验证 init_pg_research DDL 与 _copy_sqlite_research_table 对新/旧 SQLite 库的兼容性
+        executed_sql: list[str] = []
+        copied_batches: list[tuple[str, list[tuple]]] = []
+
+        class FakePgConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def execute(self, sql, params=None):
+                executed_sql.append(sql)
+
+            def executemany(self, sql, rows):
+                copied_batches.append((sql, list(rows)))
+
+        fake_pg = FakePgConn()
+        db_backend.init_pg_research(fake_pg)  # type: ignore[arg-type]
+        ddl_text = "\n".join(executed_sql)
+        self.assertIn("research.zz500_weeks", ddl_text)
+        self.assertIn("research.zz500_members", ddl_text)
+        for col in ("ocf_per_share", "cfo_to_or_pct", "debt_ratio_pct"):
+            self.assertIn(f"ADD COLUMN IF NOT EXISTS {col} DOUBLE PRECISION", ddl_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sq = Path(tmp) / "r.sqlite3"
+            with closing(sqlite3.connect(sq)) as conn:
+                research_history._setup(conn)
+                conn.execute("INSERT INTO zz500_weeks VALUES('2024-12-09','2024-12-09','2024-12-09')")
+                conn.execute("INSERT INTO zz500_members VALUES('2024-12-09','sz.002001','新和成')")
+                conn.execute(
+                    f"INSERT INTO financials({','.join(research_history.FINANCIAL_COLUMNS)}) "
+                    f"VALUES({','.join('?' for _ in research_history.FINANCIAL_COLUMNS)})",
+                    ("sz.002001", "2024-09-30", "2024-10-29", 15.0, 40.0, 20.0, 1e9, 5e9, 12.0, 10.0, 11.0, 10.0, 8.0, 1.85, 22.5, 45.0),
+                )
+                conn.commit()
+                c_w = research_history._copy_sqlite_research_table(conn, fake_pg, "zz500_weeks", ("week", "anchor", "stamp"))  # type: ignore[arg-type]
+                c_m = research_history._copy_sqlite_research_table(conn, fake_pg, "zz500_members", ("stamp", "code", "name"))  # type: ignore[arg-type]
+                c_f = research_history._copy_sqlite_research_table(conn, fake_pg, "financials", research_history.FINANCIAL_COLUMNS)  # type: ignore[arg-type]
+                self.assertEqual((c_w, c_m, c_f), (1, 1, 1))
+                self.assertIn("ocf_per_share", copied_batches[-1][0])
+                self.assertIn("cfo_to_or_pct", copied_batches[-1][0])
+                self.assertIn("debt_ratio_pct", copied_batches[-1][0])
+                self.assertEqual(copied_batches[-1][1][0][-3:], (1.85, 22.5, 45.0))
+
 
 class TestAuthHttpFlowSqlite(unittest.TestCase):
     def setUp(self):
@@ -1061,10 +1115,12 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                     sdb.execute("INSERT INTO calendar VALUES(?,?,?)", (day, prev_d, wk))
                     if day >= start_d:
                         sdb.execute("INSERT INTO weeks(week,anchor,stamp) VALUES(?,?,?) ON CONFLICT(week) DO NOTHING", (wk, day, day))
+                        sdb.execute("INSERT INTO zz500_weeks(week,anchor,stamp) VALUES(?,?,?) ON CONFLICT(week) DO NOTHING", (wk, day, day))
                 for wk, stamp in sdb.execute("SELECT week, stamp FROM weeks").fetchall():
                     for c, nm in (("sh.600036", "招商银行"), ("sh.600519", "贵州茅台")):
                         sdb.execute("INSERT INTO members VALUES(?,?,?)", (stamp, c, nm))
-                all_codes = [*research_history.CORE_ETF_CODES, "sh.600036", "sh.600519"]
+                    sdb.execute("INSERT INTO zz500_members VALUES(?,?,?)", (stamp, "sz.002001", "新和成"))
+                all_codes = [*research_history.CORE_ETF_CODES, "sh.600036", "sh.600519", "sz.002001"]
                 sdb.executemany("INSERT INTO symbols VALUES(?, 1)", [(c,) for c in all_codes])
                 bar_rows = []
                 for idx, day in enumerate(days):
@@ -1080,10 +1136,11 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                     ],
                 )
                 sdb.executemany(
-                    "INSERT INTO financials VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    f"INSERT INTO financials({','.join(research_history.FINANCIAL_COLUMNS)}) "
+                    f"VALUES({','.join('?' for _ in research_history.FINANCIAL_COLUMNS)})",
                     [
-                        ("sh.600036", "2023-12-31", days[5], 12.0, 50.0, 30.0, 1e9, 3e9, 10.0, 12.0, 12.5, 12.0, 8.0),
-                        ("sh.600519", "2023-12-31", days[5], 24.0, 90.0, 50.0, 2e9, 4e9, 15.0, 18.0, 18.5, 18.0, 12.0),
+                        ("sh.600036", "2023-12-31", days[5], 12.0, 50.0, 30.0, 1e9, 3e9, 10.0, 12.0, 12.5, 12.0, 8.0, 2.1, 28.0, 88.5),
+                        ("sh.600519", "2023-12-31", days[5], 24.0, 90.0, 50.0, 2e9, 4e9, 15.0, 18.0, 18.5, 18.0, 12.0, 35.3, 62.0, 19.0),
                     ],
                 )
                 research_history._publish(sdb)
@@ -1099,6 +1156,15 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
             self.assertEqual(res2["core_etfs_ready"], 6)
             self.assertEqual(res2["industry_symbols"], 2)
             self.assertEqual(res2["financial_symbols"], 2)
+            self.assertTrue(res2["has_zz500"])
+            self.assertEqual(res2["zz500_weeks_done"], src_cov["zz500_weeks_done"])
+            with closing(research_history.open_research(self.dsn)) as pg_res:
+                zz_cnt = pg_res.execute("SELECT COUNT(*) FROM zz500_members").fetchone()[0]
+                self.assertEqual(int(zz_cnt), src_cov["zz500_weeks_done"])
+                fin_new = pg_res.execute(
+                    "SELECT ocf_per_share, cfo_to_or_pct, debt_ratio_pct FROM financials WHERE code='sh.600519'"
+                ).fetchone()
+                self.assertEqual((float(fin_new[0]), float(fin_new[1]), float(fin_new[2])), (35.3, 62.0, 19.0))
 
             quant_auto.invalidate_quant_caches()
             with closing(db_backend.connect(self.dsn)) as pg_db:

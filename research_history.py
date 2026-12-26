@@ -4,10 +4,17 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
+import math
 import os
 import sqlite3
 import sys
+import time as py_time
+import urllib.error
+import urllib.parse
+import urllib.request
 from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -37,6 +44,7 @@ FINANCIAL_COLUMNS = (
     "code", "stat_date", "pub_date", "roe_ytd_pct", "gp_margin_pct", "np_margin_pct",
     "net_profit_yuan", "mb_revenue_yuan", "revenue_yoy_pct", "net_profit_yoy_pct",
     "parent_profit_yoy_pct", "eps_yoy_pct", "equity_yoy_pct",
+    "ocf_per_share", "cfo_to_or_pct", "debt_ratio_pct",
 )
 ENRICHMENT_STATE_COLUMNS = ("code", "scope", "through_date", "updated_at")
 RESEARCH_SYNC_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
@@ -47,6 +55,8 @@ RESEARCH_SYNC_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("calendar", ("date", "previous", "week"), "date"),
     ("weeks", ("week", "anchor", "stamp"), "week"),
     ("members", ("stamp", "code", "name"), "stamp, code"),
+    ("zz500_weeks", ("week", "anchor", "stamp"), "week"),
+    ("zz500_members", ("stamp", "code", "name"), "stamp, code"),
     ("symbols", ("code", "done"), "code"),
     ("securities", ("code", "name", "ipo_date", "out_date", "security_type", "status"), "code"),
     ("gap_notes", ("date", "code", "name", "reason", "evidence"), "date, code"),
@@ -104,6 +114,8 @@ def _setup(db):
     CREATE TABLE IF NOT EXISTS calendar(date TEXT PRIMARY KEY, previous TEXT, week TEXT);
     CREATE TABLE IF NOT EXISTS weeks(week TEXT PRIMARY KEY, anchor TEXT NOT NULL, stamp TEXT);
     CREATE TABLE IF NOT EXISTS members(stamp TEXT, code TEXT, name TEXT NOT NULL, PRIMARY KEY(stamp,code));
+    CREATE TABLE IF NOT EXISTS zz500_weeks(week TEXT PRIMARY KEY, anchor TEXT NOT NULL, stamp TEXT);
+    CREATE TABLE IF NOT EXISTS zz500_members(stamp TEXT, code TEXT, name TEXT NOT NULL, PRIMARY KEY(stamp,code));
     CREATE TABLE IF NOT EXISTS symbols(code TEXT PRIMARY KEY, done INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS securities(
       code TEXT PRIMARY KEY, name TEXT NOT NULL, ipo_date TEXT NOT NULL,
@@ -129,14 +141,19 @@ def _setup(db):
       roe_ytd_pct REAL, gp_margin_pct REAL, np_margin_pct REAL,
       net_profit_yuan REAL, mb_revenue_yuan REAL, revenue_yoy_pct REAL,
       net_profit_yoy_pct REAL, parent_profit_yoy_pct REAL, eps_yoy_pct REAL, equity_yoy_pct REAL,
+      ocf_per_share REAL, cfo_to_or_pct REAL, debt_ratio_pct REAL,
       PRIMARY KEY(code, stat_date, pub_date));
     CREATE TABLE IF NOT EXISTS enrichment_state(
       code TEXT NOT NULL, scope TEXT NOT NULL, through_date TEXT NOT NULL, updated_at TEXT NOT NULL,
       PRIMARY KEY(code, scope));
     """)
+    fin_cols = {str(r[1]) for r in db.execute("PRAGMA table_info(financials)").fetchall()}
+    for col in ("ocf_per_share", "cfo_to_or_pct", "debt_ratio_pct"):
+        if col not in fin_cols:
+            db.execute(f"ALTER TABLE financials ADD COLUMN {col} REAL")
 
 
-def _seed(db, api, start, end):
+def _seed(db, api, start, end, *, include_zz500=False):
     since = bs_source._date(start)
     if since > _closed_date(end):
         raise ValueError("研究起点不能晚于截止日期")
@@ -144,6 +161,16 @@ def _seed(db, api, start, end):
     if span:
         if tuple(span) != (start, end):
             raise ValueError("研究库区间与本次请求不同，请另建数据库")
+        if include_zz500:
+            with db:
+                if _zz500_totals(db)[0] == 0:
+                    db.execute(
+                        "INSERT INTO zz500_weeks(week,anchor) SELECT week,anchor FROM weeks ON CONFLICT(week) DO NOTHING"
+                    )
+                db.executemany(
+                    "INSERT INTO symbols(code) VALUES(?) ON CONFLICT(code) DO NOTHING",
+                    ((c,) for c in CORE_ETF_CODES),
+                )
         return
     trading = bs_source._calendar(api, (since - timedelta(days=240)).isoformat(), end)
     research = [i for i, day in enumerate(trading) if day >= start]
@@ -159,7 +186,15 @@ def _seed(db, api, start, end):
             db.execute("INSERT INTO calendar VALUES(?,?,?)", (day, trading[i - 1], week))
             if day >= start:
                 db.execute("INSERT INTO weeks(week,anchor) VALUES(?,?) ON CONFLICT(week) DO NOTHING", (week, day))
-        db.execute("INSERT INTO symbols(code) VALUES(?)", (BENCHMARK,))
+                if include_zz500:
+                    db.execute("INSERT INTO zz500_weeks(week,anchor) VALUES(?,?) ON CONFLICT(week) DO NOTHING", (week, day))
+        if include_zz500:
+            db.executemany(
+                "INSERT INTO symbols(code) VALUES(?) ON CONFLICT(code) DO NOTHING",
+                ((c,) for c in CORE_ETF_CODES),
+            )
+        else:
+            db.execute("INSERT INTO symbols(code) VALUES(?)", (BENCHMARK,))
 
 
 def _store_members(db, api, week, day):
@@ -172,6 +207,18 @@ def _store_members(db, api, week, day):
         db.executemany("INSERT INTO members VALUES(?,?,?)", ((stamp, c, n) for c, n in members.items()))
     db.executemany("INSERT INTO symbols(code) VALUES(?) ON CONFLICT(code) DO NOTHING", ((c,) for c in members))
     db.execute("UPDATE weeks SET stamp=? WHERE week=?", (stamp, week))
+
+
+def _store_zz500_members(db, api, week, day):
+    dates = [r[0] for r in db.execute("SELECT date FROM calendar WHERE date<=? ORDER BY date DESC LIMIT 10", (day,))]
+    members, stamp = bs_source._zz500_members(api, day, dates)
+    saved = dict(db.execute("SELECT code,name FROM zz500_members WHERE stamp=?", (stamp,)))
+    if saved and saved != members:
+        raise bs_source.DataUnavailable(f"{stamp} 中证500周成分的重复查询不一致")
+    if not saved:
+        db.executemany("INSERT INTO zz500_members VALUES(?,?,?)", ((stamp, c, n) for c, n in members.items()))
+    db.executemany("INSERT INTO symbols(code) VALUES(?) ON CONFLICT(code) DO NOTHING", ((c,) for c in members))
+    db.execute("UPDATE zz500_weeks SET stamp=? WHERE week=?", (stamp, week))
 
 
 def _price_tuple(row, factor):
@@ -260,6 +307,13 @@ def _totals(db):
     return (*weeks, *symbols)
 
 
+def _zz500_totals(db):
+    if not db_backend.has_table(db, "zz500_weeks"):
+        return (0, 0)
+    row = db.execute("SELECT count(*),count(stamp) FROM zz500_weeks").fetchone()
+    return (int(row[0]), int(row[1]))
+
+
 def _revision(db):
     # 收盘行情、名单、上市/退市元数据与缺口台账完整冻结后生成版本，任意影响判定的元数据变更都会生成新版本。
     digest = hashlib.sha256(b"guanshi-research-history-v2\n")
@@ -278,12 +332,15 @@ def _revision(db):
     if "industries" in tables and db.execute("SELECT 1 FROM industries LIMIT 1").fetchone() is not None:
         queries.append("SELECT code,effective_date,industry,classification,source FROM industries ORDER BY code,effective_date")
     if "financials" in tables and db.execute("SELECT 1 FROM financials LIMIT 1").fetchone() is not None:
-        queries.append(
-            "SELECT code,stat_date,pub_date,roe_ytd_pct,gp_margin_pct,np_margin_pct,"
-            "net_profit_yuan,mb_revenue_yuan,revenue_yoy_pct,net_profit_yoy_pct,"
-            "parent_profit_yoy_pct,eps_yoy_pct,equity_yoy_pct "
-            "FROM financials ORDER BY code,stat_date,pub_date"
-        )
+        fin_cols = ",".join(FINANCIAL_COLUMNS)
+        queries.append(f"SELECT {fin_cols} FROM financials ORDER BY code,stat_date,pub_date")
+    if (
+        "zz500_weeks" in tables
+        and "zz500_members" in tables
+        and db.execute("SELECT 1 FROM zz500_members LIMIT 1").fetchone() is not None
+    ):
+        queries.append("SELECT * FROM zz500_weeks ORDER BY week")
+        queries.append("SELECT * FROM zz500_members ORDER BY stamp,code")
     for query in queries:
         for row in db.execute(query):
             digest.update(json.dumps(tuple(row), separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode())
@@ -308,14 +365,34 @@ def _publish(db):
     start = db.execute("SELECT start FROM span").fetchone()[0]
     # 先同步退市滞后缺口台账，再计算研究版本指纹，保证退市日期变更立即体现于 revision 与缓存键。
     db.execute("DELETE FROM gap_notes WHERE reason='delisted_weekly_lag'")
-    delisted_gaps = db.execute("""
+    delisted_gaps = list(db.execute("""
         SELECT d.date, m.code, m.name, sec.out_date, sec.status, w.stamp
         FROM calendar d JOIN weeks w ON w.week=d.week JOIN members m ON m.stamp=w.stamp
         LEFT JOIN bars b ON b.date=d.date AND b.code=m.code
         JOIN securities sec ON sec.code=m.code
         WHERE d.date>=? AND b.code IS NULL AND sec.out_date != '' AND d.date >= sec.out_date
         ORDER BY d.date, m.code
-    """, (start,)).fetchall()
+    """, (start,)).fetchall())
+    tables = db_backend.list_tables(db)
+    if (
+        "zz500_weeks" in tables
+        and "zz500_members" in tables
+        and db.execute("SELECT 1 FROM zz500_members LIMIT 1").fetchone() is not None
+    ):
+        zz_gaps = db.execute("""
+            SELECT d.date, m.code, m.name, sec.out_date, sec.status, w.stamp
+            FROM calendar d JOIN zz500_weeks w ON w.week=d.week JOIN zz500_members m ON m.stamp=w.stamp
+            LEFT JOIN bars b ON b.date=d.date AND b.code=m.code
+            JOIN securities sec ON sec.code=m.code
+            WHERE d.date>=? AND b.code IS NULL AND sec.out_date != '' AND d.date >= sec.out_date
+            ORDER BY d.date, m.code
+        """, (start,)).fetchall()
+        seen_gap_keys = {(r[0], r[1]) for r in delisted_gaps}
+        for r in zz_gaps:
+            if (r[0], r[1]) not in seen_gap_keys:
+                delisted_gaps.append(r)
+                seen_gap_keys.add((r[0], r[1]))
+        delisted_gaps.sort(key=lambda r: (r[0], r[1]))
     if delisted_gaps:
         db.executemany(
             """
@@ -368,6 +445,8 @@ def coverage(db):
 
     start, end, warmup = span
     week, weeks_done, symbols, symbols_done = _totals(db)
+    zz500_weeks_total, zz500_weeks_done = _zz500_totals(db)
+    has_zz500 = zz500_weeks_total > 0
     sessions, warmup_sessions = db.execute(
         "SELECT count(*) FILTER (WHERE date>=?),count(*) FILTER (WHERE date<?) FROM calendar",
         (start, start),
@@ -378,6 +457,7 @@ def coverage(db):
         status=state, revision=run[3] if run else None, last_error=run[2] if run else None,
         start=start, end=end, warmup_start=warmup, warmup_sessions=warmup_sessions,
         sessions=sessions, weeks_done=weeks_done, weeks_total=week,
+        has_zz500=has_zz500, zz500_weeks_done=zz500_weeks_done, zz500_weeks_total=zz500_weeks_total,
         symbols_done=symbols_done, symbols_total=symbols, rows=rows, benchmark=BENCHMARK,
         precision="weekly_snapshot", source="BaoStock",
         price_adjustment="原始 OHLC 与截至各交易日生效的涨跌幅后复权因子",
@@ -412,6 +492,26 @@ def coverage(db):
         result.update(delisted_member_bars=len(delisted_rows),
                       unexplained_member_bars=(slots - priced) - len(delisted_rows),
                       delisted_members=list(grouped.values()))
+        if has_zz500 and db_backend.has_table(db, "zz500_members"):
+            if has_sec:
+                zz_unexplained = int(db.execute("""
+                    SELECT count(*)
+                    FROM calendar d JOIN zz500_weeks w ON w.week=d.week JOIN zz500_members m ON m.stamp=w.stamp
+                    LEFT JOIN bars b ON b.date=d.date AND b.code=m.code
+                    LEFT JOIN securities sec ON sec.code=m.code
+                    WHERE d.date>=? AND b.code IS NULL
+                      AND (sec.code IS NULL OR sec.out_date = '' OR d.date < sec.out_date)
+                """, (start,)).fetchone()[0])
+            else:
+                zz_unexplained = int(db.execute("""
+                    SELECT count(*)
+                    FROM calendar d JOIN zz500_weeks w ON w.week=d.week JOIN zz500_members m ON m.stamp=w.stamp
+                    LEFT JOIN bars b ON b.date=d.date AND b.code=m.code
+                    WHERE d.date>=? AND b.code IS NULL
+                """, (start,)).fetchone()[0])
+        else:
+            zz_unexplained = 0
+        result["zz500_unexplained_member_bars"] = zz_unexplained
         has_gaps = db_backend.has_table(db, "gap_notes")
         if has_gaps:
             result["gap_notes"] = [
@@ -493,8 +593,10 @@ def _sync_securities(db, api):
         save(batch)
 
 
-def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, max_items=None):
+def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, max_items=None, universe="hs300"):
     """每完成一周名单或一个证券即提交。中断或上游报错后使用同样参数继续。"""
+    if universe not in ("hs300", "csi800"):
+        raise ValueError(f"不支持的股票池：{universe}")
     if max_items is not None and (type(max_items) is not int or max_items < 1):
         raise ValueError("max_items 须为正整数")
     with _research_session(path, require_existing=False) as db:
@@ -502,8 +604,10 @@ def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, m
         existing = db.execute('SELECT start,"end" FROM span').fetchone()
         if existing is not None and tuple(existing) != (start, end):
             raise ValueError("研究库区间与本次请求不同，请另建数据库")
+        zw, zwd = _zz500_totals(db)
+        use_zz500 = (universe == "csi800") or (zw > 0)
         published = db.execute("SELECT revision FROM build_state WHERE id=1 AND status='ready'").fetchone()
-        if published:
+        if published and (not use_zz500 or (zw > 0 and zwd == zw)):
             return coverage(db)
         with db:
             db.execute(
@@ -515,19 +619,22 @@ def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, m
             )
         try:
             w, wd, s, sd = _totals(db)
+            need_zz500_work = zwd < zw or (use_zz500 and zw == 0)
             missing_meta = db.execute("""
                 SELECT 1 FROM symbols s LEFT JOIN securities sec ON sec.code=s.code
                 WHERE sec.code IS NULL LIMIT 1
             """).fetchone() is not None
-            if existing is None or wd < w or sd < s or (max_items is None and missing_meta):
+            if existing is None or wd < w or need_zz500_work or sd < s or (max_items is None and missing_meta):
                 with bs_source._session() as api:
-                    if existing is None or wd < w or sd < s:
-                        _build_jobs(db, api, start, end, max_items)
+                    if existing is None or wd < w or need_zz500_work or sd < s:
+                        _build_jobs(db, api, start, end, max_items, include_zz500=use_zz500)
                     w2, wd2, s2, sd2 = _totals(db)
-                    if max_items is None and wd2 == w2 and sd2 == s2:
+                    zw2, zwd2 = _zz500_totals(db)
+                    if max_items is None and wd2 == w2 and zwd2 == zw2 and (not use_zz500 or zw2 > 0) and sd2 == s2:
                         _sync_securities(db, api)
             week, wdone, symbols, sdone = _totals(db)
-            sealed = week == wdone and symbols == sdone
+            zweek, zwdone = _zz500_totals(db)
+            sealed = week == wdone and zweek == zwdone and (not use_zz500 or zweek > 0) and symbols == sdone
             with db:
                 if sealed:
                     _publish(db)
@@ -541,21 +648,45 @@ def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, m
         return coverage(db)
 
 
-def _build_jobs(db, api, start, end, max_items):
+def _build_jobs(db, api, start, end, max_items, *, include_zz500=False):
     tasks = 0
-    _seed(db, api, start, end)
+    _seed(db, api, start, end, include_zz500=include_zz500)
     for week, day in db.execute("SELECT week,anchor FROM weeks WHERE stamp IS NULL ORDER BY week").fetchall():
         with db:
             _store_members(db, api, week, day)
         tasks += 1
         if tasks == max_items:
             return
+    if include_zz500 or _zz500_totals(db)[0] > 0:
+        for week, day in db.execute("SELECT week,anchor FROM zz500_weeks WHERE stamp IS NULL ORDER BY week").fetchall():
+            with db:
+                _store_zz500_members(db, api, week, day)
+            tasks += 1
+            if tasks == max_items:
+                return
     trading = {r[0] for r in db.execute("SELECT date FROM calendar")}
     warmup = min(trading)
     jobs = db.execute("SELECT code FROM symbols WHERE done=0 ORDER BY CASE WHEN code=? THEN 0 ELSE 1 END,code", (BENCHMARK,)).fetchall()
     for code, in jobs:
         rows = list(_read_prices(api, code, warmup, end, trading))
         if not rows:
+            sec = _fetch_security(api, code)
+            if sec is not None and sec[3] != "" and sec[3] <= end:
+                with db:
+                    db.execute(
+                        """
+                        INSERT INTO securities(code,name,ipo_date,out_date,security_type,status) VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(code) DO UPDATE SET
+                            name=excluded.name, ipo_date=excluded.ipo_date, out_date=excluded.out_date,
+                            security_type=excluded.security_type, status=excluded.status
+                        """,
+                        sec,
+                    )
+                    db.execute("UPDATE symbols SET done=1 WHERE code=?", (code,))
+                tasks += 1
+                if tasks == max_items:
+                    return
+                continue
             raise bs_source.DataUnavailable(f"未取得 {code} 在研究期内的任何行情")
         with db:
             db.executemany(INSERT_BAR, rows)
@@ -576,12 +707,28 @@ def _append_day(db, api, day):
         _store_members(db, api, week, day)
     members = dict(db.execute("""SELECT code,name FROM members JOIN weeks USING(stamp)
                                   WHERE week=?""", (week,)))
+    has_zz500 = (
+        db_backend.has_table(db, "zz500_weeks")
+        and db.execute("SELECT 1 FROM zz500_weeks LIMIT 1").fetchone() is not None
+    )
+    zz_members = {}
+    zz_stamp_val = None
+    if has_zz500:
+        zstamp = db.execute("SELECT stamp FROM zz500_weeks WHERE week=?", (week,)).fetchone()
+        if zstamp is None:
+            db.execute("INSERT INTO zz500_weeks(week,anchor) VALUES(?,?)", (week, day))
+            _store_zz500_members(db, api, week, day)
+        zz_members = dict(db.execute("""SELECT code,name FROM zz500_members JOIN zz500_weeks USING(stamp)
+                                        WHERE week=?""", (week,)))
+        zz_stamp_val = db.execute("SELECT stamp FROM zz500_weeks WHERE week=?", (week,)).fetchone()[0]
+    all_members = dict(zz_members)
+    all_members.update(members)
     old = {r[0] for r in db.execute("SELECT code FROM symbols WHERE done=1")}
     tracked_etfs = {BENCHMARK} | (old & set(CORE_ETF_CODES))
     # 全市场按日接口包含个股成交额、估值与交易状态。ETF 有独立行情接口。
     # 逐日增量遇到周名单缺报时，先核验是否已在当日或之前终止上市，未查明缺报仍严格拦截。
-    daily, changes = bs_source._market_update(api, day, members, old - tracked_etfs, allow_missing=True)
-    missing_members = sorted(set(members) - daily.keys())
+    daily, changes = bs_source._market_update(api, day, all_members, old - tracked_etfs, allow_missing=True)
+    missing_members = sorted(set(all_members) - daily.keys())
     confirmed_delisted = set()
     if missing_members:
         unexplained = []
@@ -605,24 +752,26 @@ def _append_day(db, api, day):
                     out_date, status = fresh[3], fresh[5]
             if out_date and day >= out_date:
                 confirmed_delisted.add(code)
+                snap_for_code = stamp_val if code in members else zz_stamp_val
                 db.execute(
                     """
                     INSERT INTO gap_notes(date,code,name,reason,evidence) VALUES(?,?,?,?,?)
                     ON CONFLICT(date,code) DO UPDATE SET name=excluded.name, reason=excluded.reason, evidence=excluded.evidence
                     """,
-                    (day, code, members[code], "delisted_weekly_lag",
-                     f"BaoStock query_stock_basic: outDate={out_date}, status={status}, snapshot={stamp_val}"),
+                    (day, code, all_members[code], "delisted_weekly_lag",
+                     f"BaoStock query_stock_basic: outDate={out_date}, status={status}, snapshot={snap_for_code}"),
                 )
             else:
                 unexplained.append(code)
         if unexplained:
-            raise bs_source.DataUnavailable(f"{day} 沪深300行情不齐，缺 {unexplained}")
+            pool_label = "沪深300" if any(c in members for c in unexplained) else "中证500"
+            raise bs_source.DataUnavailable(f"{day} {pool_label}行情不齐，缺 {unexplained}")
     prior_bars = {
         r[0]: (r[1], r[2])
         for r in db.execute("SELECT code,close,back_adjust_factor FROM bars WHERE date=?", (previous,))
     }
     prior = {code: pair[1] for code, pair in prior_bars.items()}
-    added = (members.keys() - confirmed_delisted) - old
+    added = (all_members.keys() - confirmed_delisted) - old
     if added:
         recent = [r[0] for r in db.execute("SELECT date FROM calendar ORDER BY date DESC LIMIT 121")]
         for code in sorted(added):
@@ -1261,6 +1410,324 @@ def _compute_revenue_yoy(rows_by_yq: dict[tuple[int, int], list[dict]]) -> None:
             row["revenue_yoy_pct"] = round((cur_rev / base_rev - 1.0) * 100.0, 6)
 
 
+def _fetch_bulk_industry_snapshots(
+    api,
+    bulk_dates: list[str],
+    target_codes: set[str],
+) -> dict[str, dict[str, tuple[str, str, str]]] | None:
+    """按年度锚点日执行全市场行业批量快照；不支持无 code 查询或返回为空时返回 None 平滑回退逐股二分。"""
+    if not bulk_dates or not hasattr(api, "query_stock_industry"):
+        return None
+    snapshots: dict[str, dict[str, tuple[str, str, str]]] = {}
+    for idx, snap_day in enumerate(bulk_dates):
+        try:
+            rs = api.query_stock_industry(date=snap_day)
+        except TypeError:
+            return None
+        row_count = 0
+        for row in bs_source._rows(rs, f"{snap_day} 全市场行业快照"):
+            row_count += 1
+            code = str(row.get("code") or "")
+            if code not in target_codes:
+                continue
+            raw_eff = str(row.get("updateDate") or "").strip()
+            if not raw_eff:
+                continue
+            eff = bs_source._date(raw_eff).isoformat()
+            if eff > snap_day:
+                raise bs_source.DataUnavailable(f"{code} 行业分类生效日 {eff} 晚于查询日 {snap_day}")
+            ind = str(row.get("industry") or "").strip()
+            if not ind:
+                continue
+            cls_name = str(row.get("industryClassification") or "").strip() or "证监会行业分类"
+            snapshots.setdefault(code, {})[snap_day] = (eff, ind, cls_name)
+        if idx == 0 and row_count == 0:
+            return None
+    return snapshots
+
+
+def _finite_float(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+    elif isinstance(val, (int, float)):
+        num = float(val)
+    else:
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _map_eastmoney_secucode(secucode) -> str | None:
+    if not isinstance(secucode, str):
+        return None
+    raw = secucode.strip().upper()
+    if len(raw) == 9 and raw[:6].isdigit():
+        if raw.endswith(".SH"):
+            return "sh." + raw[:6]
+        if raw.endswith(".SZ"):
+            return "sz." + raw[:6]
+    return None
+
+
+def _eastmoney_get_json(url: str, *, timeout: float = 12.0) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+_EASTMONEY_FIN_URL = (
+    "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+    "reportName=RPT_LICO_FN_CPD&"
+    "columns=SECUCODE,SECURITY_CODE,REPORTDATE,NOTICE_DATE,TOTAL_OPERATE_INCOME,"
+    "YSTZ,PARENT_NETPROFIT,SJLTZ,WEIGHTAVG_ROE,MGJYXJJE,XSMLL&"
+    "filter=(REPORTDATE%3D%27{stat_date}%27)&pageNumber={page}&pageSize=500"
+)
+_EASTMONEY_F10_MAIN_URL = (
+    "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+    "reportName=RPT_F10_FINANCE_MAINFINADATA&"
+    "columns=SECUCODE,REPORT_DATE,NOTICE_DATE,ZCFZL,JYXJLYYSR&"
+    "filter={filter_q}&pageNumber={page}&pageSize=50"
+)
+
+
+def _to_eastmoney_secucode(code: str) -> str | None:
+    if len(code) == 9 and code[2] == "." and code[3:].isdigit():
+        mkt = code[:2].upper()
+        if mkt in ("SH", "SZ"):
+            return f"{code[3:]}.{mkt}"
+    return None
+
+
+def _fetch_eastmoney_f10_metrics(
+    stat_date: str,
+    target_codes: set[str],
+) -> dict[str, list[tuple[str, float | None, float | None]]]:
+    """按报告期分批（每批 45 股、pageSize=50）拉取东财 F10 主指标 ZCFZL/JYXJLYYSR，保留首次披露日严防前视。"""
+    if not target_codes:
+        return {}
+    pairs: list[tuple[str, str]] = []
+    for code in sorted(target_codes):
+        sec = _to_eastmoney_secucode(code)
+        if sec is not None:
+            pairs.append((code, sec))
+    if not pairs:
+        return {}
+    logger = logging.getLogger("guanshi.research_history")
+    by_code: dict[str, dict[str, tuple[float | None, float | None]]] = {}
+    for offset in range(0, len(pairs), 45):
+        chunk = pairs[offset : offset + 45]
+        in_clause = ",".join(f'"{sec}"' for _, sec in chunk)
+        filter_expr = f"(REPORT_DATE='{stat_date}')(SECUCODE in ({in_clause}))"
+        filter_q = urllib.parse.quote(filter_expr, safe="()=,")
+        page = 1
+        total_pages = 1
+        while page <= total_pages:
+            url = _EASTMONEY_F10_MAIN_URL.format(filter_q=filter_q, page=page)
+            payload = None
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    payload = _eastmoney_get_json(url, timeout=12.0)
+                    last_exc = None
+                    break
+                except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        py_time.sleep(0.1 * (attempt + 1))
+            if last_exc is not None or not isinstance(payload, dict):
+                logger.warning("东财 F10 指标拉取失败 stat_date=%s page=%d err=%s", stat_date, page, last_exc)
+                break
+            result = payload.get("result")
+            if result is None:
+                if payload.get("success") is False and payload.get("code") not in (9201, "9201", None):
+                    logger.warning(
+                        "东财 F10 指标接口异常 stat_date=%s page=%d code=%s msg=%s",
+                        stat_date, page, payload.get("code"), payload.get("message"),
+                    )
+                break
+            if not isinstance(result, dict):
+                logger.warning("东财 F10 指标结构异常 stat_date=%s page=%d", stat_date, page)
+                break
+            if page == 1:
+                try:
+                    total_pages = max(1, int(result.get("pages") or 1))
+                except (TypeError, ValueError):
+                    total_pages = 1
+            rows = result.get("data")
+            if not isinstance(rows, list) or not rows:
+                break
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                code = _map_eastmoney_secucode(item.get("SECUCODE"))
+                if code is None or code not in target_codes:
+                    continue
+                raw_report = str(item.get("REPORT_DATE") or "").strip()[:10]
+                if not raw_report or raw_report != stat_date:
+                    continue
+                raw_notice = str(item.get("NOTICE_DATE") or "").strip()[:10]
+                if not raw_notice:
+                    continue
+                try:
+                    pub_date = bs_source._date(raw_notice).isoformat()
+                except ValueError:
+                    continue
+                if pub_date < stat_date:
+                    continue
+                debt = _finite_float(item.get("ZCFZL"))
+                cfo_ratio = _finite_float(item.get("JYXJLYYSR"))
+                cfo_pct = (cfo_ratio * 100.0) if cfo_ratio is not None else None
+                if debt is None and cfo_pct is None:
+                    continue
+                by_code.setdefault(code, {})[pub_date] = (debt, cfo_pct)
+            page += 1
+    return {
+        code: [(pub, vals[0], vals[1]) for pub, vals in sorted(pub_map.items())]
+        for code, pub_map in by_code.items()
+    }
+
+
+def _fetch_eastmoney_quarter_financials(
+    stat_dates: list[str],
+    target_codes: set[str],
+) -> dict[str, list[dict]]:
+    """按报告期并发分页拉取东方财富公开财报，严校披露日并映射为完整 FINANCIAL_COLUMNS。"""
+    if not stat_dates or not target_codes:
+        return {}
+    logger = logging.getLogger("guanshi.research_history")
+
+    def _fetch_one_quarter(stat_date: str) -> dict[str, list[dict]]:
+        quarter_rows: dict[str, list[dict]] = {}
+        page = 1
+        total_pages = 1
+        while page <= total_pages:
+            url = _EASTMONEY_FIN_URL.format(stat_date=stat_date, page=page)
+            payload = None
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    payload = _eastmoney_get_json(url, timeout=12.0)
+                    last_exc = None
+                    break
+                except (OSError, urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        py_time.sleep(0.1 * (attempt + 1))
+            if last_exc is not None or not isinstance(payload, dict):
+                logger.warning("东财季报拉取失败 stat_date=%s page=%d err=%s", stat_date, page, last_exc)
+                return {}
+            result = payload.get("result")
+            if result is None:
+                # 东财对尚无数据的报告期返回 result=None（如 code=9201），视为该季空结果。
+                if payload.get("success") is False and payload.get("code") not in (9201, "9201", None):
+                    logger.warning(
+                        "东财季报接口返回异常 stat_date=%s page=%d code=%s msg=%s",
+                        stat_date, page, payload.get("code"), payload.get("message"),
+                    )
+                break
+            if not isinstance(result, dict):
+                logger.warning("东财季报结构异常 stat_date=%s page=%d", stat_date, page)
+                return {}
+            if page == 1:
+                try:
+                    total_pages = max(1, int(result.get("pages") or 1))
+                except (TypeError, ValueError):
+                    total_pages = 1
+            rows = result.get("data")
+            if not isinstance(rows, list) or not rows:
+                break
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                code = _map_eastmoney_secucode(item.get("SECUCODE"))
+                if code is None or code not in target_codes:
+                    continue
+                raw_report = str(item.get("REPORTDATE") or "").strip()[:10]
+                if raw_report and raw_report != stat_date:
+                    continue
+                raw_notice = str(item.get("NOTICE_DATE") or "").strip()[:10]
+                if not raw_notice:
+                    continue
+                try:
+                    pub_date = bs_source._date(raw_notice).isoformat()
+                except ValueError:
+                    continue
+                if pub_date < stat_date:
+                    continue
+                sjltz = _finite_float(item.get("SJLTZ"))
+                quarter_rows.setdefault(code, []).append({
+                    "code": code,
+                    "stat_date": stat_date,
+                    "pub_date": pub_date,
+                    "roe_ytd_pct": _finite_float(item.get("WEIGHTAVG_ROE")),
+                    "gp_margin_pct": _finite_float(item.get("XSMLL")),
+                    "np_margin_pct": None,
+                    "net_profit_yuan": _finite_float(item.get("PARENT_NETPROFIT")),
+                    "mb_revenue_yuan": _finite_float(item.get("TOTAL_OPERATE_INCOME")),
+                    "revenue_yoy_pct": _finite_float(item.get("YSTZ")),
+                    "net_profit_yoy_pct": sjltz,
+                    "parent_profit_yoy_pct": sjltz,
+                    "eps_yoy_pct": None,
+                    "equity_yoy_pct": None,
+                    "ocf_per_share": _finite_float(item.get("MGJYXJJE")),
+                    "cfo_to_or_pct": None,
+                    "debt_ratio_pct": None,
+                })
+            page += 1
+        if quarter_rows:
+            f10_map = _fetch_eastmoney_f10_metrics(stat_date, set(quarter_rows.keys()))
+            for code, recs in quarter_rows.items():
+                f_list = f10_map.get(code, ())
+                if not f_list:
+                    continue
+                for rec in recs:
+                    p = rec["pub_date"]
+                    best_debt = None
+                    best_cfo = None
+                    for f_pub, debt_val, cfo_val in f_list:
+                        if f_pub <= p:
+                            if debt_val is not None:
+                                best_debt = debt_val
+                            if cfo_val is not None:
+                                best_cfo = cfo_val
+                        else:
+                            break
+                    if best_debt is not None:
+                        rec["debt_ratio_pct"] = best_debt
+                    if best_cfo is not None:
+                        rec["cfo_to_or_pct"] = best_cfo
+        return quarter_rows
+
+    merged: dict[str, dict[tuple[str, str], dict]] = {}
+    workers = min(6, len(stat_dates))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_fetch_one_quarter, sd) for sd in stat_dates]
+        for fut in as_completed(futures):
+            q_map = fut.result()
+            for code, items in q_map.items():
+                bucket = merged.setdefault(code, {})
+                for rec in items:
+                    bucket[(rec["stat_date"], rec["pub_date"])] = rec
+
+    return {
+        code: [bucket[k] for k in sorted(bucket)]
+        for code, bucket in merged.items()
+    }
+
+
 def enrich_research(
     path=DEFAULT_PATH,
     *,
@@ -1268,8 +1735,11 @@ def enrich_research(
     industries: bool = True,
     financials: bool = True,
     max_items: int | None = None,
+    financial_source: str = "auto",
 ) -> dict:
     """可断点续跑地补齐 6 大核心 ETF 日线、按生效日对齐的行业变更史与按 pubDate 对齐的季报指标。"""
+    if financial_source not in ("auto", "baostock", "eastmoney"):
+        raise ValueError(f"不支持的财报数据源：{financial_source}")
     if max_items is not None and (type(max_items) is not int or max_items < 1):
         raise ValueError("max_items 须为正整数")
     with _research_session(path, require_existing=True) as db:
@@ -1294,11 +1764,23 @@ def enrich_research(
                     pending_etfs.append(c)
 
         etf_set = set(CORE_ETF_CODES)
-        stock_codes = [
-            r[0]
-            for r in db.execute("SELECT code FROM symbols WHERE done=1 ORDER BY code").fetchall()
+        code_set = {
+            str(r[0])
+            for r in db.execute("SELECT code FROM symbols WHERE done=1").fetchall()
             if r[0] not in etf_set
-        ]
+        }
+        code_set.update(
+            str(r[0])
+            for r in db.execute("SELECT DISTINCT code FROM members").fetchall()
+            if r[0] not in etf_set
+        )
+        if db_backend.has_table(db, "zz500_members"):
+            code_set.update(
+                str(r[0])
+                for r in db.execute("SELECT DISTINCT code FROM zz500_members").fetchall()
+                if r[0] not in etf_set
+            )
+        stock_codes = sorted(code_set)
         ind_done = {
             r[0]
             for r in db.execute(
@@ -1313,8 +1795,21 @@ def enrich_research(
                 (end,),
             ).fetchall()
         }
+        em_done = {
+            r[0]
+            for r in db.execute(
+                "SELECT code FROM enrichment_state WHERE scope='financials_eastmoney_v3' AND through_date>=?",
+                (end,),
+            ).fetchall()
+        }
         pending_ind = [c for c in stock_codes if c not in ind_done] if industries else []
-        pending_fin = [c for c in stock_codes if c not in fin_done] if financials else []
+        if not financials:
+            pending_fin = []
+        elif financial_source == "eastmoney":
+            # 显式指定东财补齐时，同时覆盖尚未完成东财补充的历史已入库标的，实现非破坏性补列（营收同比/现金流）。
+            pending_fin = [c for c in stock_codes if c not in em_done]
+        else:
+            pending_fin = [c for c in stock_codes if c not in fin_done]
 
         if not pending_etfs and not pending_ind and not pending_fin:
             return coverage(db)
@@ -1327,19 +1822,17 @@ def enrich_research(
             ON CONFLICT(code,effective_date) DO UPDATE SET
                 industry=excluded.industry, classification=excluded.classification, source=excluded.source
         """
-        fin_upsert = """
-            INSERT INTO financials(
-                code,stat_date,pub_date,roe_ytd_pct,gp_margin_pct,np_margin_pct,
-                net_profit_yuan,mb_revenue_yuan,revenue_yoy_pct,net_profit_yoy_pct,
-                parent_profit_yoy_pct,eps_yoy_pct,equity_yoy_pct
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(code,stat_date,pub_date) DO UPDATE SET
-                roe_ytd_pct=excluded.roe_ytd_pct, gp_margin_pct=excluded.gp_margin_pct,
-                np_margin_pct=excluded.np_margin_pct, net_profit_yuan=excluded.net_profit_yuan,
-                mb_revenue_yuan=excluded.mb_revenue_yuan, revenue_yoy_pct=excluded.revenue_yoy_pct,
-                net_profit_yoy_pct=excluded.net_profit_yoy_pct, parent_profit_yoy_pct=excluded.parent_profit_yoy_pct,
-                eps_yoy_pct=excluded.eps_yoy_pct, equity_yoy_pct=excluded.equity_yoy_pct
-        """
+        fin_col_sql = ",".join(FINANCIAL_COLUMNS)
+        fin_placeholders = ",".join("?" for _ in FINANCIAL_COLUMNS)
+        fin_update_sql = ", ".join(
+            f"{c}=COALESCE(excluded.{c}, financials.{c})"
+            for c in FINANCIAL_COLUMNS
+            if c not in ("code", "stat_date", "pub_date")
+        )
+        fin_upsert = (
+            f"INSERT INTO financials({fin_col_sql}) VALUES({fin_placeholders}) "
+            f"ON CONFLICT(code,stat_date,pub_date) DO UPDATE SET {fin_update_sql}"
+        )
         state_upsert = """
             INSERT INTO enrichment_state(code,scope,through_date,updated_at) VALUES(?,?,?,?)
             ON CONFLICT(code,scope) DO UPDATE SET
@@ -1347,83 +1840,216 @@ def enrich_research(
         """
 
         try:
-            with bs_source._session() as api:
-                for etf_code in pending_etfs:
-                    rows = list(_read_prices(api, etf_code, warmup, end, trading))
-                    if not rows:
-                        raise bs_source.DataUnavailable(f"未取得核心 ETF {etf_code} 在研究期内的任何行情")
+            bar_bounds: dict[str, tuple[str, str]] = {}
+            ipo_map: dict[str, str] = {}
+            if pending_ind or pending_fin:
+                bar_bounds = {
+                    r[0]: (str(r[1]), str(r[2]))
+                    for r in db.execute("SELECT code, MIN(date), MAX(date) FROM bars GROUP BY code").fetchall()
+                }
+                ipo_map = {
+                    str(r[0]): str(r[1])
+                    for r in db.execute("SELECT code, ipo_date FROM securities").fetchall()
+                    if r[1]
+                }
+
+            q_start = (date.fromisoformat(warmup) - timedelta(days=400)).isoformat()
+            all_quarters = _quarter_pairs_between(q_start, end)
+            em_prefetched = False
+            fallback_fin_outer: list[str] = []
+
+            # 显式指定东财财报源时，先在 BaoStock 会话外并发拉取并按 COALESCE 合并；
+            # 已有 BaoStock 财报的退市股直接保留原记录，避免无谓触发 BaoStock 登录。
+            if financial_source == "eastmoney" and pending_fin and not pending_etfs and not pending_ind:
+                target_fin = [c for c in pending_fin if c in bar_bounds]
+                if max_items is not None:
+                    target_fin = target_fin[: max(0, max_items - tasks)]
+                stat_dates = [_quarter_end_iso(y, q) for y, q in all_quarters]
+                em_by_code = _fetch_eastmoney_quarter_financials(stat_dates, set(target_fin)) if target_fin else {}
+                em_fin_tuples: list[tuple] = []
+                em_state_rows: list[tuple] = []
+                for code in target_fin:
+                    _first_d, last_d = bar_bounds[code]
+                    ipo_iso = ipo_map.get(code, "")
+                    ipo_floor = (date.fromisoformat(ipo_iso) - timedelta(days=370)).isoformat() if ipo_iso else ""
+                    raw_items = em_by_code.get(code, ())
+                    filtered = [
+                        item for item in raw_items
+                        if item["stat_date"] <= last_d and (not ipo_floor or item["stat_date"] >= ipo_floor)
+                    ]
+                    if filtered:
+                        for item in filtered:
+                            em_fin_tuples.append(tuple(item[col] for col in FINANCIAL_COLUMNS))
+                        em_state_rows.append((code, "financials", end, now_iso))
+                        em_state_rows.append((code, "financials_eastmoney_v3", end, now_iso))
+                        tasks += 1
+                    elif code in fin_done:
+                        # 退市或东财缺失但本地已有 BaoStock 季报：保留原记录，标记东财补齐轮已核查。
+                        em_state_rows.append((code, "financials_eastmoney_v3", end, now_iso))
+                    else:
+                        fallback_fin_outer.append(code)
+                if em_fin_tuples or em_state_rows:
                     with db:
-                        db.executemany(bar_upsert, rows)
-                        db.execute("UPDATE symbols SET done=1 WHERE code=?", (etf_code,))
+                        if em_fin_tuples:
+                            db.executemany(fin_upsert, em_fin_tuples)
+                        if em_state_rows:
+                            db.executemany(state_upsert, em_state_rows)
                     dirty = True
-                    tasks += 1
-                    if max_items is not None and tasks >= max_items:
-                        break
+                em_prefetched = True
 
-                if (max_items is None or tasks < max_items) and (pending_ind or pending_fin):
-                    bar_bounds = {
-                        r[0]: (str(r[1]), str(r[2]))
-                        for r in db.execute("SELECT code, MIN(date), MAX(date) FROM bars GROUP BY code").fetchall()
-                    }
-                    week_anchors = sorted(
-                        {warmup, *(str(r[0]) for r in db.execute("SELECT DISTINCT anchor FROM weeks ORDER BY anchor").fetchall())}
-                    )
-                    ipo_map = {
-                        str(r[0]): str(r[1])
-                        for r in db.execute("SELECT code, ipo_date FROM securities").fetchall()
-                        if r[1]
-                    }
-
-                    for code in pending_ind:
-                        if max_items is not None and tasks >= max_items:
-                            break
-                        bounds = bar_bounds.get(code)
-                        if bounds is None:
-                            continue
-                        first_d, last_d = bounds
-                        check_dates = [d for d in week_anchors if first_d <= d <= last_d]
-                        if not check_dates or check_dates[0] != first_d:
-                            check_dates.insert(0, first_d)
-                        if check_dates[-1] != last_d:
-                            check_dates.append(last_d)
-                        transitions = _collect_industry_transitions(api, code, check_dates)
+            need_baostock = bool(
+                pending_etfs
+                or pending_ind
+                or (fallback_fin_outer if em_prefetched else pending_fin)
+            )
+            if need_baostock:
+                with bs_source._session() as api:
+                    for etf_code in pending_etfs:
+                        rows = list(_read_prices(api, etf_code, warmup, end, trading))
+                        if not rows:
+                            raise bs_source.DataUnavailable(f"未取得核心 ETF {etf_code} 在研究期内的任何行情")
                         with db:
-                            if transitions:
-                                db.executemany(ind_upsert, transitions)
-                            db.execute(state_upsert, (code, "industry", end, now_iso))
+                            db.executemany(bar_upsert, rows)
+                            db.execute("UPDATE symbols SET done=1 WHERE code=?", (etf_code,))
                         dirty = True
                         tasks += 1
+                        if max_items is not None and tasks >= max_items:
+                            break
 
-                    if max_items is None or tasks < max_items:
-                        q_start = (date.fromisoformat(warmup) - timedelta(days=400)).isoformat()
-                        all_quarters = _quarter_pairs_between(q_start, end)
-                        for code in pending_fin:
+                    if (max_items is None or tasks < max_items) and (pending_ind or (fallback_fin_outer if em_prefetched else pending_fin)):
+                        week_anchor_set = {
+                            warmup,
+                            *(str(r[0]) for r in db.execute("SELECT DISTINCT anchor FROM weeks ORDER BY anchor").fetchall()),
+                        }
+                        if db_backend.has_table(db, "zz500_weeks"):
+                            week_anchor_set.update(
+                                str(r[0]) for r in db.execute("SELECT DISTINCT anchor FROM zz500_weeks ORDER BY anchor").fetchall()
+                            )
+                        week_anchors = sorted(week_anchor_set)
+
+                        target_ind = [c for c in pending_ind if c in bar_bounds]
+                        if max_items is not None:
+                            target_ind = target_ind[: max(0, max_items - tasks)]
+                        bulk_dates: list[str] = []
+                        bulk_snaps: dict[str, dict[str, tuple[str, str, str]]] | None = None
+                        if len(target_ind) >= 25:
+                            all_cal_dates = [str(r[0]) for r in db.execute("SELECT date FROM calendar ORDER BY date").fetchall()]
+                            year_first: dict[str, str] = {}
+                            for cal_d in all_cal_dates:
+                                yr = cal_d[:4]
+                                if yr not in year_first:
+                                    year_first[yr] = cal_d
+                            bulk_dates = sorted({*year_first.values(), end})
+                            bulk_snaps = _fetch_bulk_industry_snapshots(api, bulk_dates, set(target_ind))
+
+                        for code in target_ind:
                             if max_items is not None and tasks >= max_items:
                                 break
-                            bounds = bar_bounds.get(code)
-                            if bounds is None:
-                                continue
-                            _first_d, last_d = bounds
+                            first_d, last_d = bar_bounds[code]
                             ipo_iso = ipo_map.get(code, "")
-                            ipo_floor = (date.fromisoformat(ipo_iso) - timedelta(days=370)).isoformat() if ipo_iso else ""
-                            rows_by_yq: dict[tuple[int, int], list[dict]] = {}
-                            for y, q in all_quarters:
-                                pe = _quarter_end_iso(y, q)
-                                if pe > last_d or (ipo_floor and pe < ipo_floor):
-                                    continue
-                                rows_by_yq[(y, q)] = bs_source.fetch_quarter_financials(api, code, y, q)
-                            _compute_revenue_yoy(rows_by_yq)
-                            fin_tuples = [
-                                tuple(item[col] for col in FINANCIAL_COLUMNS)
-                                for q_rows in rows_by_yq.values()
-                                for item in q_rows
-                            ]
+                            transitions = None
+                            if bulk_snaps is not None:
+                                pre = [d for d in bulk_dates if d <= first_d]
+                                post = [d for d in bulk_dates if d >= last_d]
+                                start_anchor = pre[-1] if pre else bulk_dates[0]
+                                end_anchor = post[0] if post else bulk_dates[-1]
+                                cover_anchors = [d for d in bulk_dates if start_anchor <= d <= end_anchor]
+                                if ipo_iso and ipo_iso[:4] == first_d[:4] and start_anchor < ipo_iso:
+                                    cover_anchors = [d for d in cover_anchors if d >= first_d]
+                                code_snaps = bulk_snaps.get(code, {})
+                                obs = [code_snaps.get(d) for d in cover_anchors]
+                                if (
+                                    cover_anchors
+                                    and all(o is not None for o in obs)
+                                    and len({(o[1], o[2]) for o in obs}) == 1
+                                    and (obs[0][0] <= first_d or (bool(ipo_iso) and first_d[:4] == ipo_iso[:4]))
+                                ):
+                                    transitions = [(code, obs[0][0], obs[0][1], obs[0][2], "BaoStock query_stock_industry")]
+                            if transitions is None:
+                                check_dates = [d for d in week_anchors if first_d <= d <= last_d]
+                                if not check_dates or check_dates[0] != first_d:
+                                    check_dates.insert(0, first_d)
+                                if check_dates[-1] != last_d:
+                                    check_dates.append(last_d)
+                                transitions = _collect_industry_transitions(api, code, check_dates)
                             with db:
-                                if fin_tuples:
-                                    db.executemany(fin_upsert, fin_tuples)
-                                db.execute(state_upsert, (code, "financials", end, now_iso))
+                                if transitions:
+                                    db.executemany(ind_upsert, transitions)
+                                db.execute(state_upsert, (code, "industry", end, now_iso))
                             dirty = True
                             tasks += 1
+
+                        if max_items is None or tasks < max_items:
+                            if em_prefetched:
+                                fallback_fin = fallback_fin_outer
+                            else:
+                                target_fin = [c for c in pending_fin if c in bar_bounds]
+                                if max_items is not None:
+                                    target_fin = target_fin[: max(0, max_items - tasks)]
+                                use_eastmoney = (
+                                    financial_source == "eastmoney"
+                                    or (financial_source == "auto" and getattr(api, "__name__", None) == "baostock")
+                                )
+                                fallback_fin = target_fin
+                                if use_eastmoney and target_fin:
+                                    stat_dates = [_quarter_end_iso(y, q) for y, q in all_quarters]
+                                    em_by_code = _fetch_eastmoney_quarter_financials(stat_dates, set(target_fin))
+                                    em_fin_tuples = []
+                                    em_done_states = []
+                                    fallback_fin = []
+                                    for code in target_fin:
+                                        _first_d, last_d = bar_bounds[code]
+                                        ipo_iso = ipo_map.get(code, "")
+                                        ipo_floor = (date.fromisoformat(ipo_iso) - timedelta(days=370)).isoformat() if ipo_iso else ""
+                                        raw_items = em_by_code.get(code, ())
+                                        filtered = [
+                                            item for item in raw_items
+                                            if item["stat_date"] <= last_d and (not ipo_floor or item["stat_date"] >= ipo_floor)
+                                        ]
+                                        if filtered:
+                                            for item in filtered:
+                                                em_fin_tuples.append(tuple(item[col] for col in FINANCIAL_COLUMNS))
+                                            em_done_states.append((code, "financials", end, now_iso))
+                                            em_done_states.append((code, "financials_eastmoney_v3", end, now_iso))
+                                        elif code in fin_done:
+                                            em_done_states.append((code, "financials_eastmoney_v3", end, now_iso))
+                                        else:
+                                            fallback_fin.append(code)
+                                    if em_fin_tuples or em_done_states:
+                                        with db:
+                                            if em_fin_tuples:
+                                                db.executemany(fin_upsert, em_fin_tuples)
+                                            if em_done_states:
+                                                db.executemany(state_upsert, em_done_states)
+                                        dirty = True
+                                        tasks += len(target_fin) - len(fallback_fin)
+
+                            for code in fallback_fin:
+                                if max_items is not None and tasks >= max_items:
+                                    break
+                                _first_d, last_d = bar_bounds[code]
+                                ipo_iso = ipo_map.get(code, "")
+                                ipo_floor = (date.fromisoformat(ipo_iso) - timedelta(days=370)).isoformat() if ipo_iso else ""
+                                rows_by_yq: dict[tuple[int, int], list[dict]] = {}
+                                for y, q in all_quarters:
+                                    pe = _quarter_end_iso(y, q)
+                                    if pe > last_d or (ipo_floor and pe < ipo_floor):
+                                        continue
+                                    rows_by_yq[(y, q)] = bs_source.fetch_quarter_financials(api, code, y, q)
+                                _compute_revenue_yoy(rows_by_yq)
+                                fin_tuples = [
+                                    tuple(item[col] for col in FINANCIAL_COLUMNS)
+                                    for q_rows in rows_by_yq.values()
+                                    for item in q_rows
+                                ]
+                                with db:
+                                    if fin_tuples:
+                                        db.executemany(fin_upsert, fin_tuples)
+                                    db.execute(state_upsert, (code, "financials", end, now_iso))
+                                    if financial_source == "eastmoney":
+                                        db.execute(state_upsert, (code, "financials_eastmoney_v3", end, now_iso))
+                                dirty = True
+                                tasks += 1
         finally:
             if dirty:
                 with db:
@@ -1489,7 +2115,8 @@ def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
                     pg.execute(
                         "TRUNCATE TABLE research.bars, research.build_state, research.extension, "
                         "research.quality, research.span, research.calendar, research.weeks, "
-                        "research.members, research.symbols, research.securities, research.gap_notes, "
+                        "research.members, research.zz500_weeks, research.zz500_members, "
+                        "research.symbols, research.securities, research.gap_notes, "
                         "research.revision_notes, research.industries, research.financials, "
                         "research.enrichment_state RESTART IDENTITY"
                     )
@@ -1526,5 +2153,7 @@ def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
         "industry_symbols": pg_cov.get("industry_symbols"),
         "financial_symbols": pg_cov.get("financial_symbols"),
         "financial_rows": pg_cov.get("financial_rows"),
+        "has_zz500": pg_cov.get("has_zz500"),
+        "zz500_weeks_done": pg_cov.get("zz500_weeks_done"),
     }
 

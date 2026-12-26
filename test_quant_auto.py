@@ -2385,6 +2385,299 @@ class QuantAutoTests(unittest.TestCase):
                 self.assertEqual(body.get("reason_code"), "expired")
                 self.assertIn("error", body)
 
+    def test_multipool_research_panel_zz500_csi800_and_isolation(self):
+        """多池研究面板：兼容旧300库与新300+500库，单次读库共享行情数组、独立panel_seq/in_universe、互不串池且支持weekly/active36。"""
+        import sqlite3
+        from unittest.mock import patch as _patch
+        import research_history
+
+        days = _weekdays("2025-11-03", 105)
+        pit_start_idx = 65
+        hs300_codes = [f"sh.{600101 + i:06d}" for i in range(300)]
+        zz500_codes = [f"sz.{101 + i:06d}" for i in range(500)]
+        hs300_set = set(hs300_codes)
+        zz500_set = set(zz500_codes)
+
+        def _build_multipool_db(res_path: Path, *, include_zz500: bool = True, zz500_bad_count: int | None = None):
+            with sqlite3.connect(res_path) as rdb:
+                research_history._setup(rdb)
+                if include_zz500:
+                    rdb.executescript(
+                        """
+                        CREATE TABLE IF NOT EXISTS zz500_weeks(week TEXT PRIMARY KEY, anchor TEXT NOT NULL, stamp TEXT);
+                        CREATE TABLE IF NOT EXISTS zz500_members(stamp TEXT, code TEXT, name TEXT NOT NULL, PRIMARY KEY(stamp, code));
+                        """
+                    )
+                rdb.execute("INSERT INTO span(start, end, warmup_start) VALUES (?, ?, ?)", (days[pit_start_idx], days[-1], days[0]))
+                rdb.execute("INSERT INTO build_state(id, pid, status, error, revision) VALUES (1, 0, 'ready', '', ?)", ("rev_mp_500" if include_zz500 else "rev_mp_300",))
+
+                week_map: dict[str, list[tuple[int, str]]] = {}
+                prev_d = None
+                cal_rows = []
+                for idx_d, d_str in enumerate(days):
+                    iso_y, iso_w, _ = date.fromisoformat(d_str).isocalendar()
+                    wk = f"{iso_y}-W{iso_w:02d}"
+                    week_map.setdefault(wk, []).append((idx_d, d_str))
+                    cal_rows.append((d_str, prev_d, wk))
+                    prev_d = d_str
+                rdb.executemany("INSERT INTO calendar(date, previous, week) VALUES (?, ?, ?)", cal_rows)
+
+                wk_rows = []
+                mem_rows = []
+                zwk_rows = []
+                zmem_rows = []
+                valid_wk_idx = 0
+                for wk, pairs in week_map.items():
+                    valid_days = [d for idx_d, d in pairs if idx_d >= pit_start_idx]
+                    if not valid_days:
+                        continue
+                    anchor = valid_days[0]
+                    wk_rows.append((wk, anchor, anchor))
+                    for c_sym in hs300_codes:
+                        mem_rows.append((anchor, c_sym, f"沪300_{c_sym[-3:]}"))
+                    if include_zz500:
+                        zwk_rows.append((wk, anchor, anchor))
+                        if zz500_bad_count is not None and valid_wk_idx == 1:
+                            z_slice = zz500_codes[:zz500_bad_count]
+                        elif valid_wk_idx == 2:
+                            # 模拟跨周调仓过渡日 499 只（<=5 容差，同时对应 CSI800 为 799 只）
+                            z_slice = zz500_codes[:499]
+                        else:
+                            z_slice = zz500_codes
+                        for c_sym in z_slice:
+                            zmem_rows.append((anchor, c_sym, f"中500_{c_sym[-3:]}"))
+                    valid_wk_idx += 1
+
+                rdb.executemany("INSERT INTO weeks(week, anchor, stamp) VALUES (?, ?, ?)", wk_rows)
+                rdb.executemany("INSERT INTO members(stamp, code, name) VALUES (?, ?, ?)", mem_rows)
+                if include_zz500:
+                    rdb.executemany("INSERT INTO zz500_weeks(week, anchor, stamp) VALUES (?, ?, ?)", zwk_rows)
+                    rdb.executemany("INSERT INTO zz500_members(stamp, code, name) VALUES (?, ?, ?)", zmem_rows)
+
+                all_codes = hs300_codes + (zz500_codes if include_zz500 else [])
+                rdb.executemany("INSERT INTO symbols(code, done) VALUES (?, 1)", [(c,) for c in all_codes])
+                rdb.executemany(
+                    "INSERT INTO securities(code, name, ipo_date, out_date, security_type, status) VALUES (?, ?, '2018-01-01', '', '1', '1')",
+                    [(c, f"标的{c[-4:]}") for c in all_codes],
+                )
+                # 注入财务表 roe_ytd_pct=99.0，验证不得覆盖 TTM 口径 (pb/pe)*100
+                rdb.execute(
+                    "INSERT INTO financials(code, stat_date, pub_date, roe_ytd_pct, revenue_yoy_pct, net_profit_yoy_pct, parent_profit_yoy_pct) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (hs300_codes[0], "2025-09-30", days[0], 99.0, 18.0, 22.0, 25.0),
+                )
+
+                bar_rows = []
+                bench_bars = _synth_bars(days, start_price=4.0, drift=0.0005, amp=0.003, phase=0.1)
+                for b in bench_bars:
+                    bar_rows.append(
+                        (b["date"], "sh.510300", b["open"], b["high"], b["low"], b["close"], b["open"], b["close"], 1.0, b["amount"], b["volume"], 1.0, 12.0, 1.4, 1, 0)
+                    )
+                for idx_c, c_sym in enumerate(all_codes):
+                    # 仅构造简化确定性日线序列，保证 800 只 × 105 日生成在毫秒级完成
+                    base = 12.0 + (idx_c % 15) * 1.1
+                    drift = 0.0004 + (idx_c % 9) * 0.00015
+                    pe_v = 10.0 + (idx_c % 20) * 0.6
+                    pb_v = 1.5 + (idx_c % 7) * 0.2
+                    amt_v = 2.5e9 - (idx_c % 100) * 1.5e7
+                    px = base
+                    for t_i, d_str in enumerate(days):
+                        prev_px = px
+                        px = round(max(2.0, prev_px * (1.0 + drift + math.sin(t_i * 0.2 + idx_c * 0.13) * 0.005)), 2)
+                        op = round((prev_px + px) * 0.5, 2)
+                        hi = round(max(op, px) * 1.01, 2)
+                        lo = round(min(op, px) * 0.99, 2)
+                        bar_rows.append(
+                            (d_str, c_sym, op, hi, lo, px, prev_px, px, 1.0, amt_v, 100_000.0, 1.5, pe_v, pb_v, 1, 0)
+                        )
+                rdb.executemany(research_history.INSERT_BAR, bar_rows)
+                rdb.commit()
+
+        # 1) 新库（含 zz500_weeks/zz500_members）：三池共用一次读库缓存，独立 panel_seq/in_universe，weekly/active36 无联网运行
+        with tempfile.TemporaryDirectory() as td:
+            app_p = Path(td) / "app.sqlite3"
+            _build_multipool_db(Path(td) / "research.sqlite3", include_zz500=True)
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_p) as app_db:
+                workbench_v2.ensure_v2_schema(app_db)
+                p300 = quant_auto._load_research_panel(app_db, pool="hs300")
+                p500 = quant_auto._load_research_panel(app_db, pool="zz500")
+                p800 = quant_auto._load_research_panel(app_db, pool="csi800")
+                self.assertIsNotNone(p300)
+                self.assertIsNotNone(p500)
+                self.assertIsNotNone(p800)
+                self.assertIsNone(quant_auto._load_research_panel(app_db, pool="cyb"))
+                self.assertEqual(len(quant_auto._PANEL_CACHE), 1)
+                self.assertEqual(len({p300.panel_seq, p500.panel_seq, p800.panel_seq}), 3)
+                self.assertEqual(p300.expected_members, 300)
+                self.assertEqual(p500.expected_members, 500)
+                self.assertEqual(p800.expected_members, 800)
+                self.assertEqual(p300.available_pools, ("hs300", "zz500", "csi800"))
+                self.assertEqual(p500.available_pools, ("hs300", "zz500", "csi800"))
+                self.assertEqual(p800.available_pools, ("hs300", "zz500", "csi800"))
+                # 共享只读行情数组，但 in_universe 完全隔离且 s.roe 保持 TTM (pb/pe)*100 不被 financials.roe_ytd_pct 覆盖
+                self.assertIs(p300.series[hs300_codes[0]].close, p800.series[hs300_codes[0]].close)
+                self.assertIsNot(p300.series[hs300_codes[0]].in_universe, p500.series[hs300_codes[0]].in_universe)
+                self.assertTrue(p300.series[hs300_codes[0]].in_universe[pit_start_idx])
+                self.assertFalse(p500.series[hs300_codes[0]].in_universe[pit_start_idx])
+                self.assertTrue(p800.series[hs300_codes[0]].in_universe[pit_start_idx])
+                self.assertFalse(p300.series[zz500_codes[0]].in_universe[pit_start_idx])
+                self.assertTrue(p500.series[zz500_codes[0]].in_universe[pit_start_idx])
+                self.assertTrue(p800.series[zz500_codes[0]].in_universe[pit_start_idx])
+                s0 = p300.series[hs300_codes[0]]
+                self.assertAlmostEqual(s0.roe[pit_start_idx], (s0.pb[pit_start_idx] / s0.pe[pit_start_idx]) * 100.0, places=6)
+                self.assertEqual(s0.profit_yoy[pit_start_idx], 25.0)
+                self.assertEqual(s0.revenue_yoy[pit_start_idx], 18.0)
+
+                with _patch.object(quant_auto, "_load_live_stock_panel", side_effect=AssertionError("不得联网回退")):
+                    for pool_id, exp_label, exp_set, exp_cov in (
+                        ("hs300", "沪深300历史周名单", hs300_set, 300),
+                        ("zz500", "中证500历史周名单", zz500_set, 500),
+                        ("csi800", "中证800历史周名单", hs300_set | zz500_set, 800),
+                    ):
+                        bt_wk = quant_auto.run_portfolio_backtest(
+                            app_db, "low_vol_value", pool=pool_id, initial_cash=500_000.0, universe_mode="weekly", feed=self.feed
+                        )
+                        bt_a36 = quant_auto.run_portfolio_backtest(
+                            app_db, "low_vol_value", pool=pool_id, initial_cash=500_000.0, universe_mode="active36", feed=self.feed
+                        )
+                        self.assertFalse(bt_wk["has_survivorship_bias"])
+                        self.assertFalse(bt_a36["has_survivorship_bias"])
+                        self.assertEqual(bt_wk["universe_mode"], "pit_weekly")
+                        self.assertEqual(bt_a36["universe_mode"], "pit_active36")
+                        self.assertEqual(bt_wk["universe_label"], exp_label)
+                        self.assertEqual(bt_wk["covered_symbol_count"], exp_cov)
+                        traded_wk = {tr["code"] for tr in bt_wk["recent_trades"]}
+                        sig_wk = {sg["code"] for sg in bt_wk["current_signals"]}
+                        self.assertTrue(traded_wk | sig_wk)
+                        self.assertTrue((traded_wk | sig_wk).issubset(exp_set))
+
+                    # cyb 仍拒绝 weekly / active36
+                    with self.assertRaises(ValueError):
+                        quant_auto.run_portfolio_backtest(app_db, "low_vol_value", pool="cyb", universe_mode="weekly", feed=self.feed)
+
+                ov = quant_auto.get_quant_overview(app_db, feed=self.feed)
+                self.assertEqual(ov["research_pools"], ["hs300", "zz500", "csi800"])
+                pool_ids = [p["id"] for p in ov["pools"]]
+                self.assertEqual(pool_ids, ["hs300", "zz500", "csi800", "cyb"])
+
+        # 2) 旧 300 库（无 zz500 表）：zz500/csi800 返回 None 且 weekly/active36 抛 ValueError
+        with tempfile.TemporaryDirectory() as td:
+            app_p = Path(td) / "app.sqlite3"
+            _build_multipool_db(Path(td) / "research.sqlite3", include_zz500=False)
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_p) as app_db:
+                workbench_v2.ensure_v2_schema(app_db)
+                p300_old = quant_auto._load_research_panel(app_db, pool="hs300")
+                self.assertIsNotNone(p300_old)
+                self.assertEqual(p300_old.available_pools, ("hs300",))
+                self.assertIsNone(quant_auto._load_research_panel(app_db, pool="zz500"))
+                self.assertIsNone(quant_auto._load_research_panel(app_db, pool="csi800"))
+                for bad_p in ("zz500", "csi800"):
+                    with self.assertRaises(ValueError):
+                        quant_auto.run_portfolio_backtest(app_db, "low_vol_value", pool=bad_p, universe_mode="weekly", feed=self.feed)
+
+        # 3) zz500 名单缺口超出 ±5 容差（490/500）时 _check_history_range 严格拒绝
+        with tempfile.TemporaryDirectory() as td:
+            app_p = Path(td) / "app.sqlite3"
+            _build_multipool_db(Path(td) / "research.sqlite3", include_zz500=True, zz500_bad_count=490)
+            quant_auto.invalidate_quant_caches()
+            with guanshi.connect(app_p) as app_db:
+                workbench_v2.ensure_v2_schema(app_db)
+                with self.assertRaises(ValueError):
+                    quant_auto.run_portfolio_backtest(app_db, "low_vol_value", pool="zz500", universe_mode="weekly", feed=self.feed)
+
+    def test_backtest_start_date_segmented_and_warmup_preserved(self):
+        """start_date + end_date 分段回测：精确截断区间、保留前置指标预热、缓存隔离且非法日期报错。"""
+        days = self.feed.days
+        seg_start = days[-45]
+        seg_end = days[-10]
+
+        bt_seg = quant_auto.run_portfolio_backtest(
+            self.db,
+            "adaptive_alpha",
+            pool="hs300",
+            initial_cash=300_000.0,
+            start_date=seg_start,
+            end_date=seg_end,
+            include_stress=True,
+            feed=self.feed,
+        )
+        self.assertGreaterEqual(bt_seg["period_start"], seg_start)
+        self.assertEqual(bt_seg["period_start"], seg_start)
+        self.assertLessEqual(bt_seg["period_end"], seg_end)
+        self.assertEqual(bt_seg["period_end"], seg_end)
+        self.assertEqual(bt_seg["trading_days"], 36)
+        self.assertIn("slippage_stress", bt_seg)
+        # 首日即具备完整前置预热（RSRS/MA60/动量已就绪），可正常产生交易信号
+        self.assertGreater(bt_seg["trade_count"], 0)
+
+        # 不同 start_date 缓存严格隔离
+        seg_start_2 = days[-30]
+        bt_seg_2 = quant_auto.run_portfolio_backtest(
+            self.db,
+            "adaptive_alpha",
+            pool="hs300",
+            initial_cash=300_000.0,
+            start_date=seg_start_2,
+            end_date=seg_end,
+            feed=self.feed,
+        )
+        self.assertEqual(bt_seg_2["period_start"], seg_start_2)
+        self.assertEqual(bt_seg_2["period_end"], seg_end)
+        self.assertEqual(bt_seg_2["trading_days"], 21)
+
+        # 非法 start_date 与 start_date > end_date 抛 ValueError
+        for bad_sd in ("2026-02-30", "2026/05/01", "2026-5-1", "2026-05-01-extra", "invalid", 20260501):
+            with self.assertRaises(ValueError):
+                quant_auto.run_portfolio_backtest(
+                    self.db, "adaptive_alpha", pool="hs300", start_date=bad_sd, feed=self.feed
+                )
+        with self.assertRaises(ValueError):
+            quant_auto.run_portfolio_backtest(
+                self.db, "adaptive_alpha", pool="hs300", start_date=seg_end, end_date=seg_start, feed=self.feed
+            )
+
+    def test_market_feed_pool_snapshot_csi800_dedup_merge(self):
+        """MarketFeed.pool_snapshot('csi800') 合并 hs300 与 zz500 并按 code 去重，返回 expected=800。"""
+        from unittest.mock import patch as _patch
+
+        self.assertEqual(market_feed.normalize_pool_key("csi800"), ("csi800", None))
+        self.assertEqual(market_feed.pool_display_label("csi800"), "中证 800")
+
+        mf = market_feed.MarketFeed()
+        orig_snapshot = mf.pool_snapshot
+        hs300_rows = market_feed.PoolSnapshot(
+            [
+                {"code": "sh.600519", "name": "贵州茅台", "price": 1500.0},
+                {"code": "sh.600036", "name": "招商银行", "price": 38.0},
+            ],
+            expected=300,
+        )
+        zz500_rows = market_feed.PoolSnapshot(
+            [
+                {"code": "sh.600036", "name": "招商银行(重复)", "price": 38.1},
+                {"code": "sz.000001", "name": "平安银行", "price": 11.5},
+                {"code": "sz.002594", "name": "比亚迪", "price": 240.0},
+            ],
+            expected=500,
+        )
+
+        def _fake_snapshot(pool="hs300", *, watch_codes=None):
+            if pool == "hs300":
+                return hs300_rows
+            if pool == "zz500":
+                return zz500_rows
+            return orig_snapshot(pool, watch_codes=watch_codes)
+
+        with _patch.object(mf, "pool_snapshot", side_effect=_fake_snapshot):
+            merged = mf.pool_snapshot("csi800")
+
+        self.assertIsInstance(merged, market_feed.PoolSnapshot)
+        self.assertEqual(merged.expected, 800)
+        self.assertFalse(merged.sample)
+        self.assertEqual([r["code"] for r in merged], ["sh.600519", "sh.600036", "sz.000001", "sz.002594"])
+        self.assertEqual(merged[1]["name"], "招商银行")
+
 
 if __name__ == "__main__":
     unittest.main()

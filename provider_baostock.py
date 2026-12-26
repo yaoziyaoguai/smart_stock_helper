@@ -211,6 +211,9 @@ def fetch_quarter_financials(bs, code: str, year: int, quarter: int) -> list[dic
                 "parent_profit_yoy_pct": None,
                 "eps_yoy_pct": None,
                 "equity_yoy_pct": None,
+                "ocf_per_share": None,
+                "cfo_to_or_pct": None,
+                "debt_ratio_pct": None,
             }
             merged[pub_iso] = item
         return item
@@ -236,6 +239,22 @@ def fetch_quarter_financials(bs, code: str, year: int, quarter: int) -> list[dic
         slot["eps_yoy_pct"] = _ratio_pct(row, "YOYEPSBasic")
         slot["equity_yoy_pct"] = _ratio_pct(row, "YOYEquity")
 
+    if hasattr(bs, "query_cash_flow_data"):
+        for row in _rows(bs.query_cash_flow_data(code=code, year=year, quarter=quarter), f"{code} {year}Q{quarter} 季频现金流"):
+            published = _date(row["pubDate"])
+            if row["code"] != code or _date(row["statDate"]) != period_end or published < period_end:
+                raise DataUnavailable(f"{code} {year}Q{quarter} 现金流报表代码、报告期或披露日异常")
+            slot = _slot(published.isoformat())
+            slot["cfo_to_or_pct"] = _ratio_pct(row, "CFOToOR")
+
+    if hasattr(bs, "query_balance_data"):
+        for row in _rows(bs.query_balance_data(code=code, year=year, quarter=quarter), f"{code} {year}Q{quarter} 季频偿债能力"):
+            published = _date(row["pubDate"])
+            if row["code"] != code or _date(row["statDate"]) != period_end or published < period_end:
+                raise DataUnavailable(f"{code} {year}Q{quarter} 资产负债报表代码、报告期或披露日异常")
+            slot = _slot(published.isoformat())
+            slot["debt_ratio_pct"] = _ratio_pct(row, "liabilityToAsset")
+
     return [merged[k] for k in sorted(merged)]
 
 
@@ -254,6 +273,24 @@ def _members(bs, day, market_dates):
     # 长假可能跨过一个自然周，只有开市的周一才应当收到新快照。
     if snapshot_date > day or any(snapshot_date < d and _date(d).weekday() == 0 for d in market_dates):
         raise DataUnavailable(f"{day} 成分快照不在有效周内：{snapshot_date}")
+    return members, snapshot_date
+
+
+def _zz500_members(bs, day, market_dates):
+    members = {}
+    dates = set()
+    for row in _rows(bs.query_zz500_stocks(date=day), "中证500成分"):
+        code = row["code"]
+        if code in members or not row["code_name"]:
+            raise DataUnavailable(f"中证500成分重复或缺简称：{code}")
+        members[code] = row["code_name"]
+        dates.add(_date(row["updateDate"]).isoformat())
+    if len(dates) != 1 or not (495 <= len(members) <= 505):
+        raise DataUnavailable(f"中证500成分快照不完整：{len(members)} 只，快照日期 {sorted(dates)}")
+    snapshot_date = dates.pop()
+    # 长假可能跨过一个自然周，只有开市的周一才应当收到新快照。
+    if snapshot_date > day or any(snapshot_date < d and _date(d).weekday() == 0 for d in market_dates):
+        raise DataUnavailable(f"{day} 中证500成分快照不在有效周内：{snapshot_date}")
     return members, snapshot_date
 
 

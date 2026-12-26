@@ -531,3 +531,499 @@ class HistoryTests(unittest.TestCase):
             with closing(h.open_research(self.path)) as db:
                 f_d4 = db.execute("SELECT back_adjust_factor FROM bars WHERE code=? AND date=?", (etf, d4)).fetchone()[0]
             self.assertAlmostEqual(f_d4, round(got[d3] * (0.334090 / 0.331600), 6), places=5)
+
+    def test_zz500_members_validation_boundaries(self):
+        """校验 _zz500_members 允许 495–505 成员并拦截越界、重复代码和未来快照日期。"""
+        class ZZMock:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def query_zz500_stocks(self, date):
+                return Result(self._rows)
+
+        pool_495 = [dict(code=f"sh.{n:06d}", code_name="股票", updateDate=MON) for n in range(495)]
+        pool_505 = [dict(code=f"sh.{n:06d}", code_name="股票", updateDate=MON) for n in range(505)]
+        m495, s495 = source._zz500_members(ZZMock(pool_495), MON, [THU, FRI, MON])
+        m505, s505 = source._zz500_members(ZZMock(pool_505), MON, [THU, FRI, MON])
+        self.assertEqual((len(m495), s495, len(m505), s505), (495, MON, 505, MON))
+
+        for bad_pool, day in [
+            (pool_495[:494], MON),
+            (pool_505 + [dict(code="sh.999999", code_name="超限", updateDate=MON)], MON),
+            (pool_495[:-1] + [pool_495[0]], MON),
+            (pool_495, FRI),
+        ]:
+            with self.assertRaises(source.DataUnavailable):
+                source._zz500_members(ZZMock(bad_pool), day, [THU, FRI, MON])
+
+    def test_csi800_build_coverage_delisting_lag_and_extend_research(self):
+        """验证 universe='csi800' 分批断点构建、退市 0 行兜底、覆盖率统计、续更中证 500 与 300-only 指纹兼容。"""
+        zz_keep = "sz.002001"
+        zz_delisted_zero = "sz.002002"
+        zz_new = "sz.002003"
+        zz_unexplained = "sz.002004"
+
+        class CSI800Vendor(Vendor):
+            def __init__(self):
+                super().__init__()
+                self.drop_active_zero = False
+
+            def query_stock_basic(self, code):
+                if code == zz_delisted_zero:
+                    return Result([dict(code=code, code_name="退市中证500", ipoDate="2010-01-01",
+                                        outDate="2024-12-01", type="1", status="0")])
+                return Result([dict(code=code, code_name="正常股", ipoDate="2010-01-01",
+                                    outDate="", type="1", status="1")])
+
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                self.calls.append((code, start_date, end_date))
+                if code == zz_delisted_zero:
+                    return Result([])
+                if code == zz_unexplained and self.drop_active_zero:
+                    return Result([])
+                rows = [
+                    quote(code, day) for day in trading(start_date, end_date)
+                    if not (code == zz_unexplained and day == FRI)
+                ]
+                return Result(rows)
+
+            def query_daily_history_k_AStock(self, date):
+                return Result([
+                    quote(A, date), quote(B, date), quote(zz_keep, date),
+                    quote(zz_new, date), quote(zz_unexplained, date),
+                ])
+
+            def query_adjust_factor(self, code, start_date, end_date):
+                return Result([])
+
+        def zz_members(api, day, dates):
+            if day < MON:
+                return ({zz_keep: "中证保留", zz_delisted_zero: "退市中证500", zz_unexplained: "缺口样本"}, "2024-12-09")
+            return ({zz_keep: "中证保留", zz_new: "新调入500"}, MON)
+
+        v = CSI800Vendor()
+        p300 = Path(self.tmp) / "hs300.db"
+        p800 = Path(self.tmp) / "csi800.db"
+        with (
+            patch.object(source, "_session", side_effect=lambda: nullcontext(v)),
+            patch.object(source, "_members", side_effect=self.members),
+            patch.object(source, "_zz500_members", side_effect=zz_members),
+        ):
+            # 1) 300-only 库向后兼容：has_zz500=False，zz500 字段为 0
+            cov300 = h.build_research(p300, THU, FRI, universe="hs300")
+            self.assertFalse(cov300["has_zz500"])
+            self.assertEqual((cov300["zz500_weeks_done"], cov300["zz500_weeks_total"], cov300["zz500_unexplained_member_bars"]), (0, 0, 0))
+
+            # 2) 未退市股 0 行行情仍严格抛 DataUnavailable
+            p_fail = Path(self.tmp) / "fail_zero.db"
+            v.drop_active_zero = True
+            with self.assertRaisesRegex(source.DataUnavailable, zz_unexplained):
+                h.build_research(p_fail, THU, FRI, universe="csi800")
+            v.drop_active_zero = False
+
+            # 3) 分批构建 csi800（先跑 max_items=2 暂停，再不显式传 universe 也能自动续建完成）
+            paused = h.build_research(p800, THU, FRI, max_items=2, universe="csi800")
+            self.assertEqual(paused["status"], "paused")
+            self.assertTrue(paused["has_zz500"])
+            self.assertEqual((paused["weeks_done"], paused["zz500_weeks_done"]), (1, 1))
+
+            ready = h.build_research(p800, THU, FRI)
+            self.assertEqual(ready["status"], "ready")
+            self.assertTrue(ready["has_zz500"])
+            self.assertEqual((ready["zz500_weeks_done"], ready["zz500_weeks_total"]), (1, 1))
+            self.assertEqual(ready["core_etfs_ready"], 6)
+            # zz_delisted_zero 2 日缺口已由 out_date 核实归入 delisted_weekly_lag，仅 zz_unexplained 的 FRI 计入未查明缺口
+            self.assertEqual(ready["zz500_unexplained_member_bars"], 1)
+            self.assertEqual(ready["unexplained_member_bars"], 0)
+            self.assertTrue(any(n["code"] == zz_delisted_zero and n["reason"] == "delisted_weekly_lag" for n in ready["gap_notes"]))
+
+            # 确认 weeks/members 保持纯 HS300 不受中证 500 污染
+            with closing(h.open_research(p800)) as db:
+                hs_codes = {r[0] for r in db.execute("SELECT DISTINCT code FROM members")}
+                zz_codes = {r[0] for r in db.execute("SELECT DISTINCT code FROM zz500_members")}
+                self.assertEqual(hs_codes, {A})
+                self.assertEqual(zz_codes, {zz_keep, zz_delisted_zero, zz_unexplained})
+
+            # 4) extend_research 续更至 MON：同步维护 zz500_weeks/zz500_members 并为新调入 zz_new 补史
+            ext = h.extend_research(p800, MON)
+            self.assertEqual((ext["status"], ext["end"], ext["zz500_weeks_done"], ext["zz500_weeks_total"]), ("ready", MON, 2, 2))
+            with closing(h.open_research(p800)) as db:
+                new_bars = db.execute("SELECT COUNT(*) FROM bars WHERE code=? AND date=?", (zz_new, MON)).fetchone()[0]
+                self.assertEqual(int(new_bars), 1)
+                mon_zz = {r[0] for r in db.execute("SELECT code FROM zz500_members WHERE stamp=?", (MON,))}
+                self.assertEqual(mon_zz, {zz_keep, zz_new})
+
+    def test_fast_bulk_pit_industry_snapshot_and_bisect_fallback(self):
+        """验证 >=25 只标的时启用全市场年度锚点批量行业快照，行业切换或尾部缺失自动回退精确二分。"""
+        codes = [f"sh.60{n:04d}" for n in range(1, 27)]  # 26 只股票
+        switch_code = codes[0]
+        tail_missing_code = codes[1]
+        switch_day = FRI
+
+        class BulkIndVendor(Vendor):
+            def __init__(self):
+                super().__init__()
+                self.bulk_calls = []
+                self.single_calls = []
+
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                return Result([quote(code, day) for day in trading(start_date, end_date)])
+
+            def query_stock_industry(self, code=None, date=""):
+                if code is None:
+                    self.bulk_calls.append(date)
+                    rows = []
+                    for c in codes:
+                        if c == tail_missing_code and date >= MON:
+                            continue
+                        if c == switch_code and date >= switch_day:
+                            rows.append(dict(updateDate=switch_day, code=c, code_name=c, industry="J67资本市场服务", industryClassification="证监会行业分类"))
+                        else:
+                            eff = date if date < "2024-06-01" else "2024-06-01"
+                            rows.append(dict(updateDate=eff, code=c, code_name=c, industry="J66货币金融服务", industryClassification="证监会行业分类"))
+                    return Result(rows)
+                self.single_calls.append((code, date))
+                if code == switch_code and date >= switch_day:
+                    return Result([dict(updateDate=switch_day, code=code, code_name=code, industry="J67资本市场服务", industryClassification="证监会行业分类")])
+                eff = date if date < "2024-06-01" else "2024-06-01"
+                return Result([dict(updateDate=eff, code=code, code_name=code, industry="J66货币金融服务", industryClassification="证监会行业分类")])
+
+        v = BulkIndVendor()
+        member_map = {c: c for c in codes}
+        p_bulk = Path(self.tmp) / "bulk_ind.db"
+        with (
+            patch.object(source, "_session", side_effect=lambda: nullcontext(v)),
+            patch.object(source, "_members", return_value=(member_map, "2024-12-09")),
+        ):
+            h.build_research(p_bulk, THU, MON)
+            cov = h.enrich_research(p_bulk, etfs=False, industries=True, financials=False)
+            self.assertEqual(cov["industry_symbols"], 26)
+            # 批量锚点仅为 2024 年首日 + MON，共 2 次全市场调用
+            self.assertEqual(len(v.bulk_calls), 2)
+            # 24 只行业不变且首尾覆盖完整的股票零逐股查询；仅 switch_code 与 tail_missing_code 触发精确二分
+            single_codes = {c for c, _ in v.single_calls}
+            self.assertEqual(single_codes, {switch_code, tail_missing_code})
+            with closing(h.open_research(p_bulk)) as db:
+                sw_rows = db.execute(
+                    "SELECT effective_date, industry FROM industries WHERE code=? ORDER BY effective_date",
+                    (switch_code,),
+                ).fetchall()
+                self.assertEqual(len(sw_rows), 2)
+                self.assertEqual(sw_rows[0][1], "J66货币金融服务")
+                self.assertEqual((sw_rows[1][0], sw_rows[1][1]), (switch_day, "J67资本市场服务"))
+                tm_rows = db.execute("SELECT industry FROM industries WHERE code=?", (tail_missing_code,)).fetchall()
+                self.assertEqual([r[0] for r in tm_rows], ["J66货币金融服务"])
+
+        # 验证仅接受 code 位置参数的单测桩能通过 TypeError 平滑回退逐股二分
+        class CodeOnlyIndVendor(BulkIndVendor):
+            def query_stock_industry(self, code, date):  # type: ignore[override]
+                self.single_calls.append((code, date))
+                eff = date if date < "2024-06-01" else "2024-06-01"
+                return Result([dict(updateDate=eff, code=code, code_name=code, industry="J66货币金融服务", industryClassification="证监会行业分类")])
+
+        v2 = CodeOnlyIndVendor()
+        p_code_only = Path(self.tmp) / "code_only_ind.db"
+        with (
+            patch.object(source, "_session", side_effect=lambda: nullcontext(v2)),
+            patch.object(source, "_members", return_value=(member_map, "2024-12-09")),
+        ):
+            h.build_research(p_code_only, THU, MON)
+            cov2 = h.enrich_research(p_code_only, etfs=False, industries=True, financials=False)
+            self.assertEqual(cov2["industry_symbols"], 26)
+            self.assertEqual({c for c, _ in v2.single_calls}, set(codes))
+
+    def test_hybrid_eastmoney_and_baostock_fallback_financials(self):
+        """验证东财并发财报（含脏披露日过滤/新列/合法零值）+ 退市股 BaoStock 兜底（现金流与负债率）及旧表升级。"""
+        active_code = A  # sh.600000 -> 600000.SH
+        delisted_code = "sh.600837"  # 东财返回 0 条，走 BaoStock 兜底
+
+        class HybridFinVendor(Vendor):
+            def __init__(self):
+                super().__init__()
+                self.bs_fin_codes = set()
+
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                return Result([quote(code, day) for day in trading(start_date, end_date)])
+
+            def query_profit_data(self, code, year, quarter):
+                self.bs_fin_codes.add(code)
+                q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[quarter]
+                stat = f"{year}-{q_end}"
+                if code == delisted_code and (year, quarter) == (2023, 3):
+                    return Result([dict(code=code, pubDate="2023-10-28", statDate=stat,
+                                        roeAvg="0.08", gpMargin="0.40", npMargin="0.20",
+                                        netProfit="1000", MBRevenue="2000")])
+                if code == delisted_code and (year, quarter) == (2024, 3):
+                    return Result([dict(code=code, pubDate="2024-10-30", statDate=stat,
+                                        roeAvg="0.10", gpMargin="0.42", npMargin="0.22",
+                                        netProfit="1250", MBRevenue="2500")])
+                return Result([])
+
+            def query_growth_data(self, code, year, quarter):
+                q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[quarter]
+                stat = f"{year}-{q_end}"
+                if code == delisted_code and (year, quarter) == (2024, 3):
+                    return Result([dict(code=code, pubDate="2024-10-30", statDate=stat,
+                                        YOYEquity="0.06", YOYAsset="0.05", YOYNI="0.25",
+                                        YOYEPSBasic="0.24", YOYPNI="0.26")])
+                return Result([])
+
+            def query_cash_flow_data(self, code, year, quarter):
+                q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[quarter]
+                stat = f"{year}-{q_end}"
+                if code == delisted_code and (year, quarter) == (2024, 3):
+                    return Result([dict(code=code, pubDate="2024-10-30", statDate=stat, CFOToOR="0.25")])
+                return Result([])
+
+            def query_balance_data(self, code, year, quarter):
+                q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[quarter]
+                stat = f"{year}-{q_end}"
+                if code == delisted_code and (year, quarter) == (2024, 3):
+                    return Result([dict(code=code, pubDate="2024-10-30", statDate=stat, liabilityToAsset="0.68")])
+                return Result([])
+
+        em_calls = []
+
+        def fake_em_get(url, *, timeout=12.0):
+            em_calls.append(url)
+            if "2024-09-30" in url and "pageNumber=1" in url:
+                return {
+                    "success": True,
+                    "result": {
+                        "pages": 2,
+                        "data": [
+                            {
+                                # 合法行（含合法 0 值与 ocf_per_share）
+                                "SECUCODE": "600000.SH",
+                                "SECURITY_CODE": "600000",
+                                "REPORTDATE": "2024-09-30 00:00:00",
+                                "NOTICE_DATE": "2024-10-29 00:00:00",
+                                "TOTAL_OPERATE_INCOME": 0,
+                                "YSTZ": 18.5,
+                                "PARENT_NETPROFIT": 35000000000.0,
+                                "SJLTZ": 12.3,
+                                "WEIGHTAVG_ROE": 14.2,
+                                "MGJYXJJE": 2.45,
+                                "XSMLL": "NaN",
+                            },
+                            {
+                                # 脏行：pub_date < stat_date 必须严格丢弃
+                                "SECUCODE": "600000.SH",
+                                "SECURITY_CODE": "600000",
+                                "REPORTDATE": "2024-09-30 00:00:00",
+                                "NOTICE_DATE": "2024-09-15 00:00:00",
+                                "TOTAL_OPERATE_INCOME": 999999.0,
+                                "YSTZ": 999.0,
+                                "PARENT_NETPROFIT": 999.0,
+                                "SJLTZ": 999.0,
+                                "WEIGHTAVG_ROE": 99.0,
+                                "MGJYXJJE": 99.0,
+                                "XSMLL": 99.0,
+                            },
+                        ],
+                    },
+                }
+            if "2024-09-30" in url and "pageNumber=2" in url:
+                return {"success": True, "result": {"pages": 2, "data": []}}
+            return {"success": False, "code": 9201, "result": None}
+
+        # 1) 验证旧版 13 列 SQLite financials 表经 _setup 幂等补齐 3 列
+        legacy_db = Path(self.tmp) / "legacy.db"
+        with closing(sqlite3.connect(legacy_db)) as conn:
+            conn.executescript("""
+                CREATE TABLE span(start TEXT, end TEXT, warmup_start TEXT);
+                CREATE TABLE calendar(date TEXT PRIMARY KEY, previous TEXT, week TEXT);
+                CREATE TABLE weeks(week TEXT PRIMARY KEY, anchor TEXT NOT NULL, stamp TEXT);
+                CREATE TABLE members(stamp TEXT, code TEXT, name TEXT NOT NULL, PRIMARY KEY(stamp,code));
+                CREATE TABLE symbols(code TEXT PRIMARY KEY, done INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE bars(date TEXT, code TEXT, open REAL, PRIMARY KEY(date,code));
+                CREATE TABLE financials(
+                    code TEXT NOT NULL, stat_date TEXT NOT NULL, pub_date TEXT NOT NULL,
+                    roe_ytd_pct REAL, gp_margin_pct REAL, np_margin_pct REAL,
+                    net_profit_yuan REAL, mb_revenue_yuan REAL, revenue_yoy_pct REAL,
+                    net_profit_yoy_pct REAL, parent_profit_yoy_pct REAL, eps_yoy_pct REAL, equity_yoy_pct REAL,
+                    PRIMARY KEY(code, stat_date, pub_date));
+            """)
+            h._setup(conn)
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(financials)").fetchall()}
+            self.assertTrue({"ocf_per_share", "cfo_to_or_pct", "debt_ratio_pct"}.issubset(cols))
+            self.assertTrue({"zz500_weeks", "zz500_members"}.issubset(
+                {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            ))
+
+        # 2) 验证 financial_source="auto" 在假 _session mock 环境下绝不触网，自动走 BaoStock 桩
+        v_auto = HybridFinVendor()
+        p_auto = Path(self.tmp) / "auto_mock.db"
+        with (
+            patch.object(source, "_session", side_effect=lambda: nullcontext(v_auto)),
+            patch.object(source, "_members", return_value=({active_code: "浦发", delisted_code: "海通"}, "2024-12-09")),
+            patch.object(h, "_eastmoney_get_json", side_effect=AssertionError("mock 环境下 auto 不应请求东财")),
+        ):
+            h.build_research(p_auto, THU, FRI)
+            cov_auto = h.enrich_research(p_auto, etfs=False, industries=False, financials=True, financial_source="auto")
+            self.assertEqual(cov_auto["financial_symbols"], 1)
+            self.assertEqual(v_auto.bs_fin_codes, {active_code, delisted_code})
+
+        # 3) 验证混合东财 + 退市股 BaoStock 兜底
+        v_hyb = HybridFinVendor()
+        p_hyb = Path(self.tmp) / "hybrid_fin.db"
+        with (
+            patch.object(source, "_session", side_effect=lambda: nullcontext(v_hyb)),
+            patch.object(source, "_members", return_value=({active_code: "浦发", delisted_code: "海通"}, "2024-12-09")),
+            patch.object(h, "_eastmoney_get_json", side_effect=fake_em_get),
+        ):
+            h.build_research(p_hyb, THU, FRI)
+            cov_hyb = h.enrich_research(p_hyb, etfs=False, industries=False, financials=True, financial_source="eastmoney")
+            self.assertEqual(cov_hyb["financial_symbols"], 2)
+            self.assertGreater(len(em_calls), 0)
+            # active_code 命中东财不再走 BaoStock；delisted_code 东财返回 0 条后强制回退 BaoStock
+            self.assertEqual(v_hyb.bs_fin_codes, {delisted_code})
+
+            with closing(h.open_research(p_hyb)) as db:
+                a_rows = db.execute(
+                    "SELECT stat_date, pub_date, mb_revenue_yuan, revenue_yoy_pct, parent_profit_yoy_pct, "
+                    "net_profit_yoy_pct, gp_margin_pct, ocf_per_share, cfo_to_or_pct, debt_ratio_pct "
+                    "FROM financials WHERE code=? ORDER BY stat_date, pub_date",
+                    (active_code,),
+                ).fetchall()
+                # 脏行 (pub_date=2024-09-15 < 2024-09-30) 已被过滤，仅留 1 条合法记录
+                self.assertEqual(len(a_rows), 1)
+                self.assertEqual((a_rows[0][0], a_rows[0][1]), ("2024-09-30", "2024-10-29"))
+                self.assertEqual(a_rows[0][2], 0.0)  # 合法零值保留
+                self.assertAlmostEqual(a_rows[0][3], 18.5, places=4)
+                self.assertAlmostEqual(a_rows[0][4], 12.3, places=4)
+                self.assertAlmostEqual(a_rows[0][5], 12.3, places=4)
+                self.assertIsNone(a_rows[0][6])  # "NaN" -> None
+                self.assertAlmostEqual(a_rows[0][7], 2.45, places=4)
+                self.assertIsNone(a_rows[0][8])
+                self.assertIsNone(a_rows[0][9])
+
+                d_row = db.execute(
+                    "SELECT revenue_yoy_pct, parent_profit_yoy_pct, ocf_per_share, cfo_to_or_pct, debt_ratio_pct "
+                    "FROM financials WHERE code=? AND stat_date='2024-09-30'",
+                    (delisted_code,),
+                ).fetchone()
+                self.assertIsNotNone(d_row)
+                self.assertAlmostEqual(d_row[0], 25.0, places=4)  # (2500/2000-1)*100
+                self.assertAlmostEqual(d_row[1], 26.0, places=4)
+                self.assertIsNone(d_row[2])
+                self.assertAlmostEqual(d_row[3], 25.0, places=4)  # 0.25 * 100
+                self.assertAlmostEqual(d_row[4], 68.0, places=4)  # 0.68 * 100
+
+    def test_eastmoney_non_destructive_backfill_skips_baostock_when_prior_financials_exist(self):
+        """已有 BaoStock 财报（含退市股）的库运行 financial_source='eastmoney' 时不登录 BaoStock，且 COALESCE 保留原列。"""
+        active_code = "sh.600000"
+        delisted_code = "sh.600837"
+        p_merge = Path(self.tmp) / "merge_em.sqlite3"
+        class _SimpleVendor(Vendor):
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                return Result([quote(code, day) for day in trading(start_date, end_date)])
+
+        v = _SimpleVendor()
+
+        def fake_em_get(url: str, *, timeout: float = 12.0):
+            if "2024-09-30" in url and "pageNumber=1" in url:
+                if "RPT_F10_FINANCE_MAINFINADATA" in url:
+                    return {
+                        "success": True,
+                        "result": {
+                            "pages": 1,
+                            "data": [
+                                {
+                                    "SECUCODE": "600000.SH",
+                                    "REPORT_DATE": "2024-09-30 00:00:00",
+                                    "NOTICE_DATE": "2024-10-29 00:00:00",
+                                    "ZCFZL": 77.5,
+                                    "JYXJLYYSR": 0.25,
+                                },
+                                {
+                                    # 未来修订披露日 > 主表 pub_date，严禁前视泄漏
+                                    "SECUCODE": "600000.SH",
+                                    "REPORT_DATE": "2024-09-30 00:00:00",
+                                    "NOTICE_DATE": "2024-11-15 00:00:00",
+                                    "ZCFZL": 99.9,
+                                    "JYXJLYYSR": 0.999,
+                                },
+                            ],
+                        },
+                    }
+                return {
+                    "success": True,
+                    "result": {
+                        "pages": 1,
+                        "data": [
+                            {
+                                "SECUCODE": "600000.SH",
+                                "SECURITY_CODE": "600000",
+                                "REPORTDATE": "2024-09-30 00:00:00",
+                                "NOTICE_DATE": "2024-10-29 00:00:00",
+                                "TOTAL_OPERATE_INCOME": 98000000000.0,
+                                "YSTZ": 14.2,
+                                "PARENT_NETPROFIT": 35000000000.0,
+                                "SJLTZ": 8.6,
+                                "WEIGHTAVG_ROE": 10.4,
+                                "MGJYXJJE": 3.15,
+                                "XSMLL": 41.0,
+                            }
+                        ],
+                    },
+                }
+            return {"success": True, "result": None}
+
+        with (
+            patch.object(source, "_session", side_effect=lambda: nullcontext(v)),
+            patch.object(source, "_members", return_value=({active_code: "浦发", delisted_code: "海通"}, "2024-12-09")),
+        ):
+            h.build_research(p_merge, THU, FRI)
+
+        # 预置两只标的已有 BaoStock 财报（active_code 缺 revenue_yoy_pct / ocf_per_share / cfo_to_or_pct / debt_ratio_pct，保留 np_margin_pct）。
+        with sqlite3.connect(p_merge) as db:
+            db.execute(
+                "INSERT INTO financials(code,stat_date,pub_date,roe_ytd_pct,gp_margin_pct,np_margin_pct,"
+                "net_profit_yuan,mb_revenue_yuan,revenue_yoy_pct,net_profit_yoy_pct,parent_profit_yoy_pct,"
+                "eps_yoy_pct,equity_yoy_pct,ocf_per_share,cfo_to_or_pct,debt_ratio_pct) "
+                "VALUES(?,?,?,9.9,40.0,22.5,34000000000,NULL,NULL,8.0,8.1,7.5,6.2,NULL,NULL,NULL)",
+                (active_code, "2024-09-30", "2024-10-29"),
+            )
+            db.execute(
+                "INSERT INTO financials(code,stat_date,pub_date,roe_ytd_pct,gp_margin_pct,np_margin_pct,"
+                "net_profit_yuan,mb_revenue_yuan,revenue_yoy_pct,net_profit_yoy_pct,parent_profit_yoy_pct,"
+                "eps_yoy_pct,equity_yoy_pct,ocf_per_share,cfo_to_or_pct,debt_ratio_pct) "
+                "VALUES(?,?,?,5.1,30.0,15.2,1000000000,NULL,NULL,-5.0,-5.0,-4.0,1.0,NULL,12.0,65.0)",
+                (delisted_code, "2024-09-30", "2024-10-29"),
+            )
+            for c in (active_code, delisted_code):
+                db.execute(
+                    "INSERT INTO enrichment_state(code,scope,through_date,updated_at) VALUES(?,?,?,?)",
+                    (c, "financials", FRI, "2026-12-25T00:00:00+08:00"),
+                )
+            db.commit()
+
+        # 显式东财补齐不得触碰 BaoStock _session()
+        with (
+            patch.object(source, "_session", side_effect=AssertionError("不得登录 BaoStock")),
+            patch.object(h, "_eastmoney_get_json", side_effect=fake_em_get),
+        ):
+            cov = h.enrich_research(p_merge, etfs=False, industries=False, financials=True, financial_source="eastmoney")
+            self.assertEqual(cov["financial_symbols"], 2)
+
+        with closing(h.open_research(p_merge)) as db:
+            a = db.execute(
+                "SELECT revenue_yoy_pct, ocf_per_share, np_margin_pct, cfo_to_or_pct, debt_ratio_pct "
+                "FROM financials WHERE code=? AND stat_date='2024-09-30'",
+                (active_code,),
+            ).fetchone()
+            self.assertAlmostEqual(a[0], 14.2, places=4)
+            self.assertAlmostEqual(a[1], 3.15, places=4)
+            # COALESCE 完整保留 BaoStock 原有字段，并从东财三表严校披露日补齐现金流与资产负债率（不泄漏 2024-11-15 未来值）
+            self.assertAlmostEqual(a[2], 22.5, places=4)
+            self.assertAlmostEqual(a[3], 25.0, places=4)
+            self.assertAlmostEqual(a[4], 77.5, places=4)
+
+            d = db.execute(
+                "SELECT np_margin_pct, cfo_to_or_pct, debt_ratio_pct FROM financials WHERE code=? AND stat_date='2024-09-30'",
+                (delisted_code,),
+            ).fetchone()
+            self.assertAlmostEqual(d[0], 15.2, places=4)
+            self.assertAlmostEqual(d[1], 12.0, places=4)
+            self.assertAlmostEqual(d[2], 65.0, places=4)

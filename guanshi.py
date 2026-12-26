@@ -2794,9 +2794,11 @@ def cli():
     hist.add_argument("--start", required=True)
     hist.add_argument("--end", required=True)
     hist.add_argument("--members-dir", type=Path, help="逐日准确名单，文件名 YYYY-MM-DD.xls")
-    research = commands.add_parser("research-history", help="采集独立的历史周名单、日线及沪深300ETF")
+    research = commands.add_parser("research-history", help="采集独立的历史周名单、日线及核心ETF")
     research.add_argument("--start", required=True)
     research.add_argument("--end", required=True)
+    research.add_argument("--universe", choices=("hs300", "csi800"), default="hs300", help="成分范围：hs300 或 csi800（沪深300+中证500）")
+    research.add_argument("--max-items", type=int, default=None, help="单次最多处理的周快照或标的数，便于分批断点构建")
     update = commands.add_parser("research-update", help="追加新收盘至已有历史研究库")
     update.add_argument("--through", required=True)
     enrich = commands.add_parser("research-enrich", help="断点续跑补齐 6 大核心 ETF 日线、历史行业变更与按披露日对齐的季报")
@@ -2804,6 +2806,7 @@ def cli():
     enrich.add_argument("--industries", action="store_true", help="仅补齐历史行业分类变更")
     enrich.add_argument("--financials", action="store_true", help="仅补齐按披露日对齐的季报指标")
     enrich.add_argument("--max-items", type=int, help="单次最多处理的标的数，便于分批断点续跑")
+    enrich.add_argument("--financial-source", choices=("auto", "baostock", "eastmoney"), default="auto", help="季报数据源：auto（东财并发+BaoStock退市兜底）、baostock 或 eastmoney")
     sync_pg = commands.add_parser("research-sync-pg", help="将本地已就绪 SQLite 研究库原子替换同步至 PostgreSQL research.*")
     sync_pg.add_argument("--from", dest="source_sqlite", type=Path, required=True, help="源 SQLite research.sqlite3 文件路径")
     commands.add_parser("research-status", help="查看历史库采集进度和版本")
@@ -2877,7 +2880,13 @@ def cli():
         import live_research
         import research_history
         if args.command == "research-history":
-            result = research_history.build_research(research_path, iso_day(args.start), iso_day(args.end))
+            result = research_history.build_research(
+                research_path,
+                iso_day(args.start),
+                iso_day(args.end),
+                max_items=args.max_items,
+                universe=args.universe,
+            )
         elif args.command == "research-update":
             result = research_history.extend_research(research_path, iso_day(args.through))
         elif args.command == "research-enrich":
@@ -2888,6 +2897,7 @@ def cli():
                 industries=(args.industries if explicit else True),
                 financials=(args.financials if explicit else True),
                 max_items=args.max_items,
+                financial_source=args.financial_source,
             )
         elif args.command == "research-sync-pg":
             if not db_backend.is_postgres_target(research_path):

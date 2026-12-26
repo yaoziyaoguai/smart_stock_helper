@@ -91,6 +91,7 @@ let restoreScreenerFocus = false;
 let cachedHotPool = null;
 let cachedBootstrap = null;
 let cachedActiveBotCount = null;
+let cachedQuantResearchPools = [];
 let cachedAiPaidEngine = true;
 let activeOrderDirty = false;
 let aiRequestInFlight = 0;
@@ -743,6 +744,7 @@ function resetClientSessionState() {
   sessionChecked = false;
   sessionPromise = null;
   cachedActiveBotCount = null;
+  cachedQuantResearchPools = [];
   cachedAiPaidEngine = true;
   activeOrderDirty = false;
   aiRequestInFlight = 0;
@@ -7210,6 +7212,9 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   const isEtf = strategyCard.asset_class === 'etf';
   const dp = strategyCard.default_params;
   const hasHistory = strategyCard.metrics?.universe_mode === 'pit_weekly';
+  const researchPools = cachedQuantResearchPools.length
+    ? cachedQuantResearchPools
+    : (hasHistory ? ['hs300'] : []);
   titleEl.textContent = `${strategyCard.name} · 历史组合回测与调参`;
 
   const poolControlHtml = isEtf
@@ -7311,7 +7316,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   const pool = byId('qbt-pool');
   if (useBudget) {
     cashField.value = (Tonight.amount() ?? 500000) / 10000;
-    if (scope && hasHistory && pool.value === 'hs300') scope.value = 'active36';
+    if (scope && researchPools.includes(pool.value)) scope.value = 'active36';
   } else if (prefillCash !== null && Number.isFinite(Number(prefillCash)) && Number(prefillCash) > 0) {
     cashField.value = Number(prefillCash) / 10000;
   }
@@ -7327,7 +7332,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       button.setAttribute('aria-pressed', String(Number(button.dataset.qbtCash) === cashField.valueAsNumber));
     }
     if (!scope) return;
-    scope.disabled = pool.value !== 'hs300';
+    scope.disabled = !researchPools.includes(pool.value);
     byId('qbt-range').hidden = scope.disabled;
     byId('qbt-scope-hint').textContent = (scope.disabled || (!hasHistory && !scope.value)) ? '' :
       (scope.value ? '保持参数不变，切换两种历史范围重跑可并排比较。' : '保留原回测区间，可能包含周名单启用前的空仓期。') +
@@ -7450,7 +7455,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       const indCapLine = indCapPct !== null
         ? (bt.industry_cap_historical_covered
             ? `<br>赛道集中度保护（单行业上限 ${escapeHtml(fmtNum(indCapPct, 0))}%）：历史回测共触发控仓 ${escapeHtml(bt.industry_cap_applied_count || 0)} 次，超限部分保留现金。`
-            : `<br>赛道集中度保护（单行业上限 ${escapeHtml(fmtNum(indCapPct, 0))}%）：本地三年历史库未收录逐日历史行业分类，为防回看偏差，历史回测未猜测行业；该上限会在最新选股信号及自动模拟舱按当日真实行业自动生效。`)
+            : `<br>赛道集中度保护（单行业上限 ${escapeHtml(fmtNum(indCapPct, 0))}%）：历史研究库未收录逐日历史行业分类，为防回看偏差，历史回测未猜测行业；该上限会在最新选股信号及自动模拟舱按当日真实行业自动生效。`)
         : '';
 
       resBox.innerHTML = `
@@ -7470,7 +7475,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           ${bt.universe_mode === 'pit_weekly' ? `<span>${range === 'weekly' ? '有效名单起算' : '策略卡原区间'}</span>` : ''}
           <span class="pill ${['pit_weekly','pit_active36'].includes(bt.universe_mode) ? 'bull' : (bt.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(bt.universe_label || (bt.universe_mode === 'pit_weekly' ? '沪深300历史周名单' : '当前活跃股近似回看'))}</span>
           ${bt.covered_symbol_count ? `<span>行情库覆盖 <b>${escapeHtml(bt.covered_symbol_count)}</b> 只</span>` : ''}
-          <span>数据源 <code>${escapeHtml(bt.data_source === 'research_sqlite' ? '本地三年历史库' : (bt.data_source === 'research_pg' ? '三年历史研究库' : (bt.data_source || '')))}</code></span>
+          <span>数据源 <code>${escapeHtml(bt.data_source === 'research_sqlite' ? '本地历史研究库' : (bt.data_source === 'research_pg' ? '历史研究库' : (bt.data_source || '')))}</code></span>
         </div>
         <div class="q-regime-note" style="margin-bottom:10px">
           ${escapeHtml(bt.trading_days)} 个交易日 · ${escapeHtml(bt.pool_label)} · 年化换手 ${fmtNum(bt.annual_turnover_pct, 0)}%${isFiniteQuantNum(bt.total_fees) ? ` · 累计模拟税费 ${escapeHtml(fmtMoney(bt.total_fees))}` : ''} · 当前状态：${escapeHtml(bt.regime_note)}
@@ -8130,7 +8135,7 @@ function openQuantBotModal(bot, onChanged, arenaRow = null) {
       <div>${escapeHtml(bot.strategy_name)} · 启动日 ${escapeHtml(bot.started_date)} · 最近同步 ${escapeHtml(bot.last_synced_at)}${bot.settled_date ? ` · 已结算至 ${escapeHtml(bot.settled_date)}` : ''}</div>
       ${bot.predecessor_id === null ? '' : `<div>沿用旧舱 #${bot.predecessor_id} 的策略参数，收益独立计算。</div>`}
       <div>${escapeHtml(bot.regime_note)}</div>
-      <div style="font-size:11.5px;color:var(--text-sub);margin-top:2px">注：自动模拟舱按近 260 日实时行情池动态计算信号与 RSRS，与三年历史库（727 日窗口）回测单日读数可能略有差异。</div>
+      <div style="font-size:11.5px;color:var(--text-sub);margin-top:2px">注：自动模拟舱按近 260 日实时行情池动态计算信号与 RSRS，与历史研究库长周期回测单日读数可能略有差异。</div>
       <div style="margin-top:6px">${tradeDisclosure('qbm-return-explain-' + bot.id, '为什么不同（估值 / 结算 / 共同区间）', renderBotReturnExplain(bot, arenaRow))}</div>
     </div>
     ${renderBotSignals(bot)}
@@ -8251,6 +8256,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
   const activeCount = activeBots.length;
   const hasDegradedBot = activeBots.some(b => b.valuation_degraded);
   cachedActiveBotCount = activeCount;
+  cachedQuantResearchPools = Array.isArray(quantData.research_pools) ? quantData.research_pools.map(String) : [];
   const strategies = quantData.strategies || [];
   const arena = quantData.arena;
   // 今日大盘温度与主力策略推荐由后端按行情与风险收益比生成，前端仅做极简导览。

@@ -1411,6 +1411,21 @@ def init_pg_research(db: PgConnection) -> None:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS research.zz500_weeks(
+                week TEXT PRIMARY KEY,
+                anchor TEXT NOT NULL,
+                stamp TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS research.zz500_members(
+                stamp TEXT,
+                code TEXT,
+                name TEXT NOT NULL,
+                PRIMARY KEY(stamp, code)
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS research.symbols(
                 code TEXT PRIMARY KEY,
                 done INTEGER NOT NULL DEFAULT 0
@@ -1497,8 +1512,20 @@ def init_pg_research(db: PgConnection) -> None:
                 parent_profit_yoy_pct DOUBLE PRECISION,
                 eps_yoy_pct DOUBLE PRECISION,
                 equity_yoy_pct DOUBLE PRECISION,
+                ocf_per_share DOUBLE PRECISION,
+                cfo_to_or_pct DOUBLE PRECISION,
+                debt_ratio_pct DOUBLE PRECISION,
                 PRIMARY KEY(code, stat_date, pub_date)
             )
+            """,
+            """
+            ALTER TABLE research.financials ADD COLUMN IF NOT EXISTS ocf_per_share DOUBLE PRECISION
+            """,
+            """
+            ALTER TABLE research.financials ADD COLUMN IF NOT EXISTS cfo_to_or_pct DOUBLE PRECISION
+            """,
+            """
+            ALTER TABLE research.financials ADD COLUMN IF NOT EXISTS debt_ratio_pct DOUBLE PRECISION
             """,
             """
             CREATE TABLE IF NOT EXISTS research.enrichment_state(

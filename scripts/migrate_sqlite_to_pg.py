@@ -96,6 +96,8 @@ RESEARCH_TABLES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
     ("calendar", ("date", "previous", "week"), "date"),
     ("weeks", ("week", "anchor", "stamp"), "week"),
     ("members", ("stamp", "code", "name"), "stamp, code"),
+    ("zz500_weeks", ("week", "anchor", "stamp"), "week"),
+    ("zz500_members", ("stamp", "code", "name"), "stamp, code"),
     ("symbols", ("code", "done"), "code"),
     ("securities", ("code", "name", "ipo_date", "out_date", "security_type", "status"), "code"),
     ("gap_notes", ("date", "code", "name", "reason", "evidence"), "date, code"),
@@ -332,6 +334,8 @@ def migrate(
                         "core_etfs_ready": cov.get("core_etfs_ready"),
                         "industry_symbols": cov.get("industry_symbols"),
                         "financial_symbols": cov.get("financial_symbols"),
+                        "has_zz500": cov.get("has_zz500"),
+                        "zz500_weeks_done": cov.get("zz500_weeks_done"),
                     }
 
     report["migrated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")

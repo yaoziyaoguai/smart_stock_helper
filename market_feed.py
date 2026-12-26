@@ -64,6 +64,7 @@ class PoolSnapshot(list):
 POOL_DEFS = {
     "hs300": {"label": "沪深 300", "fs": "b:BK0500+f:!50", "pages": 3},
     "zz500": {"label": "中证 500", "fs": "b:BK0701+f:!50", "pages": 5},
+    "csi800": {"label": "中证 800", "fs": "", "pages": 0},
     "cyb": {"label": "创业板", "fs": "m:0+t:80+f:!50", "pages": 2},
     "kccy": {"label": "科创创业活跃", "fs": "m:0+t:80+f:!50,m:1+t:23+f:!50", "pages": 2},
     "active": {"label": "全 A 领涨活跃", "fs": "m:0+t:6+f:!50,m:0+t:80+f:!50,m:1+t:2+f:!50,m:1+t:23+f:!50", "pages": 2},
@@ -3040,6 +3041,14 @@ class MarketFeed:
             _extend_unique(self._get_csindex_codes("000300"))
         elif norm_pool == "zz500":
             _extend_unique(self._get_csindex_codes("000905"))
+        elif norm_pool == "csi800":
+            fut_500 = _IO_EXECUTOR.submit(self._get_csindex_codes, "000905")
+            try:
+                _extend_unique(self._get_csindex_codes("000300"))
+                _extend_unique(fut_500.result())
+            except BaseException:
+                fut_500.cancel()
+                raise
         elif norm_pool == "cyb":
             try:
                 _extend_unique(c for c in self._get_csindex_codes("931643") if c.startswith("sz.30"))
@@ -3099,7 +3108,7 @@ class MarketFeed:
         if norm_pool == "active":
             items.sort(key=lambda x: float(x["amount_yuan"] or 0), reverse=True)
             items = items[:150]
-        expected = {"hs300": 300, "zz500": 500}.get(norm_pool)
+        expected = {"hs300": 300, "zz500": 500, "csi800": 800}.get(norm_pool)
         return PoolSnapshot(items, expected=expected, sample=expected is None)
 
     def pool_snapshot(self, pool: str = "hs300", *, watch_codes: list[str] | None = None) -> list[dict]:
@@ -3111,6 +3120,23 @@ class MarketFeed:
                 return []
             quotes = self.batch_quotes(codes)
             return PoolSnapshot([quotes[c] for c in codes if c in quotes], expected=len(codes))
+
+        if norm_pool == "csi800":
+            fut_500 = _IO_EXECUTOR.submit(self.pool_snapshot, "zz500")
+            try:
+                rows_300 = self.pool_snapshot("hs300")
+                rows_500 = fut_500.result()
+            except BaseException:
+                fut_500.cancel()
+                raise
+            merged: list[dict] = []
+            seen: set[str] = set()
+            for row in (*rows_300, *rows_500):
+                code = row.get("code")
+                if code and code not in seen:
+                    seen.add(code)
+                    merged.append(row)
+            return PoolSnapshot(merged, expected=800)
 
         def _load_pool() -> list[dict]:
             if self._is_em_in_cooldown():

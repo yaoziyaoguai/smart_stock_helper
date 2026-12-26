@@ -2,6 +2,25 @@
 
 面向个人投资者的 A 股投研工作台。盘后先核对市场、持仓和自选，再记下一交易日的观察条件。手动模拟、自动策略与券商交割凭证分账保存。
 
+## 13 年 ETF 跨周期盲测、中证 800 多池底座与东财/BaoStock 混合财报 · 2026-12-26
+
+- **6 大核心 ETF 10 年完全未见样本外（OOS）与 13 年全周期逐年盲测（零参数调整，50 万元，腾讯 `hfq` 真实历史日线 `2013-06-03` 至 `2026-12-25`）**：
+  - **纯未见 10 年 OOS（`2014-01-02` 至 `2023-11-30`，2,413 交易日）**：新版 `etf_rotation`（`0dd1508`）万 5 累计 **`+80.76%`**（年化 `+6.12%`，相对沪深 300 超额 `+7.47pp`，最大回撤 **`17.23%`**，夏普 `+0.39`，卡玛 **`+0.36`**，胜率 `56.6%`，219 笔，税费 `¥18,477.76`；万 15 压力 `+66.09%` / 回撤 `19.12%`）；旧版 `etf_rotation`（`9c43994`）万 5 `+135.05%`（最大回撤 `37.27%`、水下 6 年 3 个月，卡玛 `+0.24`，414 笔，税费 `¥61,107.89`；万 15 骤降至 `+87.08%` / 回撤 `42.08%`）；沪深 300（`sh.510300`）`+73.29%`（回撤 `44.36%`，卡玛 `+0.13`）；6 只 ETF 等权月度再平衡 `+87.36%`（回撤 `35.13%`，卡玛 `+0.19`）。旧版 10 年绝对收益领先 100% 来自 2014–2015 杠杆牛，在 2016–2023 八年震荡/熊市中新版为 `+21.18%`（回撤 `17.23%`）显著优于旧版 `+3.06%`（回撤 `22.13%`）。
+  - **13 年全周期（`2014-01-02` 至 `2026-12-25`，3,157 交易日）**：新版万 5 **`+187.07%`**（年化 `+8.42%`，超额 `+84.83pp`，最大回撤 **`17.23%`**，夏普 **`+0.57`**，卡玛 **`+0.49`**，286 笔，税费 `¥26,090.94`；万 15 **`+156.98%`**）；旧版万 5 `+245.65%`（回撤 `37.27%`，卡玛 `+0.27`，549 笔，税费 `¥86,995.97`；万 15 衰减 `88.70pp` 至 `+156.95%`）。全部 13 个自然年新版单年最大回撤均 `<= 15.15%`、最差单年仅 `-3.14%`（2022 熊市，同期沪深 300 `-18.19%`），20 万 / 50 万 / 100 万三档 OOS 收益一致（`+81.83% / +80.76% / +81.09%`）。
+  - **审慎边界与已知局限（PASS WITH CAVEATS）**：① 20 日调仓存在相位敏感性（起始日平移 0/4/8/12/16 交易日，10 年 OOS 收益分布 `+44.79% ~ +83.13%`、最大回撤 `17.23% ~ 29.46%`）；② 单边快牛市（2014/2019/2020）因目标波动率与 MA60 滤波明显跑输沪深 300，且 2021-02 至 2024-04 曾水下 3 年 2 个月；③ 腾讯 `hfq` 对现金分红采用加法截距而非乘法再投资，会压低高分红标的（如 `sh.510880`）的波动率与复合收益，未来可考虑以 BaoStock 乘法复权复核并评估错峰分批调仓。
+- **中证 800 多池研究底座与分段回测升级（`db_backend.py` / `provider_baostock.py` / `research_history.py` / `scripts/migrate_sqlite_to_pg.py` / `guanshi.py` / `market_feed.py` / `quant_auto.py` / `live.js`）**：
+  - SQLite 与 PostgreSQL `research.*` 幂等新增 `zz500_weeks` / `zz500_members` 表及 `financials` 扩展列（`ocf_per_share` / `cfo_to_or_pct` / `debt_ratio_pct`）；支持 `guanshi.py research-history --universe {hs300,csi800} --max-items N`（含退市 0 行容错与全量可断点续跑）、`extend_research` 自动跟进中证 500 历史周成分、`research-sync-pg` 与 `migrate_sqlite_to_pg.py` 原子同步新表。
+  - `research-enrich` 升级为高速年度+二分历史行业抓取及 **东方财富 + BaoStock 混合无幸存者偏差 PIT 财报引擎**（`--financial-source {auto,baostock,eastmoney}`，非破坏性 `COALESCE` 合并，严格 `pub_date >= stat_date`；在既有 BaoStock 退市记录完整保留前提下，`eastmoney` 模式无需登录 BaoStock 即可补齐在市股缺失的营收同比与每股经营现金流）。
+  - `market_feed.py` 与 `quant_auto.py` 全面打通 `hs300` / `zz500` / `csi800` 多池（单次加载共享只读数组、按池隔离 `_MarketPanel` 视图、`zz500_members` 为空时严格保持旧版返回契约）、`run_portfolio_backtest(..., start_date=...)` 分段回测（保留 `start_date` 之前指标预热窗并透传 3× 滑点压力测试），前端 `live.js` 按 `research_pools` 动态开放对应历史研究库口径并移除硬编码「三年」措辞。
+- **本地 410 股研究库东财 16 列非破坏性财报补齐与 `quant_v2` 实证**：
+  - 备份 `~/.guanshi/research.sqlite3`（`~/.guanshi/research.sqlite3.bak-3y-20261225`）后执行纯东财 `research-enrich --financials --financial-source eastmoney`（联合 `RPT_LICO_FN_CPD` 与保留首次披露日的 `RPT_F10_FINANCE_MAINFINADATA`，0 次 BaoStock 请求，最终 `revision = baostock-weekly-v2-ca3824617f92df294e0f4a650a316392b340039f89e59e47af57a0663fbd45be`），`financials` 共 `7,296` 行、全部 16 列均已补齐：`revenue_yoy_pct` 由 `37.2%` 提升至 **`99.5%`（7,260 行）**、`ocf_per_share` 由 `0%` 提升至 **`99.1%`（7,229 行）**、`cfo_to_or_pct` 由 `0%` 提升至 **`99.4%`（7,253 行）**、`debt_ratio_pct` 由 `0%` 提升至 **`99.2%`（7,241 行）**，`net_profit_yoy_pct` `99.9%`、`roe_ytd_pct` `99.9%`，`COALESCE` 完整保留既有 `np_margin_pct`（`99.8%`）及退市股（`sh.600837` 10/10、`sh.601989` 13/13）。
+  - 在 73 期无前视截面（`2023-12-01` 至 `2026-11-24`，21,864 股日）实测 `quant_v2`：真实 PIT 财报使价值陷阱/业绩承压排雷触发 `4,074`–`4,091` 次（18.7% 样本，此前 0 次），中线 `trend` 的 5 日 Rank IC `+0.0096 -> +0.0151`、Top10 20 日超额 `+0.33% -> +0.58%`；但单股静态评分整体 Rank IC 仍温和（`0.003–0.015`），定位维持为筛选与避雷辅助而非独立 Alpha 引擎。
+- **本轮验证范围与已知阻塞**：
+  - 隔离验证通过：SQLite 全量 Python 测试 `627/627` OK（`skipped=112` PG 专测，174.6s）、临时隔离 PostgreSQL 15 全量 Python 测试 `627/627` OK（`0` 跳过，285.2s）、全部 12 个前端 `.js` `node --check` 通过、`node --test` `37/37` 通过、`bash -n scripts/deploy-guanshi.sh` 通过。
+  - **外部数据源阻塞**：本机出口 IP 临时触发 BaoStock `10001011 黑名单用户` 限制，遵守规则未绕过；待 IP 恢复后可执行 `research-history --start 2015-01-05 --end 2026-12-25 --universe csi800 --max-items 200` 分批回填 10 年中证 800 历史周成分与日线。
+
+## 历史研究库底座与 3 年 ETF 轮动改造 · 2026-12-25
+
 - **补齐免费历史研究数据底座与原子 PostgreSQL 同步（`db_backend.py` / `provider_baostock.py` / `research_history.py` / `quant_auto.py` / `guanshi.py` / `scripts/migrate_sqlite_to_pg.py`）**：
   - 在 SQLite 与 PostgreSQL `research.*` 双端幂等新增 `industries`（按 `effective_date` 记录行业变更史）、`financials`（按真实 `pub_date` 记录季报 ROE/毛利/净利/营收同比，比例统一转为百分点，空 `MBRevenue` 保持 `None` 不伪造 0）与 `enrichment_state`（断点续跑进度）。`_revision` 在扩展表为空时保持原指纹不变，有数据时自动纳入版本哈希。
   - 新增 `guanshi.py research-enrich [--etfs] [--industries] [--financials] [--max-items N]`（断点续跑补齐 6 大核心跨资产 ETF、稀疏探测+二分定位历史行业切换日、严格 `pub_date <= trade_date` 对齐季报与营收同比，且 `extend_research` 自动跟进全部已入库核心 ETF）与 `guanshi.py research-sync-pg --from <sqlite>`（及 `migrate_sqlite_to_pg.py --replace-research`，单 PG 事务原子替换并校验 `rows` 与 `revision` SHA-256 完全一致）。
