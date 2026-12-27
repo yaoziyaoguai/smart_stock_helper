@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import math
 import os
@@ -1175,20 +1176,25 @@ class FeedPerfTests(unittest.TestCase):
         """Fix-4 P2：IPv6 set_tunnel 加方括号、无 Location 的 3xx 抛错、响应体与 gzip 解压上限防护。"""
         pool = market_feed._KeepAliveHTTPPool(max_per_host=4)
         try:
-            # 1. IPv6 HTTPS 代理隧道目标加方括号，TLS server_hostname 自动去方括号
+            # 1. IPv6 HTTPS 代理隧道须输出带方括号的 RFC CONNECT 与 Host 头，且 TLS server_hostname 自动去方括号
             proxy_info = ("http", "127.0.0.1", 8080, {}, "http://127.0.0.1:8080")
             conn = pool._make_conn("https", "2001:db8::1", 443, 3.0, proxy_info)
-            self.assertEqual(conn._tunnel_host, "[2001:db8::1]")
+            self.assertEqual(conn._tunnel_headers.get("Host"), "[2001:db8::1]:443")
             self.assertEqual(conn._tunnel_port, 443)
 
             captured_sni: list[str] = []
+            sent_bytes: list[bytes] = []
             fake_sock = mock.Mock()
+            fake_sock.sendall.side_effect = lambda data: sent_bytes.append(bytes(data))
+            fake_sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 Connection established\r\n\r\n")
             fake_ctx = mock.Mock()
             fake_ctx.wrap_socket.side_effect = lambda s, server_hostname=None: (captured_sni.append(server_hostname) or s)
             conn._context = fake_ctx
             conn._create_connection = mock.Mock(return_value=fake_sock)
-            conn._tunnel = mock.Mock()
             conn.connect()
+            wire = b"".join(sent_bytes)
+            self.assertIn(b"CONNECT [2001:db8::1]:443 HTTP/1.1\r\n", wire)
+            self.assertIn(b"Host: [2001:db8::1]:443\r\n", wire)
             self.assertEqual(captured_sni, ["2001:db8::1"])
 
             # 2. 无 Location 的 3xx、超限响应体、超限 gzip 解压炸弹均须抛 MarketDataError
