@@ -62,7 +62,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "category_tone": "bull",
         "asset_class": "stock",
         "default_pool": "hs300",
-        "tagline": "平滑动量 + 低波换手 + 估值质量攻守自适应 + 2.8×ATR 吊灯锁利 + 迟滞带风控。",
+        "tagline": "顺势动量 + 低波价值攻守切换，浮盈超 12% 启动回撤锁利，大盘走弱自动降仓避险。",
         "rules_summary": "剔除极端高波股后，按大盘环境自适应切换进攻/防守权重合成平滑动量、低波换手、价值与盈利质量因子，波动率倒数配权并保留1.8×排名缓冲带；大盘尾部崩盘(RSRS<-0.70)带迟滞带熔断空仓，浮盈达+12%启用2.8×ATR吊灯移动锁利。",
         "default_params": {
             "max_positions": 5,
@@ -167,7 +167,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "category_tone": "bull",
         "asset_class": "stock",
         "default_pool": "hs300",
-        "tagline": "机构主力打法：价值 + 质量 + 低波低换手 + 中期动量/短期反转去极值合成。",
+        "tagline": "均衡综合估值、盈利质量、低波动与动量四维打分，持仓缓冲减少频繁调仓磨损。",
         "rules_summary": "每个调仓日对四类低相关因子做 MAD 去极值与截面 Z-Score 标准化等权合成，配合 1.8× 持仓排名缓冲带显著降低换手与交易损耗。",
         "default_params": {
             "max_positions": 6,
@@ -184,7 +184,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "category_tone": "neutral",
         "asset_class": "etf",
         "default_pool": "etf_core",
-        "tagline": "宽基 + 红利 + 黄金 + 国债 ETF 风险调整轮动，配 2.8×ATR 吊灯锁利与国债余仓避险，免印花税。",
+        "tagline": "宽基、红利、黄金与国债 ETF 强弱轮动，浮盈回撤自动锁利，空余仓位转国债避险（免印花税）。",
         "rules_summary": "在沪深300、中证500、创业板、红利、黄金5只风险ETF中按20/60/120日风险调整动量择强，要求站上60日均线且60日动量为正；按波动率倒数与15%目标波动率控仓，浮盈达+12%启用2.8×ATR吊灯移动锁利并在风控离场当日同步重配余仓，未用完的风险预算与空余席位自动切入国债ETF（511010）避险。",
         "default_params": {
             "max_positions": 2,
@@ -7398,7 +7398,9 @@ def _compute_copy_preview(db, parsed: dict, *, feed: market_feed.MarketFeed,
                 block_reason = "目标手动模拟账户总资产为 0，已禁用按比例跟单。"
         else:
             weight_frac = max(0.05, min(0.5, float(parsed["weight_pct"]) / 100.0))
-            budget = min(available_cash * 0.95, total_assets * weight_frac)
+            weight_budget = round(total_assets * weight_frac, 2)
+            cash_budget = round(available_cash * 0.95, 2)
+            budget = min(cash_budget, weight_budget)
             calc_qty = _round_buy_qty(canon, budget, raw_px)
             # 若休市 2% 冻结缓冲叠加税费刚好超出可用现金，按最小交易步进向下收敛，避免试算通过但下单拒单。
             while calc_qty >= min_lot:
@@ -7408,8 +7410,26 @@ def _compute_copy_preview(db, parsed: dict, *, feed: market_feed.MarketFeed,
                 calc_qty -= lot_step
             if calc_qty < min_lot:
                 can_submit = False
-                block_code = "insufficient_cash"
-                block_reason = f"手动模拟账户可用现金不足买入 1 手（{min_lot} 股，含预估税费）{name}"
+                _, _, min_lot_freeze = _buy_costs(min_lot, raw_px)
+                if available_cash + 1e-6 >= min_lot_freeze and weight_budget < min_lot_freeze:
+                    block_code = "weight_below_min_lot"
+                    block_reason = (
+                        f"按策略 {weight_frac * 100:.1f}% 权重分配预算约 ¥{weight_budget:,.2f}，"
+                        f"不足买入 1 手 {name}（{min_lot} 股需冻结约 ¥{min_lot_freeze:,.2f}，"
+                        f"当前可用现金 ¥{available_cash:,.2f}）；可调高手动账户本金，或前往个股看盘页按整手手动下单。"
+                    )
+                elif available_cash + 1e-6 >= min_lot_freeze:
+                    block_code = "insufficient_cash"
+                    block_reason = (
+                        f"按单笔 95% 现金安全上限折算（约 ¥{cash_budget:,.2f}）不足买入 1 手 {name}"
+                        f"（{min_lot} 股需冻结约 ¥{min_lot_freeze:,.2f}，当前可用现金 ¥{available_cash:,.2f}）"
+                    )
+                else:
+                    block_code = "insufficient_cash"
+                    block_reason = (
+                        f"手动模拟账户可用现金不足买入 1 手（{min_lot} 股需约 ¥{min_lot_freeze:,.2f}，"
+                        f"当前可用 ¥{available_cash:,.2f}）{name}"
+                    )
             else:
                 qty = calc_qty
     elif sizing_mode == "weight" and side == "sell":
@@ -7492,7 +7512,7 @@ def _compute_copy_preview(db, parsed: dict, *, feed: market_feed.MarketFeed,
     if can_submit:
         if has_offhours_buffer and side == "buy" and frozen_cash_required is not None:
             warnings.append(
-                f"当前非连续竞价时段，确认后作为预埋市价单提交（次日开盘撮合），按参考价上浮 2% 冻结 ¥{frozen_cash_required:,.2f}。"
+                f"当前已休市（非连续竞价时段），确认后将作为次日开盘市价单预埋提交，按参考价上浮 2% 预留冻结 ¥{frozen_cash_required:,.2f}。"
             )
         elif is_trading:
             warnings.append("当前为连续竞价时段，确认后可能按实时盘口立即模拟成交（A 股当日买入 T+1 次日可卖）。")

@@ -755,6 +755,7 @@ function resetClientSessionState() {
   invalidateDataCache();
   chatThreads.clear();
   pkCompareMap.clear();
+  lastFastScores.clear();
   cachedPriceAlerts = [];
   syncGlobalPriceAlertsBadge([]);
   watchRailFilter = 'all';
@@ -818,6 +819,64 @@ function fmtMoney(v) {
   if (v === null || v === undefined) return '—';
   const n = typeof v === 'number' ? v : Number(v);
   return Number.isNaN(n) ? '—' : CNY_NUMBER_FMT.format(n);
+}
+
+// 记录选股榜/自选栏最近看到的盘口快评分，进入个股 K 线深评页时用于解释分差。
+const lastFastScores = new Map();
+
+function recordFastScore(mode, code, totalScore, ratingLabel) {
+  const norm = normalizeCodeClient(code || '');
+  const scoreNum = Number(totalScore);
+  if (!norm || !Number.isFinite(scoreNum) || !ratingLabel) return;
+  lastFastScores.set(`${mode || currentMode}:${norm}`, {
+    total_score: Math.round(scoreNum),
+    rating_label: String(ratingLabel),
+  });
+}
+
+const CSRC_INDUSTRY_SHORT_MAP = {
+  A01: '农业', A02: '林业', A03: '畜牧业', A04: '渔业', A05: '农林牧渔服务',
+  B06: '煤炭开采', B07: '油气开采', B08: '黑色矿采', B09: '有色矿采', B10: '非金属矿', B11: '采矿辅助',
+  C13: '农副食品', C14: '食品制造', C15: '酒水饮料', C17: '纺织', C18: '服装服饰',
+  C22: '造纸', C23: '印刷包装', C25: '石油化工', C26: '化工制品', C27: '医药制造', C28: '化学纤维',
+  C29: '橡胶塑料', C30: '建材水泥', C31: '钢铁冶炼', C32: '有色金属', C33: '金属制品',
+  C34: '通用设备', C35: '专用设备', C36: '汽车制造', C37: '交运军工设备', C38: '电气设备',
+  C39: '电子通信', C40: '仪器仪表', C41: '其他制造',
+  D44: '电力热力', D45: '燃气供应', D46: '水务环保',
+  E47: '房屋建筑', E48: '基建工程', E49: '建筑安装', E50: '建筑装饰',
+  F51: '商业贸易', F52: '零售百货',
+  G53: '铁路运输', G54: '公路运输', G55: '航运港口', G56: '航空机场', G58: '仓储物流', G59: '快递物流', G60: '邮政快递',
+  H61: '酒店住宿', H62: '餐饮',
+  I63: '电信运营', I64: '互联网服务', I65: '软件信息',
+  J66: '银行金融', J67: '证券资本', J68: '保险', J69: '多元金融',
+  K70: '房地产', L71: '租赁', L72: '商务服务', M73: '科研研发', M74: '技术服务',
+  N77: '生态环保', N78: '公用设施', P83: '教育', Q84: '医疗服务',
+  R86: '新闻出版', R87: '影视传媒', R88: '文化娱乐', R89: '体育', S90: '综合',
+};
+
+function formatIndustryDisplay(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s || s === '—') return '—';
+  const m = /^([A-Z]\d{2})\s*(.*)$/.exec(s);
+  if (m) {
+    if (CSRC_INDUSTRY_SHORT_MAP[m[1]]) return CSRC_INDUSTRY_SHORT_MAP[m[1]];
+    const rest = m[2].trim();
+    if (rest) {
+      return rest
+        .replace(/(生产和供应业|和其他电子设备制造业|和器材制造业|和洗选业|和压延加工业|和化学制品制造业|制造业|服务业|业)$/, '')
+        .slice(0, 8) || rest.slice(0, 8);
+    }
+  }
+  return s;
+}
+
+function formatShareLotsText(code, qty) {
+  const n = Number(qty);
+  if (!Number.isInteger(n) || n <= 0) return '';
+  if (n % 100 === 0) return `${n / 100} 手`;
+  if (isStarCode(code) && n >= 200) return `${(n / 100).toFixed(2).replace(/\.?0+$/, '')} 手 · 科创逐股`;
+  if (isBseCode(code) && n >= 100) return `${(n / 100).toFixed(2).replace(/\.?0+$/, '')} 手 · 北交逐股`;
+  return `${n} 股（非整手）`;
 }
 
 function signClass(v) {
@@ -2533,27 +2592,33 @@ function renderMarketStripHtml(overview) {
   }).join('');
 
   const proxySectors = overview.leading_sectors?.some(s => s.proxy);
-  const sectorsHtml = (overview.leading_sectors || []).slice(0, 5).map(sec => `
+  const sectorsHtml = (overview.leading_sectors || []).slice(0, 5).map(sec => {
+    const secShort = formatIndustryDisplay(sec.name);
+    return `
     <span class="sector-chip">
       ${sec.board_code
-        ? `<button type="button" class="sector-jump-btn" data-jump-sector="${escapeHtml(sec.board_code)}" title="点击穿透查看「${escapeHtml(sec.name)}」板块全部成分股评分">${escapeHtml(sec.name)}</button>`
-        : `<strong>${escapeHtml(sec.name)}</strong>`}
+        ? `<button type="button" class="sector-jump-btn" data-jump-sector="${escapeHtml(sec.board_code)}" title="点击穿透查看「${escapeHtml(sec.name)}」板块全部成分股评分">${escapeHtml(secShort)}</button>`
+        : `<strong title="${escapeHtml(sec.name)}">${escapeHtml(secShort)}</strong>`}
       <b class="${signClass(sec.pct_change)}">${fmtPct(sec.pct_change)}</b>
       ${sec.proxy ? `<small>ETF ${escapeHtml(sec.proxy)}</small>` : sec.leader_code
         ? `<button type="button" data-jump-stock="${escapeHtml(sec.leader_code)}">${escapeHtml(sec.leader_name)}</button>`
         : `<span class="flat">${escapeHtml(sec.leader_name)}</span>`}
     </span>
-  `).join('');
+  `;
+  }).join('');
 
-  const lagHtml = (overview.lagging_sectors || []).slice(0, 2).map(sec => `
+  const lagHtml = (overview.lagging_sectors || []).slice(0, 2).map(sec => {
+    const secShort = formatIndustryDisplay(sec.name);
+    return `
     <span class="sector-chip">
       ${sec.board_code
-        ? `<button type="button" class="sector-jump-btn" data-jump-sector="${escapeHtml(sec.board_code)}" title="点击查看「${escapeHtml(sec.name)}」板块成分股">${escapeHtml(sec.name)}</button>`
-        : `<strong>${escapeHtml(sec.name)}</strong>`}
+        ? `<button type="button" class="sector-jump-btn" data-jump-sector="${escapeHtml(sec.board_code)}" title="点击查看「${escapeHtml(sec.name)}」板块成分股">${escapeHtml(secShort)}</button>`
+        : `<strong title="${escapeHtml(sec.name)}">${escapeHtml(secShort)}</strong>`}
       <b class="${signClass(sec.pct_change)}">${fmtPct(sec.pct_change)}</b>
       ${sec.proxy ? `<small>ETF ${escapeHtml(sec.proxy)}</small>` : ''}
     </span>
-  `).join('');
+  `;
+  }).join('');
   const defaultHint = !breadthAvail
     ? '该历史日期未存档全市场涨跌家数与情绪温度'
     : (b.temperature >= 58
@@ -3902,12 +3967,20 @@ function renderStockEventsCardHtml(events, evidence) {
   `;
 }
 
-function renderOrderImpactHtml(impact) {
-  if (!impact) return '';
+function renderOrderImpactHtml(impact, extraWarn = '') {
+  if (!impact) {
+    return extraWarn ? `<div class="order-impact-warn" data-qo-qty-warn="1">⚠ ${escapeHtml(extraWarn)}</div>` : '';
+  }
   const isBuy = impact.side === 'buy';
-  const lotNote = isBuy ? `（${impact.quantity} 股${impact.hasOffhoursBuffer ? ' · 含休市2%保护垫' : ''}）` : `（卖出 ${impact.quantity} 股）`;
+  const lotsTxt = formatShareLotsText(impact.code, impact.quantity);
+  const qtyDesc = lotsTxt && !lotsTxt.startsWith(`${impact.quantity} 股`)
+    ? `${impact.quantity} 股 · ${lotsTxt}`
+    : `${impact.quantity} 股`;
+  const lotNote = isBuy ? `（${qtyDesc}${impact.hasOffhoursBuffer ? ' · 含休市2%保护垫' : ''}）` : `（卖出 ${qtyDesc}）`;
   const cashTone = impact.affordable ? '' : 'down';
-  const warnHtml = impact.warnings.map(w => `<div class="order-impact-warn">⚠ ${escapeHtml(w)}</div>`).join('');
+  const allWarns = extraWarn ? [extraWarn, ...impact.warnings] : impact.warnings;
+  const warnHtml = allWarns.map((w, idx) => `<div class="order-impact-warn"${extraWarn && idx === 0 ? ' data-qo-qty-warn="1"' : ''}>⚠ ${escapeHtml(w)}</div>`).join('');
+  const indShort = formatIndustryDisplay(impact.targetIndustry);
   return `
     <div class="order-impact-head">
       <span>${isBuy ? '如果买这一笔' : '如果卖这一笔'}${escapeHtml(lotNote)}</span>
@@ -3923,7 +3996,7 @@ function renderOrderImpactHtml(impact) {
         <strong>${fmtNum(impact.stockWeightBeforePct, 1)}% → ${fmtNum(impact.stockWeightAfterPct, 1)}%</strong>
       </div>
       <div class="order-impact-cell">
-        <span>${escapeHtml(impact.targetIndustry)}占比</span>
+        <span title="${escapeHtml(impact.targetIndustry)}">${escapeHtml(indShort)}占比</span>
         <strong>${fmtNum(impact.industryWeightBeforePct, 1)}% → ${fmtNum(impact.industryWeightAfterPct, 1)}%</strong>
       </div>
     </div>
@@ -4163,6 +4236,24 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     : '';
   const deepLinkBannerHtml = renderDeepLinkNoticeHtml(routeCtx, detail, deepLinkArchive);
   const watchEntry = (boot.watchlist || []).find(w => w.code === detail.code) || null;
+  if (Array.isArray(boot.watchlist)) {
+    for (const w of boot.watchlist) {
+      if (w && !w.bar_scored && w.total_score != null && w.rating_label) {
+        recordFastScore(currentMode, w.code, w.total_score, w.rating_label);
+      }
+    }
+  }
+  if (watchEntry) {
+    watchEntry.total_score = score.total_score;
+    watchEntry.rating_label = score.rating_label;
+    watchEntry.rating_tone = score.rating_tone;
+    watchEntry.bar_scored = true;
+  }
+  const priorFast = lastFastScores.get(`${currentMode}:${detail.code}`) || null;
+  const fastDeepDiffHtml = (priorFast && (priorFast.total_score !== Math.round(Number(score.total_score)) || priorFast.rating_label !== score.rating_label))
+    ? `<div class="fast-deep-note" data-fast-deep-note>榜单盘口快评为 <b>${escapeHtml(priorFast.total_score)} 分（${escapeHtml(priorFast.rating_label)}）</b>；本页结合近 160 日 K 线趋势与动量精算后为 <b>${escapeHtml(score.total_score)} 分（${escapeHtml(score.rating_label)}）</b>。</div>`
+    : '';
+  const industryShort = formatIndustryDisplay(detail.industry);
   const mobileStatusLine = stockWs.position
     ? `已持仓 <b>${stockWs.position.quantity}</b> 股（可卖 ${stockWs.position.sellable_qty}）· 浮盈 <b class="${signClass(stockWs.position.pnl)}">${stockWs.position.pnl > 0 ? '+' : ''}${fmtMoney(stockWs.position.pnl)} (${fmtPct(stockWs.position.pnl_pct)})</b>${stockWs.position.valuation_status === 'stale' ? ` <span class="pill watch">沿用 ${escapeHtml(stockWs.position.price_date || '上次')} 报价</span>` : ''}`
     : (watchEntry && watchEntry.radar_tag
@@ -4178,8 +4269,8 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
                 ${watchEntry?.is_example ? '<span class="board-tag" title="可以从自选中移除，不代表投资建议">示例自选</span>' : ''}
                 <span class="stock-code-sub">${escapeHtml(detail.code)}</span>
                 <span class="board-tag">${escapeHtml(detail.board)}</span>
-                ${detail.industry && detail.industry !== '—' ? `<span class="board-tag">${escapeHtml(detail.industry)}</span>` : ''}
-                <span class="pill ${score.rating_tone}">${score.total_score}分 · ${escapeHtml(score.rating_label)}</span>
+                ${detail.industry && detail.industry !== '—' ? `<span class="board-tag" title="${escapeHtml(detail.industry)}">${escapeHtml(industryShort)}</span>` : ''}
+                <span class="pill ${score.rating_tone}" title="基于近 160 日 K 线、量价与基本面精算">${score.total_score}分 · ${escapeHtml(score.rating_label)}</span>
               </h1>
               <div class="quote-hero">
                 <strong class="quote-price ${signClass(detail.pct_change)}">${fmtNum(detail.price, pDigits)}</strong>
@@ -4267,13 +4358,14 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
 
   const rightHtml = `
         <div class="v2-card side-card evaluation">
-          <h2><span>多维量化评估</span><span class="board-tag">${escapeHtml(score.mode_label)}</span></h2>
+          <h2><span>多维量化评估</span><span class="board-tag" title="已结合近 160 日复权均线、MACD、RSI 与基本面精算">日线深评 · ${escapeHtml(score.mode_label)}</span></h2>
           <div class="score-header">
             <div class="score-badge-big">
               <strong>${score.total_score}</strong><small>/ 100</small>
             </div>
             <span class="pill ${score.rating_tone}" style="font-size:13px;padding:4px 11px">${escapeHtml(score.rating_label)}</span>
           </div>
+          ${fastDeepDiffHtml}
           ${diagnosisHtml}
 
           <details id="score-reading" class="start-example">
@@ -4335,7 +4427,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
               </label>
             </div>
             <label class="v2-field">
-              <span>股数 <small id="qo-cap-hint">可用 ${fmtMoney(accSummary.available_cash)}</small></span>
+              <span>股数 <small id="qo-cap-hint">可用 ${fmtMoney(accSummary.available_cash)}</small><a href="#trade?tab=manual&open_reset=1" class="qo-edit-cap-link" id="qo-edit-cap-link" title="调整模拟初始本金（如 20万 / 50万 / 100万）或重置模拟账户">改本金</a></span>
               <input type="number" name="quantity" id="qo-qty" step="${(starStock || bseStock) ? 1 : 100}" min="${minLot}" value="${minLot}">
             </label>
             <div class="qty-presets" id="qo-presets">
@@ -4896,18 +4988,31 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     qoSubmit.className = `v2-btn ${qSide === 'buy' ? 'buy-btn' : 'sell-btn'}`;
     qoSubmit.textContent = qSide === 'buy' ? '提交模拟买入' : '提交模拟卖出';
     const sellable = stockWs.position ? Number(stockWs.position.sellable_qty || 0) : 0;
+    const rawQtyNum = Number(qoQty.value);
+    const lotsLabel = Number.isInteger(rawQtyNum) && rawQtyNum > 0 ? formatShareLotsText(detail.code, rawQtyNum) : '';
+    const editCapLink = byId('qo-edit-cap-link');
+    if (editCapLink) editCapLink.hidden = qSide !== 'buy';
     if (qSide === 'buy') {
       qoQty.min = String(minLot);
       qoQty.step = (starStock || bseStock) ? '1' : '100';
-      qoHint.textContent = `可用 ${fmtMoney(accSummary.available_cash)}`;
+      qoHint.textContent = `${lotsLabel ? `${lotsLabel} · ` : ''}可用 ${fmtMoney(accSummary.available_cash)}`;
     } else {
       const allowOddSell = sellable > 0 && (sellable < minLot || sellable % 100 !== 0);
       qoQty.min = allowOddSell ? String(sellable) : String(minLot);
       qoQty.step = (starStock || bseStock || allowOddSell) ? '1' : '100';
-      qoHint.textContent = `可卖 ${sellable} 股`;
+      qoHint.textContent = `${lotsLabel ? `${lotsLabel} · ` : ''}可卖 ${sellable} 股`;
     }
     if (qoImpactBox) {
       const refPx = isMarket ? Number(detail.price || 0) : Number(qoPrice.value || detail.price || 0);
+      const qtyCheck = validateOrderTicketInput({
+        code: detail.code,
+        side: qSide,
+        orderType: qoType.value,
+        limitPriceRaw: isMarket ? String(refPx || 1) : qoPrice.value,
+        quantityRaw: qoQty.value,
+        sellableQty: sellable,
+      });
+      const qtyWarn = (!qtyCheck.ok && qtyCheck.field === 'qty') ? qtyCheck.message : '';
       const impact = calcOrderImpactPreview({
         code: detail.code,
         industry: detail.industry,
@@ -4919,8 +5024,8 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
         accountSummary: accSummary,
         positions: boot.account ? boot.account.positions : [],
       });
-      qoImpactBox.innerHTML = renderOrderImpactHtml(impact);
-      qoImpactBox.hidden = !impact;
+      qoImpactBox.innerHTML = renderOrderImpactHtml(impact, qtyWarn);
+      qoImpactBox.hidden = !impact && !qtyWarn;
     }
   }
   syncQuickTicket();
@@ -5242,14 +5347,15 @@ function screenerChips(tabs, poolLabel = '') {
     exclude_bse:'剔除北交所', exclude_event_risk:'排除解禁风险', enrich_bars:'K 线深评',
   };
   const chips = [];
-  if (screenerPool.startsWith('sector:')) chips.push(['sector', '板块 ' + (poolLabel || screenerPool)]);
+  if (screenerPool.startsWith('sector:')) chips.push(['sector', '板块 ' + formatIndustryDisplay(poolLabel || screenerPool)]);
   if (screenerQuery) chips.push(['q', '搜索 '+screenerQuery]);
   if (screenerRating !== 'all') chips.push(['rating',tabs.find(t=>t.id===screenerRating).label]);
   for (const [key,label] of Object.entries(labels)) {
     const val = screenerFilters[key];
     if (val === '' || val === false || val == null) continue;
     const unit = key.endsWith('_mv') ? ' 亿' : key.endsWith('_roe') || key.endsWith('_turnover') ? '%' : '';
-    chips.push([key,label+(val === true ? '' : val)+unit]);
+    const displayVal = key === 'industry' ? formatIndustryDisplay(val) : (val === true ? '' : val);
+    chips.push([key,label+displayVal+unit]);
   }
   return chips.map(([key,label])=>`<button type="button" data-remove-filter="${escapeHtml(key)}" aria-label="移除${escapeHtml(label)}">${escapeHtml(label)} <span aria-hidden="true">×</span></button>`).join('');
 }
@@ -5461,7 +5567,7 @@ function mountScreenerDom(screen, seq, data) {
         ${sectors.map(sec => {
           const pid = 'sector:' + sec.board_code;
           const isAct = screenerPool === pid;
-          return `<button type="button" class="sector-pill-btn${isAct ? ' active' : ''}" data-sector-pool="${escapeHtml(pid)}"><span>${escapeHtml(sec.name)}</span><b class="${signClass(sec.pct_change)}">${fmtPct(sec.pct_change, 1)}</b></button>`;
+          return `<button type="button" class="sector-pill-btn${isAct ? ' active' : ''}" data-sector-pool="${escapeHtml(pid)}" title="${escapeHtml(sec.name)}"><span>${escapeHtml(formatIndustryDisplay(sec.name))}</span><b class="${signClass(sec.pct_change)}">${fmtPct(sec.pct_change, 1)}</b></button>`;
         }).join('')}
         ${screenerPool.startsWith('sector:') ? '<button type="button" class="v2-btn sm" id="sc-exit-sector">← 返回沪深300</button>' : ''}
       </div>
@@ -5470,7 +5576,7 @@ function mountScreenerDom(screen, seq, data) {
 
   const indOpts = ['<option value="">全部行业</option>'].concat(
     (Array.isArray(data.industries) ? data.industries : []).map(
-      ind => `<option value="${escapeHtml(ind)}"${screenerFilters.industry === ind ? ' selected' : ''}>${escapeHtml(ind)}</option>`
+      ind => `<option value="${escapeHtml(ind)}"${screenerFilters.industry === ind ? ' selected' : ''}>${escapeHtml(formatIndustryDisplay(ind))}</option>`
     )
   ).join('');
 
@@ -5483,6 +5589,9 @@ function mountScreenerDom(screen, seq, data) {
     rowMapByCode.clear();
     for (const r of rows) {
       rowMapByCode.set(r.code, r);
+      if (!r.bar_scored && r.total_score != null && r.rating_label) {
+        recordFastScore(activePkMode, r.code, r.total_score, r.rating_label);
+      }
       if (pkCompareMap.has(r.code)) {
         pkCompareMap.set(r.code, {...r, _pkMode: activePkMode});
       }
@@ -5505,9 +5614,9 @@ function mountScreenerDom(screen, seq, data) {
           <a href="#watch?code=${encodeURIComponent(r.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(r.name)}</a>
           ${r.bar_scored
             ? '<span class="board-tag" title="已结合复权均线、MACD 与 RSI 重算">K线深评</span>'
-            : '<span class="board-tag subtle" title="行情和财报快速筛选，个股页加入历史走势后分数可能变化">盘口快评</span>'}
+            : '<span class="board-tag subtle" title="盘口快评仅按实时盘口与财报初筛；点进个股页将结合 160 日 K 线精算深评，分数可能变化">盘口快评</span>'}
           ${r.setup_tag ? `<span class="gs-setup-tag" data-setup-tag="${escapeHtml(r.setup_tag)}">${escapeHtml(r.setup_tag)}</span>` : ''}
-          <div style="font-size:11.5px;color:var(--text-sub)">${escapeHtml(r.code)} · ${escapeHtml(r.industry)}</div>
+          <div style="font-size:11.5px;color:var(--text-sub)" title="${escapeHtml(r.industry)}">${escapeHtml(r.code)} · ${escapeHtml(formatIndustryDisplay(r.industry))}</div>
           ${riskBadges}
         </td>
         <td>
@@ -6178,7 +6287,7 @@ function mountReviewDom(screen, seq, rev, params) {
       <td>
         <div style="display:flex;gap:6px">
           <a class="v2-btn sm" href="#watch?code=${encodeURIComponent(item.code)}">看K线</a>
-          <button type="button" class="v2-btn sm" data-fill-plan="${escapeHtml(item.code)}" data-sup="${escapeHtml(item.levels.support_price ?? '')}" data-stop="${escapeHtml(item.levels.stop_loss_price ?? '')}">填入计划</button>
+          <button type="button" class="v2-btn sm" data-fill-plan="${escapeHtml(item.code)}" data-sup="${escapeHtml(item.levels.support_price ?? '')}" data-res="${escapeHtml(item.levels.resistance_price ?? '')}" data-stop="${escapeHtml(item.levels.stop_loss_price ?? '')}">填入计划</button>
         </div>
       </td>
     </tr>
@@ -6202,6 +6311,7 @@ function mountReviewDom(screen, seq, rev, params) {
         <td>
           <div>触发 <b>${fmtNum(p.trigger_price)}</b></div>
           <div class="down" style="font-size:11.5px">止损 ${fmtNum(p.stop_price)}</div>
+          ${p.quantity !== null && p.quantity !== undefined && Number(p.quantity) > 0 ? `<div style="font-size:11.5px;color:var(--text-sub)" data-plan-qty="${escapeHtml(p.quantity)}">计划 <b>${escapeHtml(p.quantity)}</b> 股</div>` : ''}
           ${ActionCenter.planRule(p, rev.is_historical_view)}
         </td>
         <td style="max-width:240px;font-size:12px">${escapeHtml(p.rationale)}</td>
@@ -6291,7 +6401,7 @@ function mountReviewDom(screen, seq, rev, params) {
             <button type="button" class="v2-btn sm${it.stance === 'skip' ? ' active-stance' : ''}" data-cand-stance="skip" data-snap-date="${escapeHtml(it.snapshot_date)}" data-cand-code="${escapeHtml(it.code)}">放弃</button>
             <button type="button" class="v2-btn sm${it.stance === 'simulate' ? ' active-stance' : ''}" data-cand-stance="simulate" data-snap-date="${escapeHtml(it.snapshot_date)}" data-cand-code="${escapeHtml(it.code)}">标记跟进</button>
             <a class="v2-btn sm primary" href="${followHref}" data-cand-follow-link="${it.id}">模拟跟单</a>
-            <button type="button" class="v2-btn sm" data-fill-plan="${escapeHtml(it.code)}" data-snap-id="${it.id}" data-snap-date="${escapeHtml(it.snapshot_date)}" data-sup="${followPrice}" data-stop="${it.stop_loss_price || ''}">填入计划</button>
+            <button type="button" class="v2-btn sm" data-fill-plan="${escapeHtml(it.code)}" data-snap-id="${it.id}" data-snap-date="${escapeHtml(it.snapshot_date)}" data-sup="${followPrice}" data-res="${escapeHtml(it.target_price || it.resistance_price || followPrice)}" data-stop="${it.stop_loss_price || ''}">填入计划</button>
           </div>
         </td>
       </tr>
@@ -7034,17 +7144,38 @@ function mountReviewDom(screen, seq, rev, params) {
     }
   }
 
-  function syncPlanFormRules() {
+  let planPrefillLevels = null;
+  let planTrigManuallyEdited = false;
+
+  function suggestedPlanTrigger(dirVal, levels) {
+    if (!levels) return '';
+    if (dirVal === 'take_profit' || dirVal === 'buy_breakout') return levels.res || levels.sup || '';
+    if (dirVal === 'stop_loss') return levels.stop || levels.sup || '';
+    return levels.sup || '';
+  }
+
+  function syncPlanFormRules(fromDirChange = false) {
     const codeVal = byId('pf-code').value.trim();
     const dirVal = byId('pf-dir')?.value || 'buy_dip';
     if (linkedPlanSnapCode && normalizeCodeClient(codeVal) !== linkedPlanSnapCode) {
       setPlanSnapLink('', '', '');
     }
-    const pStep = priceDigitsForCode(codeVal) === 3 ? '0.001' : '0.01';
+    if (planPrefillLevels && normalizeCodeClient(codeVal) !== normalizeCodeClient(planPrefillLevels.code)) {
+      planPrefillLevels = null;
+    }
+    const pDigits = priceDigitsForCode(codeVal);
+    const pStep = pDigits === 3 ? '0.001' : '0.01';
     const trigEl = byId('pf-trig');
     const stopEl = byId('pf-stop');
     const qtyEl = byId('pf-qty');
-    if (trigEl) { trigEl.step = pStep; trigEl.min = pStep; }
+    if (trigEl) {
+      trigEl.step = pStep;
+      trigEl.min = pStep;
+      if (fromDirChange && !planTrigManuallyEdited && planPrefillLevels) {
+        const nextTrig = suggestedPlanTrigger(dirVal, planPrefillLevels);
+        if (nextTrig) trigEl.value = Number(nextTrig).toFixed(pDigits);
+      }
+    }
     if (stopEl) { stopEl.step = pStep; stopEl.min = pStep; }
     if (qtyEl) {
       const qtyRule = planQtyConstraint(codeVal, dirVal);
@@ -7053,9 +7184,10 @@ function mountReviewDom(screen, seq, rev, params) {
       qtyEl.placeholder = isPlanBuyDirection(dirVal) ? `如 ${qtyRule.min}` : '选填';
     }
   }
-  syncPlanFormRules();
-  byId('pf-code').addEventListener('input', syncPlanFormRules);
-  byId('pf-dir')?.addEventListener('change', syncPlanFormRules);
+  syncPlanFormRules(false);
+  byId('pf-code').addEventListener('input', () => syncPlanFormRules(false));
+  byId('pf-dir')?.addEventListener('change', () => syncPlanFormRules(true));
+  byId('pf-trig')?.addEventListener('input', () => { planTrigManuallyEdited = true; });
 
   for (const fb of screen.querySelectorAll('[data-fill-plan]')) {
     fb.onclick = () => {
@@ -7063,8 +7195,17 @@ function mountReviewDom(screen, seq, rev, params) {
       const pDigits = priceDigitsForCode(codeVal);
       byId('pf-code').value = codeVal;
       setPlanSnapLink(fb.dataset.snapId || '', codeVal, fb.dataset.snapDate || '');
-      syncPlanFormRules();
-      byId('pf-trig').value = fb.dataset.sup ? Number(fb.dataset.sup).toFixed(pDigits) : '';
+      planPrefillLevels = {
+        code: codeVal,
+        sup: fb.dataset.sup || '',
+        res: fb.dataset.res || '',
+        stop: fb.dataset.stop || '',
+      };
+      planTrigManuallyEdited = false;
+      syncPlanFormRules(false);
+      const dirVal = byId('pf-dir')?.value || 'buy_dip';
+      const initTrig = suggestedPlanTrigger(dirVal, planPrefillLevels);
+      byId('pf-trig').value = initTrig ? Number(initTrig).toFixed(pDigits) : '';
       byId('pf-stop').value = fb.dataset.stop ? Number(fb.dataset.stop).toFixed(pDigits) : '';
       if (fb.hasAttribute('data-tour-focus')) return;
       byId('plan-section').scrollIntoView({behavior: 'smooth', block: 'start'});
@@ -7537,11 +7678,11 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         : '';
       const sigRows = (bt.current_signals || []).map(sig => `
         <tr>
-          <td><a href="#watch?code=${escapeHtml(encodeURIComponent(sig.code))}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(sig.name)}</a> <small class="flat">${escapeHtml(sig.code)}</small></td>
-          <td>${escapeHtml(fmtNum(sig.price, priceDigitsForCode(sig.code)))}</td>
-          <td><b>${escapeHtml(fmtNum(sig.target_weight_pct, 1))}%</b></td>
-          <td style="font-size:12px;color:var(--text-sub)">${escapeHtml(sig.reason)}</td>
-          <td>${incompleteOpen
+          <td class="bt-tgt-sym"><a href="#watch?code=${escapeHtml(encodeURIComponent(sig.code))}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(sig.name)}</a> <small class="flat">${escapeHtml(sig.code)}</small></td>
+          <td class="bt-tgt-px" data-label="参考价">${escapeHtml(fmtNum(sig.price, priceDigitsForCode(sig.code)))}</td>
+          <td class="bt-tgt-wt" data-label="目标权重"><b>${escapeHtml(fmtNum(sig.target_weight_pct, 1))}%</b></td>
+          <td class="bt-tgt-reason" data-label="入选依据" style="font-size:12px;color:var(--text-sub)">${escapeHtml(sig.reason)}</td>
+          <td class="bt-tgt-act">${incompleteOpen
             ? '<span class="flat">开盘证据待补齐</span>'
             : `<button type="button" class="v2-btn sm" data-q-copy="${escapeHtml(sig.code)}" data-q-w="${escapeHtml(sig.target_weight_pct)}">手动模拟跟单</button>`}</td>
         </tr>
@@ -7622,7 +7763,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         ${renderDualCurveSvg(bt.equity_curve, 'strategy_return_pct', 'benchmark_return_pct', bt.strategy_name, '沪深300ETF（510300）')}
         <div class="bt-section-h">${escapeHtml(bt.period_end)} 回测目标（共 ${(bt.current_signals || []).length} 只）${incompleteOpen ? '' : ' · 手动跟单按手动账户资产另算'}</div>
         <div class="v2-table-wrap">
-          <table class="v2-table">
+          <table class="v2-table bt-target-table">
             <thead><tr><th>标的</th><th>参考价</th><th>目标权重</th><th>入选依据</th><th>跟单</th></tr></thead>
             <tbody>${sigRows || `<tr><td colspan="5" style="text-align:center;color:var(--text-sub);padding:16px">${emptySignalText}</td></tr>`}</tbody>
           </table>
@@ -8090,6 +8231,9 @@ function renderBotSignals(bot) {
         ${s.budget_fen === null ? '' : `<span>预算 ${fmtMoney(s.budget_fen / 100)}</span>`}
         ${s.processed_at === null ? '' : `<span> 处理 ${escapeHtml(s.processed_at)}</span>`}
         ${s.status === 'filled' ? '' : `<div>依据 ${escapeHtml(s.reason)}</div>`}
+        ${s.status === 'pending' && s.side === 'buy' && Number(s.weight) > 0
+          ? `<div style="margin-top:6px"><button type="button" class="v2-btn sm primary" data-bot-sig-copy="${escapeHtml(s.code)}" data-bot-sig-w="${escapeHtml(fmtNum(s.weight * 100, 1))}"${bot.valuation_degraded ? ' disabled title="当前缺少实时报价，暂不可跟单"' : ''}>手动模拟跟单</button></div>`
+          : ''}
       </article>`).join('') || '暂无信号'}</div>`;
 }
 
@@ -8347,9 +8491,11 @@ function openQuantBotModal(bot, onChanged, arenaRow = null) {
     };
   }
 
-  for (const cb of bodyEl.querySelectorAll('[data-bot-copy]')) {
+  for (const cb of bodyEl.querySelectorAll('[data-bot-copy], [data-bot-sig-copy]')) {
     cb.onclick = () => {
-      const weight = Number(cb.dataset.botW);
+      const isSigCopy = cb.hasAttribute('data-bot-sig-copy');
+      const copyCode = isSigCopy ? cb.dataset.botSigCopy : cb.dataset.botCopy;
+      const weight = Number(isSigCopy ? cb.dataset.botSigW : cb.dataset.botW);
       if (cb.disabled || bot.valuation_degraded || !Number.isFinite(weight) || weight <= 0) {
         showToast('当前缺少完整实时估值与仓位权重，暂不可跟单');
         return;
@@ -8357,11 +8503,11 @@ function openQuantBotModal(bot, onChanged, arenaRow = null) {
       openQuantCopyConfirmDialog({
         triggerEl: cb,
         reqPayload: {
-          code: cb.dataset.botCopy,
+          code: copyCode,
           side: 'buy',
           weight_pct: weight,
           strategy_name: bot.name,
-          source_kind: 'bot',
+          source_kind: isSigCopy ? 'signal' : 'bot',
           source_label: bot.name,
           source_date: bot.live_quote_date || bot.settled_date || bot.last_run_date || bot.started_date,
           reference_capital: bot.equity ?? bot.confirmed_valuation?.equity ?? bot.initial_cash,
@@ -8546,10 +8692,11 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
             <b>${escapeHtml(botExecutionLabel(b))}</b>
             ${b.valuation_degraded ? `<div data-bot-valuation-note="1">${escapeHtml(b.valuation_note || '当前实时报价暂缺，未用成本价估算。')}</div>` : ''}
             <div>${escapeHtml(b.regime_note)}</div>
+            <div class="flat" style="font-size:11.5px;margin-top:2px">按近 260 日实时行情池动态评估（不足 1 手自动拒单），单日读数可能与全历史回测略有差异</div>
             <div style="margin-top:4px">${tradeDisclosure('qbot-diff-' + b.id, '为什么不同', renderBotReturnExplain(b, arenaRow))}</div>
           </div>
           <div class="q-card-foot">
-            <button type="button" class="v2-btn sm primary" data-qbot-detail="${b.id}">${b.execution_version === 'legacy-v1' ? '持仓与日志' : '信号与成交'}</button>
+            <button type="button" class="v2-btn sm primary" data-qbot-detail="${b.id}">${b.execution_version === 'legacy-v1' ? '持仓与日志' : (b.position_count === 0 && b.pending_signals.length > 0 ? `信号与跟单 (${b.pending_signals.length})` : '信号与成交')}</button>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               ${b.valuation_degraded ? `<button type="button" class="v2-btn sm" data-qbot-retry="${b.id}">重试估值</button>` : ''}
               ${b.execution_version === 'open-v2' ? `
@@ -9207,7 +9354,7 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
   screen.innerHTML = `
     ${renderTradeModeBarHtml(
       'analytics',
-      '<button type="button" class="v2-btn sm" id="ana-import-btn">导入我的实盘数据</button><button type="button" class="v2-btn sm" id="ana-refresh-btn">刷新分析</button>',
+      '<button type="button" class="v2-btn sm" id="ana-import-btn" title="弹窗选择：核对真实券商交割单（记入实盘账本）或导入期初模拟持仓">导入持仓 / 交割单…</button><button type="button" class="v2-btn sm" id="ana-refresh-btn">刷新分析</button>',
       cachedActiveBotCount
     )}
     ${warnBanner}
@@ -9753,6 +9900,15 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
     cancelReset();
     resetBox.hidden = !resetBox.hidden;
   };
+  if (params && params.get('open_reset') === '1' && resetBox) {
+    resetBox.hidden = false;
+    requestAnimationFrame(() => {
+      if (resetBox.isConnected && !resetBox.hidden) {
+        resetBox.scrollIntoView({behavior: 'smooth', block: 'center'});
+        resetForm.elements.initial_cash?.focus();
+      }
+    });
+  }
   for (const cb of resetForm.querySelectorAll('[data-cap-preset]')) {
     cb.onclick = () => {
       cancelReset();

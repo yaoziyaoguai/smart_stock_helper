@@ -5086,6 +5086,34 @@ class QuantAutoTests(unittest.TestCase):
         with quant_auto._PANEL_LOCK:
             self.assertNotIn(cache_key, quant_auto._PANEL_CACHE)
 
+    def test_novice_copy_preview_distinguishes_weight_budget_vs_actual_cash(self):
+        """小白试用修复：账户总现金足够买 1 手但策略权重预算不足 1 手时，须报 weight_below_min_lot 而非误报现金不足。"""
+        base_detail = self.feed.stock_detail("sh.600519")
+        high_px = dict(base_detail, price=1531.49, prev_close=1531.49, open=1531.49, high=1531.49, low=1531.49)
+        workbench_v2.reset_account(self.db, initial_cash=500_000.0, feed=self.feed)
+        with mock.patch.object(self.feed, "stock_detail", return_value=high_px):
+            pv = quant_auto.preview_copy_signal_to_manual(
+                self.db,
+                {"code": "sh.600519", "side": "buy", "weight_pct": 20.4},
+                feed=self.feed,
+            )
+        self.assertFalse(pv["can_submit"])
+        self.assertEqual(pv["block_code"], "weight_below_min_lot")
+        self.assertIn("20.4%", pv["block_reason"])
+        self.assertIn("500,000.00", pv["block_reason"])
+
+        # 账户真实可用现金确不足 1 手时，仍应返回 insufficient_cash。
+        workbench_v2.reset_account(self.db, initial_cash=100_000.0, feed=self.feed)
+        with mock.patch.object(self.feed, "stock_detail", return_value=high_px):
+            pv_low = quant_auto.preview_copy_signal_to_manual(
+                self.db,
+                {"code": "sh.600519", "side": "buy", "weight_pct": 50.0},
+                feed=self.feed,
+            )
+        self.assertFalse(pv_low["can_submit"])
+        self.assertEqual(pv_low["block_code"], "insufficient_cash")
+        self.assertIn("手动模拟账户可用现金不足买入 1 手", pv_low["block_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

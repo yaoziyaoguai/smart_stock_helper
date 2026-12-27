@@ -2494,3 +2494,111 @@ test('P2-5 IME 组合态防误触与全局 / 快捷键复用 shortcutKeyAllowed 
   assert.equal(dispatchSlash(), 1);
   assert.equal(focused, 2);
 });
+
+test('novice trial UX polish: CSRC industry display, lot formatting, inline odd-lot warning, pending signal copy, and review plan direction sync', () => {
+  const {readFileSync: readText} = require('node:fs');
+  const nodePath = require('node:path');
+  const liveSrc = readText(nodePath.join(__dirname, 'live.js'), 'utf8');
+  const slice = (startMarker, endMarker) => {
+    const start = liveSrc.indexOf(startMarker);
+    const end = liveSrc.indexOf(endMarker, start);
+    assert.ok(start >= 0 && end > start, `missing slice ${startMarker} .. ${endMarker}`);
+    return liveSrc.slice(start, end);
+  };
+  // 1. formatIndustryDisplay + formatShareLotsText + renderOrderImpactHtml
+  const ctx = {
+    Intl,
+    escapeHtml: s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
+    normalizeCodeClient: raw => String(raw || '').trim().toLowerCase(),
+    isStarCode: code => String(code || '').toLowerCase().startsWith('sh.688'),
+    isBseCode: code => String(code || '').toLowerCase().startsWith('bj.'),
+    currentMode: 'swing',
+  };
+  runInNewContext([
+    "'use strict';",
+    slice('function fmtNum(', 'function showToast('),
+    slice('function renderOrderImpactHtml(', 'function renderRiskCoverage('),
+  ].join('\n'), ctx);
+
+  assert.equal(ctx.formatIndustryDisplay('C39计算机、通信和其他电子设备制造业'), '电子通信');
+  assert.equal(ctx.formatIndustryDisplay('C38电气机械和器材制造业'), '电气设备');
+  assert.equal(ctx.formatIndustryDisplay('D45燃气生产和供应业'), '燃气供应');
+  assert.equal(ctx.formatIndustryDisplay('J68保险业'), '保险');
+  assert.equal(ctx.formatIndustryDisplay('Z99新型材料制造业'), '新型材料');
+  assert.equal(ctx.formatIndustryDisplay('白酒'), '白酒');
+  assert.equal(ctx.formatIndustryDisplay('—'), '—');
+
+  assert.equal(ctx.formatShareLotsText('sz.000333', 1300), '13 手');
+  assert.equal(ctx.formatShareLotsText('sz.000333', 150), '150 股（非整手）');
+  assert.equal(ctx.formatShareLotsText('sh.688256', 250), '2.5 手 · 科创逐股');
+
+  const impactHtml = ctx.renderOrderImpactHtml({
+    code: 'sz.000333',
+    side: 'buy',
+    quantity: 150,
+    hasOffhoursBuffer: false,
+    estimatedFee: 5,
+    availableCashAfter: 488000,
+    affordable: true,
+    stockWeightBeforePct: 0,
+    stockWeightAfterPct: 2.4,
+    targetIndustry: 'C38电气机械和器材制造业',
+    industryWeightBeforePct: 0,
+    industryWeightAfterPct: 2.4,
+    warnings: [],
+  }, '主板/创业板买入须为 100 股整数倍');
+  assert.match(impactHtml, /data-qo-qty-warn="1"/);
+  assert.match(impactHtml, /主板\/创业板买入须为 100 股整数倍/);
+  assert.match(impactHtml, /电气设备占比/);
+  assert.match(impactHtml, /title="C38电气机械和器材制造业"/);
+
+  const buyLotsHtml = ctx.renderOrderImpactHtml({
+    code: 'sz.000333',
+    side: 'buy',
+    quantity: 1300,
+    hasOffhoursBuffer: false,
+    estimatedFee: 25,
+    availableCashAfter: 400000,
+    affordable: true,
+    stockWeightBeforePct: 0,
+    stockWeightAfterPct: 20,
+    targetIndustry: 'C38电气机械和器材制造业',
+    industryWeightBeforePct: 0,
+    industryWeightAfterPct: 20,
+    warnings: [],
+  });
+  assert.match(buyLotsHtml, /1300 股 · 13 手/);
+
+  // 2. renderBotSignals 对待执行买单输出「手动模拟跟单」按钮，已拒绝/卖出不输出
+  const botCtx = {
+    escapeHtml: ctx.escapeHtml,
+    fmtNum: ctx.fmtNum,
+    fmtMoney: ctx.fmtMoney,
+  };
+  runInNewContext([
+    "'use strict';",
+    slice('function renderBotSignals(', 'function isFiniteQuantNum('),
+  ].join('\n'), botCtx);
+
+  const sigHtml = botCtx.renderBotSignals({
+    execution_version: 'open-v2',
+    status: 'active',
+    valuation_degraded: false,
+    initial_cash: 500000,
+    signals: [
+      {id: 1, status: 'pending', side: 'buy', code: 'sz.000333', name: '美的集团', signal_date: '2026-12-25', target_date: '2026-12-28', available_at: '2026-12-25 15:30', rank_num: 1, weight: 0.24, decision: '待开盘执行', order_id: null, budget_fen: 12000000, processed_at: null, reason: '多维领先'},
+      {id: 2, status: 'rejected', side: 'buy', code: 'sh.600519', name: '贵州茅台', signal_date: '2026-12-25', target_date: '2026-12-28', available_at: '2026-12-25 15:30', rank_num: 2, weight: 0.20, decision: '单票不足一手', order_id: null, budget_fen: 10000000, processed_at: null, reason: '资金受限'},
+    ],
+  });
+  assert.match(sigHtml, /data-bot-sig-copy="sz\.000333"/);
+  assert.match(sigHtml, /data-bot-sig-w="24\.0"/);
+  assert.doesNotMatch(sigHtml, /data-bot-sig-copy="sh\.600519"/);
+
+  // 3. 源码静态契约确认：#watch 快评/深评说明、#review 压力位联动与计划股数、回测目标移动端卡片类名
+  assert.match(liveSrc, /data-fast-deep-note/);
+  assert.match(liveSrc, /日线深评 · /);
+  assert.match(liveSrc, /id="qo-edit-cap-link"/);
+  assert.match(liveSrc, /data-plan-qty=/);
+  assert.match(liveSrc, /class="v2-table bt-target-table"/);
+  assert.match(liveSrc, /function suggestedPlanTrigger\(dirVal, levels\)/);
+});
