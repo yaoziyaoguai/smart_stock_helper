@@ -582,7 +582,7 @@ html[data-theme="dark"] {
 }
 
 .stock-banner {
-  padding: 14px 18px;
+  padding: 11px 16px;
 }
 .stock-banner-top {
   display: flex;
@@ -3388,9 +3388,9 @@ tr.order-row-highlight {
   .sector-ribbon {
     padding: 6px 10px;
     margin-bottom: 8px;
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    white-space: nowrap;
+    overflow-x: visible;
+    flex-wrap: wrap;
+    white-space: normal;
   }
   .terminal-grid {
     display: flex;
@@ -3417,15 +3417,28 @@ tr.order-row-highlight {
   }
   .pk-table th,
   .pk-table td {
-    padding: 6px 7px;
-    font-size: 12px;
+    padding: 5px 6px;
+    font-size: 11.5px;
   }
   .pk-table th:first-child,
   .pk-table td:first-child {
     white-space: normal !important;
-    min-width: 78px;
-    max-width: 96px;
-    font-size: 11.5px;
+    min-width: 64px;
+    max-width: 78px;
+    font-size: 11px;
+  }
+  .pk-table[data-pk-cols="2"] {
+    width: 100%;
+    table-layout: fixed;
+  }
+  .pk-table[data-pk-cols="2"] th:first-child,
+  .pk-table[data-pk-cols="2"] td:first-child {
+    width: 72px;
+    padding: 5px 4px;
+  }
+  .pk-table[data-pk-cols="2"] td,
+  .pk-table[data-pk-cols="2"] th {
+    overflow-wrap: anywhere;
   }
   .mobile-stock-focus-bar {
     display: flex;
@@ -3502,7 +3515,7 @@ tr.order-row-highlight {
 .ac-preview, .ac-line, .ac-buttons, .ac-check, .ac-event, .ac-meta, .ac-home-empty {
   display: flex; align-items: center; gap: 10px;
 }
-.ac-preview { margin: 0 0 12px; padding: 8px 14px; font-size: 13px; }
+.ac-preview { margin: 0 0 8px; padding: 7px 12px; font-size: 13px; }
 .ac-preview a, #action-center a { text-decoration: none; font-weight: 650; }
 .ac-preview .ac-home-title { flex-shrink: 0; font-size: 14px; }
 .ac-preview .ac-home-title small { display: block; margin-top: 2px; }
@@ -3569,6 +3582,7 @@ tr.order-row-highlight {
   .ac-preview-rows .ac-event + .ac-event { border-top: 1px solid var(--border); padding-top: 7px; }
   .ac-meta { gap: 4px; margin-top: 6px; }
   .ac-preview { padding: 10px 12px; gap: 4px; }
+  .ac-preview .ac-event-text { white-space: normal; overflow: visible; text-overflow: clip; }
   .ac-panel { padding: 12px; }
   .ac-panel .v2-btn, .ac-preview .v2-btn, .ac-rule .v2-btn { min-height: 40px; }
   .ac-panel summary, .ac-rule summary { padding-block: 6px; }

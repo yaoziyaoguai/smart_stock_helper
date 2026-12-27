@@ -7080,6 +7080,31 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
         )
         self.assertEqual(res_lim["order"]["status"], "pending")
 
+    def test_novice_r2_market_wrap_humanizes_csrc_industry_codes(self):
+        """第二轮小白验收修复：盘后综述行情对比不裸露 D45/J68/C39 等国标行业编码。"""
+        wrap = workbench_v2._rule_market_wrap({
+            "indices": [{"name": "沪深300ETF", "price": 4.2, "pct_change": 0.35}],
+            "breadth": {
+                "temperature": 52,
+                "temperature_label": "震荡分化",
+                "total_turnover_yi": 9800.0,
+                "up_count": 160,
+                "down_count": 135,
+            },
+            "leading_sectors": [
+                {"name": "D45燃气生产和供应业", "pct_change": 2.04},
+                {"name": "J68保险业", "pct_change": 1.93},
+            ],
+            "lagging_sectors": [
+                {"name": "C39计算机、通信和其他电子设备制造业", "pct_change": -2.92},
+            ],
+        })
+        self.assertIn("燃气供应(+2.04%)", wrap)
+        self.assertIn("保险(+1.93%)", wrap)
+        self.assertIn("电子通信(-2.92%)", wrap)
+        for raw_code in ("D45", "J68", "C39"):
+            self.assertNotIn(raw_code, wrap)
+
 
 if __name__ == "__main__":
     unittest.main()

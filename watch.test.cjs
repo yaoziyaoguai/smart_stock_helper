@@ -2594,11 +2594,28 @@ test('novice trial UX polish: CSRC industry display, lot formatting, inline odd-
   assert.match(sigHtml, /data-bot-sig-w="24\.0"/);
   assert.doesNotMatch(sigHtml, /data-bot-sig-copy="sh\.600519"/);
 
-  // 3. 源码静态契约确认：#watch 快评/深评说明、#review 压力位联动与计划股数、回测目标移动端卡片类名
+  // 3. 源码静态契约确认：#watch 快评/深评说明、#review 压力位联动与计划股数、回测目标移动端卡片类名、PK 行业简称与 #trade?tab=real 路由
   assert.match(liveSrc, /data-fast-deep-note/);
   assert.match(liveSrc, /日线深评 · /);
   assert.match(liveSrc, /id="qo-edit-cap-link"/);
   assert.match(liveSrc, /data-plan-qty=/);
   assert.match(liveSrc, /class="v2-table bt-target-table"/);
   assert.match(liveSrc, /function suggestedPlanTrigger\(dirVal, levels\)/);
+  assert.match(liveSrc, /class="v2-table pk-table" data-pk-cols="/);
+  assert.doesNotMatch(liveSrc, /不消耗 AI 次数\$\{[^}]+\}：/);
+  assert.match(liveSrc, /平均持有天数/);
+  assert.match(liveSrc, /持仓同涨同跌联动体检/);
+
+  // 4. #trade?tab=real 与 #trade?tab=personal 统一路由至 personal（实盘交割记账）
+  const routeCtx = {
+    URLSearchParams,
+    normalizeCodeClient: ctx.normalizeCodeClient,
+  };
+  runInNewContext([
+    "'use strict';",
+    slice('function normalizeDeepLinkRoute(', 'function parseRoute('),
+  ].join('\n'), routeCtx);
+  assert.equal(routeCtx.normalizeDeepLinkRoute('#trade?tab=real', '').route, 'personal');
+  assert.equal(routeCtx.normalizeDeepLinkRoute('#trade?tab=personal', '').route, 'personal');
+  assert.equal(routeCtx.normalizeDeepLinkRoute('#trade?tab=quant', '').route, 'trade');
 });

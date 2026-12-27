@@ -372,7 +372,9 @@ function normalizeDeepLinkRoute(rawHashStr, rawSearchStr, validRoutes = null) {
   } else if (rawModeOrHorizon === 'swing' || rawModeOrHorizon === '5' || rawModeOrHorizon === '10') {
     resolvedMode = 'swing';
   }
+  const tabParam = (params.get('tab') || '').trim().toLowerCase();
   const alias = rawName === 'models' ? 'settings'
+    : (rawName === 'trade' && (tabParam === 'real' || tabParam === 'personal')) ? 'personal'
     : rawName === 'account' ? 'trade'
     : (rawName === 'report' || rawName === 'backtest') ? 'watch'
     : rawName;
@@ -1960,17 +1962,17 @@ function openPkCompareModal() {
   const colsHead = list.map(r => `
     <th>
       <div style="font-size:14px;font-weight:800">${escapeHtml(r.name)}</div>
-      <div style="font-size:11.5px;color:var(--text-sub);font-weight:500">${escapeHtml(r.code)} · ${escapeHtml(r.industry || '—')}</div>
+      <div style="font-size:11.5px;color:var(--text-sub);font-weight:500" title="${escapeHtml(r.industry || '—')}">${escapeHtml(r.code)} · ${escapeHtml(formatIndustryDisplay(r.industry || '—'))}</div>
     </th>
   `).join('');
 
   const rowBuilder = (label, renderCell) => `<tr><td style="font-weight:700;color:var(--text-sub);white-space:nowrap">${label}</td>${list.map(renderCell).join('')}</tr>`;
 
   body.innerHTML = `
-    <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px">同组表现较好的指标会高亮，不消耗 AI 次数${mixedScoreBasis ? '；<span style="color:var(--watch-c);font-weight:650">提示：评分依据不同，请先看各分项，总分不排高低</span>' : ''}：</div>
-    <div class="pk-scroll-hint" aria-hidden="true">← 左右滑动查看全部对比标的 →</div>
+    <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px">同组表现较好的指标会高亮，不消耗 AI 次数${mixedScoreBasis ? '；<span style="color:var(--watch-c);font-weight:650">提示：评分依据不同，请先看各分项，总分不排高低</span>' : ''}</div>
+    ${list.length > 2 ? '<div class="pk-scroll-hint" aria-hidden="true">← 左右滑动查看全部对比标的 →</div>' : ''}
     <div class="v2-table-wrap">
-      <table class="v2-table pk-table">
+      <table class="v2-table pk-table" data-pk-cols="${list.length}">
         <thead><tr><th>对比维度</th>${colsHead}</tr></thead>
         <tbody>
           ${rowBuilder('量化总分 / 评级', r => `<td><strong style="font-size:17px;color:var(--brand-c)">${escapeHtml(r.total_score)}</strong> <span class="pill ${escapeHtml(r.rating_tone)}">${escapeHtml(r.rating_label)}</span> ${r.bar_scored ? '<span class="board-tag">K线深评</span>' : '<span class="board-tag subtle">盘口快评</span>'}${tagBest(!mixedScoreBasis && maxScore !== null && Number(r.total_score) === maxScore)}</td>`)}
@@ -9263,13 +9265,13 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
 
   const indRows = (pr.industry_exposure || []).map(item => `
     <div class="exposure-row">
-      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml((item.codes || []).join('、'))}"><b>${escapeHtml(item.industry)}</b> <small class="flat">(${item.stock_count})</small></span>
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(item.industry)}${(item.codes || []).length ? '：' + (item.codes || []).join('、') : ''}"><b>${escapeHtml(formatIndustryDisplay(item.industry))}</b> <small class="flat">(${item.stock_count})</small></span>
       <div class="exposure-track"><div class="exposure-fill${item.classified && item.weight_pct >= 40 ? ' high' : ''}" style="width:${Math.min(100, item.weight_pct)}%"></div></div>
       <b style="text-align:right">${fmtNum(item.weight_pct, 1)}%</b>
     </div>
   `).join('');
 
-  let corrHtml = '<div style="padding:24px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">持有 2 只及以上标的时，自动基于近 60 日复权收益率计算同涨同跌相关性热力矩阵</div>';
+  let corrHtml = '<div style="padding:24px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">持有 2 只及以上标的时，自动测算近 60 日走势同涨同跌联动度，避免买成“一荣俱荣、一损俱损”</div>';
   if (Array.isArray(corr.names) && corr.names.length >= 2 && Array.isArray(corr.matrix)) {
     const headThs = corr.names.map(nm => `<th>${escapeHtml(nm.slice(0, 4))}</th>`).join('');
     const bodyTrs = corr.matrix.map((row, i) => {
@@ -9399,7 +9401,7 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
         ${indRows ? `<div class="exposure-list">${indRows}</div>` : '<div style="padding:24px 12px;text-align:center;color:var(--text-sub);font-size:12.5px">当前空仓，买入或导入实盘持仓后自动拆解行业集中度</div>'}
       </section>
       <section class="v2-card side-card">
-        <h2><span>持仓近 60 日收益相关性矩阵</span><span class="board-tag">分散度体检</span></h2>
+        <h2><span>持仓同涨同跌联动体检</span><span class="board-tag">近 60 日分散度</span></h2>
         ${corrHtml}
       </section>
     </div>
@@ -9423,7 +9425,7 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
         <h2><span>近期卖出复盘</span></h2>
         <div class="v2-table-wrap">
           <table class="v2-table">
-            <thead><tr><th>卖出日</th><th>标的</th><th>买入来源</th><th>股数加权持有期</th><th>实现盈亏</th></tr></thead>
+            <thead><tr><th>卖出日</th><th>标的</th><th>买入来源</th><th title="按成交股数加权计算的平均持有交易日">平均持有天数</th><th>实现盈亏</th></tr></thead>
             <tbody>${closedRows || '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-sub)">暂无卖出成交记录</td></tr>'}</tbody>
           </table>
         </div>

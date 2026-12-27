@@ -7767,9 +7767,49 @@ def _evaluate_pending_plans(
                               WHERE id=? AND outcome_note=? AND outcome_status IN ('pending', 'triggered')""", updates)
 
 
+_CSRC_INDUSTRY_SHORT_MAP: dict[str, str] = {
+    "A01": "农业", "A02": "林业", "A03": "畜牧业", "A04": "渔业", "A05": "农林牧渔服务",
+    "B06": "煤炭开采", "B07": "油气开采", "B08": "黑色矿采", "B09": "有色矿采", "B10": "非金属矿", "B11": "采矿辅助",
+    "C13": "农副食品", "C14": "食品制造", "C15": "酒水饮料", "C17": "纺织", "C18": "服装服饰",
+    "C22": "造纸", "C23": "印刷包装", "C25": "石油化工", "C26": "化工制品", "C27": "医药制造", "C28": "化学纤维",
+    "C29": "橡胶塑料", "C30": "建材水泥", "C31": "钢铁冶炼", "C32": "有色金属", "C33": "金属制品",
+    "C34": "通用设备", "C35": "专用设备", "C36": "汽车制造", "C37": "交运军工设备", "C38": "电气设备",
+    "C39": "电子通信", "C40": "仪器仪表", "C41": "其他制造",
+    "D44": "电力热力", "D45": "燃气供应", "D46": "水务环保",
+    "E47": "房屋建筑", "E48": "基建工程", "E49": "建筑安装", "E50": "建筑装饰",
+    "F51": "商业贸易", "F52": "零售百货",
+    "G53": "铁路运输", "G54": "公路运输", "G55": "航运港口", "G56": "航空机场", "G58": "仓储物流", "G59": "快递物流", "G60": "邮政快递",
+    "H61": "酒店住宿", "H62": "餐饮",
+    "I63": "电信运营", "I64": "互联网服务", "I65": "软件信息",
+    "J66": "银行金融", "J67": "证券资本", "J68": "保险", "J69": "多元金融",
+    "K70": "房地产", "L71": "租赁", "L72": "商务服务", "M73": "科研研发", "M74": "技术服务",
+    "N77": "生态环保", "N78": "公用设施", "P83": "教育", "Q84": "医疗服务",
+    "R86": "新闻出版", "R87": "影视传媒", "R88": "文化娱乐", "R89": "体育", "S90": "综合",
+}
+
+
+def _format_industry_display(raw: object) -> str:
+    s = str(raw or "").strip()
+    if not s or s == "—":
+        return s or "—"
+    m = re.match(r"^([A-Z]\d{2})\s*(.*)$", s)
+    if m:
+        code, rest = m.group(1), m.group(2).strip()
+        if code in _CSRC_INDUSTRY_SHORT_MAP:
+            return _CSRC_INDUSTRY_SHORT_MAP[code]
+        if rest:
+            trimmed = re.sub(
+                r"(生产和供应业|和其他电子设备制造业|和器材制造业|和洗选业|和压延加工业|和化学制品制造业|制造业|服务业|业)$",
+                "",
+                rest,
+            )
+            return (trimmed or rest)[:8]
+    return s
+
+
 def _sector_reference(row: dict) -> str:
     suffix = f" · ETF {row['proxy']}" if row.get("proxy") else ""
-    return f"{row['name']}{suffix}({row['pct_change']:+.2f}%)"
+    return f"{_format_industry_display(row['name'])}{suffix}({row['pct_change']:+.2f}%)"
 
 
 def _rule_market_wrap(overview: dict) -> str:

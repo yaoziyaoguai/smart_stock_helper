@@ -63,7 +63,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "顺势动量 + 低波价值攻守切换，浮盈超 12% 启动回撤锁利，大盘走弱自动降仓避险。",
-        "rules_summary": "剔除极端高波股后，按大盘环境自适应切换进攻/防守权重合成平滑动量、低波换手、价值与盈利质量因子，波动率倒数配权并保留1.8×排名缓冲带；大盘尾部崩盘(RSRS<-0.70)带迟滞带熔断空仓，浮盈达+12%启用2.8×ATR吊灯移动锁利。",
+        "rules_summary": "过滤极端暴涨暴跌股后，按大盘冷暖自动切换进攻/防守权重，综合趋势、低波动、估值与盈利选股并控制换手；大盘急跌走弱时自动空仓避险并防反复折返，个股浮盈超 12% 启动回撤移动锁利。",
         "default_params": {
             "max_positions": 5,
             "rebalance_days": 15,
@@ -79,8 +79,8 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "category_tone": "bull",
         "asset_class": "stock",
         "default_pool": "hs300",
-        "tagline": "光大金工经典：大盘多空斜率择时，走弱强制空仓避险，走强轮动强势龙头。",
-        "rules_summary": "用沪深300近18日最高/最低价线性回归斜率做滚动标准分并乘以 R² 右偏修正；得分 > 0.7 进场按20日夏普动量选龙头，< -0.7 强制清仓空仓。",
+        "tagline": "顺势大盘择时：行情走弱强制空仓避险，走强时轮动强势龙头。",
+        "rules_summary": "用沪深300近18日高低价趋势强弱衡量大盘支撑与阻力：强于阈值进场按20日稳健涨幅选龙头，显著走弱时强制清仓避险。",
         "default_params": {
             "max_positions": 5,
             "rebalance_days": 10,
@@ -99,7 +99,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "比较低波动和低估值，历史盈利能力用 PB/PE 近似，未使用派息数据。",
-        "rules_summary": "剔除ST与亏损股，截面标准化合成 40% 低60日波动 + 30% 低PE + 20% 低PB + 10% 高ROE（历史库用 PB/PE 隐含ROE），月度低换手调仓并带排名缓冲带。",
+        "rules_summary": "剔除ST与亏损股，综合 40% 低60日波动 + 30% 低PE + 20% 低PB + 10% 高ROE（历史库用 PB/PE 隐含ROE）打分，月度低换手调仓并保留持仓缓冲。",
         "default_params": {
             "max_positions": 6,
             "rebalance_days": 20,
@@ -150,8 +150,8 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "category_tone": "bull",
         "asset_class": "stock",
         "default_pool": "hs300",
-        "tagline": "经典趋势跟踪法则：20日新高放量突破开仓，ATR 等风险定仓，10日低点离场。",
-        "rules_summary": "收盘突破前20日最高价且成交量放大即触发开仓，按 1/ATR 动态分配仓位（高波轻仓、稳健重仓）；跌破10日低点或回撤 2×ATR 移动止盈止损。",
+        "tagline": "经典趋势突破法则：创 20 日新高放量进场，按波动大小控仓，跌破 10 日低点离场。",
+        "rules_summary": "收盘突破前20日最高价且成交量放大即触发开仓，按波动大小动态分配仓位（高波轻仓、稳健重仓）；跌破10日低点或从高点明显回撤时移动止盈止损。",
         "default_params": {
             "max_positions": 5,
             "rebalance_days": 1,
@@ -168,7 +168,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "均衡综合估值、盈利质量、低波动与动量四维打分，持仓缓冲减少频繁调仓磨损。",
-        "rules_summary": "每个调仓日对四类低相关因子做 MAD 去极值与截面 Z-Score 标准化等权合成，配合 1.8× 持仓排名缓冲带显著降低换手与交易损耗。",
+        "rules_summary": "每个调仓日自动剔除极端异常值后，将价值、盈利质量、低波动与动量四类指标均衡打分选股，并保留持仓缓冲以显著降低换手与交易损耗。",
         "default_params": {
             "max_positions": 6,
             "rebalance_days": 15,
@@ -185,7 +185,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "asset_class": "etf",
         "default_pool": "etf_core",
         "tagline": "宽基、红利、黄金与国债 ETF 强弱轮动，浮盈回撤自动锁利，空余仓位转国债避险（免印花税）。",
-        "rules_summary": "在沪深300、中证500、创业板、红利、黄金5只风险ETF中按20/60/120日风险调整动量择强，要求站上60日均线且60日动量为正；按波动率倒数与15%目标波动率控仓，浮盈达+12%启用2.8×ATR吊灯移动锁利并在风控离场当日同步重配余仓，未用完的风险预算与空余席位自动切入国债ETF（511010）避险。",
+        "rules_summary": "在沪深300、中证500、创业板、红利、黄金5只风险ETF中按20/60/120日稳健涨幅择强，要求站上60日均线且60日收益为正；按波动大小控仓，浮盈达+12%启用回撤移动锁利并在离场当日同步重配余仓，空余仓位自动切入国债ETF（511010）避险。",
         "default_params": {
             "max_positions": 2,
             "rebalance_days": 20,
@@ -200,22 +200,22 @@ STRATEGY_BY_ID = {s["id"]: s for s in STRATEGY_SPECS}
 STRATEGY_PLAIN_GUIDES: dict[str, dict[str, str]] = {
     "adaptive_alpha": {
         "suitable_for": "希望省心穿越牛熊、资金 20 万元以上并认可分散配置的上班族与稳健投资者",
-        "market_fit": "全天候（常态与多头满仓进攻、深度弱势震荡控仓60%、尾部崩盘带迟滞带空仓防守）",
-        "risk_level": "中低风险（迟滞带大盘熔断 + 2.8×ATR 吊灯移动锁利）",
+        "market_fit": "全天候（常态与多头满仓进攻、深度弱势震荡控仓60%、大盘急跌防反复折返自动空仓防守）",
+        "risk_level": "中低风险（大盘走弱防折返熔断 + 浮盈回撤移动锁利）",
     },
     "etf_rotation": {
         "suitable_for": "新手及不想研究个股踩雷风险、偏好低门槛分散配置的稳健投资者",
-        "market_fit": "全天候跨资产风险调整动量轮动，高波或弱市自动将余仓切入国债ETF控波避险且免印花税",
-        "risk_level": "低至中低风险（风险调整动量 + 15%目标波动率控仓 + 国债避险，无个股黑天鹅）",
+        "market_fit": "全天候跨资产强弱轮动，高波或弱市自动将余仓切入国债ETF控波避险且免印花税",
+        "risk_level": "低至中低风险（强弱轮动 + 目标波动控仓 + 国债避险，无个股黑天鹅）",
     },
     "low_vol_value": {
         "suitable_for": "偏爱低波动、少盯盘、月度低换手调仓的稳健型投资者",
         "market_fit": "震荡市、慢牛与弱市末期的防御抗跌阶段",
-        "risk_level": "中低风险（低波低估值筛选 + 1.8×持仓缓冲带）",
+        "risk_level": "中低风险（低波低估值筛选 + 持仓缓冲降换手）",
     },
     "multifactor_core": {
         "suitable_for": "20 万元以上、认可机构均衡分散配置的中长期投资者",
-        "market_fit": "常态轮动与结构性行情，四维低相关因子平滑单一风格波动",
+        "market_fit": "常态轮动与结构性行情，四维分散平滑单一风格波动",
         "risk_level": "中等风险（四维多因子均衡，不设大盘空仓开关）",
     },
     "rsrs_timing": {
@@ -234,9 +234,9 @@ STRATEGY_PLAIN_GUIDES: dict[str, dict[str, str]] = {
         "risk_level": "中高风险（短线低吸高频轮换，靠 7% 硬止损防接飞刀）",
     },
     "turtle_breakout": {
-        "suitable_for": "偏好经典 CTA 突破法则、追求高盈亏比波段的纪律型投资者",
+        "suitable_for": "偏好经典趋势突破法则、追求高盈亏比波段的纪律型投资者",
         "market_fit": "大级别单边趋势行情（窄幅震荡期易出现小幅试错磨损）",
-        "risk_level": "中高风险（ATR 等风险定仓 + 2×ATR 移动止损）",
+        "risk_level": "中高风险（按波动大小动态控仓 + 回撤移动止损）",
     },
 }
 
