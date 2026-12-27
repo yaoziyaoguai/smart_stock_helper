@@ -417,3 +417,83 @@ class DailyTests(unittest.TestCase):
         self.assertFalse(second_html.exists())
         self.assertTrue(observe(self.app.directory, follow=(), retry=True))
         self.assertTrue(second_html.is_file())
+
+    def test_fix5_shared_patrol_reuses_pg_conn_and_filters_admin_hs300_note(self):
+        import db_backend
+        import hithink_store as store
+
+        # 用 SQLite 内存库承载 public.hithink_* 表结构，模拟传入已打开的 PgConnection 校验零嵌套 connect 与 hs300 摘要隔离。
+        mem = sqlite3.connect(":memory:")
+        mem.row_factory = sqlite3.Row
+        self.addCleanup(mem.close)
+        mem.execute(
+            "CREATE TABLE hithink_daily_updates(day TEXT PRIMARY KEY, updated TEXT, status TEXT, note TEXT)"
+        )
+        mem.execute(
+            "CREATE TABLE hithink_daily_research(day TEXT PRIMARY KEY, updated TEXT, status TEXT, note TEXT, version INT, extra TEXT, notices TEXT, sectors TEXT)"
+        )
+        mem.execute(
+            "CREATE TABLE hithink_index_reports(day TEXT, version INT, updated TEXT, status TEXT, note TEXT, members TEXT, extra TEXT, sectors TEXT)"
+        )
+        mem.execute(
+            "CREATE TABLE hithink_daily_usage(day TEXT PRIMARY KEY, attempts INT, calls INT, ceiling INT, by_kind TEXT, changed TEXT, retry_at TEXT, refresh INT, failures INT)"
+        )
+        # 昨日有常规 30 股更新，今日有管理员专属 hs300 核对记录。
+        mem.execute(
+            "INSERT INTO hithink_daily_updates VALUES('2026-12-15','2026-12-15 18:00:00','ready','更新完成')"
+        )
+        mem.execute(
+            "INSERT INTO hithink_daily_research VALUES('2026-12-15','2026-12-15 18:00:00','ready','更新完成',1,'[]','[]','[]')"
+        )
+        mem.execute(
+            "INSERT INTO hithink_daily_updates VALUES('2026-12-16','2026-12-16 17:40:00','ready','沪深300 收盘核对 300/300，三年年报 280/300')"
+        )
+        mem.execute(
+            "INSERT INTO hithink_index_reports VALUES('2026-12-16',1,'2026-12-16 17:40:00','ready','沪深300 收盘核对 300/300，三年年报 280/300','[]','[]','[]')"
+        )
+        mem.execute(
+            "INSERT INTO hithink_daily_usage VALUES('2026-12-16',1,45,60,'{}','2026-12-16 17:40:00',NULL,0,0)"
+        )
+
+        class _FakePgPatrolConn(db_backend.PgConnection):
+            def __init__(self, backing):
+                self._backing = backing
+                self._closed = False
+                self.dsn = "postgresql://u:p@127.0.0.1:5432/d"
+
+            def execute(self, sql, params=()):
+                rewritten = sql.replace("public.", "")
+                if "FROM pg_tables" in rewritten:
+                    tbl = params[0] if params else ""
+                    return self._backing.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+                    )
+                return self._backing.execute(rewritten, params or ())
+
+        pg_conn = _FakePgPatrolConn(mem)
+        shared_app = daily.SharedResearch("postgresql://u:p@127.0.0.1:5432/d", readers=[2])
+        with (
+            patch.object(store, "connect", side_effect=AssertionError("PG 模式下 patrol 不得嵌套 connect()")),
+            patch.object(db_backend, "connect", side_effect=AssertionError("PG 模式下 patrol 不得嵌套 connect()")),
+        ):
+            admin_state = shared_app.patrol(pg_conn, clock=lambda: NOW, include_index=True)
+            self.assertEqual(admin_state["status"], "ready")
+            self.assertIn("沪深300", admin_state["note"])
+            self.assertEqual(admin_state["calls"], 45)
+
+            member_state = shared_app.patrol(pg_conn, clock=lambda: NOW, include_index=False)
+            self.assertEqual(member_state["status"], "ready")
+            self.assertEqual(member_state["note"], "更新完成")
+            self.assertEqual(member_state["at"], "2026-12-15 18:00:00")
+            self.assertNotIn("沪深300", member_state["note"])
+            self.assertNotIn("calls", member_state)
+
+            # 即使今日 hs300 处于等待中证名单阶段（尚未写入 index_reports），也不得泄露给非管理员。
+            mem.execute("DELETE FROM hithink_index_reports")
+            mem.execute(
+                "UPDATE hithink_daily_updates SET status='waiting', note='等待当日中证名单，20:35 再核对' WHERE day='2026-12-16'"
+            )
+            member_wait = shared_app.patrol(pg_conn, clock=lambda: NOW, include_index=False)
+            self.assertEqual(member_wait["note"], "更新完成")
+            self.assertNotIn("中证名单", member_wait["note"])
+            self.assertNotIn("calls", member_wait)

@@ -739,7 +739,7 @@ test('SWR 渲染签名跳过无变化后台重绘，不漏 quote_at/身份/持�
     hasOpenModal: () => false,
     Guide: {active: () => false},
     document: docState,
-    byId: () => null,
+    byId: id => (id === 'workspace-tools' ? {childElementCount: 0, innerHTML: ''} : null),
   };
   runInNewContext(
     liveSrc.slice(pureStart, pureEnd) + '\n' + liveSrc.slice(bgStart, bgEnd)
@@ -1325,7 +1325,7 @@ test('阶段三返修 R2：j/k 切行释放旧焦点并保留后台刷新高亮�
 
 function renderQuantStrategyCards(strategies) {
   const ctx = Object.assign(simulationView(), {
-    byId: () => null, renderTradeModeBarHtml: () => '', bindTradeModeBar() {},
+    byId: id => (id === 'workspace-tools' ? {childElementCount: 0, innerHTML: ''} : null), renderTradeModeBarHtml: () => '', bindTradeModeBar() {},
   });
   const screen = {querySelectorAll: () => []};
   ctx.mountQuantAutoDom(screen, 1, {
@@ -1699,4 +1699,798 @@ test('量化回测弹窗：财报排雷按实际覆盖披露，起算日推迟�
   await runBtn.onclick();
   assert.match(resBox.innerHTML, /历史回测调仓共剔除高危标的 0 股次/);
   assert.doesNotMatch(resBox.innerHTML, /共核验|undefined/);
+});
+
+function createReviewMountHarness(revOverrides = {}, paramsStr = '') {
+  const src = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const section = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
+  const listeners = new Map();
+  const makeInput = (id, initVal = '') => {
+    const map = new Map();
+    listeners.set(id, map);
+    return {
+      id,
+      value: initVal,
+      min: '',
+      step: '',
+      placeholder: '',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      dataset: {},
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, []);
+        map.get(type).push(fn);
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of (map.get(type) || [])) fn(ev);
+      },
+      focus() {},
+      scrollIntoView() {},
+    };
+  };
+  const els = {
+    'backfill-cand-btn': Object.assign(makeInput('backfill-cand-btn'), {dataset: {bfDate: '2026-12-22'}}),
+    'pf-code': makeInput('pf-code', 'sh.600519'),
+    'pf-dir': makeInput('pf-dir', 'buy_dip'),
+    'pf-trig': makeInput('pf-trig', ''),
+    'pf-stop': makeInput('pf-stop', ''),
+    'pf-qty': makeInput('pf-qty', ''),
+    'pf-snap-id': makeInput('pf-snap-id', ''),
+    'pf-snap-pill': makeInput('pf-snap-pill', ''),
+    'pf-notify': makeInput('pf-notify', ''),
+    'plan-form': makeInput('plan-form'),
+    'plan-section': Object.assign(makeInput('plan-section'), {classList: {remove() {}, add() {}}, offsetWidth: 100}),
+  };
+  const apiCalls = [];
+  const toasts = [];
+  const renders = [];
+  let cacheInvalidated = 0;
+  const scope = {
+    URLSearchParams,
+    encodeURIComponent,
+    byId: id => els[id] || null,
+    currentMode: 'swing',
+    navGeneration: 5,
+    lastReviewData: null,
+    cachedBootstrap: null,
+    aiRequestInFlight: 0,
+    currentUser: {id: 1},
+    Guide: {term: () => ''},
+    ActionCenter: {planRule: () => '', bindRules() {}},
+    renderMarketStripHtml: () => '',
+    renderRiskCoverage: () => '',
+    renderRichText: s => String(s || ''),
+    renderAnalysisText: () => '',
+    bindSectorJumps() {},
+    bindReviewOrderLinks() {},
+    displayError: err => err.message,
+    invalidateDataCache() { cacheInvalidated += 1; },
+    showToast(msg) { toasts.push(msg); },
+    renderRoute(force) { renders.push(force); },
+    api: async (url, method, body) => {
+      apiCalls.push({url, method, body});
+      return {ok: true};
+    },
+    window: {matchMedia: () => ({matches: false}), confirm: () => true},
+    requestAnimationFrame: fn => fn(),
+  };
+  runInNewContext([
+    "'use strict';",
+    section('const HTML_ESCAPE_MAP', 'function renderRichText'),
+    section('function normalizeCodeClient', '// 客户端内存 SWR 缓存'),
+    section('function fmtNum', 'function showToast'),
+    section('function mountReviewDom(', '\n/* ==================== 页面 4'),
+  ].join('\n'), scope);
+
+  const screen = {
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const rev = {
+    trade_date: '2026-12-23',
+    next_target_date: '2026-12-24',
+    is_historical_view: true,
+    before_close: false,
+    mode_label: '波段',
+    market_wrap_source: 'rule',
+    market_wrap: '',
+    ai_digest: 'd1',
+    overview: {indices: [], breadth: {}, session: {}},
+    sectors: {top: [], bottom: []},
+    checkup: [],
+    top_opportunities: [],
+    plans: [],
+    directions: [
+      {id: 'buy_dip', label: '回踩低吸'},
+      {id: 'buy_breakout', label: '突破追入'},
+      {id: 'take_profit', label: '冲高止盈'},
+      {id: 'stop_loss', label: '破位止损'},
+      {id: 'watch', label: '观察等待'},
+    ],
+    closing_candidates: {
+      items: [], new_entries: [], dropped_entries: [], run_status: 'missing',
+      can_backfill: true, snapshot_date: '2026-12-22',
+    },
+    scorecard: {
+      total_snapshots: 0, horizons: [], exec_split: {}, execution_ledger: [],
+    },
+    ...revOverrides,
+  };
+  scope.mountReviewDom(screen, 5, rev, new URLSearchParams(paramsStr));
+  return {scope, screen, els, apiCalls, toasts, renders, getCacheInvalidated: () => cacheInvalidated};
+}
+
+test('P1-1 复盘补算收盘候选：POST /api/v2/candidates/backfill 提交 snapshot_dates 对齐后端契约', async () => {
+  const {els, apiCalls, toasts, renders, getCacheInvalidated} = createReviewMountHarness();
+  await els['backfill-cand-btn'].onclick();
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, '/api/v2/candidates/backfill');
+  assert.equal(apiCalls[0].method, 'POST');
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].body)), {
+    snapshot_dates: ['2026-12-22'],
+    mode: 'swing',
+    pool: 'hs300',
+    top_n: 8,
+  });
+  assert.equal('dates' in apiCalls[0].body, false, '不得再发送错位的 dates 字段');
+  assert.equal(getCacheInvalidated(), 1);
+  assert.equal(toasts.length, 1);
+  assert.deepEqual(renders, [false]);
+});
+
+test('P1-2 自动量化舱异步动作：sync_all / sync / toggle / delete 补齐 navGeneration、路由与 isConnected 守卫', async () => {
+  const makeBtn = (dataset = {}, isConnected = true) => ({
+    disabled: false,
+    textContent: '原按钮',
+    dataset,
+    isConnected,
+  });
+
+  function mountQuantWithHandlers({apiImpl, seq = 10}) {
+    const syncAllBtn = makeBtn({}, true);
+    const syncBtn = makeBtn({qbotSync: '11'}, true);
+    const toggleBtn = makeBtn({qbotToggle: '11', nextAct: 'pause'}, true);
+    const delBtn = makeBtn({qbotDel: '11'}, true);
+    const toasts = [];
+    const renders = [];
+    let cacheInvalidated = 0;
+    let mountCount = 0;
+    const screen = {
+      innerHTML: '',
+      querySelector: () => null,
+      querySelectorAll(sel) {
+        if (sel === '[data-qbot-sync]') return [syncBtn];
+        if (sel === '[data-qbot-toggle]') return [toggleBtn];
+        if (sel === '[data-qbot-del]') return [delBtn];
+        return [];
+      },
+    };
+    const ctx = Object.assign(simulationView(), {
+      byId: id => (id === 'q-sync-all-btn' ? syncAllBtn : null),
+      navGeneration: seq,
+      redirectingToAuth: false,
+      tradeTab: 'quant',
+      renderTradeModeBarHtml: () => '',
+      bindTradeModeBar() {},
+      displayError: err => err.message,
+      invalidateDataCache() { cacheInvalidated += 1; },
+      showToast(msg) { toasts.push(msg); },
+      renderRoute(force) { renders.push(force); },
+      api: apiImpl,
+    });
+    const origMount = ctx.mountQuantAutoDom;
+    ctx.mountQuantAutoDom = (...args) => {
+      mountCount += 1;
+      return origMount(...args);
+    };
+    ctx.mountQuantAutoDom(screen, seq, {
+      session: {}, bots: [], strategies: [], pools: [],
+      arena: {dates: [], series: [], leaderboard: []},
+    }, new URLSearchParams());
+    mountCount = 0;
+    return {ctx, syncAllBtn, syncBtn, toggleBtn, delBtn, toasts, renders, getCacheInvalidated: () => cacheInvalidated, getMountCount: () => mountCount};
+  }
+
+  // 1. sync_all：切页 / 切 tab / 跳登录拦截成功和失败回调；未连接按钮失败时不回写
+  {
+    let resolveReq;
+    const h = mountQuantWithHandlers({
+      apiImpl: () => new Promise(r => { resolveReq = r; }),
+    });
+    const p = h.syncAllBtn.onclick();
+    h.ctx.tradeTab = 'manual';
+    resolveReq({synced_count: 2, bots: []});
+    await p;
+    assert.equal(h.getCacheInvalidated(), 1);
+    assert.equal(h.toasts.length, 0, '切离 quant 标签后不得弹 toast');
+    assert.equal(h.getMountCount(), 0, '切离 quant 标签后不得覆盖当前页 DOM');
+  }
+  {
+    let rejectReq;
+    const h = mountQuantWithHandlers({
+      apiImpl: () => new Promise((_, rej) => { rejectReq = rej; }),
+    });
+    const p = h.syncAllBtn.onclick();
+    h.ctx.navGeneration = 11;
+    rejectReq(new Error('网络断开'));
+    await p;
+    assert.equal(h.toasts.length, 0, '路由变化后 sync_all 失败不得弹 toast');
+    assert.equal(h.syncAllBtn.disabled, true);
+  }
+  {
+    const h = mountQuantWithHandlers({
+      apiImpl: async () => { throw new Error('超时'); },
+    });
+    h.syncAllBtn.isConnected = false;
+    await h.syncAllBtn.onclick();
+    assert.deepEqual(h.toasts, ['超时']);
+    assert.equal(h.syncAllBtn.disabled, true, '脱离 DOM 的按钮不得恢复 disabled');
+  }
+  {
+    const h = mountQuantWithHandlers({
+      apiImpl: async () => { throw new Error('后端忙'); },
+    });
+    await h.syncAllBtn.onclick();
+    assert.deepEqual(h.toasts, ['后端忙']);
+    assert.equal(h.syncAllBtn.disabled, false);
+    assert.equal(h.syncAllBtn.textContent, '同步全部运行策略');
+  }
+
+  // 2. [data-qbot-sync] / [data-qbot-toggle] / [data-qbot-del]：成功/失败路由守卫与 isConnected 保护
+  for (const [label, pickBtn, okResp] of [
+    ['sync', h => h.syncBtn, {name: '策略甲', pending_close_date: null}],
+    ['toggle', h => h.toggleBtn, {ok: true}],
+    ['del', h => h.delBtn, {ok: true}],
+  ]) {
+    // 路由切换拦截成功回调
+    let resolveReq;
+    const hOkStale = mountQuantWithHandlers({apiImpl: () => new Promise(r => { resolveReq = r; })});
+    const pOk = pickBtn(hOkStale).onclick();
+    hOkStale.ctx.navGeneration = 99;
+    resolveReq(okResp);
+    await pOk;
+    assert.equal(hOkStale.toasts.length, 0, `${label} 路由变化后成功不得弹 toast`);
+    assert.equal(hOkStale.renders.length, 0, `${label} 路由变化后成功不得触发 renderRoute`);
+
+    // 登录跳转拦截失败回调
+    let rejectReq;
+    const hErrAuth = mountQuantWithHandlers({apiImpl: () => new Promise((_, rej) => { rejectReq = rej; })});
+    const pErr = pickBtn(hErrAuth).onclick();
+    hErrAuth.ctx.redirectingToAuth = true;
+    rejectReq(new Error('401'));
+    await pErr;
+    assert.equal(hErrAuth.toasts.length, 0, `${label} 跳转鉴权后失败不得弹 toast`);
+    assert.equal(pickBtn(hErrAuth).disabled, true);
+
+    // 本页失败：脱离 DOM 不恢复 disabled，在 DOM 内恢复 disabled
+    const hErrDetached = mountQuantWithHandlers({apiImpl: async () => { throw new Error('失败'); }});
+    pickBtn(hErrDetached).isConnected = false;
+    await pickBtn(hErrDetached).onclick();
+    assert.deepEqual(hErrDetached.toasts, ['失败']);
+    assert.equal(pickBtn(hErrDetached).disabled, true, `${label} 脱离 DOM 不得恢复按钮`);
+
+    const hErrConnected = mountQuantWithHandlers({apiImpl: async () => { throw new Error('失败2'); }});
+    await pickBtn(hErrConnected).onclick();
+    assert.deepEqual(hErrConnected.toasts, ['失败2']);
+    assert.equal(pickBtn(hErrConnected).disabled, false, `${label} 在 DOM 内失败应恢复按钮`);
+
+    // 正常成功应弹 toast 并刷新当前路由
+    const hOk = mountQuantWithHandlers({apiImpl: async () => okResp});
+    await pickBtn(hOk).onclick();
+    assert.equal(hOk.toasts.length, 1, `${label} 正常成功应提示`);
+    assert.deepEqual(hOk.renders, [false], `${label} 正常成功应刷新当前页`);
+  }
+});
+
+test('P1-3 明日计划表单：买方按板块守手数，卖方与观察方向统一 min=1 step=1 不触发零股 stepMismatch', () => {
+  const src = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const section = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
+
+  // 1. 纯规则函数矩阵校验（与 workbench_v2.py:12018-12020 完全一致）
+  const pure = {};
+  runInNewContext(section('function normalizeCodeClient', '// 客户端内存 SWR 缓存') + '\n;this.__api={planQtyConstraint,isPlanBuyDirection};', pure);
+  const {planQtyConstraint} = pure.__api;
+  for (const dir of ['buy_dip', 'buy_breakout']) {
+    assert.deepEqual({...planQtyConstraint('sh.600519', dir)}, {min: '100', step: '100'});
+    assert.deepEqual({...planQtyConstraint('sh.688256', dir)}, {min: '200', step: '1'});
+    assert.deepEqual({...planQtyConstraint('bj.430047', dir)}, {min: '100', step: '1'});
+  }
+  for (const dir of ['take_profit', 'stop_loss', 'watch']) {
+    for (const code of ['sh.600519', 'sh.688256', 'bj.430047']) {
+      assert.deepEqual({...planQtyConstraint(code, dir)}, {min: '1', step: '1'}, `${code}/${dir} 应允许合法零股`);
+    }
+  }
+
+  // 2. openQuickPlanModal：主板持有 150 股零股（> 100）初始止盈与切换各方向均同步 min/step
+  const dirBtns = [];
+  let trigInp, qtyInp;
+  const bodyEl = {
+    _html: '',
+    set innerHTML(html) {
+      this._html = html;
+      dirBtns.length = 0;
+      for (const m of html.matchAll(/data-qp-dir="([^"]+)"/g)) {
+        const classes = new Set();
+        dirBtns.push({dataset: {qpDir: m[1]}, classList: {toggle(c, on) { if (on) classes.add(c); else classes.delete(c); }}});
+      }
+      const qtyTag = /<input [^>]*id="qp-qty"[^>]*>/.exec(html)?.[0] || '';
+      qtyInp = {
+        min: /min="([^"]*)"/.exec(qtyTag)?.[1] || '',
+        step: /step="([^"]*)"/.exec(qtyTag)?.[1] || '',
+        value: /value="([^"]*)"/.exec(qtyTag)?.[1] || '',
+      };
+      trigInp = {value: ''};
+    },
+    get innerHTML() { return this._html; },
+    querySelectorAll(sel) {
+      if (sel === '[data-qp-dir]') return dirBtns;
+      return [];
+    },
+  };
+  const modalEls = {
+    'plan-modal': {hidden: true},
+    'plan-modal-title': {textContent: ''},
+    'plan-modal-body': bodyEl,
+    'plan-modal-close': {},
+    'quick-plan-form': {},
+  };
+  const qpCtx = {
+    byId: id => (id === 'qp-qty' ? qtyInp : (id === 'qp-trig' ? trigInp : modalEls[id] || null)),
+    openModalEl() {},
+    closeQuickPlanModal() {},
+    nextWeekdayStr: () => '2026-12-24',
+    encodeURIComponent,
+  };
+  runInNewContext([
+    "'use strict';",
+    section('const HTML_ESCAPE_MAP', 'function renderRichText'),
+    section('function normalizeCodeClient', '// 客户端内存 SWR 缓存'),
+    section('function fmtNum', 'function showToast'),
+    section('const PLAN_DIR_OPTIONS', '/* 全局周期切换 */'),
+  ].join('\n'), qpCtx);
+
+  qpCtx.openQuickPlanModal(
+    {code: 'sh.600519', name: '贵州茅台', price: 1500, pct_change: 1.2, trade_date: '2026-12-23'},
+    {levels: {support_price: 1450, resistance_price: 1550, stop_loss_price: 1400}},
+    {quantity: 150, sellable_qty: 150},
+    100,
+  );
+  // 有持仓默认 take_profit，150 股零股在 min=1 step=1 下完全合法
+  assert.equal(qtyInp.value, '150');
+  assert.equal(qtyInp.min, '1');
+  assert.equal(qtyInp.step, '1');
+  const clickDir = id => dirBtns.find(b => b.dataset.qpDir === id).onclick();
+  clickDir('buy_dip');
+  assert.equal(qtyInp.min, '100');
+  assert.equal(qtyInp.step, '100');
+  clickDir('stop_loss');
+  assert.equal(qtyInp.min, '1');
+  assert.equal(qtyInp.step, '1');
+  clickDir('watch');
+  assert.equal(qtyInp.min, '1');
+  assert.equal(qtyInp.step, '1');
+  assert.equal(qtyInp.value, '');
+  clickDir('buy_breakout');
+  assert.equal(qtyInp.min, '100');
+  assert.equal(qtyInp.step, '100');
+  assert.equal(qtyInp.value, '100');
+
+  // 3. #plan-form：初始渲染、切换 #pf-dir 与输入不同板块代码均实时更新 #pf-qty 约束
+  const {els, screen} = createReviewMountHarness({}, 'plan_code=sh.600519');
+  assert.match(screen.innerHTML, /id="pf-qty" step="100" min="100"/);
+  assert.equal(els['pf-qty'].min, '100');
+  assert.equal(els['pf-qty'].step, '100');
+
+  for (const dir of ['take_profit', 'stop_loss', 'watch']) {
+    els['pf-dir'].value = dir;
+    els['pf-dir'].dispatch('change');
+    assert.equal(els['pf-qty'].min, '1', `#pf-dir=${dir} 应同步 min="1"`);
+    assert.equal(els['pf-qty'].step, '1', `#pf-dir=${dir} 应同步 step="1"`);
+  }
+
+  els['pf-dir'].value = 'buy_breakout';
+  els['pf-dir'].dispatch('change');
+  assert.equal(els['pf-qty'].min, '100');
+  assert.equal(els['pf-qty'].step, '100');
+
+  els['pf-code'].value = '688256';
+  els['pf-code'].dispatch('input');
+  assert.equal(els['pf-qty'].min, '200');
+  assert.equal(els['pf-qty'].step, '1');
+
+  els['pf-code'].value = 'bj.430047';
+  els['pf-code'].dispatch('input');
+  assert.equal(els['pf-qty'].min, '100');
+  assert.equal(els['pf-qty'].step, '1');
+
+  // 科创板切回止盈/止损/观察仍降为 min=1 step=1
+  els['pf-code'].value = '688256';
+  els['pf-dir'].value = 'stop_loss';
+  els['pf-dir'].dispatch('change');
+  assert.equal(els['pf-qty'].min, '1');
+  assert.equal(els['pf-qty'].step, '1');
+});
+
+test('P1-4 全局弹窗与会话清理：#quant-copy-dialog、#import-choice 与 #quick-dialog 统一受控不残留定时器', async () => {
+  const src = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const section = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
+
+  let nextTimerId = 1;
+  const activeIntervals = new Map();
+  const clearedIntervals = [];
+  const makeDialog = id => ({
+    id,
+    open: false,
+    dataset: {},
+    style: {},
+    setAttribute() {},
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  const importChoice = {id: 'import-choice', hidden: false};
+  const quickDialog = makeDialog('quick-dialog');
+  quickDialog.open = true;
+  const qcopyDlg = makeDialog('quant-copy-dialog');
+  const qcopyBody = {innerHTML: ''};
+  const qcopyTitle = {textContent: ''};
+  const qcopyClose = {};
+  const els = {
+    'import-choice': importChoice,
+    'quick-dialog': quickDialog,
+    'quant-copy-dialog': qcopyDlg,
+    'qcopy-body': qcopyBody,
+    'qcopy-title': qcopyTitle,
+    'qcopy-close': qcopyClose,
+  };
+
+  let resolveLatePreview = null;
+  let previewCall = 0;
+  const ctx = {
+    WeakMap,
+    HTMLElement: class {},
+    byId: id => els[id] || null,
+    document: {body: {style: {overflow: 'hidden'}}, activeElement: null},
+    setInterval(fn) {
+      const id = nextTimerId++;
+      activeIntervals.set(id, fn);
+      return id;
+    },
+    clearInterval(id) {
+      clearedIntervals.push(id);
+      activeIntervals.delete(id);
+    },
+    api: async () => {
+      previewCall += 1;
+      if (previewCall === 1) {
+        return {
+          can_submit: true,
+          confirm_token: 'tok-1',
+          code: 'sh.600519',
+          name: '贵州茅台',
+          side: 'buy',
+          side_label: '买入',
+          order_type_label: '市价',
+          sizing_mode: 'weight',
+          raw_weight_pct: 20,
+          effective_weight_pct: 20,
+          actual_order_weight_pct: 19.5,
+          weight_adjusted: 'none',
+          quantity: 100,
+          ref_price: 1500,
+          estimated_amount: 150000,
+          estimated_fee: 37.5,
+          estimated_total_cost: 150037.5,
+          frozen_cash_required: 150037.5,
+          available_cash_after: 50000,
+          expires_in_seconds: 30,
+          target_account: {name: '手动盘', total_assets: 200000, available_cash: 200000},
+          source: {kind: 'signal', label: '测试'},
+          existing_position: {quantity: 0, sellable_qty: 0},
+          warnings: [],
+        };
+      }
+      return new Promise(r => { resolveLatePreview = r; });
+    },
+    displayError: err => err.message,
+    showToast() {},
+    isFiniteQuantNum: v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)),
+    fmtMoney: v => `¥${Number(v || 0).toFixed(2)}`,
+  };
+  runInNewContext([
+    "'use strict';",
+    section('const HTML_ESCAPE_MAP', 'function renderRichText'),
+    section('function normalizeCodeClient', '// 客户端内存 SWR 缓存'),
+    section('function fmtNum', 'function showToast'),
+    section('const MODAL_IDS =', 'function isInteractiveKeyTarget'),
+    section('function openModalEl(', 'function openGuideModal'),
+    section('function closeBacktestModal(', 'function initActionModals'),
+    section('let quantCopyDialogSeq =', 'function tradeDisclosure'),
+    ';this.__state = {getSeq: () => quantCopyDialogSeq, getTimer: () => quantCopyPreviewTimer};',
+  ].join('\n'), ctx);
+
+  // 1. 仅 #quant-copy-dialog 打开时 hasOpenModal() 也返回 true
+  importChoice.hidden = true;
+  quickDialog.open = false;
+  ctx.openQuantCopyConfirmDialog({reqPayload: {code: 'sh.600519'}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(qcopyDlg.open, true);
+  assert.equal(ctx.hasOpenModal(), true, '#quant-copy-dialog 打开时 hasOpenModal() 应为 true');
+  assert.equal(activeIntervals.size, 1, '试算倒计时应启动 1 个 interval');
+  assert.match(qcopyBody.innerHTML, /data-qcopy-ready="1"/);
+
+  // 2. 同时打开 #import-choice 与 #quick-dialog 后调用 closeActionModals() 一次性清理
+  importChoice.hidden = false;
+  quickDialog.open = true;
+  const seqBeforeClose = ctx.__state.getSeq();
+  ctx.closeActionModals();
+  assert.equal(qcopyDlg.open, false);
+  assert.equal(qcopyBody.innerHTML, '', '关闭跟单弹窗应清空 #qcopy-body');
+  assert.equal(activeIntervals.size, 0, '关闭跟单弹窗应清除 previewTimer');
+  assert.equal(clearedIntervals.length, 1);
+  assert.equal(ctx.__state.getTimer(), null);
+  assert.ok(ctx.__state.getSeq() > seqBeforeClose, '关闭跟单弹窗应递增 quantCopyDialogSeq');
+  assert.equal(importChoice.hidden, true, 'closeActionModals 应关闭 #import-choice');
+  assert.equal(quickDialog.open, false, 'closeActionModals 应关闭 #quick-dialog');
+  assert.equal(ctx.hasOpenModal(), false);
+  assert.equal(ctx.document.body.style.overflow, '');
+
+  // 3. 在途试算尚未返回时切页/重置调用 closeActionModals()，晚到响应不得重写内容或重建定时器
+  ctx.openQuantCopyConfirmDialog({reqPayload: {code: 'sh.600519'}});
+  assert.equal(qcopyDlg.open, true);
+  ctx.closeActionModals();
+  assert.equal(qcopyDlg.open, false);
+  resolveLatePreview({
+    can_submit: true, confirm_token: 'late', code: 'sh.600519', name: '贵州茅台',
+    side: 'buy', side_label: '买入', order_type_label: '市价', expires_in_seconds: 30,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(qcopyBody.innerHTML, '');
+  assert.equal(activeIntervals.size, 0);
+
+  // 4. 确认 resetClientSessionState 与 renderRoute 均走 closeActionModals()
+  const resetSrc = src.match(/function resetClientSessionState\(\) \{.*?\n\}/s)[0];
+  assert.match(resetSrc, /closeActionModals\(\);/);
+  const routeSrc = src.match(/async function renderRoute\([\s\S]*?const routeCtx = parseRoute\(\);/)[0];
+  assert.match(routeSrc, /closeActionModals\(\);/);
+  assert.doesNotMatch(routeSrc, /closeModalEl\(byId\('import-choice'\)\);/);
+});
+
+test('P2-5 IME 组合态防误触与全局 / 快捷键复用 shortcutKeyAllowed 安全门控', () => {
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const guideSrc = readFileSync(join(__dirname, 'guide.js'), 'utf8');
+  const section = (start, end) => liveSrc.slice(liveSrc.indexOf(start), liveSrc.indexOf(end, liveSrc.indexOf(start)));
+
+  // 1. initActionModals Escape 在 isComposing / keyCode===229 下不关闭弹窗，普通 Escape 正常关闭
+  const docKeyHandlers = [];
+  const topModal = {id: 'plan-modal', hidden: false};
+  let closedModals = [];
+  const amCtx = {
+    byId: id => (id === 'workspace-tools' ? {childElementCount: 0, innerHTML: ''} : null),
+    document: {addEventListener(type, fn) { if (type === 'keydown') docKeyHandlers.push(fn); }},
+    getTopOpenModal: () => (topModal.hidden ? null : topModal),
+    closeModalEl: m => { m.hidden = true; closedModals.push(m.id); },
+    openGlobalPriceAlertsModal() {},
+    handleKeyboardShortcut() {},
+  };
+  runInNewContext([
+    "'use strict';",
+    section('function closeBacktestModal(', 'function renderSessionExpectHtml'),
+  ].join('\n'), amCtx);
+  amCtx.initActionModals();
+  assert.equal(docKeyHandlers.length, 1);
+  docKeyHandlers[0]({key: 'Escape', isComposing: true, keyCode: 27});
+  docKeyHandlers[0]({key: 'Escape', isComposing: false, keyCode: 229});
+  assert.equal(topModal.hidden, false, 'IME 组合态 Escape 不得关闭顶层弹窗');
+  docKeyHandlers[0]({key: 'Escape', isComposing: false, keyCode: 27});
+  assert.equal(topModal.hidden, true);
+  assert.deepEqual(closedModals, ['plan-modal']);
+
+  // 2. quant-copy-dialog Escape 在 IME 组合态下不关闭，普通 Escape 关闭
+  const qdlg = {id: 'quant-copy-dialog', open: false, dataset: {}, showModal() { this.open = true; }, close() { this.open = false; }};
+  const qbody = {innerHTML: ''};
+  const qcCtx = {
+    byId: id => ({'quant-copy-dialog': qdlg, 'qcopy-body': qbody, 'qcopy-title': {}, 'qcopy-close': {}}[id] || null),
+    api: () => new Promise(() => {}),
+    clearInterval() {},
+  };
+  runInNewContext([
+    "'use strict';",
+    section('const HTML_ESCAPE_MAP', 'function renderRichText'),
+    section('let quantCopyDialogSeq =', 'function tradeDisclosure'),
+  ].join('\n'), qcCtx);
+  qcCtx.openQuantCopyConfirmDialog({reqPayload: {code: 'sh.600519'}});
+  assert.equal(qdlg.open, true);
+  let prevented = 0;
+  qdlg.onkeydown({key: 'Escape', isComposing: true, keyCode: 27, preventDefault() { prevented++; }, stopPropagation() {}});
+  qdlg.onkeydown({key: 'Escape', isComposing: false, keyCode: 229, preventDefault() { prevented++; }, stopPropagation() {}});
+  assert.equal(qdlg.open, true, 'IME 组合态 Escape 不得关闭 quant-copy-dialog');
+  assert.equal(prevented, 0);
+  qdlg.onkeydown({key: 'Escape', isComposing: false, keyCode: 27, preventDefault() { prevented++; }, stopPropagation() {}});
+  assert.equal(qdlg.open, false);
+  assert.equal(prevented, 1);
+
+  // 3. #screener-filter-q Enter 忽略 IME 组合态，普通 Enter 立即触发检索
+  const sqStart = liveSrc.indexOf("sqInput.addEventListener('keydown', ev => {");
+  const sqEnd = liveSrc.indexOf('});', sqStart) + 3;
+  let sqKeyHandler = null;
+  let sqPrevented = 0;
+  let sqRenders = 0;
+  const sqCtx = {
+    sqInput: {value: '茅台', addEventListener(type, fn) { if (type === 'keydown') sqKeyHandler = fn; }},
+    clearTimeout() {},
+    screenerSearchTimer: 0,
+    screenerQuery: '',
+    screenerLimit: 120,
+    restoreScreenerFocus: false,
+    renderRoute() { sqRenders += 1; },
+  };
+  runInNewContext(liveSrc.slice(sqStart, sqEnd), sqCtx);
+  sqKeyHandler({key: 'Enter', isComposing: true, keyCode: 13, preventDefault() { sqPrevented++; }});
+  sqKeyHandler({key: 'Enter', isComposing: false, keyCode: 229, preventDefault() { sqPrevented++; }});
+  assert.equal(sqRenders, 0, 'IME 组合态 Enter 不得误触选股刷新');
+  assert.equal(sqPrevented, 0);
+  sqKeyHandler({key: 'Enter', isComposing: false, keyCode: 13, preventDefault() { sqPrevented++; }});
+  assert.equal(sqRenders, 1);
+  assert.equal(sqPrevented, 1);
+  assert.equal(sqCtx.screenerQuery, '茅台');
+
+  // 4. guide.js Escape 忽略 IME 组合态，普通 Escape 正常停止教学
+  const guideDocKeyListeners = [];
+  const guideDocClickListeners = [];
+  const makeGuideEl = () => ({
+    className: '', id: '', hidden: false, innerHTML: '', textContent: '', style: {}, dataset: {},
+    isConnected: true, offsetWidth: 200, offsetHeight: 100,
+    setAttribute() {}, removeAttribute() {}, getAttribute: () => null, appendChild() {}, append() {}, remove() {}, focus() {}, scrollIntoView() {},
+    contains: () => false, closest: () => null, querySelector: () => ({onclick: null, focus() {}}), querySelectorAll: () => [],
+    getBoundingClientRect: () => ({left: 10, top: 80, width: 100, height: 30, right: 110, bottom: 110}),
+    getClientRects: () => [{left: 10, top: 80, width: 100, height: 30}],
+    addEventListener() {},
+  });
+  const fakeAnchor = makeGuideEl();
+  const fakeScreen = makeGuideEl();
+  const fakeTools = {childElementCount: 0, innerHTML: ''};
+  const guideCtx = {
+    ResizeObserver: class { observe() {} disconnect() {} },
+    document: {
+      body: {appendChild() {}, append() {}},
+      activeElement: null,
+      documentElement: {clientWidth: 1280, clientHeight: 800},
+      createElement: () => makeGuideEl(),
+      querySelector: sel => (sel === '.v2-header' || sel === '.v2-nav' ? fakeAnchor : null),
+      querySelectorAll: () => [fakeAnchor],
+      addEventListener(type, fn) {
+        if (type === 'keydown') guideDocKeyListeners.push(fn);
+        if (type === 'click') guideDocClickListeners.push(fn);
+      },
+    },
+    window: {innerWidth: 1280, innerHeight: 800, addEventListener() {}, scrollBy() {}},
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    localStorage: {getItem: () => null, setItem() {}},
+    location: {hash: '#screener'},
+    requestAnimationFrame: fn => fn(),
+    cancelAnimationFrame() {},
+    byId: id => ({'workspace-tools': fakeTools, screen: fakeScreen, 'quant-bt-modal': {hidden: true}}[id] || null),
+    hasOpenModal: () => false,
+    getTopOpenModal: () => null,
+    showToast() {},
+    closeGuideModal() {},
+    Onboarding: {tip: () => '', done() {}, active: () => false},
+    escapeHtml: s => String(s),
+    getComputedStyle: () => ({position: 'static'}),
+    matchMedia: () => ({matches: false}),
+  };
+  runInNewContext(guideSrc + '\n;this.__Guide = Guide;', guideCtx);
+  guideCtx.__Guide.init();
+  guideCtx.__Guide.paint('screener');
+  const tourBtn = {dataset: {tour: 'screener'}, closest: sel => (sel === '[data-tour]' ? tourBtn : null)};
+  for (const fn of guideDocClickListeners) fn({target: tourBtn, isTrusted: false});
+  assert.equal(guideCtx.__Guide.active(), true);
+  assert.equal(guideDocKeyListeners.length, 1);
+  let gPrev = 0;
+  guideDocKeyListeners[0]({key: 'Escape', isComposing: true, keyCode: 27, preventDefault() { gPrev++; }, stopPropagation() {}});
+  guideDocKeyListeners[0]({key: 'Escape', isComposing: false, keyCode: 229, preventDefault() { gPrev++; }, stopPropagation() {}});
+  assert.equal(guideCtx.__Guide.active(), true, 'IME 组合态 Escape 不得退出引导');
+  assert.equal(gPrev, 0);
+  guideDocKeyListeners[0]({key: 'Escape', isComposing: false, keyCode: 27, preventDefault() { gPrev++; }, stopPropagation() {}});
+  assert.equal(guideCtx.__Guide.active(), false);
+  assert.equal(gPrev, 1);
+
+  // 5. 全局 / 聚焦搜索框复用 shortcutKeyAllowed，拦截组合态、修饰键、contenteditable、Guide 与任意 <dialog open>
+  let focused = 0;
+  let globalSlashHandler = null;
+  const searchInput = {
+    value: '',
+    addEventListener() {},
+    focus() { focused += 1; },
+    blur() {},
+  };
+  const searchBox = {hidden: true, replaceChildren() {}};
+  const searchState = {
+    activeElement: {nodeType: 1, tagName: 'BODY', isContentEditable: false, closest: () => null},
+    openDialog: false,
+    modalOpen: false,
+    guideActive: false,
+    termTip: false,
+  };
+  const gsCtx = {
+    byId: id => {
+      if (id === 'global-search') return searchInput;
+      if (id === 'search-dropdown') return searchBox;
+      if (id === 'term-explanation') return searchState.termTip ? {} : null;
+      return null;
+    },
+    document: {
+      get activeElement() { return searchState.activeElement; },
+      querySelector: sel => (sel === 'dialog[open]' && searchState.openDialog ? {} : null),
+      addEventListener(type, fn) { if (type === 'keydown') globalSlashHandler = fn; },
+    },
+    window: {addEventListener() {}},
+    Guide: {active: () => searchState.guideActive},
+    hasOpenModal: () => searchState.modalOpen,
+    isInteractiveKeyTarget: () => false,
+    parseRoute: () => ({route: 'screener'}),
+  };
+  runInNewContext([
+    "'use strict';",
+    section('function shortcutKeyAllowed(', '// 客户端内存 SWR 缓存'),
+    section('function buildKeyboardShortcutState(', 'function handleKeyboardShortcut'),
+    section('function initGlobalSearch(', '/* 顶部市场全景条组件 */'),
+  ].join('\n'), gsCtx);
+  gsCtx.initGlobalSearch();
+  assert.equal(typeof globalSlashHandler, 'function');
+
+  const dispatchSlash = (evOverrides = {}) => {
+    let evPrev = 0;
+    globalSlashHandler({key: '/', preventDefault() { evPrev += 1; }, ...evOverrides});
+    return evPrev;
+  };
+
+  // 正常页面按下 / 聚焦搜索框
+  assert.equal(dispatchSlash(), 1);
+  assert.equal(focused, 1);
+
+  // 组合态、Ctrl/Cmd/Alt 修饰键拦截
+  for (const blockedEv of [
+    {isComposing: true},
+    {keyCode: 229},
+    {ctrlKey: true},
+    {metaKey: true},
+    {altKey: true},
+  ]) {
+    assert.equal(dispatchSlash(blockedEv), 0);
+  }
+  assert.equal(focused, 1);
+
+  // contenteditable、Guide.active()、术语浮层、弹窗、任意 <dialog open> 均拦截
+  searchState.activeElement = {nodeType: 1, tagName: 'DIV', isContentEditable: true, closest: () => null};
+  assert.equal(dispatchSlash(), 0);
+  searchState.activeElement = {nodeType: 1, tagName: 'BODY', isContentEditable: false, closest: () => null};
+
+  searchState.guideActive = true;
+  assert.equal(dispatchSlash(), 0);
+  searchState.guideActive = false;
+
+  searchState.termTip = true;
+  assert.equal(dispatchSlash(), 0);
+  searchState.termTip = false;
+
+  searchState.openDialog = true;
+  assert.equal(dispatchSlash(), 0);
+  searchState.openDialog = false;
+
+  searchState.modalOpen = true;
+  assert.equal(dispatchSlash(), 0);
+  searchState.modalOpen = false;
+
+  assert.equal(focused, 1, '全部拦截场景不得触发 input.focus()');
+
+  // 状态恢复正常后再次按 / 可正常聚焦
+  assert.equal(dispatchSlash(), 1);
+  assert.equal(focused, 2);
 });

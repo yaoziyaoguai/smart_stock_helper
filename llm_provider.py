@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import http.client
 from http.client import HTTPException
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import socket
+import ssl
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 import db_backend
 
@@ -49,6 +52,12 @@ ALLOWED_API_KEY_ENVS = frozenset({
 PROVIDER_TYPES = ("gemini", "openai_compat", "ollama")
 THINKING_LEVELS = ("", "low", "medium", "high", "xhigh")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_HTTP_ERROR_BYTES = 65536
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_LLM_SSL_CTX = ssl.create_default_context()
 
 DEFAULT_BASE_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -357,37 +366,141 @@ def mask_secret(secret: str) -> str:
     return f"{secret[:4]}••••{secret[-4:]}"
 
 
-def _validate_base_url(raw: str, provider_type: str) -> str:
+def _is_public_ssrf_guarded() -> bool:
+    return bool(os.environ.get("GUANSHI_PUBLIC_ORIGIN", "").strip()) and (
+        os.environ.get("GUANSHI_ALLOW_LOCAL_LLM", "").strip() != "1"
+    )
+
+
+def _is_forbidden_ip_obj(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_forbidden_ip_obj(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_forbidden_ip_obj(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            srv_ip, cli_ip = ip_obj.teredo
+            if _is_forbidden_ip_obj(srv_ip) or _is_forbidden_ip_obj(cli_ip):
+                return True
+        if ip_obj in _NAT64_NET or ip_obj in _NAT64_LOCAL_NET:
+            emb_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            if _is_forbidden_ip_obj(emb_v4):
+                return True
+    elif ip_obj in _CGNAT_NET:
+        return True
+    return (
+        (not ip_obj.is_global)
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _is_forbidden_ip(ip_str: str) -> bool:
+    raw = str(ip_str or "").strip()
+    if not raw or "%" in raw:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+    except ValueError:
+        return True
+    return _is_forbidden_ip_obj(ip_obj)
+
+
+def _check_public_host_lexical(raw_host: str) -> tuple[str, bool]:
+    if any(ch in raw_host for ch in ("\u3002", "\uff0e", "\uff61")):
+        raise ValueError("公网部署禁止接口地址包含全角分隔符")
+    norm_host = raw_host.rstrip(".")
+    if (
+        not norm_host
+        or "%" in raw_host
+        or ".." in raw_host
+        or norm_host in _LOOPBACK_HOSTS
+        or norm_host == "localhost.localdomain"
+        or norm_host.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa"))
+    ):
+        raise ValueError("公网部署禁止将外部模型地址指向本机或内网域名")
+    try:
+        ipaddress.ip_address(norm_host)
+        is_literal_ip = True
+    except ValueError:
+        is_literal_ip = False
+    if is_literal_ip:
+        if _is_forbidden_ip(norm_host):
+            raise ValueError("公网部署禁止将外部模型地址指向本机、内网或保留 IP")
+        return norm_host, True
+    if "." not in norm_host:
+        raise ValueError("公网部署禁止将外部模型地址指向单段内网主机名或整数编码 IP")
+    host_labels = [lb for lb in norm_host.split(".") if lb]
+    if not host_labels or all(
+        lb.isdigit() or (lb.startswith("0x") and len(lb) > 2 and all(c in "0123456789abcdef" for c in lb[2:]))
+        for lb in host_labels
+    ):
+        raise ValueError("公网部署禁止使用非标准进制、简写或整数编码的 IP 地址")
+    return norm_host, False
+
+
+def _resolve_public_host(raw_host: str, port: int) -> tuple[str, list[str]]:
+    norm_host, is_literal_ip = _check_public_host_lexical(raw_host)
+    if is_literal_ip:
+        return norm_host, [norm_host]
+    try:
+        infos = socket.getaddrinfo(norm_host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, OSError) as exc:
+        raise ValueError(f"无法解析外部模型地址域名 {norm_host}") from exc
+    if not infos:
+        raise ValueError(f"外部模型地址域名 {norm_host} 未返回有效 IP")
+    pinned_ips: list[str] = []
+    for info in infos:
+        addr = str(info[4][0]).split("%", 1)[0]
+        if _is_forbidden_ip(addr):
+            raise ValueError("公网部署禁止将外部模型地址解析到本机、内网或保留 IP")
+        if addr not in pinned_ips:
+            pinned_ips.append(addr)
+    return norm_host, pinned_ips
+
+
+def _validate_base_url(
+    raw: str,
+    provider_type: str,
+    *,
+    resolve_dns: bool = True,
+    enforce_public_guard: bool = True,
+) -> str:
     url = raw.strip().rstrip("/")
     if not url:
         if provider_type in DEFAULT_BASE_URLS:
             url = DEFAULT_BASE_URLS[provider_type]
         else:
             raise ValueError("请填写接口地址（base_url）")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        raise ValueError("接口地址包含空白或非法控制字符")
     parsed = urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    is_loopback = host in _LOOPBACK_HOSTS
-    is_public_deploy = bool(os.environ.get("GUANSHI_PUBLIC_ORIGIN", "").strip())
-    allow_local_llm = os.environ.get("GUANSHI_ALLOW_LOCAL_LLM", "").strip() == "1"
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("接口地址端口格式无效") from exc
+    raw_host = (parsed.hostname or "").strip().lower()
+    norm_host = raw_host.rstrip(".")
+    is_loopback = norm_host in _LOOPBACK_HOSTS
+    guarded = enforce_public_guard and _is_public_ssrf_guarded()
     if provider_type == "ollama":
-        if is_public_deploy and not allow_local_llm:
+        if guarded:
             raise ValueError("公网部署已禁用本机回环 Ollama 接口（如需启用请由运维设置 GUANSHI_ALLOW_LOCAL_LLM=1）")
         if parsed.scheme != "http" or not is_loopback:
             raise ValueError("本机 Ollama 接口地址仅允许本机回环 http://127.0.0.1 或 http://localhost")
     else:
-        if parsed.scheme == "https" and host:
-            if is_public_deploy and not allow_local_llm:
-                try:
-                    ip_obj = ipaddress.ip_address(host)
-                except ValueError:
-                    ip_obj = None
-                if is_loopback or (
-                    ip_obj is not None
-                    and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved)
-                ):
-                    raise ValueError("公网部署禁止将外部模型地址指向本机或内网 IP")
+        if parsed.scheme == "https" and norm_host:
+            if guarded:
+                if resolve_dns:
+                    _resolve_public_host(raw_host, parsed_port or 443)
+                else:
+                    _check_public_host_lexical(raw_host)
         elif parsed.scheme == "http" and is_loopback:
-            if is_public_deploy and not allow_local_llm:
+            if guarded:
                 raise ValueError("公网部署禁止使用本机回环 http:// 地址，请改用 https:// 外部接口")
         else:
             raise ValueError("外部接口地址必须使用 https://（仅本机回环服务允许 http://）")
@@ -396,7 +509,14 @@ def _validate_base_url(raw: str, provider_type: str) -> str:
     return url
 
 
-def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None = None, require_id: bool = True) -> ProviderConfig:
+def normalize_provider_payload(
+    payload: dict,
+    *,
+    existing: ProviderConfig | None = None,
+    require_id: bool = True,
+    resolve_dns: bool = True,
+    enforce_public_guard: bool = True,
+) -> ProviderConfig:
     if not isinstance(payload, dict):
         raise ValueError("模型配置须为 JSON 对象")
     ptype = payload.get("type")
@@ -424,13 +544,24 @@ def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None
     raw_url = payload.get("base_url")
     if raw_url is not None and not isinstance(raw_url, str):
         raise ValueError("接口地址须为字符串")
-    base_url = _validate_base_url(raw_url or "", ptype)
+    base_url = _validate_base_url(
+        raw_url or "",
+        ptype,
+        resolve_dns=resolve_dns,
+        enforce_public_guard=enforce_public_guard,
+    )
 
     raw_env = payload.get("api_key_env")
     if raw_env is None:
+        # 仅当接口地址与协议类型未变更时继承既有环境变量绑定，防止改址把宿主密钥转发至第三方。
         api_key_env = (
             existing.api_key_env
-            if existing is not None and existing.api_key_env in ALLOWED_API_KEY_ENVS
+            if (
+                existing is not None
+                and base_url == existing.base_url
+                and ptype == existing.type
+                and existing.api_key_env in ALLOWED_API_KEY_ENVS
+            )
             else ""
         )
     elif not isinstance(raw_env, str):
@@ -491,6 +622,7 @@ def normalize_provider_payload(payload: dict, *, existing: ProviderConfig | None
 @dataclass(frozen=True)
 class PgConfigStore:
     dsn: str
+    db: object = field(default=None, repr=False, compare=False)
 
 
 def config_path_for(db_path: Path | str | None) -> Path | None:
@@ -501,11 +633,18 @@ def config_path_for(db_path: Path | str | None) -> Path | None:
 
 def db_config_path(db) -> Path | PgConfigStore | None:
     if db_backend.is_postgres_conn(db):
-        return PgConfigStore(db.dsn)
+        return PgConfigStore(db.dsn, db=db)
     row = db.execute("PRAGMA database_list").fetchone()
     if row is None or not row[2]:
         return None
     return config_path_for(Path(row[2]))
+
+
+def _reusable_pg_conn(path: PgConfigStore, db) -> db_backend.PgConnection | None:
+    cand = db if db is not None else path.db
+    if cand is not None and db_backend.is_postgres_conn(cand) and not getattr(cand, "_closed", False):
+        return cand
+    return None
 
 
 def _parse_store_dict(raw: object, label: str) -> tuple[str | None, list[ProviderConfig]]:
@@ -517,7 +656,9 @@ def _parse_store_dict(raw: object, label: str) -> tuple[str | None, list[Provide
     providers: list[ProviderConfig] = []
     seen = set()
     for entry in items:
-        cfg = normalize_provider_payload(entry)
+        # 读已落盘配置不做外部 DNS 查询，也不因后续开启公网 SSRF 守卫而阻断引导读取或管理员清理历史条目；
+        # 写入、激活、测试与真实外发请求路径分别执行完整的公网 SSRF 与 DNS/IP 钉扎校验。
+        cfg = normalize_provider_payload(entry, resolve_dns=False, enforce_public_guard=False)
         if cfg.id not in seen:
             seen.add(cfg.id)
             providers.append(cfg)
@@ -527,21 +668,32 @@ def _parse_store_dict(raw: object, label: str) -> tuple[str | None, list[Provide
     return active, providers
 
 
-def _load_raw_store(path: Path | PgConfigStore | None) -> tuple[str | None, list[ProviderConfig]]:
+def _read_pg_llm_settings(conn: db_backend.PgConnection) -> tuple[str | None, list[ProviderConfig]]:
+    has_tbl = conn.execute(
+        "SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = ? LIMIT 1",
+        ("llm_settings",),
+    ).fetchone()
+    if has_tbl is None:
+        return None, []
+    row = conn.execute("SELECT payload FROM public.llm_settings WHERE id = 1").fetchone()
+    if row is None or not row[0]:
+        return None, []
+    try:
+        raw = json.loads(row[0])
+    except json.JSONDecodeError as exc:
+        raise ProviderError("PostgreSQL 中的模型配置 JSON 格式损坏") from exc
+    return _parse_store_dict(raw, "public.llm_settings")
+
+
+def _load_raw_store(path: Path | PgConfigStore | None, *, db=None) -> tuple[str | None, list[ProviderConfig]]:
     if path is None:
         return None, []
     if isinstance(path, PgConfigStore):
+        reuse = _reusable_pg_conn(path, db)
+        if reuse is not None:
+            return _read_pg_llm_settings(reuse)
         with closing(db_backend.connect(path.dsn)) as conn:
-            if not db_backend.has_table(conn, "llm_settings"):
-                return None, []
-            row = conn.execute("SELECT payload FROM public.llm_settings WHERE id = 1").fetchone()
-            if row is None or not row[0]:
-                return None, []
-            try:
-                raw = json.loads(row[0])
-            except json.JSONDecodeError as exc:
-                raise ProviderError("PostgreSQL 中的模型配置 JSON 格式损坏") from exc
-            return _parse_store_dict(raw, "public.llm_settings")
+            return _read_pg_llm_settings(conn)
     if not path.is_file():
         return None, []
     try:
@@ -551,7 +703,13 @@ def _load_raw_store(path: Path | PgConfigStore | None) -> tuple[str | None, list
     return _parse_store_dict(raw, path.name)
 
 
-def _save_raw_store(path: Path | PgConfigStore, active_id: str | None, providers: list[ProviderConfig]) -> None:
+def _save_raw_store(
+    path: Path | PgConfigStore,
+    active_id: str | None,
+    providers: list[ProviderConfig],
+    *,
+    db=None,
+) -> None:
     payload = {
         "schema": 1,
         "active_id": active_id,
@@ -572,14 +730,17 @@ def _save_raw_store(path: Path | PgConfigStore, active_id: str | None, providers
     if isinstance(path, PgConfigStore):
         encoded_json = json.dumps(payload, ensure_ascii=False)
         stamp = datetime.now(timezone.utc).isoformat()
+        upsert_sql = """
+            INSERT INTO public.llm_settings(id, payload, updated_at) VALUES(1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+        """
+        reuse = _reusable_pg_conn(path, db)
+        if reuse is not None:
+            with db_backend.transaction(reuse):
+                reuse.execute(upsert_sql, (encoded_json, stamp))
+            return
         with closing(db_backend.connect(path.dsn)) as conn, db_backend.transaction(conn):
-            conn.execute(
-                """
-                INSERT INTO public.llm_settings(id, payload, updated_at) VALUES(1, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
-                """,
-                (encoded_json, stamp),
-            )
+            conn.execute(upsert_sql, (encoded_json, stamp))
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
@@ -614,8 +775,8 @@ def _public_provider(cfg: ProviderConfig, active_id: str | None) -> dict:
     }
 
 
-def get_active_provider(path: Path | None) -> ProviderConfig | None:
-    active_id, providers = _load_raw_store(path)
+def get_active_provider(path: Path | PgConfigStore | None, *, db=None) -> ProviderConfig | None:
+    active_id, providers = _load_raw_store(path, db=db)
     if active_id is None:
         return None
     for cfg in providers:
@@ -624,8 +785,8 @@ def get_active_provider(path: Path | None) -> ProviderConfig | None:
     return None
 
 
-def public_config(path: Path | PgConfigStore | None, *, cli_model: str | None = None) -> dict:
-    active_id, providers = _load_raw_store(path)
+def public_config(path: Path | PgConfigStore | None, *, cli_model: str | None = None, db=None) -> dict:
+    active_id, providers = _load_raw_store(path, db=db)
     active_cfg = next((p for p in providers if p.id == active_id), None)
     if cli_model is not None:
         active_mode = f"本机模型 · {cli_model}"
@@ -650,8 +811,8 @@ def public_config(path: Path | PgConfigStore | None, *, cli_model: str | None = 
     }
 
 
-def upsert_provider(path: Path, payload: dict, *, cli_model: str | None = None) -> dict:
-    active_id, providers = _load_raw_store(path)
+def upsert_provider(path: Path | PgConfigStore, payload: dict, *, cli_model: str | None = None, db=None) -> dict:
+    active_id, providers = _load_raw_store(path, db=db)
     existing_map = {p.id: p for p in providers}
     raw_id = str(payload.get("id", "")).strip().lower()
     existing = existing_map.get(raw_id) if raw_id else None
@@ -661,55 +822,163 @@ def upsert_provider(path: Path, payload: dict, *, cli_model: str | None = None) 
         updated.append(cfg)
     if payload.get("activate") is True:
         active_id = cfg.id
-    _save_raw_store(path, active_id, updated)
-    return public_config(path, cli_model=cli_model)
+    _save_raw_store(path, active_id, updated, db=db)
+    return public_config(path, cli_model=cli_model, db=db)
 
 
-def delete_provider(path: Path, provider_id: str, *, cli_model: str | None = None) -> dict:
-    active_id, providers = _load_raw_store(path)
+def delete_provider(path: Path | PgConfigStore, provider_id: str, *, cli_model: str | None = None, db=None) -> dict:
+    active_id, providers = _load_raw_store(path, db=db)
     if not any(p.id == provider_id for p in providers):
         raise KeyError(f"未找到模型配置 {provider_id}")
     remaining = [p for p in providers if p.id != provider_id]
     if active_id == provider_id:
         active_id = None
-    _save_raw_store(path, active_id, remaining)
-    return public_config(path, cli_model=cli_model)
+    _save_raw_store(path, active_id, remaining, db=db)
+    return public_config(path, cli_model=cli_model, db=db)
 
 
-def set_active_provider(path: Path, provider_id: str | None, *, cli_model: str | None = None) -> dict:
-    _, providers = _load_raw_store(path)
+def set_active_provider(
+    path: Path | PgConfigStore,
+    provider_id: str | None,
+    *,
+    cli_model: str | None = None,
+    db=None,
+) -> dict:
+    _, providers = _load_raw_store(path, db=db)
     if provider_id is not None:
-        if not isinstance(provider_id, str) or not any(p.id == provider_id for p in providers):
+        target = next((p for p in providers if p.id == provider_id), None) if isinstance(provider_id, str) else None
+        if target is None:
             raise ValueError("所选模型配置不存在")
-    _save_raw_store(path, provider_id, providers)
-    return public_config(path, cli_model=cli_model)
+        _validate_base_url(target.base_url, target.type, resolve_dns=True, enforce_public_guard=True)
+    _save_raw_store(path, provider_id, providers, db=db)
+    return public_config(path, cli_model=cli_model, db=db)
 
 
-def resolve_test_config(path: Path | None, payload: dict) -> ProviderConfig:
+def resolve_test_config(path: Path | PgConfigStore | None, payload: dict, *, db=None) -> ProviderConfig:
     if not isinstance(payload, dict):
         raise ValueError("测试参数须为 JSON 对象")
-    _, providers = _load_raw_store(path)
+    _, providers = _load_raw_store(path, db=db)
     by_id = {p.id: p for p in providers}
     raw_id = payload.get("id")
     existing = by_id.get(str(raw_id).strip().lower()) if isinstance(raw_id, str) and raw_id.strip() else None
     if existing is not None and "type" not in payload and "model" not in payload:
+        _validate_base_url(existing.base_url, existing.type, resolve_dns=True, enforce_public_guard=True)
         return existing
     return normalize_provider_payload(payload, existing=existing, require_id=False)
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """禁用 3xx 重定向跟随，防止 x-goog-api-key / Authorization 跨主机外泄或绕过 SSRF 防护。"""
+
+    def _reject_redirect(self, req, fp, code, msg, headers):
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        raise ProviderError(
+            f"模型服务返回未允许的重定向（HTTP {code}），已拒绝跟随以防密钥外泄",
+            public_message="外部 AI 模型服务返回异常重定向，已拒绝连接",
+        )
+
+    http_error_301 = _reject_redirect
+    http_error_302 = _reject_redirect
+    http_error_303 = _reject_redirect
+    http_error_307 = _reject_redirect
+    http_error_308 = _reject_redirect
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._reject_redirect(req, fp, code, msg, headers)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """直连已校验公网 IP 并以原始域名完成 TLS SNI 与证书校验，阻断 DNS Rebinding 与代理绕过。"""
+
+    def __init__(self, host: str, port: int | None = None, *, orig_host: str, pinned_ips: list[str], **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._orig_host = orig_host
+        self._pinned_ips = pinned_ips
+
+    def connect(self) -> None:
+        last_err: OSError | None = None
+        for ip_addr in self._pinned_ips[:4]:
+            raw_sock = None
+            try:
+                raw_sock = socket.create_connection((ip_addr, self.port), self.timeout)
+                raw_sock.settimeout(self.timeout)
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._orig_host)
+                self.sock.settimeout(self.timeout)
+                return
+            except OSError as exc:
+                if raw_sock is not None:
+                    try:
+                        raw_sock.close()
+                    except OSError:
+                        pass
+                last_err = exc
+        raise last_err if last_err is not None else OSError("无法连接到已校验的公网地址")
+
+
+class _PinnedHTTPSHandler(HTTPSHandler):
+    def __init__(self, orig_host: str, pinned_ips: list[str], ssl_context: ssl.SSLContext):
+        super().__init__(context=ssl_context)
+        self._orig_host = orig_host
+        self._pinned_ips = pinned_ips
+
+    def https_open(self, req):
+        def _factory(host, **kwargs):
+            kwargs.pop("context", None)
+            return _PinnedHTTPSConnection(
+                host,
+                orig_host=self._orig_host,
+                pinned_ips=self._pinned_ips,
+                context=self._context,
+                **kwargs,
+            )
+
+        return self.do_open(_factory, req)
 
 
 def _http_json(url: str, payload: dict, headers: dict[str, str], timeout: int = 90) -> dict:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = Request(url, data=body, headers={"Content-Type": "application/json", **headers}, method="POST")
+    if _is_public_ssrf_guarded():
+        parsed = urlsplit(url)
+        try:
+            parsed_port = parsed.port
+        except ValueError as exc:
+            raise ProviderError("模型服务地址端口格式无效", public_message="外部 AI 模型服务地址无效") from exc
+        if parsed.scheme != "https" or parsed.username or parsed.password:
+            raise ProviderError(
+                "公网部署仅允许使用不含凭据的 https:// 外部模型接口",
+                public_message="外部 AI 模型服务地址未通过安全校验，已拒绝连接",
+            )
+        try:
+            norm_host, pinned_ips = _resolve_public_host((parsed.hostname or "").strip().lower(), parsed_port or 443)
+        except ValueError as exc:
+            raise ProviderError(str(exc), public_message="外部 AI 模型服务地址未通过安全校验，已拒绝连接") from exc
+        opener = build_opener(
+            ProxyHandler({}),
+            _NoRedirectHandler(),
+            _PinnedHTTPSHandler(norm_host, pinned_ips, _LLM_SSL_CTX),
+        )
+    else:
+        opener = build_opener(_NoRedirectHandler())
     try:
-        with urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
     except HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            raise ProviderError(
+                f"模型服务返回未允许的重定向（HTTP {exc.code}），已拒绝跟随以防密钥外泄",
+                public_message="外部 AI 模型服务返回异常重定向，已拒绝连接",
+            ) from exc
         detail = ""
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            parsed = json.loads(err_body)
-            if isinstance(parsed, dict):
-                err_obj = parsed.get("error")
+            err_body = exc.read(_MAX_HTTP_ERROR_BYTES).decode("utf-8", errors="replace")
+            parsed_err = json.loads(err_body)
+            if isinstance(parsed_err, dict):
+                err_obj = parsed_err.get("error")
                 if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
                     detail = err_obj["message"]
                 elif isinstance(err_obj, str):
@@ -726,6 +995,11 @@ def _http_json(url: str, payload: dict, headers: dict[str, str], timeout: int = 
             f"无法连接模型服务：{exc}",
             public_message="暂时无法连接外部 AI 模型服务，请稍后重试",
         ) from exc
+    if len(raw) > _MAX_HTTP_RESPONSE_BYTES:
+        raise ProviderError(
+            f"模型服务响应体超过 {_MAX_HTTP_RESPONSE_BYTES // (1024 * 1024)} MiB 上限",
+            public_message="外部 AI 模型服务响应体过大，已中止读取",
+        )
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -848,6 +1122,7 @@ class _GeminiSession(ChatSession):
         self.last_step_usage = UsageStats()
         self.step_usages = []
         self.last_text = ""
+        self._explicit_call_ids: set[str] = set()
         self.declarations = [
             {
                 "name": t["function"]["name"],
@@ -865,12 +1140,13 @@ class _GeminiSession(ChatSession):
         gen_cfg: dict = {"temperature": 0, "maxOutputTokens": 8192 if level is not None else 4096}
         if level is not None:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
-        payload = {
+        payload: dict = {
             "systemInstruction": {"parts": [{"text": self.system_prompt}]},
             "contents": self.contents,
-            "tools": [{"functionDeclarations": self.declarations}],
             "generationConfig": gen_cfg,
         }
+        if self.declarations:
+            payload["tools"] = [{"functionDeclarations": self.declarations}]
         data = self.adapter.http_post(endpoint, payload, {"x-goog-api-key": api_key})
         input_est = self.system_prompt + json.dumps(self.contents, ensure_ascii=False)
         step_u = _extract_gemini_usage(
@@ -886,8 +1162,11 @@ class _GeminiSession(ChatSession):
         if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
             self.last_text = ""
             return []
-        # 原样保留模型返回的 content（包含 Gemini 2.5/3 多轮必需的 thoughtSignature）。
-        self.contents.append(content)
+        # 复制回填 content 并确保 role='model'，原样保留 parts（含 Gemini 2.5/3 多轮必需的 thoughtSignature）。
+        content_copy = dict(content)
+        if not content_copy.get("role"):
+            content_copy["role"] = "model"
+        self.contents.append(content_copy)
         self.last_text = "".join(
             str(p.get("text") or "")
             for p in content["parts"]
@@ -905,14 +1184,21 @@ class _GeminiSession(ChatSession):
                 args = {}
             if not isinstance(args, dict):
                 raise ProviderError("Gemini 返回的工具参数不是 JSON 对象", usage=self.total_usage)
-            calls.append(ToolCall(call_id=f"gemini_{len(self.contents)}_{idx}", name=fc["name"], arguments=args))
+            raw_fc_id = fc.get("id")
+            fc_id = raw_fc_id.strip() if isinstance(raw_fc_id, str) and raw_fc_id.strip() else None
+            cid = fc_id if fc_id is not None else f"gemini_{len(self.contents)}_{idx}"
+            if fc_id is not None:
+                self._explicit_call_ids.add(fc_id)
+            calls.append(ToolCall(call_id=cid, name=fc["name"], arguments=args))
         return calls
 
     def add_tool_results(self, results: list[tuple[ToolCall, dict]]) -> None:
-        parts = [
-            {"functionResponse": {"name": tc.name, "response": result}}
-            for tc, result in results
-        ]
+        parts = []
+        for tc, result in results:
+            fn_resp: dict = {"name": tc.name, "response": result}
+            if tc.call_id in self._explicit_call_ids:
+                fn_resp["id"] = tc.call_id
+            parts.append({"functionResponse": fn_resp})
         self.contents.append({"role": "user", "parts": parts})
 
 
@@ -1041,13 +1327,14 @@ class _OpenAICompatSession(ChatSession):
     def step(self) -> list[ToolCall]:
         headers = self.adapter.auth_headers()
         endpoint = f"{self.adapter.config.base_url}/chat/completions"
-        payload = {
+        payload: dict = {
             "model": self.adapter.config.model,
             "messages": self.messages,
-            "tools": self.tools,
             "temperature": 0,
             "max_tokens": 4096,
         }
+        if self.tools:
+            payload["tools"] = self.tools
         data = self.adapter.http_post(endpoint, payload, headers)
         step_u = _extract_openai_usage(
             data,
@@ -1097,9 +1384,17 @@ class _OpenAICompatSession(ChatSession):
             item_copy["id"] = cid
             if "type" not in item_copy:
                 item_copy["type"] = "function"
+            fn_copy = dict(fn)
+            if isinstance(raw_args, str) and raw_args.strip():
+                fn_copy["arguments"] = raw_args
+            else:
+                fn_copy["arguments"] = json.dumps(args, ensure_ascii=False)
+            item_copy["function"] = fn_copy
             norm_raw_calls.append(item_copy)
             calls.append(ToolCall(call_id=cid, name=name, arguments=args))
         msg_copy = dict(message)
+        if not msg_copy.get("role"):
+            msg_copy["role"] = "assistant"
         if msg_copy.get("content") is None:
             msg_copy["content"] = ""
         msg_copy["tool_calls"] = norm_raw_calls

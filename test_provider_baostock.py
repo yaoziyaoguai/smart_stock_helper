@@ -56,6 +56,33 @@ class ProviderTests(unittest.TestCase):
             with path.open("a") as other:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_session_logout_error_does_not_mask_original_exception(self):
+        """Fix-4 P2：bs.logout() 抛出 OSError/RuntimeError/AttributeError 不得掩盖原始业务异常。"""
+        import socket
+
+        for logout_exc in (OSError("socket closed"), RuntimeError("sdk state broken"), AttributeError("missing sock")):
+            with self.subTest(logout_exc=type(logout_exc).__name__):
+                sdk = Mock()
+                sdk.login.return_value = Result([])
+                sdk.logout.side_effect = logout_exc
+                orig_timeout = socket.getdefaulttimeout()
+                with (
+                    tempfile.TemporaryDirectory() as tmp,
+                    patch.object(data.Path, "home", return_value=Path(tmp)),
+                    patch.dict("sys.modules", baostock=sdk),
+                ):
+                    with (
+                        self.assertLogs("guanshi.provider_baostock", level="WARNING"),
+                        self.assertRaisesRegex(data.DataUnavailable, "原始业务异常"),
+                        data._session(),
+                    ):
+                        raise data.DataUnavailable("原始业务异常")
+                    sdk.logout.assert_called_once_with()
+                    self.assertEqual(socket.getdefaulttimeout(), orig_timeout)
+                    lock_path = Path(tmp) / ".guanshi" / "baostock-session.lock"
+                    with lock_path.open("a") as other:
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_point_in_time_factor_and_halt(self):
         bs = Mock()
         bs.query_history_k_data_plus.return_value = Result([raw(DAYS[0]), raw(DAYS[1], "5"), raw(DAYS[2], "5", "0")])

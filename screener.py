@@ -152,9 +152,22 @@ class Scan:
         selected = rows if rating == 'all' else [r for r in rows if r['rating'] == rating]
         if deep or (sort, direction) != ('total_score', 'desc'):
             selected = sorted(selected, key=lambda r: sort_key(r, sort, direction))
-        page = [{**r, 'dimensions': dict(r['dimensions']), 'levels': dict(r['levels']),
-                 'event_risks': list(r['event_risks']), 'in_watchlist': r['code'] in watch}
-                for r in selected[offset:offset + limit]]
+        page = []
+        for r in selected[offset:offset + limit]:
+            item = {
+                **r,
+                'dimensions': dict(r['dimensions']),
+                'levels': dict(r['levels']),
+                'event_risks': list(r['event_risks']),
+                'in_watchlist': r['code'] in watch,
+            }
+            if isinstance(r.get('metrics_ext'), dict):
+                item['metrics_ext'] = dict(r['metrics_ext'])
+            if isinstance(r.get('highlights'), list):
+                item['highlights'] = list(r['highlights'])
+            if isinstance(r.get('risks'), list):
+                item['risks'] = list(r['risks'])
+            page.append(item)
         return dict(self.info, counts=counts, filtered_count=len(rows), matched_count=len(selected),
                     sort_by=sort, sort_dir=direction, rows=page, offset=offset, limit=limit,
                     has_more=offset + len(page) < len(selected), scan=self.progress(), scan_id=token)

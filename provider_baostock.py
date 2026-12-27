@@ -69,7 +69,10 @@ def _session():
                 try:
                     yield bs
                 finally:
-                    bs.logout()
+                    try:
+                        bs.logout()
+                    except (OSError, RuntimeError, AttributeError):
+                        logging.getLogger("guanshi.provider_baostock").warning("BaoStock 登出清理失败", exc_info=True)
             finally:
                 socket.setdefaulttimeout(prev_timeout)
 

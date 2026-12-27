@@ -376,6 +376,7 @@ const Guide = (() => {
       if (ev.pointerType === 'mouse' && tipButton?.contains(ev.target) && !tipButton.contains(ev.relatedTarget)) hideTerm();
     });
     document.addEventListener('keydown', ev => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape' && (tipButton || running)) {
         ev.preventDefault();
         ev.stopPropagation();

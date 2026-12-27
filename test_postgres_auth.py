@@ -233,6 +233,149 @@ class TestDbBackendHelpers(unittest.TestCase):
             "SELECT * FROM t WHERE a = %s AND b LIKE '%%?%%' AND c = 'it''s ? %%' AND d = %s",
         )
 
+    def test_fix5_translate_sql_dollar_nested_comments_escape_strings_and_jsonb(self):
+        # 1. 美元引用 $tag$...$tag$ 与 $$...$$：保留 ?、转义 %，且不把 $1 误判为美元引用。
+        s_dollar = "SELECT $tag$literal ? 50%$tag$, $$another ? 100%$$, $1 WHERE x = ?"
+        self.assertEqual(
+            db_backend._translate_sql(s_dollar),
+            "SELECT $tag$literal ? 50%%$tag$, $$another ? 100%%$$, $1 WHERE x = %s",
+        )
+        # 2. 嵌套块注释 /* /* ? % */ ? % */：外层结束前不提前退出注释。
+        s_comment = "SELECT /* outer /* inner ? % */ still ? % */ a FROM t WHERE b = ?"
+        self.assertEqual(
+            db_backend._translate_sql(s_comment),
+            "SELECT /* outer /* inner ? %% */ still ? %% */ a FROM t WHERE b = %s",
+        )
+        # 3. E'...\'' 转义字符串：\' 与 \\ 不提前闭合字面量，内部 ? 保留、% 转义。
+        s_escape = r"SELECT E'it\'s ? % \\', e'x\'?' WHERE c = ?"
+        self.assertEqual(
+            db_backend._translate_sql(s_escape),
+            r"SELECT E'it\'s ? %% \\', e'x\'?' WHERE c = %s",
+        )
+        # 4. JSONB ?| 与 ?& 运算符不被误转为 %s。
+        s_jsonb = "SELECT 1 FROM t WHERE doc ?| ? AND doc ?& ? AND k = ?"
+        self.assertEqual(
+            db_backend._translate_sql(s_jsonb),
+            "SELECT 1 FROM t WHERE doc ?| %s AND doc ?& %s AND k = %s",
+        )
+
+    def test_fix5_pg_connection_tx_inerror_savepoint_and_semicolon_begin(self):
+        from psycopg.pq import TransactionStatus
+        import psycopg
+
+        class _TxInfo:
+            def __init__(self):
+                self.transaction_status = TransactionStatus.IDLE
+
+        class _TxCur:
+            def __init__(self, conn):
+                self._conn = conn
+                self.description = None
+                self.rowcount = 0
+                self._rows = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def execute(self, sql, params=None):
+                s = sql.strip()
+                u = s.upper()
+                self._conn.sqls.append(s)
+                if u == "BEGIN":
+                    self._conn.info.transaction_status = TransactionStatus.INTRANS
+                elif u in ("COMMIT", "ROLLBACK"):
+                    self._conn.info.transaction_status = TransactionStatus.IDLE
+                elif u.startswith("SAVEPOINT "):
+                    if self._conn.fail_savepoint:
+                        raise psycopg.OperationalError("savepoint failed")
+                    self._conn.savepoints.append(s.split()[1])
+                elif u.startswith("ROLLBACK TO SAVEPOINT "):
+                    self._conn.info.transaction_status = TransactionStatus.INTRANS
+                elif u.startswith("RELEASE SAVEPOINT "):
+                    if self._conn.info.transaction_status == TransactionStatus.INERROR:
+                        raise psycopg.errors.InFailedSqlTransaction("aborted")
+                    if self._conn.savepoints:
+                        self._conn.savepoints.pop()
+                elif u.startswith("SET SEARCH_PATH TO "):
+                    self._conn.sp = tuple(x.strip() for x in s[len("SET search_path TO "):].split(","))
+                elif u == "SELECT CURRENT_SCHEMA()":
+                    self.description = (type("Col", (), {"name": "current_schema"})(),)
+                    self._rows = [(self._conn.sp[0],)]
+                elif "BOOM" in u:
+                    self._conn.info.transaction_status = TransactionStatus.INERROR
+                    raise psycopg.ProgrammingError("boom")
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+            def close(self):
+                pass
+
+        class _TxRaw:
+            def __init__(self):
+                self.closed = False
+                self.broken = False
+                self.fail_savepoint = False
+                self.info = _TxInfo()
+                self.sp = ("public",)
+                self.sqls: list[str] = []
+                self.savepoints: list[str] = []
+
+            def cursor(self):
+                return _TxCur(self)
+
+            def close(self):
+                self.closed = True
+
+        raw = _TxRaw()
+        conn = db_backend.PgConnection("postgresql://u:p@127.0.0.1:5432/d", search_path=("public",), _raw_conn=raw)
+        try:
+            # 1. BEGIN; / ROLLBACK; 带分号正确跟踪事务与恢复 search_path。
+            conn.execute("BEGIN;")
+            self.assertTrue(conn._manual_begin)
+            conn.set_search_path("user_1", "public")
+            self.assertEqual(conn.search_path, ("user_1", "public"))
+            conn.execute("ROLLBACK;")
+            self.assertFalse(conn._manual_begin)
+            self.assertEqual(conn.search_path, ("public",))
+
+            # 2. 内部 SQL 失败进入 INERROR 且异常被业务吞掉时，__exit__ 显式 ROLLBACK 并恢复 search_path。
+            with conn:
+                conn.set_search_path("user_2", "public")
+                try:
+                    conn.execute("SELECT BOOM")
+                except psycopg.ProgrammingError:
+                    pass
+            self.assertEqual(raw.sqls[-1], "ROLLBACK")
+            self.assertEqual(conn.search_path, ("public",))
+            self.assertEqual(conn._tx_depth, 0)
+            self.assertEqual(conn._tx_search_paths, [])
+
+            # 3. SAVEPOINT 失败时不污染 _tx_depth 与 _tx_search_paths；嵌套 INERROR 时执行 ROLLBACK TO SAVEPOINT 并恢复 search_path。
+            with conn:
+                conn.set_search_path("user_1", "public")
+                raw.fail_savepoint = True
+                with self.assertRaises(psycopg.OperationalError):
+                    with conn:
+                        pass
+                raw.fail_savepoint = False
+                self.assertEqual(conn._tx_depth, 1)
+                self.assertEqual(len(conn._tx_search_paths), 1)
+                with conn:
+                    conn.set_search_path("user_3", "public")
+                    try:
+                        conn.execute("SELECT BOOM")
+                    except psycopg.ProgrammingError:
+                        pass
+                self.assertEqual(conn.search_path, ("user_1", "public"))
+                self.assertIn("ROLLBACK TO SAVEPOINT guanshi_sp_2", raw.sqls)
+            self.assertEqual(conn.search_path, ("user_1", "public"))
+        finally:
+            conn.close()
+
     def test_pg_row_supports_index_name_unpack_and_dict(self):
         row = db_backend.PgRow(("id", "blob", "name"), (7, memoryview(b"abc"), "观市"))
         self.assertEqual(row[0], 7)
@@ -983,6 +1126,57 @@ class TestAuthHttpFlowSqlite(unittest.TestCase):
         )
         self.assertEqual(st_new_pw, 200)
 
+    def test_fix5_integrity_error_sanitized_409_and_backfill_dates_cap(self):
+        st, _, cookies, data = _http(
+            self.port,
+            "POST",
+            "/api/auth/login",
+            body={"email": "admin@example.com", "password": "AdminPassword!123"},
+        )
+        self.assertEqual(st, 200)
+        cookie = _cookie_pair(cookies)
+        csrf = data["csrf_token"]
+        headers = {"Cookie": cookie, "X-CSRF-Token": csrf}
+
+        # 1. IntegrityError 返回脱敏 409，绝不向客户端暴露表名/约束名/行详情，同时写入服务端日志。
+        pg_leak = sqlite3.IntegrityError(
+            'duplicate key value violates unique constraint "user_1_v2_orders_pkey" DETAIL: Key (id)=(99) already exists.'
+        )
+        with (
+            patch.object(live_http, "dispatch", side_effect=pg_leak),
+            self.assertLogs("guanshi.http", level="WARNING") as logs,
+        ):
+            st_409, _, _, body_409 = _http(
+                self.port, "POST", "/api/v2/watchlist", body={"code": "sh.600519"}, headers=headers
+            )
+        self.assertEqual(st_409, 409)
+        self.assertEqual(body_409, {"error": "数据状态冲突，请刷新后重试"})
+        self.assertNotIn("user_1_v2_orders_pkey", json.dumps(body_409, ensure_ascii=False))
+        self.assertTrue(any("user_1_v2_orders_pkey" in rec for rec in logs.output))
+
+        # 2. backfill 与 freeze(provenance=backfill) 超过 30 个 snapshot_dates 必须返回 400。
+        too_many_dates = [f"2026-10-{d:02d}" for d in range(1, 32)]
+        with patch.object(workbench_v2, "backfill_closing_candidates", side_effect=AssertionError("超限不应调用回填")):
+            st_bf, _, _, body_bf = _http(
+                self.port,
+                "POST",
+                "/api/v2/candidates/backfill",
+                body={"snapshot_dates": too_many_dates},
+                headers=headers,
+            )
+            self.assertEqual(st_bf, 400)
+            self.assertIn("30", body_bf["error"])
+
+            st_fr, _, _, body_fr = _http(
+                self.port,
+                "POST",
+                "/api/v2/candidates/freeze",
+                body={"provenance": "backfill", "snapshot_dates": too_many_dates},
+                headers=headers,
+            )
+            self.assertEqual(st_fr, 400)
+            self.assertIn("30", body_fr["error"])
+
 
 
 def _reset_pg_test_db(dsn: str) -> None:
@@ -1533,6 +1727,54 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                 self.assertEqual(aa_bt["data_source"], "research_pg")
                 self.assertTrue(aa_bt["industry_cap_historical_covered"])
                 self.assertGreater(aa_bt["industry_cap_applied_count"], 0)
+
+    def test_fix5_pg15_inerror_search_path_sync_and_no_nested_connect(self) -> None:
+        """实库验证 PG15 INERROR 自动回滚恢复 search_path、BEGIN; 分号识别及 llm_provider 复用主连接。"""
+        import psycopg
+
+        with closing(app.connect(self.dsn)) as db:
+            owner = auth_service.ensure_admin_user(
+                db, email="fix5@example.invalid", password="Fix5Password!123", display_name="Fix5管理员"
+            )
+        with closing(app.connect(self.dsn)) as conn:
+            # 1. BEGIN; / ROLLBACK; 正确识别并恢复 search_path。
+            conn.execute("BEGIN;")
+            self.assertTrue(conn.in_transaction)
+            conn.set_search_path(owner["schema_name"], "public")
+            conn.execute("ROLLBACK;")
+            self.assertFalse(conn.in_transaction)
+            self.assertEqual(conn.search_path, ("public",))
+
+            # 2. with conn 内部触发 SQL 报错进入 INERROR 后被捕获，退出时显式 ROLLBACK 并恢复 search_path。
+            with conn:
+                conn.set_search_path(owner["schema_name"], "public")
+                try:
+                    conn.execute("SELECT * FROM nonexistent_table_fix5_check")
+                except psycopg.Error:
+                    pass
+            self.assertEqual(conn.search_path, ("public",))
+            actual = conn.execute("SELECT current_schema()").fetchone()[0]
+            self.assertEqual(actual, "public")
+
+        # 3. 持有租户连接时读写 llm_provider 配置不触发嵌套 db_backend.connect()。
+        with closing(app.connect(self.dsn, user_schema=owner["schema_name"])) as udb:
+            with patch.object(db_backend, "connect", side_effect=AssertionError("禁止嵌套借用 PG 连接")):
+                cfg_target = llm_provider.db_config_path(udb)
+                saved = llm_provider.upsert_provider(
+                    cfg_target,
+                    {
+                        "id": "pg15-reuse",
+                        "label": "PG15 Reuse",
+                        "type": "openai_compat",
+                        "model": "deepseek-chat",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "api_key": "sk-pg15-reuse-12345678",
+                        "activate": True,
+                    },
+                    db=udb,
+                )
+                self.assertEqual(saved["active_id"], "pg15-reuse")
+                self.assertEqual(llm_provider.public_config(cfg_target, db=udb)["active_id"], "pg15-reuse")
 
 
 if __name__ == "__main__":

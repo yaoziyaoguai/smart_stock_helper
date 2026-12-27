@@ -61,7 +61,10 @@ def summary(db, plan_ids: list[int], as_of: str | None) -> dict[int, dict]:
     where = 'retired_at IS NULL' if as_of is None else 'created_at <= ? AND (retired_at IS NULL OR retired_at > ?)'
     args = plan_ids if as_of is None else [*plan_ids, as_of, as_of]
     result = {}
-    for row in db.execute(f'SELECT * FROM v2_plan_reminders WHERE plan_id IN ({placeholders}) AND {where}', args):
+    for row in db.execute(
+        f'SELECT * FROM v2_plan_reminders WHERE plan_id IN ({placeholders}) AND {where} ORDER BY version ASC',
+        args,
+    ):
         status = row['status']
         if as_of is not None and row['observed_at'] is not None and row['observed_at'] > as_of:
             status = 'active'
@@ -69,6 +72,20 @@ def summary(db, plan_ids: list[int], as_of: str | None) -> dict[int, dict]:
                                       rule_status=status, trigger_price=row['trigger_price'], stop_price=row['stop_price'],
                                       owner=row['owner'], created_at=row['created_at'])
     return result
+
+
+def owners(db, plan_ids: list[int]) -> dict[int, str]:
+    """查询计划在 v2_plan_reminders 中的真实归属（不限版本或时点），供历史回看严格隔离跨用户计划。"""
+    if not plan_ids:
+        return {}
+    placeholders = ','.join('?' for _ in plan_ids)
+    return {
+        int(row['plan_id']): str(row['owner'])
+        for row in db.execute(
+            f'SELECT plan_id, owner FROM v2_plan_reminders WHERE plan_id IN ({placeholders}) ORDER BY version ASC',
+            plan_ids,
+        )
+    }
 
 
 def _current(db, plan_id):

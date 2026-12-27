@@ -28,6 +28,7 @@ class TenantWorkspaceError(RuntimeError):
 
 _USER_SCHEMA_RE = re.compile(r"^user_[0-9]+$")
 _VALID_SCHEMA_RE = re.compile(r"^(?:public|research|user_[0-9]+)$")
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
 # PostgreSQL 进程间咨询锁键，替代本地文件 flock，避免容器间或非文件目标冲突。
 COLLECT_LOCK_KEY = 71829001
@@ -101,7 +102,7 @@ def validate_schema_name(name: str, *, user_only: bool = False) -> str:
 
 @functools.lru_cache(maxsize=2048)
 def _translate_sql(sql: str) -> str:
-    """将 SQLite 风格的 ? 参数占位符转换为 psycopg 的 %s，并转义字面量百分号，跳过引号与注释。
+    """将 SQLite 风格的 ? 参数占位符转换为 psycopg 的 %s，并转义字面量百分号，跳过引号、美元引用与注释。
 
     性能优化：应用内 SQL 均为静态模板字符串，结合无占位符 O(1) 快速通道与 LRU 缓存将重复词法扫描降为 ~35ns C 字典命中。
     """
@@ -109,9 +110,11 @@ def _translate_sql(sql: str) -> str:
         return sql
     out: list[str] = []
     in_single = False
+    in_escape_single = False
     in_double = False
     in_line_comment = False
-    in_block_comment = False
+    block_comment_depth = 0
+    dollar_tag: str | None = None
     i = 0
     n = len(sql)
     while i < n:
@@ -123,46 +126,117 @@ def _translate_sql(sql: str) -> str:
                 in_line_comment = False
             i += 1
             continue
-        if in_block_comment:
+        if block_comment_depth > 0:
+            if ch == "/" and nxt == "*":
+                out.append("/*")
+                block_comment_depth += 1
+                i += 2
+                continue
             if ch == "*" and nxt == "/":
                 out.append("*/")
-                in_block_comment = False
+                block_comment_depth -= 1
                 i += 2
                 continue
             out.append("%%" if ch == "%" else ch)
             i += 1
             continue
-        if not in_single and not in_double:
-            if ch == "-" and nxt == "-":
-                out.append("--")
-                in_line_comment = True
-                i += 2
+        if dollar_tag is not None:
+            if sql.startswith(dollar_tag, i):
+                out.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
                 continue
-            if ch == "/" and nxt == "*":
-                out.append("/*")
-                in_block_comment = True
-                i += 2
+            out.append("%%" if ch == "%" else ch)
+            i += 1
+            continue
+        if in_single:
+            if in_escape_single and ch == "\\":
+                if i + 1 < n:
+                    out.append("\\")
+                    out.append("%%" if nxt == "%" else nxt)
+                    i += 2
+                else:
+                    out.append("\\")
+                    i += 1
                 continue
-        if ch == "'" and not in_double:
-            out.append(ch)
-            if in_single and nxt == "'":
+            if ch == "'":
                 out.append("'")
-                i += 2
+                if nxt == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_single = False
+                in_escape_single = False
+                i += 1
                 continue
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            out.append(ch)
-            if in_double and nxt == '"':
+            out.append("%%" if ch == "%" else ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
                 out.append('"')
+                if nxt == '"':
+                    out.append('"')
+                    i += 2
+                    continue
+                in_double = False
+                i += 1
+                continue
+            out.append("%%" if ch == "%" else ch)
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            out.append("--")
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            out.append("/*")
+            block_comment_depth = 1
+            i += 2
+            continue
+        if ch == "$":
+            m = _DOLLAR_TAG_RE.match(sql, i)
+            if m is not None:
+                tag = m.group(0)
+                out.append(tag)
+                dollar_tag = tag
+                i += len(tag)
+                continue
+        if ch in ("E", "e") and nxt == "'":
+            prev = sql[i - 1] if i > 0 else ""
+            if not (prev.isalnum() or prev in ("_", "$")):
+                out.append(ch)
+                out.append("'")
+                in_single = True
+                in_escape_single = True
                 i += 2
                 continue
-            in_double = not in_double
-        elif ch == "%":
+        if ch == "'":
+            out.append("'")
+            in_single = True
+            in_escape_single = False
+            i += 1
+            continue
+        if ch == '"':
+            out.append('"')
+            in_double = True
+            i += 1
+            continue
+        if ch == "%":
             out.append("%%")
-        elif ch == "?" and not in_single and not in_double:
+            i += 1
+            continue
+        if ch == "?":
+            if nxt in ("|", "&"):
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
             out.append("%s")
-        else:
-            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
         i += 1
     return "".join(out)
 
@@ -393,6 +467,8 @@ class _PgConnectionPool:
 
 
 _PG_POOL = _PgConnectionPool(max_idle=12, max_active=40)
+# 研究库只读连接使用独立有界槽位，避免同线程持有主池槽位时再争抢 _PG_POOL._sem 引发嵌套借连自死锁。
+_PG_RESEARCH_SLOTS = _PgConnectionPool(max_idle=0, max_active=16)
 
 
 def clear_pg_pool(dsn: str | None = None) -> None:
@@ -501,8 +577,8 @@ class PgConnection:
         no_params = params is None or (isinstance(params, (tuple, list)) and len(params) == 0)
         if no_params:
             stripped = sql.strip()
-            if len(stripped) <= 16:
-                upper = stripped.upper()
+            if len(stripped) <= 32:
+                upper = stripped.rstrip(";").strip().upper()
                 if upper in {"BEGIN", "BEGIN IMMEDIATE", "BEGIN DEFERRED", "BEGIN EXCLUSIVE"}:
                     if not self._manual_begin and self._tx_depth == 0:
                         cur = self._conn.cursor()
@@ -513,10 +589,17 @@ class PgConnection:
                     return PgCursor(None)
                 if upper == "COMMIT":
                     if self._manual_begin:
+                        aborted = (
+                            not self._conn.closed
+                            and not self._conn.broken
+                            and self._conn.info.transaction_status == TransactionStatus.INERROR
+                        )
                         cur = self._conn.cursor()
-                        cur.execute("COMMIT")
+                        cur.execute("ROLLBACK" if aborted else "COMMIT")
                         self._manual_begin = False
                         self._local_search_path = None
+                        if aborted and self._manual_saved_search_path is not None:
+                            self._search_path = self._manual_saved_search_path
                         self._manual_saved_search_path = None
                         return PgCursor(cur)
                     return PgCursor(None)
@@ -548,7 +631,7 @@ class PgConnection:
         return PgCursor(cur)
 
     def __enter__(self) -> "PgConnection":
-        self._tx_search_paths.append((self._search_path, self._local_search_path))
+        saved = (self._search_path, self._local_search_path)
         if self._tx_depth == 0 and not self._manual_begin:
             with self._conn.cursor() as cur:
                 cur.execute("BEGIN")
@@ -556,6 +639,7 @@ class PgConnection:
             sp = f"guanshi_sp_{self._tx_depth + 1}"
             with self._conn.cursor() as cur:
                 cur.execute(f"SAVEPOINT {sp}")
+        self._tx_search_paths.append(saved)
         self._tx_depth += 1
         return self
 
@@ -564,16 +648,24 @@ class PgConnection:
             return
         self._tx_depth -= 1
         saved_sp, saved_local = self._tx_search_paths.pop() if self._tx_search_paths else (self._search_path, None)
+        raw = getattr(self, "_conn", None)
+        aborted = (
+            raw is not None
+            and not raw.closed
+            and not raw.broken
+            and raw.info.transaction_status == TransactionStatus.INERROR
+        )
+        should_rollback = exc_type is not None or aborted
         if self._tx_depth == 0 and not self._manual_begin:
             self._local_search_path = None
-            if exc_type is not None:
+            if should_rollback:
                 self._search_path = saved_sp
             with self._conn.cursor() as cur:
-                cur.execute("ROLLBACK" if exc_type is not None else "COMMIT")
+                cur.execute("ROLLBACK" if should_rollback else "COMMIT")
         else:
             sp = f"guanshi_sp_{self._tx_depth + 1}"
             with self._conn.cursor() as cur:
-                if exc_type is not None:
+                if should_rollback:
                     self._search_path = saved_sp
                     self._local_search_path = saved_local
                     cur.execute(f"ROLLBACK TO SAVEPOINT {sp}")
@@ -659,10 +751,10 @@ def connect(target, *, user_schema: str | None = None, research: bool = False):
     if is_postgres_target(target):
         dsn = dsn_for(target)
         if research:
-            # 研究库只读连接直连直关（不回池污染常规事务连接），但仍受全局有界槽位并发控制。
-            _PG_POOL.acquire_slot()
+            # 研究库只读连接直连直关（不回池污染常规事务连接），使用独立有界槽位控制并发，防止嵌套借连自死锁。
+            _PG_RESEARCH_SLOTS.acquire_slot()
             return PgConnection(
-                dsn, search_path=("research",), _pool=None, _slot_pool=_PG_POOL, _owns_slot=True
+                dsn, search_path=("research",), _pool=None, _slot_pool=_PG_RESEARCH_SLOTS, _owns_slot=True
             )
         schemas = (
             (validate_schema_name(user_schema, user_only=True), "public")

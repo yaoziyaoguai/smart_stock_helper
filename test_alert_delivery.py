@@ -162,3 +162,45 @@ class Delivery(unittest.TestCase):
                 w.evaluate_price_alerts(db, self.feed.quotes, feed=self.feed)
             self.assertEqual(db.execute('SELECT status FROM v2_alert_logs').fetchone()[0], 'queued')
             self.assertEqual(db.execute('SELECT status FROM v2_price_alerts').fetchone()[0], 'triggered')
+
+    def test_enqueue_conflict_retries_with_hash_key_on_different_event_or_target(self):
+        import alert_delivery
+        import hashlib
+        with tempfile.TemporaryDirectory() as home, closing(guanshi.connect(Path(home) / 'conflict.db')) as db:
+            w.save_alert_settings(db, CFG, feed=self.feed)
+            stamp = '2026-12-09 10:00:00'
+            with db_backend.transaction(db):
+                first_key = alert_delivery.enqueue(db, 'order_fill', 'shared-1', stamp)
+            self.assertEqual(first_key, 'shared-1')
+            # 模拟并发竞态：首次 SELECT 未见已有行，直接撞 ON CONFLICT DO NOTHING，应回查并以组合哈希键重试入队。
+            orig_execute = db.execute
+            saw_first_select = False
+
+            class _RaceProxy:
+                def execute(self, sql, params=()):
+                    nonlocal saw_first_select
+                    if not saw_first_select and 'SELECT event_key,target_hash FROM v2_alert_logs' in sql:
+                        saw_first_select = True
+                        return orig_execute('SELECT event_key,target_hash FROM v2_alert_logs WHERE 1=0')
+                    return orig_execute(sql, params)
+
+            with db_backend.transaction(db):
+                retry_key = alert_delivery.enqueue(_RaceProxy(), 'cond_trigger', 'shared-1', stamp)
+            settings = db.execute('SELECT * FROM v2_alert_settings WHERE id=1').fetchone()
+            expected = hashlib.sha256(f"v1:cond_trigger:shared-1:{alert_delivery._target(settings)}".encode()).hexdigest()
+            self.assertEqual(retry_key, expected)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM v2_alert_logs').fetchone()[0], 2)
+
+    def test_due_expires_stale_backlog_without_starving_fresh_tail(self):
+        import alert_delivery
+        with tempfile.TemporaryDirectory() as home, closing(guanshi.connect(Path(home) / 'starve.db')) as db:
+            w.save_alert_settings(db, CFG, feed=self.feed)
+            with db_backend.transaction(db):
+                for i in range(105):
+                    alert_delivery.enqueue(db, 'order_fill', f'old-{i}', '2026-12-09 09:00:00')
+                for i in range(2):
+                    alert_delivery.enqueue(db, 'order_fill', f'fresh-{i}', '2026-12-09 10:00:00')
+            keys = alert_delivery.due(db, '2026-12-09 10:05:00')
+            self.assertEqual(keys, ['fresh-0', 'fresh-1'])
+            expired_cnt = db.execute("SELECT COUNT(*) FROM v2_alert_logs WHERE status='expired'").fetchone()[0]
+            self.assertEqual(expired_cnt, 105)

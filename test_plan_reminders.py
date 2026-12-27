@@ -228,6 +228,23 @@ class PlanRules(unittest.TestCase):
             self.assertEqual(admin.execute('SELECT count(*) FROM user_5203.v2_action_events').fetchone()[0], 0)
             self.assertEqual(admin.execute('SELECT count(*) FROM user_5202.v2_orders').fetchone()[0], 0)
 
+    def test_owners_lookup_preserves_non_local_owner_across_as_of_boundary(self):
+        import plan_reminders
+        saved = w.save_trade_plan(
+            self.db,
+            dict(code=CODE, target_date=DAY, direction='watch', trigger_price=1560, notify_on_hit=True),
+            feed=self.feed,
+            owner='member_a',
+        )
+        pid = saved['plan_id']
+        # as_of 早于计划提醒创建时刻时 summary 返回空，但 owners 仍精确返回 member_a，绝不误归 local。
+        self.assertEqual(plan_reminders.summary(self.db, [pid], '2026-12-08 23:59:59'), {})
+        self.assertEqual(plan_reminders.owners(self.db, [pid]), {pid: 'member_a'})
+        with db_backend.transaction(self.db):
+            self.db.execute("UPDATE v2_plan_reminders SET retired_at = '2026-12-09 21:00:00' WHERE plan_id = ?", (pid,))
+        self.assertEqual(plan_reminders.summary(self.db, [pid], '2026-12-09 23:59:59'), {})
+        self.assertEqual(plan_reminders.owners(self.db, [pid]), {pid: 'member_a'})
+
     def ledger(self):
         return {name: [tuple(r) for r in self.db.execute('SELECT * FROM v2_' + name)]
                 for name in ('orders', 'positions', 'account', 'equity_curve', 'quant_bots', 'quant_orders')}

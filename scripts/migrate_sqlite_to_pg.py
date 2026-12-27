@@ -119,7 +119,7 @@ UPSERT_SEED_TABLES = frozenset({"auto_ledgers", "manual_account", "v2_account", 
 
 V2_ACCOUNT_TABLES = (
     "v2_account", "v2_positions", "v2_position_events", "v2_orders", "v2_equity_curve",
-    "v2_trade_plans", "v2_conditional_orders",
+    "v2_trade_plans", "v2_conditional_orders", "v2_plan_reminders",
 )
 
 SERIAL_TABLES: dict[str, tuple[str, ...]] = {
@@ -243,11 +243,6 @@ def _copy_table(
     if not rows:
         return 0
 
-    if table == "span":
-        existing = dst.execute(f"SELECT COUNT(*) FROM {schema}.span").fetchone()[0]
-        if existing > 0:
-            return len(rows)
-
     placeholders = ", ".join("?" for _ in eff_cols)
     if conflict_cols is None:
         sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders})"
@@ -256,10 +251,29 @@ def _copy_table(
         updates = ", ".join(f"{_quote_col(c)} = excluded.{_quote_col(c)}" for c in eff_cols if c not in pk_set)
         sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders}) ON CONFLICT({conflict_cols}) DO UPDATE SET {updates}"
     else:
-        sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders}) ON CONFLICT({conflict_cols}) DO NOTHING"
+        # 不指定目标列以同时覆盖主键与全部二级 UNIQUE 约束，避免跨库重跑触发唯一键异常。
+        sql = f"INSERT INTO {schema}.{table}({col_sql}) VALUES({placeholders}) ON CONFLICT DO NOTHING"
 
     dst.executemany(sql, rows)
     return len(rows)
+
+
+def _check_copied_row_count(
+    schema: str,
+    table: str,
+    *,
+    before_count: int,
+    source_count: int,
+    after_count: int,
+    allow_conflict_skip: bool,
+) -> None:
+    if after_count < before_count:
+        raise RuntimeError(f"表 {schema}.{table} 迁移后行数异常回退：{after_count} < {before_count}")
+    if after_count >= source_count:
+        return
+    if allow_conflict_skip and before_count > 0 and after_count > 0:
+        return
+    raise RuntimeError(f"表 {schema}.{table} 迁移行数不足：{after_count} < {source_count}")
 
 
 def _reset_sequence(dst: db_backend.PgConnection, schema: str, table: str) -> None:
@@ -268,40 +282,6 @@ def _reset_sequence(dst: db_backend.PgConnection, schema: str, table: str) -> No
         dst.execute(f"SELECT setval(pg_get_serial_sequence('{schema}.{table}', 'id'), 1, false)")
     else:
         dst.execute(f"SELECT setval(pg_get_serial_sequence('{schema}.{table}', 'id'), ?, true)", (int(max_id),))
-
-
-def _copy_research_bars(src: sqlite3.Connection, dst: db_backend.PgConnection) -> int:
-    if not _sqlite_has_table(src, "bars"):
-        return 0
-    cols = research_history.COLUMNS
-    col_sql = ", ".join(cols)
-    src_sig = src.execute("SELECT COUNT(*), MIN(date), MAX(date) FROM bars").fetchone()
-    src_count = int(src_sig[0])
-    if src_count == 0:
-        return 0
-    dst_sig = dst.execute("SELECT COUNT(*), MIN(date), MAX(date) FROM research.bars").fetchone()
-    dst_count = int(dst_sig[0])
-    if dst_count == 0:
-        # 首次空表迁入走 PostgreSQL COPY 流式写入，32 万行可在数秒内完成。
-        with dst._conn.cursor() as cur:
-            with cur.copy(f"COPY research.bars({col_sql}) FROM STDIN") as copy:
-                for row in src.execute(f"SELECT {col_sql} FROM bars"):
-                    copy.write_row(tuple(row))
-        return src_count
-    if dst_count == src_count and dst_sig[1] == src_sig[1] and dst_sig[2] == src_sig[2]:
-        return src_count
-
-    placeholders = ", ".join("?" for _ in cols)
-    sql = f"INSERT INTO research.bars({col_sql}) VALUES({placeholders}) ON CONFLICT(date, code) DO NOTHING"
-    batch: list[tuple] = []
-    for row in src.execute(f"SELECT {col_sql} FROM bars"):
-        batch.append(tuple(row))
-        if len(batch) >= 5000:
-            dst.executemany(sql, batch)
-            batch.clear()
-    if batch:
-        dst.executemany(sql, batch)
-    return src_count
 
 
 def migrate(
@@ -346,10 +326,17 @@ def migrate(
             with closing(sqlite3.connect(personal_db.as_uri() + "?mode=ro", uri=True)) as src:
                 with db_backend.transaction(pg):
                     for table, cols, conflict in PUBLIC_SHARED_TABLES:
+                        before_count = int(pg.execute(f"SELECT COUNT(*) FROM public.{table}").fetchone()[0])
                         count = _copy_table(src, pg, schema="public", table=table, columns=cols, conflict_cols=conflict)
                         pg_count = int(pg.execute(f"SELECT COUNT(*) FROM public.{table}").fetchone()[0])
-                        if pg_count < count:
-                            raise RuntimeError(f"表 public.{table} 迁移行数不足：{pg_count} < {count}")
+                        _check_copied_row_count(
+                            "public",
+                            table,
+                            before_count=before_count,
+                            source_count=count,
+                            after_count=pg_count,
+                            allow_conflict_skip=(conflict is not None and table not in UPSERT_SEED_TABLES),
+                        )
                         report["public"][table] = pg_count
                     for seq_table in SERIAL_TABLES["public"]:
                         _reset_sequence(pg, "public", seq_table)
@@ -365,10 +352,17 @@ def migrate(
                                 OR EXISTS (SELECT 1 FROM {target_schema}.v2_orders)
                                 OR EXISTS (SELECT 1 FROM {target_schema}.v2_positions)
                                 OR EXISTS (SELECT 1 FROM {target_schema}.v2_position_events)
-                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_corp_actions_applied WHERE scope_key = 'manual')
+                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_equity_curve)
+                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_trade_plans)
+                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_conditional_orders)
+                                OR EXISTS (SELECT 1 FROM {target_schema}.v2_plan_reminders)
+                                OR EXISTS (
+                                    SELECT 1 FROM {target_schema}.v2_corp_actions_applied
+                                    WHERE scope_key IN ('manual', 'manual_cond') OR scope_key LIKE 'manual:topup:%'
+                                )
                             )
                         """).fetchone()
-                        # 现金、库存、成交与入账记录来自同一份快照，整组保留已使用的目标账本。
+                        # 现金、库存、成交、计划、提醒与入账记录来自同一份快照，整组保留已使用的目标账本。
                         if existing is not None:
                             preserved_tables = V2_ACCOUNT_TABLES
                             report["v2_account_ledger"] = "target_preserved"
@@ -377,14 +371,21 @@ def migrate(
                     quant_ids: dict[str, dict[int, int]] = {}
                     personal_tables = sorted(PERSONAL_TABLES, key=lambda spec: spec[0] == "v2_corp_actions_applied")
                     for table, cols, conflict in personal_tables:
+                        before_count = int(pg.execute(f"SELECT COUNT(*) FROM {target_schema}.{table}").fetchone()[0])
                         count = 0
                         if table not in preserved_tables:
                             count = _copy_table(src, pg, schema=target_schema, table=table, columns=cols,
                                                 conflict_cols=conflict, quant_ids=quant_ids,
                                                 preserve_manual_actions=bool(preserved_tables))
                         pg_count = int(pg.execute(f"SELECT COUNT(*) FROM {target_schema}.{table}").fetchone()[0])
-                        if pg_count < count:
-                            raise RuntimeError(f"表 {target_schema}.{table} 迁移行数不足：{pg_count} < {count}")
+                        _check_copied_row_count(
+                            target_schema,
+                            table,
+                            before_count=before_count,
+                            source_count=count,
+                            after_count=pg_count,
+                            allow_conflict_skip=(conflict is not None and table not in UPSERT_SEED_TABLES),
+                        )
                         report["personal"][table] = pg_count
                     for seq_table in SERIAL_TABLES["personal"]:
                         if seq_table not in preserved_tables:
@@ -399,43 +400,57 @@ def migrate(
                 report["llm_active_id"] = active_id
 
         if research_db is not None and research_db.is_file():
-            if replace_research:
+            db_backend.init_pg_research(pg)
+            sync_mode = "atomic_replace"
+            sync_res: dict | None = None
+            if not replace_research:
+                ro_uri = research_db.expanduser().resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(ro_uri, uri=True, timeout=30)) as rsrc:
+                    rsrc.row_factory = sqlite3.Row
+                    rsrc.execute("BEGIN")
+                    try:
+                        src_cov = research_history.coverage(rsrc)
+                    finally:
+                        rsrc.rollback()
+                if src_cov.get("status") != "ready":
+                    raise ValueError("源 SQLite 研究库尚未就绪，拒绝迁移至 PostgreSQL")
+                dst_span = int(pg.execute("SELECT COUNT(*) FROM research.span").fetchone()[0])
+                dst_bars = int(pg.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
+                if dst_span > 0 or dst_bars > 0:
+                    with closing(research_history.open_research(pg_target)) as pg_res:
+                        dst_cov = research_history.coverage(pg_res)
+                        if (
+                            dst_cov.get("status") == "ready"
+                            and dst_cov.get("revision") == src_cov.get("revision")
+                            and dst_cov.get("rows") == src_cov.get("rows")
+                        ):
+                            try:
+                                verified = research_history._verify_research_sync(pg_res, src_cov)
+                            except RuntimeError:
+                                verified = None
+                            if verified is not None:
+                                sync_mode = "already_synced"
+                                sync_res = {
+                                    "status": verified["status"],
+                                    "start": verified.get("start"),
+                                    "end": verified.get("end"),
+                                    "rows": verified.get("rows"),
+                                    "revision": verified.get("revision"),
+                                    "core_etfs_ready": verified.get("core_etfs_ready"),
+                                    "industry_symbols": verified.get("industry_symbols"),
+                                    "financial_symbols": verified.get("financial_symbols"),
+                                    "financial_rows": verified.get("financial_rows"),
+                                    "has_zz500": verified.get("has_zz500"),
+                                    "zz500_weeks_done": verified.get("zz500_weeks_done"),
+                                }
+            if sync_res is None:
+                # 首次空库迁移、版本变更或目标校验不一致时均走咨询锁 + 单事务原子替换与指纹核验。
                 sync_res = research_history.sync_sqlite_research_to_pg(research_db, pg_target)
-                report["research_coverage"] = sync_res
-                report["research_sync_mode"] = "atomic_replace"
-            else:
-                db_backend.init_pg_research(pg)
-                with closing(sqlite3.connect(research_db.as_uri() + "?mode=ro", uri=True)) as rsrc:
-                    # 先在独立事务中迁入 bars，确保 build_state 仅在全部日线完整落库后才标记 ready。
-                    with db_backend.transaction(pg):
-                        bars_src = _copy_research_bars(rsrc, pg)
-                        bars_pg = int(pg.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
-                        if bars_pg < bars_src:
-                            raise RuntimeError(f"表 research.bars 迁移行数不足：{bars_pg} < {bars_src}")
-                        report["research"]["bars"] = bars_pg
-                        for table, cols, conflict in RESEARCH_TABLES:
-                            count = _copy_table(rsrc, pg, schema="research", table=table, columns=cols, conflict_cols=conflict)
-                            pg_count = int(pg.execute(f"SELECT COUNT(*) FROM research.{table}").fetchone()[0])
-                            if pg_count < count:
-                                raise RuntimeError(f"表 research.{table} 迁移行数不足：{pg_count} < {count}")
-                            report["research"][table] = pg_count
-                        for seq_table in SERIAL_TABLES["research"]:
-                            _reset_sequence(pg, "research", seq_table)
-
-                with closing(research_history.open_research(pg_target)) as pg_res:
-                    cov = research_history.coverage(pg_res)
-                    report["research_coverage"] = {
-                        "status": cov["status"],
-                        "start": cov.get("start"),
-                        "end": cov.get("end"),
-                        "rows": cov.get("rows"),
-                        "revision": cov.get("revision"),
-                        "core_etfs_ready": cov.get("core_etfs_ready"),
-                        "industry_symbols": cov.get("industry_symbols"),
-                        "financial_symbols": cov.get("financial_symbols"),
-                        "has_zz500": cov.get("has_zz500"),
-                        "zz500_weeks_done": cov.get("zz500_weeks_done"),
-                    }
+            report["research_coverage"] = sync_res
+            report["research_sync_mode"] = sync_mode
+            report["research"]["bars"] = int(pg.execute("SELECT COUNT(*) FROM research.bars").fetchone()[0])
+            for table, _cols, _conflict in RESEARCH_TABLES:
+                report["research"][table] = int(pg.execute(f"SELECT COUNT(*) FROM research.{table}").fetchone()[0])
 
     report["migrated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return report

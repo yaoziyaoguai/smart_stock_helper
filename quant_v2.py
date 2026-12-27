@@ -1515,10 +1515,10 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
     pct = pct_clean if pct_clean is not None else 0.0
     chg5 = _finite_or(item_get("chg_5d"))
     chg60 = _finite_or(item_get("chg_60d"))
-    vr_clean = _finite_or(item_get("volume_ratio"))
-    vr = vr_clean if (vr_clean is not None and vr_clean >= 0.0) else 1.0
-    tr_clean = _finite_or(item_get("turnover_rate"))
-    tr = tr_clean if (tr_clean is not None and tr_clean >= 0.0) else 1.5
+    vr_raw = _finite_or(item_get("volume_ratio"))
+    vr_clean = vr_raw if (vr_raw is not None and vr_raw >= 0.0) else None
+    tr_raw = _finite_or(item_get("turnover_rate"))
+    tr_clean = tr_raw if (tr_raw is not None and tr_raw >= 0.0) else None
     high_clean = _finite_or(item_get("high"))
     high_p = high_clean if (high_clean is not None and high_clean > 0.0) else price
     low_clean = _finite_or(item_get("low"))
@@ -1563,22 +1563,29 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
         trend = 50.0 + (-14.0 if t_pct < -14.0 else (16.0 if t_pct > 16.0 else t_pct))
     trend_score = _round(0.0 if trend < 0.0 else (100.0 if trend > 100.0 else trend))
 
-    # 2. 量价分
+    # 2. 量价分（缺失换手率或量比时不再编造默认数值加减分，严格保留合法 0.0）
     vol = 52.0
-    if pct >= 1.5 and vr >= 1.2:
+    if vr_clean is not None and vr_clean > 0.0 and pct >= 1.5 and vr_clean >= 1.2:
         vol += 20.0
-    elif -2.0 <= pct <= 0.8 and vr <= 0.85 and (chg60 is None or chg60 > 0.0):
+    elif (
+        vr_clean is not None
+        and vr_clean > 0.0
+        and -2.0 <= pct <= 0.8
+        and vr_clean <= 0.85
+        and (chg60 is None or chg60 > 0.0)
+    ):
         vol += 13.0
-    elif pct <= -2.5 and vr >= 1.3:
+    elif vr_clean is not None and vr_clean > 0.0 and pct <= -2.5 and vr_clean >= 1.3:
         vol -= 18.0
     elif pct > 0.0:
         vol += 6.0
     if high_p > low_p:
         vol += ((price - low_p) / (high_p - low_p) - 0.5) * 12.0
-    if 1.5 <= tr <= 12.0:
-        vol += 7.0
-    elif tr > 24.0:
-        vol -= 9.0
+    if tr_clean is not None and tr_clean >= 0.0:
+        if 1.5 <= tr_clean <= 12.0:
+            vol += 7.0
+        elif tr_clean > 24.0:
+            vol -= 9.0
     if is_trend_mode and price > 0.0 and high_p > low_p and (high_p - low_p) / price >= 0.075:
         vol -= 6.0
     volume_score = _round(0.0 if vol < 0.0 else (100.0 if vol > 100.0 else vol))
@@ -1598,7 +1605,13 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
                 mom -= 8.0
             elif chg5 > pool_overheat_chg5:
                 mom -= min(8.0, (chg5 - pool_overheat_chg5) * 0.7 + 2.0)
-            if chg60 is not None and chg60 >= 8.0 and -4.5 <= chg5 <= 1.5 and vr <= 0.92:
+            if (
+                chg60 is not None
+                and chg60 >= 8.0
+                and -4.5 <= chg5 <= 1.5
+                and vr_clean is not None
+                and 0.0 < vr_clean <= 0.92
+            ):
                 mom += 6.0
         else:
             mom = 50.0 + (-16.0 if m_pct < -16.0 else (18.0 if m_pct > 18.0 else m_pct))
@@ -1612,7 +1625,13 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
             )
             if chg5 > pool_overheat_chg5:
                 mom -= min(14.0, (chg5 - pool_overheat_chg5) * 1.0 + 4.0)
-            if chg60 is not None and chg60 >= 8.0 and -4.5 <= chg5 <= 1.5 and vr <= 0.92:
+            if (
+                chg60 is not None
+                and chg60 >= 8.0
+                and -4.5 <= chg5 <= 1.5
+                and vr_clean is not None
+                and 0.0 < vr_clean <= 0.92
+            ):
                 mom += 8.0
         else:
             mom = 50.0 + (-16.0 if m_pct < -16.0 else (18.0 if m_pct > 18.0 else m_pct))
@@ -1686,14 +1705,16 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
             "risk_reward": None,
         }
 
-    if chg5 is not None and chg5 >= 3.0 and vr >= 1.15:
-        highlight = f"近5日累涨 {chg5:+.2f}% 且量比 {vr:.2f}，波段资金活跃"
+    if chg5 is not None and chg5 >= 3.0 and vr_clean is not None and vr_clean >= 1.15:
+        highlight = f"近5日累涨 {chg5:+.2f}% 且量比 {vr_clean:.2f}，波段资金活跃"
     elif chg60 is not None and chg60 >= 8.0:
         highlight = f"近60日涨幅 {chg60:+.2f}%，中期上升趋势明确"
     elif bulls:
         highlight = bulls[0]
+    elif tr_clean is not None:
+        highlight = f"当日涨跌 {pct:+.2f}%，换手率 {tr_clean:.2f}%"
     else:
-        highlight = f"当日涨跌 {pct:+.2f}%，换手率 {tr:.2f}%"
+        highlight = f"当日涨跌 {pct:+.2f}%，换手率暂缺"
     if risks:
         risk_txt = risks[0]
     elif chg5 is not None and chg5 > pool_overheat_chg5:
@@ -1707,7 +1728,14 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
         setup_tag = "破位防守"
     elif chg5 is not None and chg5 > pool_overheat_chg5:
         setup_tag = "乖离过热"
-    elif chg60 is not None and chg60 >= 8.0 and chg5 is not None and -4.5 <= chg5 <= 1.5 and vr <= 0.92:
+    elif (
+        chg60 is not None
+        and chg60 >= 8.0
+        and chg5 is not None
+        and -4.5 <= chg5 <= 1.5
+        and vr_clean is not None
+        and 0.0 < vr_clean <= 0.92
+    ):
         setup_tag = "缩量回踩"
     elif chg5 is not None and chg5 <= -6.0 and pct >= -0.5:
         setup_tag = "超跌企稳"
@@ -1724,8 +1752,8 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
         "pct_change": _round(pct_clean, 2) if (pct_clean is not None and isfinite(pct_clean)) else None,
         "chg_5d": _round(chg5, 2) if chg5 is not None else None,
         "chg_60d": _round(chg60, 2) if chg60 is not None else None,
-        "turnover_rate": _round(tr, 2) if isfinite(tr) else None,
-        "volume_ratio": _round(vr, 2) if isfinite(vr) else None,
+        "turnover_rate": (0.0 if tr_clean == 0.0 else _round(tr_clean, 2)) if tr_clean is not None else None,
+        "volume_ratio": (0.0 if vr_clean == 0.0 else _round(vr_clean, 2)) if vr_clean is not None else None,
         "pe_dynamic": _round(pe_f, 2) if (pe_f is not None and isfinite(pe_f)) else None,
         "pb": _round(pb_f, 2) if (pb_f is not None and isfinite(pb_f)) else None,
         "roe": _round(roe_f, 2) if (roe_f is not None and isfinite(roe_f)) else None,

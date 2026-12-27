@@ -370,6 +370,82 @@ class TestPgConnectionPoolAndSchemaCache(unittest.TestCase):
                 cnt2 = db2.execute("SELECT COUNT(*) FROM v2_watchlist").fetchone()[0]
                 self.assertEqual(cnt2, 5)
 
+    def test_fix5_research_slot_isolation_and_deploy_hardening(self):
+        # 1. 主连接池槽位打满（max_active=1）时，同线程打开 research=True 连接走独立槽位不自死锁。
+        shared_state = {"schema_tables": {}, "seeded_schemas": set()}
+        tiny_main = db_backend._PgConnectionPool(max_idle=1, max_active=1)
+        tiny_research = db_backend._PgConnectionPool(max_idle=0, max_active=2)
+        with (
+            patch.object(db_backend, "_PG_POOL", tiny_main),
+            patch.object(db_backend, "_PG_RESEARCH_SLOTS", tiny_research),
+            patch.object(db_backend, "_connect_pg", side_effect=lambda _d: _FakePgRawConn(shared_state)),
+        ):
+            with closing(db_backend.connect(self.dsn, user_schema="user_1")) as main_db:
+                self.assertEqual(main_db.current_schema, "user_1")
+                with closing(db_backend.connect(self.dsn, research=True)) as res_db:
+                    self.assertEqual(res_db.current_schema, "research")
+                    self.assertIs(res_db._slot_pool, tiny_research)
+
+        # 2. HTTP /api/research/status 先释放主连接后再调用 live_research.status。
+        import live_research
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "rs.sqlite3"
+            guanshi.initialize(db_path)
+            port, stop = _start_test_server(db_path)
+            try:
+                active_conns: list[object] = []
+                orig_connect = guanshi.connect
+
+                class _TrackedConn:
+                    def __init__(self, inner):
+                        self._inner = inner
+                        self.closed = False
+
+                    def close(self):
+                        self.closed = True
+                        self._inner.close()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                def tracked_connect(target, *args, **kwargs):
+                    c = _TrackedConn(orig_connect(target, *args, **kwargs))
+                    active_conns.append(c)
+                    return c
+
+                def assert_main_closed(res_target):
+                    self.assertTrue(active_conns, "预期已打开过主连接")
+                    self.assertTrue(all(c.closed for c in active_conns), "查询研究库状态前必须先释放主连接")
+                    return {"status": "missing", "start": None, "end": None, "revision": None}
+
+                with (
+                    patch.object(guanshi, "connect", side_effect=tracked_connect),
+                    patch.object(live_research, "status", side_effect=assert_main_closed),
+                ):
+                    conn = HTTPConnection("127.0.0.1", port, timeout=10)
+                    try:
+                        conn.request("GET", "/api/research/status", headers={"Host": f"127.0.0.1:{port}"})
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read())
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(body["status"], "missing")
+                    finally:
+                        conn.close()
+            finally:
+                stop()
+
+        # 3. 核验 Nginx 固定域名 301 + keepalive_timeout 与 deploy-guanshi.sh 参数校验及 grep -Fvx。
+        root = Path(__file__).resolve().parent
+        nginx_conf = (root / "deploy" / "nginx-stock.wangjinkun333.me.conf").read_text(encoding="utf-8")
+        self.assertIn("keepalive_timeout 10s;", nginx_conf)
+        self.assertIn("return 301 https://stock.wangjinkun333.me$request_uri;", nginx_conf)
+        self.assertNotIn("https://$host$request_uri", nginx_conf)
+
+        deploy_sh = (root / "scripts" / "deploy-guanshi.sh").read_text(encoding="utf-8")
+        self.assertIn('[[ "$RELEASE_SHA" =~ ^[a-zA-Z0-9._-]+$ ]]', deploy_sh)
+        self.assertIn("grep -Fvx", deploy_sh)
+        self.assertNotIn("grep -Ev", deploy_sh)
+
 
 class TestHttpTransportAndStaticCache(unittest.TestCase):
     def setUp(self):

@@ -1396,3 +1396,265 @@ class HistoryTests(unittest.TestCase):
             with self.assertRaises(h.bs_source.DataUnavailable):
                 h._eastmoney_financial_page("http://example.invalid", "F10", "2026-09-30", 1)
             self.assertEqual(gj.call_count, 3)
+
+    def test_append_day_preclose_discontinuity_and_resumption_use_causal_factor(self):
+        """Fix-4 P1：_append_day 前收断层校验有限性并走 _step_causal_factor，复牌分支沿历史因子保留既有 scale 防伪跳变。"""
+        from unittest.mock import Mock
+        # 1. preclose 非有限值（nan）须由 bs_source._number 拦截
+        db_nan = sqlite3.connect(":memory:")
+        self.addCleanup(db_nan.close)
+        h._setup(db_nan)
+        db_nan.execute("INSERT INTO span VALUES('2024-12-12','2024-12-13','2024-12-12')")
+        db_nan.execute("INSERT INTO calendar VALUES('2024-12-13','2024-12-12','2024-12-09')")
+        db_nan.execute("INSERT INTO weeks VALUES('2024-12-09','2024-12-12','2024-12-09')")
+        db_nan.execute("INSERT INTO members VALUES('2024-12-09',?,'浦发银行')", (A,))
+        db_nan.execute("INSERT INTO symbols VALUES(?,1)", (A,))
+        db_nan.execute("INSERT INTO symbols VALUES(?,1)", (h.BENCHMARK,))
+        db_nan.execute(h.INSERT_BAR, ("2024-12-13", A, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1e6, 1.0, 1.0, 10.0, 1.0, 1, 0))
+        db_nan.execute(h.INSERT_BAR, ("2024-12-13", h.BENCHMARK, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.0, 1e6, 1.0, 1.0, 10.0, 1.0, 1, 0))
+
+        nan_row = dict(quote(A, "2024-12-16"), preclose="nan")
+        api_nan = Mock()
+        with (
+            patch.object(source, "_members", return_value=({A: "浦发银行"}, "2024-12-16")),
+            patch.object(source, "_market_update", return_value=({A: nan_row}, {})),
+        ):
+            with self.assertRaisesRegex(source.DataUnavailable, "非有限数值"):
+                h._append_day(db_nan, api_nan, "2024-12-16")
+
+        # 2. 前收断层 + 停牌复牌（既有非 1 scale 保留 & 伪跳变拦截）
+        code_disc = "sh.600001"
+        code_scale = "sh.600002"
+        code_jump = "sh.600003"
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        h._setup(db)
+        db.execute("INSERT INTO span VALUES('2024-12-12','2024-12-13','2024-12-12')")
+        db.execute("INSERT INTO calendar VALUES('2024-12-12','2024-12-11','2024-12-09')")
+        db.execute("INSERT INTO calendar VALUES('2024-12-13','2024-12-12','2024-12-09')")
+        db.execute("INSERT INTO weeks VALUES('2024-12-09','2024-12-12','2024-12-09')")
+        for code in (code_disc, code_scale, code_jump):
+            db.execute("INSERT INTO members VALUES('2024-12-09',?,?)", (code, code))
+            db.execute("INSERT INTO symbols VALUES(?,1)", (code,))
+        db.execute("INSERT INTO symbols VALUES(?,1)", (h.BENCHMARK,))
+        # code_disc 在 12-13 有报价（close=10.0, factor=1.0），12-16 preclose=9.90 触发断层复核且供应商错给 factor=5.0
+        db.execute(h.INSERT_BAR, ("2024-12-13", code_disc, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1e6, 1.0, 1.0, 10.0, 1.0, 1, 0))
+        # code_scale 在 12-12 有报价（close=10.0, factor=1.0，但供应商截至 12-12 为 2.0，即既有 scale=0.5），12-13 停牌无行，12-16 复牌无新除权
+        db.execute(h.INSERT_BAR, ("2024-12-12", code_scale, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1e6, 1.0, 1.0, 10.0, 1.0, 1, 0))
+        # code_jump 在 12-12 有报价（close=10.0, factor=1.0，供应商截至 12-12 为 1.0），12-13 停牌无行，12-16 复牌供应商错跳至 4.5 而 preclose=9.8
+        db.execute(h.INSERT_BAR, ("2024-12-12", code_jump, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1e6, 1.0, 1.0, 10.0, 1.0, 1, 0))
+        db.execute(h.INSERT_BAR, ("2024-12-13", h.BENCHMARK, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.0, 1e6, 1.0, 1.0, 10.0, 1.0, 1, 0))
+
+        events_map = {
+            code_disc: [dict(code=code_disc, dividOperateDate="2024-12-16", backAdjustFactor="5.0")],
+            code_scale: [dict(code=code_scale, dividOperateDate="2024-12-10", backAdjustFactor="2.0")],
+            code_jump: [dict(code=code_jump, dividOperateDate="2024-12-16", backAdjustFactor="4.5")],
+        }
+        daily_map = {
+            code_disc: dict(quote(code_disc, "2024-12-16"), close="10.0", preclose="9.9"),
+            code_scale: dict(quote(code_scale, "2024-12-16"), close="10.2", preclose="10.0"),
+            code_jump: dict(quote(code_jump, "2024-12-16"), close="9.9", preclose="9.8"),
+        }
+        etf_row = ("2024-12-16", h.BENCHMARK, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.0, 1e6, 1.0, 1.0, 10.0, 1.0, 1, 0)
+        api = Mock()
+        with (
+            patch.object(source, "_members", return_value=({c: c for c in (code_disc, code_scale, code_jump)}, "2024-12-16")),
+            patch.object(source, "_market_update", return_value=(daily_map, {})),
+            patch.object(source, "_events", side_effect=lambda _api, code, _end: events_map[code]),
+            patch.object(h, "_read_prices", return_value=[etf_row]),
+        ):
+            h._append_day(db, api, "2024-12-16")
+
+        got = dict(db.execute("SELECT code, back_adjust_factor FROM bars WHERE date='2024-12-16'").fetchall())
+        self.assertAlmostEqual(got[code_disc], round(1.0 * (10.0 / 9.9), 6), places=6)
+        self.assertAlmostEqual(got[code_scale], 1.0, places=6)
+        self.assertAlmostEqual(got[code_jump], round(1.0 * (10.0 / 9.8), 6), places=6)
+        note = db.execute("SELECT new_value FROM revision_notes WHERE code=? AND kind='preclose_discontinuity_recheck'", (code_disc,)).fetchone()
+        self.assertIsNotNone(note)
+        self.assertIn(f"factor={got[code_disc]}", note[0])
+
+    def test_migrate_sqlite_to_pg_research_idempotent_and_cross_version_atomic_replace(self):
+        """Fix-4 P0：replace_research=False 首次空库/跨版本均走原子替换，同版本校验一致才幂等跳过 already_synced。"""
+        from scripts import migrate_sqlite_to_pg
+        import db_backend
+        import auth_service
+
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        r_src = tmp_dir / "research_src.sqlite3"
+        r_dst = tmp_dir / "research_dst.sqlite3"
+
+        def _seed_r(path: Path, close_val: float):
+            with closing(sqlite3.connect(path)) as conn:
+                h._setup(conn)
+                with conn:
+                    conn.execute("DELETE FROM span")
+                    conn.execute("DELETE FROM bars")
+                    conn.execute("DELETE FROM calendar")
+                    conn.execute("DELETE FROM weeks")
+                    conn.execute("DELETE FROM members")
+                    conn.execute("DELETE FROM symbols")
+                    conn.execute("DELETE FROM securities")
+                    conn.execute("INSERT INTO span VALUES('2026-12-02','2026-12-03','2026-12-02')")
+                    conn.execute("INSERT INTO calendar VALUES('2026-12-02','2026-12-01','2026-11-30')")
+                    conn.execute("INSERT INTO calendar VALUES('2026-12-03','2026-12-02','2026-11-30')")
+                    conn.execute("INSERT INTO weeks VALUES('2026-11-30','2026-12-02','2026-11-30')")
+                    conn.execute("INSERT INTO members VALUES('2026-11-30','sh.600000','浦发银行')")
+                    conn.execute("INSERT INTO symbols VALUES('sh.510300',1)")
+                    conn.execute("INSERT INTO symbols VALUES('sh.600000',1)")
+                    conn.execute("INSERT INTO securities VALUES('sh.600000','浦发银行','1999-11-10','','1','1')")
+                    for day in ("2026-12-02", "2026-12-03"):
+                        for code in ("sh.510300", "sh.600000"):
+                            conn.execute(
+                                h.INSERT_BAR,
+                                (day, code, 10.0, 10.5, 9.8, close_val, 10.0, close_val, 1.0, 1e8, 1e7, 1.2, 12.0, 1.1, 1, 0),
+                            )
+                    h._publish(conn)
+
+        _seed_r(r_src, 10.2)
+        with closing(sqlite3.connect(r_dst)) as conn:
+            h._setup(conn)
+
+        sync_calls: list[Path] = []
+
+        def fake_sync(src_path: Path, _pg_target: str) -> dict:
+            sync_calls.append(src_path)
+            with closing(sqlite3.connect(src_path)) as s_conn, closing(sqlite3.connect(r_dst)) as d_conn:
+                s_conn.backup(d_conn)
+            with closing(sqlite3.connect(r_dst)) as d_conn:
+                d_conn.row_factory = sqlite3.Row
+                cov = h.coverage(d_conn)
+                return {k: cov.get(k) for k in ("status", "start", "end", "rows", "revision",
+                                                "core_etfs_ready", "industry_symbols", "financial_symbols",
+                                                "financial_rows", "has_zz500", "zz500_weeks_done")}
+
+        def run_migrate():
+            adapter = sqlite3.connect(":memory:", isolation_level=None)
+            adapter.execute("ATTACH DATABASE ':memory:' AS public")
+            adapter.execute("CREATE TABLE public.auth_users(id INTEGER PRIMARY KEY, schema_name TEXT)")
+            adapter.execute("ATTACH DATABASE ? AS research", (str(r_dst),))
+            with (
+                patch.object(db_backend, "connect", return_value=adapter),
+                patch.object(db_backend, "init_pg_core"),
+                patch.object(db_backend, "init_pg_research"),
+                patch.object(auth_service, "ensure_auth_schema"),
+                patch.object(h, "open_research", side_effect=lambda _: sqlite3.connect(r_dst)),
+                patch.object(h, "sync_sqlite_research_to_pg", side_effect=fake_sync),
+            ):
+                return migrate_sqlite_to_pg.migrate("sqlite-adapter", research_db=r_src, replace_research=False)
+
+        # 1) 首次迁空库：走原子同步
+        res1 = run_migrate()
+        self.assertEqual(res1["research_sync_mode"], "atomic_replace")
+        self.assertEqual(res1["research"]["bars"], 4)
+        self.assertEqual(len(sync_calls), 1)
+
+        # 2) 同版本重跑：指纹核验一致，幂等跳过 already_synced
+        res2 = run_migrate()
+        self.assertEqual(res2["research_sync_mode"], "already_synced")
+        self.assertEqual(res2["research"]["bars"], 4)
+        self.assertEqual(len(sync_calls), 1)
+
+        # 3) 源库升级为新版本后以默认 replace_research=False 重跑：自动走原子替换并更新全部数据与 revision
+        _seed_r(r_src, 11.5)
+        res3 = run_migrate()
+        self.assertEqual(res3["research_sync_mode"], "atomic_replace")
+        self.assertEqual(len(sync_calls), 2)
+        with closing(sqlite3.connect(r_dst)) as d_conn:
+            closes = {r[0] for r in d_conn.execute("SELECT close FROM bars").fetchall()}
+            self.assertEqual(closes, {11.5})
+            self.assertEqual(h._revision(d_conn), res3["research_coverage"]["revision"])
+
+    def test_migrate_sqlite_to_pg_target_preserved_plan_reminders_and_secondary_unique(self):
+        """Fix-4 P1：v2_plan_reminders 纳入 target_preserved，无目标列 ON CONFLICT DO NOTHING 防护二级 UNIQUE。"""
+        from scripts import migrate_sqlite_to_pg
+        import auth_service
+        import db_backend
+        import guanshi as app
+        import workbench_v2
+
+        self.assertIn("v2_plan_reminders", migrate_sqlite_to_pg.V2_ACCOUNT_TABLES)
+
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src_path = tmp_dir / "src.sqlite3"
+        dst_path = tmp_dir / "dst.sqlite3"
+        with patch.object(auth_service, "bootstrap_from_env"):
+            app.initialize(src_path)
+            app.initialize(dst_path)
+
+        stamp = "2026-12-03 10:00:00"
+        with closing(app.connect(src_path)) as src:
+            workbench_v2.ensure_v2_schema(src)
+            with db_backend.transaction(src):
+                src.execute(
+                    """INSERT INTO v2_trade_plans(id, plan_date, target_date, code, name, direction, trigger_price,
+                               quantity, rationale, outcome_status, outcome_note, created_at)
+                       VALUES(1, '2026-12-03', '2026-12-04', 'sh.600519', '源计划', 'buy_dip', 1500.0, 100, '源', 'pending', '', ?)""",
+                    (stamp,),
+                )
+                src.execute(
+                    """INSERT INTO v2_plan_reminders(plan_id, version, owner, code, direction, target_date,
+                               trigger_price, notify_on_hit, created_at, valid_until, status)
+                       VALUES(1, 1, 'local', 'sh.600519', 'buy_dip', '2026-12-04', 1500.0, 1, ?, '2026-12-04 15:00:00', 'active')""",
+                    (stamp,),
+                )
+                # 双冲突用例：id=1 撞目标主键，id=2 撞目标二级 UNIQUE(dedup_key='dup-key')
+                src.execute(
+                    """INSERT INTO v2_alert_logs(id, dedup_key, category, title, body, status, created_at)
+                       VALUES(1, 'src-only-key', 'price', '源1', 'b1', 'sent', ?),
+                             (2, 'dup-key', 'price', '源2', 'b2', 'sent', ?)""",
+                    (stamp, stamp),
+                )
+
+        with closing(app.connect(dst_path)) as dst:
+            workbench_v2.ensure_v2_schema(dst)
+            with db_backend.transaction(dst):
+                # 目标未动现金/成交，但已有 trade_plans + plan_reminders，须触发 target_preserved
+                dst.execute(
+                    """INSERT INTO v2_trade_plans(id, plan_date, target_date, code, name, direction, trigger_price,
+                               quantity, rationale, outcome_status, outcome_note, created_at)
+                       VALUES(1, '2026-12-03', '2026-12-04', 'sz.000001', '目标计划', 'buy_dip', 12.0, 200, '目标', 'pending', '', ?)""",
+                    (stamp,),
+                )
+                dst.execute(
+                    """INSERT INTO v2_plan_reminders(plan_id, version, owner, code, direction, target_date,
+                               trigger_price, notify_on_hit, created_at, valid_until, status)
+                       VALUES(1, 1, 'local', 'sz.000001', 'buy_dip', '2026-12-04', 12.0, 1, ?, '2026-12-04 15:00:00', 'active')""",
+                    (stamp,),
+                )
+                dst.execute(
+                    """INSERT INTO v2_alert_logs(id, dedup_key, category, title, body, status, created_at)
+                       VALUES(1, 'dup-key', 'price', '目标日志', 'tb', 'sent', ?)""",
+                    (stamp,),
+                )
+
+        class SqliteTarget(sqlite3.Connection):
+            def execute(self, sql, params=()):
+                if sql.startswith("LOCK TABLE "):
+                    return None
+                return super().execute(sql, params)
+
+        adapter = sqlite3.connect(":memory:", factory=SqliteTarget, isolation_level=None)
+        adapter.execute("ATTACH DATABASE ? AS public", (str(dst_path),))
+        with (
+            patch.object(db_backend, "connect", return_value=adapter),
+            patch.object(db_backend, "init_pg_core"),
+            patch.object(auth_service, "ensure_auth_schema"),
+            patch.object(migrate_sqlite_to_pg, "PUBLIC_SHARED_TABLES", ()),
+            patch.object(migrate_sqlite_to_pg, "_reset_sequence"),
+        ):
+            report = migrate_sqlite_to_pg.migrate("sqlite-adapter", personal_db=src_path)
+
+        self.assertEqual(report["v2_account_ledger"], "target_preserved")
+        self.assertEqual(report["personal"]["v2_alert_logs"], 1)
+        with closing(app.connect(dst_path)) as dst:
+            plan_names = [r["name"] for r in dst.execute("SELECT name FROM v2_trade_plans")]
+            rem_codes = [r["code"] for r in dst.execute("SELECT code FROM v2_plan_reminders")]
+            self.assertEqual(plan_names, ["目标计划"])
+            self.assertEqual(rem_codes, ["sz.000001"])
+
+        # 空表真实丢行时仍须严格抛 RuntimeError
+        with self.assertRaisesRegex(RuntimeError, "迁移行数不足"):
+            migrate_sqlite_to_pg._check_copied_row_count(
+                "user_1", "v2_alert_logs",
+                before_count=0, source_count=2, after_count=1, allow_conflict_skip=True,
+            )

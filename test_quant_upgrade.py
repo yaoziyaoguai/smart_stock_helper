@@ -1380,5 +1380,253 @@ class QuantAutoMultiRegimeAndRecommendationTests(unittest.TestCase):
         self.assertFalse(rec["featured"][1]["recent_headwind"])
 
 
+class Fix2HonestScoringAndAnalyticsTests(unittest.TestCase):
+    """Fix-2 回归：缺失量比/换手率不编造、FIFO 缩股与旧单事件防误弹、缓存深拷贝与前 10 大持仓波动覆盖提示。"""
+
+    def test_pool_score_honest_missing_turnover_and_volume_ratio_preserves_zero(self):
+        base = {
+            "code": "sh.600036",
+            "name": "招商银行",
+            "industry": "银行",
+            "price": 35.0,
+            "pct_change": -0.5,
+            "chg_5d": -2.0,
+            "chg_60d": 15.0,
+            "high": 35.5,
+            "low": 34.5,
+            "pe_dynamic": 7.5,
+            "pb": 1.0,
+            "roe": 15.0,
+            "total_mv_yi": 9000.0,
+        }
+        for mode in ("swing", "trend"):
+            # 1. 缺失 / NaN / Inf / 负值输出 None，不获得默认 1.5% 换手加分，也不误判缩量回踩
+            for bad in (None, float("nan"), float("inf"), -2.0):
+                item_missing = dict(base, turnover_rate=bad, volume_ratio=bad)
+                res_missing = quant_v2.score_pool_item(item_missing, mode=mode)
+                self.assertIsNone(res_missing["turnover_rate"])
+                self.assertIsNone(res_missing["volume_ratio"])
+                self.assertNotEqual(res_missing["setup_tag"], "缩量回踩")
+                self.assertNotIn("None", res_missing["highlight"])
+                self.assertNotIn("1.50%", res_missing["highlight"])
+                self.assertTrue(json.dumps(res_missing, ensure_ascii=False, allow_nan=False))
+
+            # 缺失换手率比真实 3.0% 换手率少 7 分量价加分（绝不按默认 1.5% 偷加 7 分）
+            s_no_tr = quant_v2.score_pool_item(dict(base, turnover_rate=None, volume_ratio=1.0), mode=mode)
+            s_real_tr = quant_v2.score_pool_item(dict(base, turnover_rate=3.0, volume_ratio=1.0), mode=mode)
+            self.assertEqual(s_real_tr["dimensions"]["volume"] - s_no_tr["dimensions"]["volume"], 7)
+
+            # 缺失量比在大涨时仅拿 pct > 0 的 +6 分，不拿放量上涨 +20 分
+            s_up_no_vr = quant_v2.score_pool_item(
+                dict(base, pct_change=2.0, turnover_rate=None, volume_ratio=None), mode=mode
+            )
+            s_up_high_vr = quant_v2.score_pool_item(
+                dict(base, pct_change=2.0, turnover_rate=None, volume_ratio=1.5), mode=mode
+            )
+            self.assertEqual(s_up_high_vr["dimensions"]["volume"] - s_up_no_vr["dimensions"]["volume"], 14)
+
+            # 2. 合法 0.0 严格保留输出为 0.0，且量比 0.0 不触发缩量回踩加分
+            s_zero = quant_v2.score_pool_item(dict(base, turnover_rate=0.0, volume_ratio=0.0), mode=mode)
+            self.assertEqual(s_zero["turnover_rate"], 0.0)
+            self.assertEqual(s_zero["volume_ratio"], 0.0)
+            self.assertNotEqual(s_zero["setup_tag"], "缩量回踩")
+            self.assertEqual(s_zero["dimensions"]["volume"], s_no_tr["dimensions"]["volume"])
+
+            # 真实有效低量比 0.72 仍正常触发缩量回踩
+            s_shrink = quant_v2.score_pool_item(dict(base, turnover_rate=2.0, volume_ratio=0.72), mode=mode)
+            self.assertEqual(s_shrink["setup_tag"], "缩量回踩")
+            self.assertEqual(s_shrink["turnover_rate"], 2.0)
+            self.assertEqual(s_shrink["volume_ratio"], 0.72)
+
+    def test_wb_analytics_reverse_split_legacy_event_cache_isolation_and_top10_xray_coverage(self):
+        import wb_analytics
+        import workbench_v2 as wb
+        from test_workbench_v2 import FakeMarketFeed
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. 缩股折算（含整除缩股与奇数余股精确对齐 post_qty）及 _FIFO_ATTR_CACHE 嵌套防污染
+            db_path = Path(tmp) / "analytics_fix2.sqlite3"
+            guanshi.initialize(db_path)
+            feed = FakeMarketFeed(datetime(2026, 12, 10, 15, 30, tzinfo=SHANGHAI), "2026-12-10")
+            with guanshi.connect(db_path) as db:
+                wb.ensure_v2_schema(db, feed=feed)
+                with db:
+                    # 标的 A：两笔买入 400 + 600 = 1000 股，2 合 1 缩股（bonus_per_10=-5.0, post_qty=500），卖光 500 股
+                    db.execute(
+                        """INSERT INTO v2_orders(id, code, name, side, order_type, quantity, limit_price, filled_price,
+                               filled_amount, fee, realized_pnl, status, note, submitted_at, settled_at,
+                               submitted_trade_date, filled_trade_date, fill_sequence, filled_at)
+                           VALUES
+                           (1, 'sh.510300', '沪深300ETF', 'buy', 'market', 400, NULL, 4.0, 1600.0, 1.0, NULL, 'filled', '回踩低吸',
+                            '2026-12-01 10:00:00', '2026-12-01 10:00:00', '2026-12-01', '2026-12-01', 1, '2026-12-01 10:00:00'),
+                           (2, 'sh.510300', '沪深300ETF', 'buy', 'market', 600, NULL, 4.2, 2520.0, 1.5, NULL, 'filled', '突破追入',
+                            '2026-12-02 10:00:00', '2026-12-02 10:00:00', '2026-12-02', '2026-12-02', 2, '2026-12-02 10:00:00'),
+                           (3, 'sh.510300', '沪深300ETF', 'sell', 'market', 500, NULL, 8.6, 4300.0, 2.0, 175.5, 'filled', '清仓',
+                            '2026-12-07 10:00:00', '2026-12-07 10:00:00', '2026-12-07', '2026-12-07', 3, '2026-12-07 10:00:00')"""
+                    )
+                    db.execute(
+                        """INSERT INTO v2_corp_actions_applied(
+                               scope_key, code, name, ex_date, bonus_per_10, cash_per_10, pre_qty, post_qty, applied_at)
+                           VALUES('manual', 'sh.510300', '沪深300ETF', '2026-12-04', -5.0, 0.0, 1000, 500, '2026-12-04 09:00:00')"""
+                    )
+                    # 标的 B：两笔各 100 股共 200 股，3 合 1 缩股对齐 post_qty=67（余 1 股自动分配，卖光 67 股归零）
+                    db.execute(
+                        """INSERT INTO v2_orders(id, code, name, side, order_type, quantity, limit_price, filled_price,
+                               filled_amount, fee, realized_pnl, status, note, submitted_at, settled_at,
+                               submitted_trade_date, filled_trade_date, fill_sequence, filled_at)
+                           VALUES
+                           (4, 'sh.510500', '中证500ETF', 'buy', 'market', 100, NULL, 6.0, 600.0, 1.0, NULL, 'filled', '回踩低吸',
+                            '2026-12-01 10:05:00', '2026-12-01 10:05:00', '2026-12-01', '2026-12-01', 4, '2026-12-01 10:05:00'),
+                           (5, 'sh.510500', '中证500ETF', 'buy', 'market', 100, NULL, 6.0, 600.0, 1.0, NULL, 'filled', '回踩低吸',
+                            '2026-12-02 10:05:00', '2026-12-02 10:05:00', '2026-12-02', '2026-12-02', 5, '2026-12-02 10:05:00'),
+                           (6, 'sh.510500', '中证500ETF', 'sell', 'market', 67, NULL, 18.5, 1239.5, 1.0, 36.5, 'filled', '清仓',
+                            '2026-12-07 10:05:00', '2026-12-07 10:05:00', '2026-12-07', '2026-12-07', 6, '2026-12-07 10:05:00')"""
+                    )
+                    db.execute(
+                        """INSERT INTO v2_corp_actions_applied(
+                               scope_key, code, name, ex_date, bonus_per_10, cash_per_10, pre_qty, post_qty, applied_at)
+                           VALUES('manual', 'sh.510500', '中证500ETF', '2026-12-04', -6.6667, 0.0, 200, 67, '2026-12-04 09:00:00')"""
+                    )
+
+                ana1 = wb_analytics.get_trading_analytics(db, feed=feed)
+                closed_by_code = {x["code"]: x for x in ana1["attribution"]["recent_closed"]}
+                r_300 = closed_by_code["sh.510300"]
+                self.assertFalse(r_300["partial"])
+                self.assertEqual([(s["style"], s["quantity"]) for s in r_300["sources"]], [("回踩低吸", 200), ("突破追入", 300)])
+                self.assertEqual(r_300["cost_styles"], ["回踩低吸", "突破追入"])
+
+                r_500 = closed_by_code["sh.510500"]
+                self.assertFalse(r_500["partial"])
+                self.assertEqual(sum(s["quantity"] for s in r_500["sources"]), 67)
+                self.assertTrue(all(s["style"] != "来源待核实" for s in r_500["sources"]))
+
+                # 原地篡改返回结构中的嵌套 sources 与 cost_styles，不得污染 _FIFO_ATTR_CACHE
+                r_300["sources"][0]["quantity"] = 99999
+                r_300["sources"].append({"style": "poison", "quantity": 1, "buy_id": None, "day": None})
+                r_300["cost_styles"].append("poison")
+                ana2 = wb_analytics.get_trading_analytics(db, feed=feed)
+                r_300_again = next(x for x in ana2["attribution"]["recent_closed"] if x["code"] == "sh.510300")
+                self.assertEqual([(s["style"], s["quantity"]) for s in r_300_again["sources"]], [("回踩低吸", 200), ("突破追入", 300)])
+                self.assertEqual(r_300_again["cost_styles"], ["回踩低吸", "突破追入"])
+
+            # 2. 旧单（fill_sequence=NULL, settled_at=NULL）绝不误弹 15 天后的未来 position_event
+            db_legacy_path = Path(tmp) / "analytics_legacy_event.sqlite3"
+            guanshi.initialize(db_legacy_path)
+            with guanshi.connect(db_legacy_path) as db:
+                wb.ensure_v2_schema(db, feed=feed)
+                with db:
+                    db.execute(
+                        """INSERT INTO v2_orders(id, code, name, side, order_type, quantity, limit_price, filled_price,
+                               filled_amount, fee, realized_pnl, status, note, submitted_at, settled_at,
+                               submitted_trade_date, filled_trade_date, fill_sequence, filled_at)
+                           VALUES
+                           (1, 'sh.600036', '招商银行', 'buy', 'market', 200, NULL, 30.0, 6000.0, 5.0, NULL, 'filled', '回踩低吸',
+                            '2026-12-01 10:00:00', NULL, '2026-12-01', '2026-12-01', NULL, NULL),
+                           (2, 'sh.600036', '招商银行', 'sell', 'market', 200, NULL, 33.0, 6600.0, 8.0, 587.0, 'filled', '止盈',
+                            '2026-12-03 10:00:00', NULL, '2026-12-03', '2026-12-03', NULL, NULL)"""
+                    )
+                    db.execute(
+                        """INSERT INTO v2_position_events(
+                               account_sequence, code, name, operation, trade_date, occurred_at,
+                               quantity_before, before_basis_date, quantity_after,
+                               sellable_before, sellable_after, cost_before_cents, cost_after_cents,
+                               cost_source, cash_delta_cents, capital_delta_cents)
+                           VALUES(99, 'sh.600036', '招商银行', 'replace', '2026-12-18', '2026-12-18 10:00:00',
+                                  0, NULL, 500, 0, 500, 0, 1750000, 'user', 0, 1750000)"""
+                    )
+                ana_leg = wb_analytics.get_trading_analytics(db, feed=feed)["attribution"]
+                (closed_leg,) = ana_leg["recent_closed"]
+                self.assertEqual(closed_leg["style"], "回踩低吸")
+                self.assertFalse(closed_leg["partial"])
+                self.assertEqual(closed_leg["hold_days"], 2.0)
+                self.assertEqual(closed_leg["sources"][0]["buy_id"], 1)
+
+            # 3. 持仓超过 10 只时，volatility_xray 诚实标注 uncovered_count 与 coverage_note
+            days = _weekdays("2026-09-01", 41)
+            ret_maps: dict[str, dict[str, float]] = {}
+            top10: list[dict] = []
+            for idx in range(10):
+                c = f"sh.60{1000 + idx}"
+                top10.append({"code": c, "name": f"持仓{idx + 1}", "market_value": 50_000.0})
+                ret_maps[c] = {
+                    days[k + 1]: round(0.015 * math.sin(k * 0.6 + idx * 0.4), 6)
+                    for k in range(40)
+                }
+            ordered = days[1:]
+            vx_all = wb_analytics._compute_volatility_xray(
+                top10, ret_maps, ordered, total_assets=1_000_000.0, valuation_degraded=False, total_positions=10
+            )
+            self.assertEqual(vx_all["status"], "ready")
+            self.assertEqual(vx_all["uncovered_count"], 0)
+            self.assertIsNone(vx_all["coverage_note"])
+
+            vx_partial = wb_analytics._compute_volatility_xray(
+                top10, ret_maps, ordered, total_assets=1_000_000.0, valuation_degraded=False, total_positions=13
+            )
+            self.assertEqual(vx_partial["status"], "ready")
+            self.assertEqual(vx_partial["covered_weight_pct"], 50.0)
+            self.assertEqual(vx_partial["uncovered_count"], 3)
+            self.assertIsNotNone(vx_partial["coverage_note"])
+            self.assertIn("前 10 大持仓", vx_partial["coverage_note"])
+            self.assertIn("50.0%", vx_partial["coverage_note"])
+            self.assertIn("3", vx_partial["coverage_note"])
+            self.assertIn(vx_partial["coverage_note"], vx_partial["summary"])
+
+            # 端到端 get_trading_analytics：12 只持仓进入时自动透传 total_positions=12 并防缓存串味
+            class _Chart12Feed(FakeMarketFeed):
+                def __init__(self, *args, custom_bars: dict[str, list[dict]], **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self._custom_bars = custom_bars
+
+                def stock_chart(self, code: str, period: str = "day", limit: int = 160) -> dict:
+                    if code in self._custom_bars:
+                        return {
+                            "code": code,
+                            "period": period,
+                            "trade_date": self.trade_date,
+                            "bars": list(self._custom_bars[code]),
+                        }
+                    return super().stock_chart(code, period=period, limit=limit)
+
+            db_12_path = Path(tmp) / "analytics_top10_cov.sqlite3"
+            guanshi.initialize(db_12_path)
+            bars_12 = {
+                f"sh.60{2000 + idx}": _build_bars_from_closes(
+                    [round(20.0 + idx + math.sin(k * 0.6 + idx * 0.4) * 0.8, 2) for k in range(45)]
+                )
+                for idx in range(12)
+            }
+            feed_12 = _Chart12Feed(
+                datetime(2026, 12, 10, 15, 30, tzinfo=SHANGHAI),
+                "2026-12-10",
+                custom_bars=bars_12,
+            )
+            sample_q = dict(feed_12.quotes["sh.600036"])
+            for idx in range(12):
+                c = f"sh.60{2000 + idx}"
+                feed_12.quotes[c] = dict(sample_q, code=c, name=f"样本{idx + 1}", price=20.0 + idx)
+            with guanshi.connect(db_12_path) as db:
+                wb.ensure_v2_schema(db, feed=feed_12)
+                with db:
+                    for idx in range(12):
+                        c = f"sh.60{2000 + idx}"
+                        qty = 1000 if idx < 10 else 100
+                        px = 20.0 + idx
+                        db.execute(
+                            """INSERT INTO v2_positions(code, name, quantity, locked_today_qty, locked_date,
+                                   corp_baseline_date, avg_cost, cost_basis_cents, last_price, last_price_date, updated_at)
+                               VALUES(?, ?, ?, 0, '2026-12-09', '2026-12-09', ?, ?, ?, '2026-12-10', '2026-12-10 15:00:00')""",
+                            (c, f"样本{idx + 1}", qty, px, round(px * qty * 100), px),
+                        )
+                ana_12 = wb_analytics.get_trading_analytics(db, feed=feed_12)
+                vx_12 = ana_12["portfolio_risk"]["volatility_xray"]
+                self.assertEqual(vx_12["status"], "ready")
+                self.assertEqual(len(vx_12["items"]), 10)
+                self.assertEqual(vx_12["uncovered_count"], 2)
+                self.assertIsNotNone(vx_12["coverage_note"])
+                self.assertIn("前 10 大持仓", vx_12["coverage_note"])
+                self.assertIn("2", vx_12["coverage_note"])
+
+
 if __name__ == "__main__":
     unittest.main()

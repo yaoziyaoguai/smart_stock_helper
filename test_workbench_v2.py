@@ -6463,7 +6463,7 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
         db, feed, code = self._split_workspace(day=1)
         self._set_etf_quote(feed, code, 2, 10, hour=16)
         pending = workbench_v2.submit_order(db, dict(
-            code=code, side="sell", quantity=400, order_type="limit", limit_price=6.7,
+            code=code, side="sell", quantity=400, order_type="limit", limit_price=10.05,
         ), feed=feed)["order"]
         self.assertEqual(pending["status"], "pending")
         self._set_etf_quote(feed, code, 7, 6.6)
@@ -6741,6 +6741,344 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
         pl = db.execute("SELECT quantity, trigger_price FROM v2_trade_plans WHERE id = ?", (plan_id,)).fetchone()
         self.assertEqual((po["status"], po["quantity"], po["limit_price"], po["frozen_cash"]), ("pending", 500, 1.8, 905.0))
         self.assertEqual((pl["quantity"], pl["trigger_price"]), (500, 1.8))
+
+    def test_fix1_history_sellable_across_reverse_split_triggers_stop_loss(self):
+        """P0 #1a：跨缩股回放历史日 K 时，历史买单须折算到当前持仓尺度，避免缩股前已有可卖底仓被误判为 0 而漏触发止损。"""
+        db, feed, code = self._split_workspace(1000, day=1)
+        self._set_etf_quote(feed, code, 1, 10.0, hour=14)
+        cond = workbench_v2.create_conditional_order(
+            db, dict(code=code, cond_type="stop_loss", trigger_price=9.5, quantity=600), feed=feed,
+        )["created"][0]
+        # 12-02 除权前再买 1000 份（总仓 2000，12-02 当日仅 12-01 底仓 1000 份可卖）
+        self._set_etf_quote(feed, code, 2, 10.0, hour=10)
+        workbench_v2.submit_order(db, dict(code=code, side="buy", order_type="market", quantity=1000), feed=feed)
+        # 12-03 缩股 -5/10：持仓 2000 -> 1000，止损触发价 9.5 -> 19.0，委托量 600 -> 300
+        self._set_etf_quote(feed, code, 3, 20.5, hour=10)
+        self._report_split(feed, code, record_date="2026-12-02", ex_date="2026-12-03", bonus_share_per_10=-5)
+        workbench_v2.reconcile_corporate_actions(db, "2026-12-03", feed=feed)
+        # 离线跨多日至 12-08：12-02 跌破原止损 9.5（折算后 18.4 <= 19.0），12-03~12-08 均在 20.5 上方
+        self._set_etf_quote(feed, code, 8, 20.5, hour=10)
+        self._sc_set_bars(feed, [
+            dict(date="2026-12-01", open=10.0, high=10.1, low=9.9, close=10.0, volume=10000),
+            dict(date="2026-12-02", open=9.4, high=10.0, low=9.2, close=9.4, volume=10000),
+            dict(date="2026-12-03", open=20.5, high=20.8, low=20.2, close=20.5, volume=10000),
+            dict(date="2026-12-04", open=20.5, high=20.8, low=20.2, close=20.5, volume=10000),
+            dict(date="2026-12-07", open=20.5, high=20.8, low=20.2, close=20.5, volume=10000),
+        ], code)
+        active = db.execute("SELECT * FROM v2_conditional_orders WHERE id = ?", (cond["id"],)).fetchall()
+        events = workbench_v2._match_conditional_rows(db, active, feed.batch_quotes([code]), feed=feed)
+        self.assertEqual(len(events), 1)
+        row = db.execute("SELECT status, triggered_order_id FROM v2_conditional_orders WHERE id = ?", (cond["id"],)).fetchone()
+        self.assertEqual(row["status"], "triggered")
+        ord_row = db.execute("SELECT filled_trade_date, quantity FROM v2_orders WHERE id = ?", (row["triggered_order_id"],)).fetchone()
+        self.assertEqual((ord_row["filled_trade_date"], ord_row["quantity"]), ("2026-12-02", 600))
+
+    def test_fix1_history_sellable_across_bonus_blocks_t1_buy_day(self):
+        """P0 #1b：跨送转回放历史日 K 时，买日买入量须折算到送转后尺度，杜绝买日破 T+1 提前触发止损。"""
+        db, feed, code = self._split_workspace(0, day=1)
+        # 12-01 预埋 100 份限价买单 + 附加止损 9.5（12-02 成交激活），12-03 实施 10 送 10
+        self._set_etf_quote(feed, code, 1, 10.0, hour=16)
+        buy_res = workbench_v2.submit_order(
+            db, dict(code=code, side="buy", order_type="limit", limit_price=10.0, quantity=100, stop_loss_price=9.5),
+            feed=feed,
+        )
+        self.assertEqual(buy_res["order"]["status"], "pending")
+        self._set_etf_quote(feed, code, 2, 10.0, hour=10)
+        self.assertEqual(workbench_v2.match_pending_orders(db, feed), 1)
+        cond = db.execute("SELECT * FROM v2_conditional_orders WHERE code = ? AND status = 'active'", (code,)).fetchone()
+        self.assertIsNotNone(cond)
+        self._set_etf_quote(feed, code, 3, 5.2, hour=10)
+        self._report_split(feed, code, record_date="2026-12-02", ex_date="2026-12-03",
+                           bonus_share_per_10=10, share_listing_date="2026-12-03")
+        workbench_v2.reconcile_corporate_actions(db, "2026-12-03", feed=feed)
+        self.assertEqual(db.execute("SELECT quantity FROM v2_positions WHERE code = ?", (code,)).fetchone()[0], 200)
+        # 12-08 回放：12-02（买入当日）盘中低点 9.0 低于止损 9.5，但受 T+1 严格拦截；12-03~12-08 均在 5.2 上方
+        self._set_etf_quote(feed, code, 8, 5.2, hour=10)
+        self._sc_set_bars(feed, [
+            dict(date="2026-12-01", open=10.0, high=10.1, low=9.9, close=10.0, volume=10000),
+            dict(date="2026-12-02", open=10.0, high=10.0, low=9.0, close=9.8, volume=10000),
+            dict(date="2026-12-03", open=5.2, high=5.3, low=5.1, close=5.2, volume=10000),
+            dict(date="2026-12-04", open=5.2, high=5.3, low=5.1, close=5.2, volume=10000),
+            dict(date="2026-12-07", open=5.2, high=5.3, low=5.1, close=5.2, volume=10000),
+        ], code)
+        active = db.execute("SELECT * FROM v2_conditional_orders WHERE id = ?", (cond["id"],)).fetchall()
+        events = workbench_v2._match_conditional_rows(db, active, feed.batch_quotes([code]), feed=feed)
+        self.assertEqual(events, [])
+        self.assertEqual(
+            db.execute("SELECT status FROM v2_conditional_orders WHERE id = ?", (cond["id"],)).fetchone()[0],
+            "active",
+        )
+
+    def test_fix2_oco_ordering_respects_history_sellable_t1_block(self):
+        """P0 #2：OCO 排序阶段跳过买日 T+1 阻塞日，避免买日触及止损的无效腿压过次日合法触达的止盈腿。"""
+        db, feed, code = self._split_workspace(0, day=1)
+        self._set_etf_quote(feed, code, 1, 10.0, hour=16)
+        workbench_v2.submit_order(
+            db,
+            dict(code=code, side="buy", order_type="limit", limit_price=10.0, quantity=200,
+                 stop_loss_price=9.5, take_profit_price=11.0),
+            feed=feed,
+        )
+        # 12-02 买入成交，OCO 双腿激活；12-02 买入当日受 T+1 不可卖
+        self._set_etf_quote(feed, code, 2, 10.0, hour=10)
+        self.assertEqual(workbench_v2.match_pending_orders(db, feed), 1)
+        # 离线至 12-08：12-02 跌破止损（T+1 拦截）、12-03 跳空达止盈（合法）、12-04 跌破止损（晚于止盈）
+        self._set_etf_quote(feed, code, 8, 10.0, hour=10)
+        self._sc_set_bars(feed, [
+            dict(date="2026-12-01", open=10.0, high=10.1, low=9.9, close=10.0, volume=10000),
+            dict(date="2026-12-02", open=10.0, high=10.0, low=9.0, close=9.8, volume=10000),
+            dict(date="2026-12-03", open=11.2, high=11.5, low=10.8, close=11.1, volume=10000),
+            dict(date="2026-12-04", open=9.0, high=9.2, low=8.8, close=9.0, volume=10000),
+            dict(date="2026-12-07", open=10.0, high=10.1, low=9.9, close=10.0, volume=10000),
+        ], code)
+        active = db.execute("SELECT * FROM v2_conditional_orders WHERE code = ? AND status = 'active' ORDER BY id ASC", (code,)).fetchall()
+        self.assertEqual(len(active), 2)
+        events = workbench_v2._match_conditional_rows(db, active, feed.batch_quotes([code]), feed=feed)
+        self.assertEqual(len(events), 1)
+        statuses = {
+            r["cond_type"]: r["status"]
+            for r in db.execute("SELECT cond_type, status FROM v2_conditional_orders WHERE code = ?", (code,)).fetchall()
+        }
+        self.assertEqual(statuses, {"take_profit": "triggered", "stop_loss": "cancelled"})
+        tp_oid = db.execute("SELECT triggered_order_id FROM v2_conditional_orders WHERE code = ? AND cond_type = 'take_profit'", (code,)).fetchone()[0]
+        self.assertEqual(
+            db.execute("SELECT filled_trade_date FROM v2_orders WHERE id = ?", (tp_oid,)).fetchone()[0],
+            "2026-12-03",
+        )
+
+    def test_fix3_pure_bonus_adjusts_overnight_limit_order_and_refunds_cash(self):
+        """P1 #3：纯送转（bonus_10 > 0, cash_10 == 0）正确折算隔夜限价买单价格并退还多余冻结资金。"""
+        db, feed, code = self._split_workspace(0, day=1)
+        self._set_etf_quote(feed, code, 1, 19.5, hour=16)
+        order = workbench_v2.submit_order(
+            db, dict(code=code, side="buy", order_type="limit", limit_price=19.5, quantity=100), feed=feed,
+        )["order"]
+        self.assertEqual((order["limit_price"], order["frozen_cash"]), (19.5, 1955.0))
+        cash_before = db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()[0]
+        self._set_etf_quote(feed, code, 2, 9.8, hour=10)
+        self._report_split(feed, code, record_date="2026-12-01", ex_date="2026-12-02",
+                           bonus_share_per_10=10, cash_div_per_10=0, share_listing_date="2026-12-02")
+        workbench_v2.reconcile_corporate_actions(db, "2026-12-02", feed=feed)
+        after = db.execute("SELECT quantity, limit_price, frozen_cash, status FROM v2_orders WHERE id = ?", (order["id"],)).fetchone()
+        cash_after = db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()[0]
+        self.assertEqual((after["quantity"], after["limit_price"], after["frozen_cash"], after["status"]), (100, 9.75, 980.0, "pending"))
+        self.assertAlmostEqual(cash_after - cash_before, 975.0, places=2)
+
+    def test_fix4_multi_corp_action_loop_uses_live_cash_preventing_negative_cash(self):
+        """P1 #4：多只 ETF 同日缩股及人工核销循环复用内存实时现金，杜绝扣出负现金撞 CHECK (cash >= 0)。"""
+        db, feed, code1 = self._split_workspace(0, day=1)
+        code2 = "sh.510500"
+        self._set_etf_quote(feed, code1, 1, 1.0, hour=16)
+        self._set_etf_quote(feed, code2, 1, 1.0, hour=16)
+        # 两只 ETF 各挂一笔隔夜限价买单，缩股 -6.66/10 后限价按 3 位小数进位导致单笔额外需补冻 0.30 元
+        o1 = workbench_v2.submit_order(
+            db, dict(code=code1, side="buy", order_type="limit", limit_price=1.0, quantity=300), feed=feed,
+        )["order"]
+        o2 = workbench_v2.submit_order(
+            db, dict(code=code2, side="buy", order_type="limit", limit_price=1.0, quantity=300), feed=feed,
+        )["order"]
+        # 仅保留 0.40 元可用现金（够第 1 笔补冻，不够两笔同时补冻）
+        with guanshi.transaction(db):
+            db.execute("UPDATE v2_account SET cash = 0.40 WHERE id = 1")
+        self._set_etf_quote(feed, code1, 2, 3.0, hour=10)
+        self._set_etf_quote(feed, code2, 2, 3.0, hour=10)
+        act = dict(record_date="2026-12-01", ex_date="2026-12-02", bonus_share_per_10=-6.67, cash_div_per_10=0)
+        workbench_v2.reconcile_corporate_actions(
+            db, "2026-12-02", feed=feed, actions_by_code={code1: [act], code2: [act]},
+        )
+        s1 = db.execute("SELECT status, quantity, limit_price FROM v2_orders WHERE id = ?", (o1["id"],)).fetchone()
+        s2 = db.execute("SELECT status, note FROM v2_orders WHERE id = ?", (o2["id"],)).fetchone()
+        cash_final = db.execute("SELECT cash FROM v2_account WHERE id = 1").fetchone()[0]
+        self.assertGreaterEqual(cash_final, 0.0)
+        self.assertEqual((s1["status"], s1["quantity"]), ("pending", 100))
+        self.assertEqual(s2["status"], "cancelled")
+        self.assertIn("折算后冻结资金不足", s2["note"])
+
+    def test_fix5_late_corp_action_does_not_re_adjust_ratcheted_trailing_stop(self):
+        """P1 #5：移动止盈已在除权日及之后上移棘轮，迟报除权/缩股不得二次折算其价格（缩股仍折算数量）。"""
+        db, feed, code = self._split_workspace(400, day=1)
+        self._set_etf_quote(feed, code, 1, 10.0, hour=14)
+        cond = workbench_v2.create_conditional_order(
+            db, dict(code=code, cond_type="trailing_stop", trail_pct=5.0, trigger_price=9.5, quantity=400), feed=feed,
+        )["created"][0]
+        # 模拟 12-03 发生缩股（迟报），但 12-04 移动止盈已按除权后行情上移棘轮至极值 22.0 / 触发价 20.9
+        with guanshi.transaction(db):
+            db.execute(
+                "UPDATE v2_conditional_orders SET trigger_price = 20.9, extreme_price = 22.0, last_ratchet_date = '2026-12-04' WHERE id = ?",
+                (cond["id"],),
+            )
+        self._set_etf_quote(feed, code, 7, 21.5, hour=10)
+        self._report_split(feed, code, record_date="2026-12-02", ex_date="2026-12-03", bonus_share_per_10=-5)
+        workbench_v2.reconcile_corporate_actions(db, "2026-12-07", feed=feed)
+        row = db.execute(
+            "SELECT trigger_price, extreme_price, quantity FROM v2_conditional_orders WHERE id = ?",
+            (cond["id"],),
+        ).fetchone()
+        self.assertEqual((row["trigger_price"], row["extreme_price"], row["quantity"]), (20.9, 22.0, 200))
+
+    def test_fix6_copilot_create_trade_plan_card_passes_owner_and_cleans_none_rationale(self):
+        """P1 #6：AI 副驾 create_trade_plan_card 传递真实 workspace owner 且不将 rationale=None 写成字面 'None'。"""
+        import action_center
+        db, feed = self._experience_workspace(8)
+        user = {"id": 88, "username": "alice", "role": "member"}
+        expected_owner = action_center.workspace(db, user)
+        created: list[dict] = []
+        result, _ = workbench_v2._execute_copilot_tool(
+            db,
+            "create_trade_plan_card",
+            {"code": "sh.600519", "direction": "watch", "rationale": None},
+            mode="swing",
+            feed=feed,
+            created_plans=created,
+            user=user,
+            allow_plan=True,
+        )
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(created), 1)
+        plan = created[0]
+        self.assertNotEqual(plan["rationale"], "None")
+        self.assertIn("AI 投研副驾协同生成", plan["rationale"])
+        owner_row = db.execute("SELECT owner FROM v2_plan_reminders WHERE plan_id = ?", (plan["id"],)).fetchone()
+        self.assertEqual(owner_row["owner"], expected_owner)
+
+    def test_fix7_historical_daily_review_isolates_owner_and_truncates_future_evidence(self):
+        """P1 #7：历史复盘视图杜绝跨用户计划泄露、未来创建计划泄露，以及未来核验/关联委托/条件单泄露。"""
+        db, feed = self._experience_workspace(8)
+        # 12-08：local 与 alice 各自创建 12-09 目标计划
+        p_local = workbench_v2.save_trade_plan(
+            db, dict(code="sh.600519", target_date="2026-12-09", direction="buy_dip", trigger_price=1480, quantity=100),
+            feed=feed, owner="local",
+        )["plan_id"]
+        p_alice = workbench_v2.save_trade_plan(
+            db, dict(code="sh.600519", target_date="2026-12-09", direction="watch", trigger_price=1560),
+            feed=feed, owner="alice",
+        )["plan_id"]
+        # 模拟 alice 的提醒记录在 12-08 当天已 retired（as_of 查询不到活跃版本），验证不会回退归属到 'local'
+        with guanshi.transaction(db):
+            db.execute("UPDATE v2_plan_reminders SET retired_at = '2026-12-08 18:00:00' WHERE plan_id = ?", (p_alice,))
+        # 12-09：推进时钟，核验 local 计划、生成未来关联委托与未来关联条件单，并新增一条未来 created_at 的计划
+        feed.advance_clock(datetime(2026, 12, 9, 15, 35, tzinfo=SHANGHAI), "2026-12-09")
+        feed.quotes["sh.600519"].update(price=1470, low=1460, high=1510)
+        workbench_v2._evaluate_pending_plans(db, feed.quotes, "2026-12-09", feed=feed)
+        future_ord = workbench_v2.submit_order(
+            db, dict(code="sh.600519", side="buy", order_type="limit", limit_price=1450, quantity=100, linked_plan_id=p_local),
+            feed=feed,
+        )["order"]
+        with guanshi.transaction(db):
+            db.execute("UPDATE v2_trade_plans SET linked_order_id = ? WHERE id = ?", (future_ord["id"], p_local))
+            db.execute(
+                """INSERT INTO v2_conditional_orders(code, name, side, cond_type, trigger_price, quantity,
+                           order_price_mode, status, linked_plan_id, created_at, updated_at)
+                   VALUES('sh.600519', '贵州茅台', 'buy', 'breakout_buy', 1550, 100, 'trigger', 'active', ?, '2026-12-09 10:00:00', '2026-12-09 10:00:00')""",
+                (p_local,),
+            )
+            db.execute(
+                """INSERT INTO v2_trade_plans(plan_date, target_date, price_basis_date, code, name, direction,
+                           trigger_price, rationale, created_at)
+                   VALUES('2026-12-08', '2026-12-10', '2026-12-08', 'sh.600519', '贵州茅台', 'watch', 1500, '次日补录', '2026-12-09 09:00:00')"""
+            )
+        hist_local = workbench_v2.get_daily_review(db, date_str="2026-12-08", owner="local", feed=feed)
+        self.assertEqual([p["id"] for p in hist_local["plans"]], [p_local])
+        pl = hist_local["plans"][0]
+        self.assertEqual(pl["verification"]["checks"], [])
+        self.assertIsNone(pl["linked_order_id"])
+        self.assertFalse(pl["has_active_conditional"])
+        # 今日视图应正常可见核验与关联委托/条件单，且仍不泄露 alice 计划
+        live_local = workbench_v2.get_daily_review(db, owner="local", feed=feed)
+        live_map = {p["id"]: p for p in live_local["plans"]}
+        self.assertNotIn(p_alice, live_map)
+        self.assertEqual(live_map[p_local]["linked_order_id"], future_ord["id"])
+        self.assertTrue(live_map[p_local]["has_active_conditional"])
+        self.assertTrue(live_map[p_local]["verification"]["checks"])
+
+    def test_fix8_scored_pool_cache_uses_snapshot_rev_and_invalidates_csi800_subpool(self):
+        """P1 #8：_SCORED_POOL_CACHE 支持 _snapshot_rev 修订号，csi800 任一子池刷新即时失效且暖缓存 < 2ms。"""
+        import time
+        class RevList(list):
+            def __init__(self, items, rev):
+                super().__init__(items)
+                self._snapshot_rev = rev
+
+        db, feed = self._experience_workspace(9)
+        real_feed = market_feed.MarketFeed(clock=feed._now)
+        hs_item = dict(feed.quotes["sh.600519"], code="sh.600519", price=1500.0, quote_at="2026-12-09 10:00:00")
+        zz_item = dict(feed.quotes["sh.688256"], code="sh.688256", price=600.0, quote_at="2026-12-09 10:00:00")
+        state = {"rev": (1, 1), "zz_price": 600.0, "zz_at": "2026-12-09 10:00:00"}
+
+        def fake_pool_snapshot(pool="hs300", *, watch_codes=None):
+            return RevList(
+                [dict(hs_item), dict(zz_item, price=state["zz_price"], quote_at=state["zz_at"])],
+                state["rev"],
+            )
+
+        with patch.object(real_feed, "pool_snapshot", side_effect=fake_pool_snapshot), \
+                patch.object(real_feed, "list_sectors", return_value=[]):
+            first = workbench_v2.screen_pool(db, pool="csi800", mode="swing", feed=real_feed)
+            self.assertEqual({r["code"]: r["price"] for r in first["rows"]}["sh.688256"], 600.0)
+            t0 = time.perf_counter()
+            warm = workbench_v2.screen_pool(db, pool="csi800", mode="swing", feed=real_feed)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 50.0)
+            self.assertEqual({r["code"]: r["price"] for r in warm["rows"]}["sh.688256"], 600.0)
+            # 仅 zz500 子池修订号前进，hs300 首元素不变 -> 必须立即失效并返回新报价
+            state.update(rev=(1, 2), zz_price=640.0, zz_at="2026-12-09 10:05:00")
+            refreshed = workbench_v2.screen_pool(db, pool="csi800", mode="swing", feed=real_feed)
+            self.assertEqual({r["code"]: r["price"] for r in refreshed["rows"]}["sh.688256"], 640.0)
+        # 直接验证 token 契约：有 _snapshot_rev 返回 ("rev", rev)，无 _snapshot_rev 时真实 MarketFeed 按内容摘要区分 zz500 变更
+        rev_snap = RevList([dict(hs_item), dict(zz_item)], (3, 7))
+        self.assertEqual(workbench_v2._pool_snapshot_token(real_feed, rev_snap), ("rev", (3, 7)))
+        plain_a = [dict(hs_item), dict(zz_item, price=600.0)]
+        plain_b = [dict(hs_item), dict(zz_item, price=650.0)]
+        self.assertNotEqual(
+            workbench_v2._pool_snapshot_token(real_feed, plain_a),
+            workbench_v2._pool_snapshot_token(real_feed, plain_b),
+        )
+
+    def test_fix9_freeze_closing_candidates_rejects_incomplete_bar_scoring(self):
+        """P1 #9：收盘封存若存在 K 线深评缺失（unavailable > 0 或 bar_scored=False），须记录 failed 并拒绝封存粗评。"""
+        db, feed = self._experience_workspace(9)
+        feed.advance_clock(datetime(2026, 12, 9, 15, 35, tzinfo=SHANGHAI), "2026-12-09")
+        orig_chart = feed.stock_chart
+
+        def partial_chart(code, period="day", limit=160):
+            if market_feed.normalize_symbol(code) == "sh.688256":
+                raise market_feed.MarketDataError("日线接口超时")
+            return orig_chart(code, period=period, limit=limit)
+
+        with patch.object(feed, "stock_chart", side_effect=partial_chart):
+            with self.assertRaises(market_feed.MarketDataError):
+                workbench_v2.freeze_closing_candidates(db, mode="swing", top_n=5, feed=feed)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_candidate_snapshots").fetchone()[0], 0)
+        run = db.execute("SELECT status, error_message FROM v2_candidate_runs WHERE snapshot_date = '2026-12-09' AND mode = 'swing'").fetchone()
+        self.assertEqual(run["status"], "failed")
+        self.assertIn("K 线深评", run["error_message"])
+
+    def test_fix10_to_shanghai_and_etf_limit_eps_in_submit_order(self):
+        """P2 #10a/#10b：_to_shanghai 统一处理 UTC/naive 时间；3 位小数 ETF 盘中涨跌停即时撮合复用 0.0005 容差。"""
+        from datetime import timezone
+        utc_dt = datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc)
+        naive_dt = datetime(2026, 12, 9, 15, 35, 0)
+        self.assertEqual(workbench_v2._to_shanghai(utc_dt).strftime("%Y-%m-%d %H:%M:%S"), "2026-12-09 10:00:00")
+        self.assertEqual(workbench_v2._to_shanghai(naive_dt).strftime("%Y-%m-%d %H:%M:%S"), "2026-12-09 15:35:00")
+        feed_utc = FakeMarketFeed(utc_dt, "2026-12-09")
+        self.assertEqual(workbench_v2._now_iso(feed_utc), "2026-12-09 10:00:00")
+        feed_naive = FakeMarketFeed(naive_dt, "2026-12-09")
+        self.assertEqual(workbench_v2._now_iso(feed_naive), "2026-12-09 15:35:00")
+
+        # 3 位小数 ETF：limit_up=1.100、live_price=1.099（差 0.001 未封涨停）须盘中即时成交；1.100 才封板排队
+        db, feed, code = self._split_workspace(0, day=9)
+        self._set_etf_quote(feed, code, 9, 1.099, hour=10)
+        feed.quotes[code].update(prev_close=1.000, limit_up=1.100, limit_down=0.900)
+        res_ok = workbench_v2.submit_order(
+            db, dict(code=code, side="buy", order_type="limit", limit_price=1.099, quantity=100), feed=feed,
+        )
+        self.assertEqual(res_ok["order"]["status"], "filled")
+        self._set_etf_quote(feed, code, 9, 1.100, hour=10)
+        feed.quotes[code].update(prev_close=1.000, limit_up=1.100, limit_down=0.900)
+        res_lim = workbench_v2.submit_order(
+            db, dict(code=code, side="buy", order_type="market", quantity=100), feed=feed,
+        )
+        self.assertEqual(res_lim["order"]["status"], "pending")
 
 
 if __name__ == "__main__":

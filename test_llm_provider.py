@@ -663,6 +663,476 @@ class LlmProviderTests(unittest.TestCase):
         self.assertEqual(ol_sess.total_usage.prompt_tokens, 128)
         self.assertEqual(ol_sess.total_usage.output_tokens, 32)
 
+    def test_fix5_ssrf_redirects_response_cap_pinning_and_env_boundary(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import socket
+        import threading
+
+        # 1. api_key_env 仅在 base_url 与 type 均未变更时隐式继承；改址或改协议须清空未显式提供的 api_key_env。
+        live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/llm-config/providers",
+            {},
+            {
+                "id": "env-guard",
+                "label": "Env Guard",
+                "type": "openai_compat",
+                "model": "deepseek-chat",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key_env": "DEEPSEEK_API_KEY",
+            },
+        )
+        same_target = live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/llm-config/providers",
+            {},
+            {
+                "id": "env-guard",
+                "label": "Env Guard Renamed",
+                "type": "openai_compat",
+                "model": "deepseek-reasoner",
+                "base_url": "https://api.deepseek.com/v1",
+            },
+        )
+        kept = next(p for p in same_target["providers"] if p["id"] == "env-guard")
+        self.assertEqual(kept["api_key_env"], "DEEPSEEK_API_KEY")
+
+        moved_url = live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/llm-config/providers",
+            {},
+            {
+                "id": "env-guard",
+                "label": "Env Guard Moved",
+                "type": "openai_compat",
+                "model": "deepseek-reasoner",
+                "base_url": "https://other.example.com/v1",
+            },
+        )
+        cleared_url = next(p for p in moved_url["providers"] if p["id"] == "env-guard")
+        self.assertEqual(cleared_url["api_key_env"], "")
+
+        # 重新绑定后仅变更协议类型，同样必须清空未显式提供的 api_key_env。
+        live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/llm-config/providers",
+            {},
+            {
+                "id": "env-guard",
+                "label": "Env Guard Rebound",
+                "type": "openai_compat",
+                "model": "deepseek-chat",
+                "base_url": "https://other.example.com/v1",
+                "api_key_env": "OPENAI_API_KEY",
+            },
+        )
+        changed_type = live_http.dispatch(
+            self.db,
+            "POST",
+            "/api/llm-config/providers",
+            {},
+            {
+                "id": "env-guard",
+                "label": "Env Guard Gemini",
+                "type": "gemini",
+                "model": "gemini-2.5-flash",
+                "base_url": "https://other.example.com/v1",
+            },
+        )
+        cleared_type = next(p for p in changed_type["providers"] if p["id"] == "env-guard")
+        self.assertEqual(cleared_type["api_key_env"], "")
+
+        # 2. 公网部署 SSRF 校验：拒绝整数/十六进制/简写/八进制/CGNAT/内网主机名/云元数据/IPv6 映射内网，并强制所有 A/AAAA 均为 global IP。
+        with patch.dict(os.environ, {"GUANSHI_PUBLIC_ORIGIN": "https://stock.example.com"}, clear=False):
+            os.environ.pop("GUANSHI_ALLOW_LOCAL_LLM", None)
+            for bad_url in (
+                "https://2130706433/v1",
+                "https://0x7f000001/v1",
+                "https://0x7f.0.0.1/v1",
+                "https://127.1/v1",
+                "https://0177.0.0.1/v1",
+                "https://100.64.0.1/v1",
+                "https://169.254.169.254/latest",
+                "https://[::1]/v1",
+                "https://[::ffff:127.0.0.1]/v1",
+                "https://[::ffff:169.254.169.254]/v1",
+                "https://[64:ff9b::10.0.0.1]/v1",
+                "https://postgres_prod/v1",
+                "https://metadata.google.internal/v1",
+                "https://service.local/v1",
+                "https://localhost/v1",
+            ):
+                with self.subTest(bad_url=bad_url):
+                    with self.assertRaises(ValueError):
+                        llm_provider._validate_base_url(bad_url, "openai_compat")
+
+            # DNS 返回混合公网+内网/CGNAT IP 时必须整体拒绝（要求所有解析 IP 满足 is_global）。
+            mixed_dns = [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.5", 443)),
+            ]
+            with patch.object(socket, "getaddrinfo", return_value=mixed_dns):
+                with self.assertRaises(ValueError):
+                    llm_provider._validate_base_url("https://rebind.example.com/v1", "openai_compat")
+                with self.assertRaises(llm_provider.ProviderError):
+                    llm_provider._http_json("https://rebind.example.com/v1/chat/completions", {}, {})
+
+            # 全公网 IP 解析通过校验，且 _PinnedHTTPSConnection 直连解析 IP 同时保留原始域名作为 TLS SNI。
+            global_dns = [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            ]
+            with patch.object(socket, "getaddrinfo", return_value=global_dns):
+                self.assertEqual(
+                    llm_provider._validate_base_url("https://api.openai.com/v1", "openai_compat"),
+                    "https://api.openai.com/v1",
+                )
+            seen_connect: list[tuple[tuple, str | None]] = []
+
+            class _DummySock:
+                def settimeout(self, _t):
+                    pass
+
+                def close(self):
+                    pass
+
+            class _DummyCtx:
+                def wrap_socket(self, sock, server_hostname=None):
+                    seen_connect.append((sock._addr, server_hostname))
+                    return sock
+
+            def fake_create_conn(addr, timeout=None):
+                s = _DummySock()
+                s._addr = addr
+                return s
+
+            pinned = llm_provider._PinnedHTTPSConnection(
+                "api.openai.com:8443",
+                orig_host="api.openai.com",
+                pinned_ips=["93.184.216.34"],
+                timeout=5,
+                context=_DummyCtx(),
+            )
+            with patch.object(socket, "create_connection", side_effect=fake_create_conn):
+                pinned.connect()
+            self.assertEqual(seen_connect, [(("93.184.216.34", 8443), "api.openai.com")])
+
+        # 3. 本地 mock 服务（未设 GUANSHI_PUBLIC_ORIGIN）：验证禁重定向不透传密钥、4 MiB 响应上限、错误体 64 KiB 上限与正常放行 127.0.0.1。
+        secret_hits: list[str] = []
+
+        class _MockLlmHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                if self.path.startswith("/redirect/"):
+                    code = int(self.path.rsplit("/", 1)[1])
+                    self.send_response(code)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/leak")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/leak":
+                    secret_hits.append(self.headers.get("Authorization", "") + "|" + self.headers.get("x-goog-api-key", ""))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"leaked":true}')
+                    return
+                if self.path == "/oversize":
+                    big = b'{"x":"' + (b"a" * (4 * 1024 * 1024 + 32)) + b'"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(big)))
+                    self.end_headers()
+                    self.wfile.write(big)
+                    return
+                if self.path == "/big-error":
+                    err_payload = json.dumps({"error": {"message": "E" * 80_000}}).encode("utf-8")
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_payload)))
+                    self.end_headers()
+                    self.wfile.write(err_payload)
+                    return
+                ok = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(ok)))
+                self.end_headers()
+                self.wfile.write(ok)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockLlmHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GUANSHI_PUBLIC_ORIGIN", None)
+                self.assertEqual(llm_provider._http_json(f"{base}/ok", {"hi": 1}, {}), {"ok": True})
+                for code in (301, 302, 303, 307, 308):
+                    with self.subTest(redirect_code=code):
+                        with self.assertRaisesRegex(llm_provider.ProviderError, "重定向"):
+                            llm_provider._http_json(
+                                f"{base}/redirect/{code}",
+                                {"hi": 1},
+                                {"Authorization": "Bearer secret", "x-goog-api-key": "g-secret"},
+                            )
+                self.assertEqual(secret_hits, [])
+                with self.assertRaisesRegex(llm_provider.ProviderError, "4 MiB"):
+                    llm_provider._http_json(f"{base}/oversize", {}, {})
+                with self.assertRaisesRegex(llm_provider.ProviderError, "HTTP 500"):
+                    llm_provider._http_json(f"{base}/big-error", {}, {})
+            # 即使设了 GUANSHI_PUBLIC_ORIGIN，设置 GUANSHI_ALLOW_LOCAL_LLM=1 仍放行本地 mock。
+            with patch.dict(
+                os.environ,
+                {"GUANSHI_PUBLIC_ORIGIN": "https://stock.example.com", "GUANSHI_ALLOW_LOCAL_LLM": "1"},
+                clear=False,
+            ):
+                self.assertEqual(llm_provider._http_json(f"{base}/ok", {"hi": 1}, {}), {"ok": True})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+
+    def test_fix5_tool_calling_protocol_normalization_and_empty_tools(self):
+        # 1. OpenAI 兼容：tools=[] 时省略请求体 tools 字段；回填 assistant 消息补齐 role 并把 dict/None arguments 序列化为 JSON 字符串。
+        oa_cfg = llm_provider.ProviderConfig(
+            id="oa-norm",
+            label="OA Norm",
+            type="openai_compat",
+            model="deepseek-chat",
+            base_url="https://api.deepseek.com/v1",
+            api_key="sk-norm-12345678",
+        )
+        oa_seen: list[dict] = []
+
+        def fake_oa_empty(url, payload, headers, timeout=90):
+            oa_seen.append(payload)
+            return {"choices": [{"message": {"role": "assistant", "content": "无工具直答"}}]}
+
+        empty_sess = llm_provider.OpenAICompatAdapter(oa_cfg, http_post=fake_oa_empty).start_session("sys", "你好", tools=[])
+        self.assertEqual(empty_sess.step(), [])
+        self.assertNotIn("tools", oa_seen[0])
+
+        oa_turns: list[dict] = []
+
+        def fake_oa_dict_args(url, payload, headers, timeout=90):
+            oa_turns.append(json.loads(json.dumps(payload)))
+            if len(oa_turns) == 1:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                # 故意省略 role，且 arguments 分别为 dict 与 None
+                                "content": None,
+                                "tool_calls": [
+                                    {"id": "c1", "function": {"name": "t1", "arguments": {"code": "sh.600519"}}},
+                                    {"id": "c2", "function": {"name": "t2", "arguments": None}},
+                                ],
+                            }
+                        }
+                    ]
+                }
+            return {"choices": [{"message": {"role": "assistant", "content": "完成"}}]}
+
+        sample_tools = [
+            {"type": "function", "function": {"name": "t1", "description": "d", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "t2", "description": "d", "parameters": {"type": "object"}}},
+        ]
+        sess = llm_provider.OpenAICompatAdapter(oa_cfg, http_post=fake_oa_dict_args).start_session("sys", "查一下", tools=sample_tools)
+        calls = sess.step()
+        self.assertEqual([(c.call_id, c.arguments) for c in calls], [("c1", {"code": "sh.600519"}), ("c2", {})])
+        sess.add_tool_results([(calls[0], {"ok": 1}), (calls[1], {"ok": 2})])
+        self.assertEqual(sess.step(), [])
+        backfilled = oa_turns[1]["messages"][-3]
+        self.assertEqual(backfilled["role"], "assistant")
+        self.assertIsInstance(backfilled["tool_calls"][0]["function"]["arguments"], str)
+        self.assertEqual(json.loads(backfilled["tool_calls"][0]["function"]["arguments"]), {"code": "sh.600519"})
+        self.assertEqual(backfilled["tool_calls"][1]["function"]["arguments"], "{}")
+
+        # 2. Gemini：tools=[] 时省略 tools；复制回填 content 并补全 role='model'；透传 fc.get('id') 至 functionResponse.id。
+        gm_cfg = llm_provider.ProviderConfig(
+            id="gm-norm",
+            label="GM Norm",
+            type="gemini",
+            model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="AIzaNormKey12345678",
+        )
+        gm_empty_seen: list[dict] = []
+        gm_empty = llm_provider.GeminiAdapter(
+            gm_cfg,
+            http_post=lambda u, p, h, timeout=90: (
+                gm_empty_seen.append(p)
+                or {"candidates": [{"content": {"role": "model", "parts": [{"text": "直答"}]}}]}
+            ),
+        ).start_session("sys", "你好", tools=[])
+        self.assertEqual(gm_empty.step(), [])
+        self.assertNotIn("tools", gm_empty_seen[0])
+
+        raw_model_content = {
+            # 故意省略 role
+            "parts": [{"functionCall": {"id": "fc-77", "name": "t1", "args": {"k": "v"}}}],
+        }
+        gm_turns: list[dict] = []
+
+        def fake_gm_id(url, payload, headers, timeout=90):
+            gm_turns.append(json.loads(json.dumps(payload)))
+            if len(gm_turns) == 1:
+                return {"candidates": [{"content": raw_model_content}]}
+            return {"candidates": [{"content": {"role": "model", "parts": [{"text": "已核对"}]}}]}
+
+        gm_sess = llm_provider.GeminiAdapter(gm_cfg, http_post=fake_gm_id).start_session("sys", "问", tools=sample_tools)
+        g_calls = gm_sess.step()
+        self.assertEqual(len(g_calls), 1)
+        self.assertEqual(g_calls[0].call_id, "fc-77")
+        self.assertNotIn("role", raw_model_content)  # 不直接篡改上游原始 dict
+        gm_sess.add_tool_results([(g_calls[0], {"val": 42})])
+        self.assertEqual(gm_sess.step(), [])
+        self.assertEqual(gm_turns[1]["contents"][1]["role"], "model")
+        self.assertEqual(
+            gm_turns[1]["contents"][2]["parts"][0]["functionResponse"],
+            {"id": "fc-77", "name": "t1", "response": {"val": 42}},
+        )
+
+    def test_fix5_pg_config_store_reuses_existing_conn_without_nested_connect(self):
+        import db_backend
+        from test_server_perf import _FakePgRawConn
+
+        store_payload = {"val": None}
+
+        class _LlmFakePgRawConn(_FakePgRawConn):
+            def cursor(self):
+                base_cur = super().cursor()
+                orig_exec = base_cur.execute
+
+                def wrapped_exec(sql, params=None):
+                    u = sql.strip().upper()
+                    if "FROM PG_TABLES" in u and params and params[0] == "llm_settings":
+                        base_cur.description = (type("Col", (), {"name": "?column?"})(),)
+                        base_cur._rows = [(1,)]
+                        return
+                    if "SELECT PAYLOAD FROM PUBLIC.LLM_SETTINGS" in u:
+                        base_cur.description = (type("Col", (), {"name": "payload"})(),)
+                        base_cur._rows = [(store_payload["val"],)] if store_payload["val"] else []
+                        return
+                    if "INSERT INTO PUBLIC.LLM_SETTINGS" in u:
+                        store_payload["val"] = params[0]
+                        base_cur.description = None
+                        base_cur._rows = []
+                        return
+                    orig_exec(sql, params)
+
+                base_cur.execute = wrapped_exec
+                return base_cur
+
+        raw = _LlmFakePgRawConn({"schema_tables": {}, "seeded_schemas": set()})
+        pg_conn = db_backend.PgConnection("postgresql://u:p@127.0.0.1:5432/d", search_path=("user_1", "public"), _raw_conn=raw)
+        try:
+            with patch.object(db_backend, "connect", side_effect=AssertionError("复用已有 PG 连接时禁止嵌套 connect()")):
+                cfg_target = llm_provider.db_config_path(pg_conn)
+                res = llm_provider.upsert_provider(
+                    cfg_target,
+                    {
+                        "id": "pg-reuse",
+                        "label": "PG Reuse",
+                        "type": "openai_compat",
+                        "model": "deepseek-chat",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "api_key": "sk-pg-reuse-12345678",
+                        "activate": True,
+                    },
+                    db=pg_conn,
+                )
+                self.assertEqual(res["active_id"], "pg-reuse")
+                # 即使只传 PgConfigStore(dsn) + db=pg_conn，同样不得触发嵌套 connect()
+                bare_store = llm_provider.PgConfigStore(pg_conn.dsn)
+                self.assertEqual(llm_provider.public_config(bare_store, db=pg_conn)["active_id"], "pg-reuse")
+                self.assertEqual(llm_provider.get_active_provider(cfg_target).id, "pg-reuse")
+                llm_provider.set_active_provider(bare_store, None, db=pg_conn)
+                self.assertIsNone(llm_provider.get_active_provider(bare_store, db=pg_conn))
+                llm_provider.delete_provider(bare_store, "pg-reuse", db=pg_conn)
+                self.assertEqual(llm_provider.public_config(bare_store, db=pg_conn)["providers"], [])
+        finally:
+            pg_conn.close()
+
+    def test_fix5_read_store_skips_dns_and_allows_cleanup_under_public_guard(self):
+        # 本地模式先落盘一条域名已失效的 provider 和一条历史本机 ollama provider（均未激活）。
+        with patch.dict(os.environ, {"GUANSHI_PUBLIC_ORIGIN": "", "GUANSHI_ALLOW_LOCAL_LLM": ""}, clear=False):
+            llm_provider.upsert_provider(
+                self.cfg_path,
+                {
+                    "id": "dead-dns",
+                    "label": "Dead DNS",
+                    "type": "openai_compat",
+                    "model": "deepseek-chat",
+                    "base_url": "https://nonexistent.invalid/v1",
+                    "api_key": "sk-dead-dns-12345678",
+                },
+            )
+            llm_provider.upsert_provider(
+                self.cfg_path,
+                {
+                    "id": "legacy-ollama",
+                    "label": "Legacy Ollama",
+                    "type": "ollama",
+                    "model": "qwen2.5:7b",
+                    "base_url": "http://127.0.0.1:11434",
+                },
+            )
+
+        # 切换到公网 SSRF 守卫后：只读查询、停用、删除均不得触发外部 DNS 解析，也不得阻断 /api/v2/bootstrap。
+        with patch.dict(
+            os.environ,
+            {"GUANSHI_PUBLIC_ORIGIN": "https://stock.wangjinkun333.me", "GUANSHI_ALLOW_LOCAL_LLM": ""},
+            clear=False,
+        ):
+            with patch.object(
+                llm_provider.socket,
+                "getaddrinfo",
+                side_effect=AssertionError("只读加载与清理配置路径禁止触发同步 DNS 查询"),
+            ):
+                pub = llm_provider.public_config(self.cfg_path)
+                self.assertEqual(len(pub["providers"]), 2)
+                self.assertIsNone(pub["active_id"])
+                status_payload = live_http.dispatch(self.db, "GET", "/api/llm-config", {}, None)
+                self.assertEqual(len(status_payload["providers"]), 2)
+                llm_provider.set_active_provider(self.cfg_path, None)
+                # 尝试激活历史本机 ollama 仍须在公网守卫下 fail-closed 拦截。
+                with self.assertRaises(ValueError):
+                    llm_provider.set_active_provider(self.cfg_path, "legacy-ollama")
+                with self.assertRaises(ValueError):
+                    llm_provider.resolve_test_config(self.cfg_path, {"id": "legacy-ollama"})
+                with self.assertRaises(llm_provider.ProviderError):
+                    llm_provider._http_json("http://127.0.0.1:11434/api/chat", {}, {})
+
+            # 激活、测试、新建或真实发包指向无法解析的域名仍须执行 DNS 校验并 fail-closed 拒绝。
+            with patch.object(llm_provider.socket, "getaddrinfo", side_effect=OSError("NXDOMAIN")):
+                with self.assertRaises(ValueError):
+                    llm_provider.set_active_provider(self.cfg_path, "dead-dns")
+                with self.assertRaises(ValueError):
+                    llm_provider.resolve_test_config(self.cfg_path, {"id": "dead-dns"})
+                with self.assertRaises(llm_provider.ProviderError):
+                    llm_provider._http_json("https://nonexistent.invalid/v1/chat/completions", {}, {})
+
+            # 管理员随时可删除历史失效或本机条目，零 DNS 依赖。
+            with patch.object(
+                llm_provider.socket,
+                "getaddrinfo",
+                side_effect=AssertionError("删除配置路径禁止触发同步 DNS 查询"),
+            ):
+                after_del1 = llm_provider.delete_provider(self.cfg_path, "dead-dns")
+                self.assertEqual([p["id"] for p in after_del1["providers"]], ["legacy-ollama"])
+                after_del2 = llm_provider.delete_provider(self.cfg_path, "legacy-ollama")
+                self.assertEqual(after_del2["providers"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

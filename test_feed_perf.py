@@ -1091,6 +1091,169 @@ class FeedPerfTests(unittest.TestCase):
                 self.assertEqual(len(got), 86)
                 self.assertEqual(sum("pz=86" in u for u in c_calls), 1)
 
+    def test_csi800_and_nested_io_executor_never_deadlock_under_saturation(self):
+        """Fix-4 P0：小规模 _IO_EXECUTOR 饱和 + 并发 pool_snapshot('csi800') 与同池嵌套调用零死锁，且 singleflight 合并。"""
+        from urllib.parse import parse_qs, urlsplit
+
+        page_calls: list[str] = []
+        call_lock = threading.Lock()
+        now_ts = int(datetime(2026, 12, 4, 14, 0, tzinfo=market_feed.SHANGHAI).timestamp())
+
+        def stub_http(url: str, timeout: float = 6.5) -> bytes:
+            with call_lock:
+                page_calls.append(url)
+            time.sleep(0.015)
+            if "qt/clist/get" in url:
+                q = parse_qs(urlsplit(url).query)
+                pn = int(q["pn"][0])
+                is_zz = "BK0701" in q.get("fs", [""])[0]
+                code6 = f"{(500 + pn) if is_zz else (600000 + pn):06d}"
+                mkt = 0 if is_zz else 1
+                row = {
+                    "f12": code6, "f13": mkt, "f14": f"标的{code6}", "f2": 10.5, "f3": 1.2, "f4": 0.12,
+                    "f5": 5000, "f6": 5e7, "f8": 1.5, "f9": 15.0, "f10": 1.2, "f15": 10.8, "f16": 10.2,
+                    "f17": 10.4, "f18": 10.38, "f20": 1e10, "f21": 1e10, "f23": 1.5, "f24": 3.0, "f25": 5.0,
+                    "f37": 12.0, "f100": "测试行业", "f109": 1.0, "f115": 15.0, "f124": now_ts - 5,
+                }
+                return json.dumps({"data": {"diff": [row], "total": 5 if is_zz else 3}}).encode("utf-8")
+            if "ulist.np/get" in url:
+                return json.dumps({
+                    "data": {
+                        "diff": [
+                            {"f12": "000001", "f13": 1, "f14": "上证指数", "f2": 3600.0, "f3": 0.5, "f4": 18.0, "f6": 8e11,
+                             "f104": 1000, "f105": 500, "f106": 20, "f124": now_ts - 5},
+                            {"f12": "399001", "f13": 0, "f14": "深证成指", "f2": 10800.0, "f3": 0.6, "f4": 60.0, "f6": 9e11,
+                             "f104": 900, "f105": 400, "f106": 10, "f124": now_ts - 5},
+                        ]
+                    }
+                }).encode("utf-8")
+            if "RPT_LICO_FN_CPD" in url:
+                return json.dumps({"result": {"data": []}}).encode("utf-8")
+            if "oss-ch.csindex.com.cn" in url:
+                raise market_feed.MarketDataError("backup unavailable in unit test")
+            raise AssertionError(f"未预期 URL: {url}")
+
+        tiny_io = market_feed._DaemonThreadPoolExecutor(max_workers=2, thread_name_prefix="test-tiny-io")
+        tiny_coord = market_feed._DaemonThreadPoolExecutor(max_workers=2, thread_name_prefix="test-tiny-coord")
+        try:
+            with (
+                mock.patch.object(market_feed, "_IO_EXECUTOR", tiny_io),
+                mock.patch.object(market_feed, "_POOL_COORD_EXECUTOR", tiny_coord),
+            ):
+                feed = market_feed.MarketFeed(
+                    http_get=stub_http,
+                    clock=lambda: datetime(2026, 12, 4, 14, 0, tzinfo=market_feed.SHANGHAI),
+                    enable_datacenter_funda=False,
+                )
+                # 1. 8 个线程并发冷拉 csi800（大于 tiny_io.max_workers=2），须无死锁完成且合并为唯一一轮 3+5=8 页请求
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    futs = [ex.submit(feed.pool_snapshot, "csi800") for _ in range(8)]
+                    snaps = [f.result(timeout=5.0) for f in futs]
+                self.assertEqual(sum("qt/clist/get" in u for u in page_calls), 8)
+                self.assertTrue(all(len(s) == 8 for s in snaps))
+                self.assertEqual(len({s._snapshot_rev for s in snaps}), 1)
+                self.assertIsInstance(snaps[0]._snapshot_rev, tuple)
+                # 并发等待者彼此持有独立 dict 克隆
+                snaps[0][0]["name"] = "mutated"
+                self.assertNotEqual(snaps[1][0]["name"], "mutated")
+
+                # 2. 直接在饱和的 _IO_EXECUTOR worker 内嵌套调用 pool_snapshot("csi800") 与 batch_fundamentals，零死锁
+                feed._cache.clear()
+                nested_futs = [
+                    tiny_io.submit(feed.pool_snapshot, "csi800"),
+                    tiny_io.submit(feed.batch_fundamentals, [f"sh.{600000 + i:06d}" for i in range(170)]),
+                ]
+                res_csi = nested_futs[0].result(timeout=5.0)
+                res_funda = nested_futs[1].result(timeout=5.0)
+                self.assertEqual(len(res_csi), 8)
+                self.assertEqual(res_funda, {})
+        finally:
+            tiny_coord.shutdown(wait=True)
+            tiny_io.shutdown(wait=True)
+
+    def test_keepalive_http_pool_ipv6_tunnel_3xx_without_location_and_body_limits(self):
+        """Fix-4 P2：IPv6 set_tunnel 加方括号、无 Location 的 3xx 抛错、响应体与 gzip 解压上限防护。"""
+        pool = market_feed._KeepAliveHTTPPool(max_per_host=4)
+        try:
+            # 1. IPv6 HTTPS 代理隧道目标加方括号，TLS server_hostname 自动去方括号
+            proxy_info = ("http", "127.0.0.1", 8080, {}, "http://127.0.0.1:8080")
+            conn = pool._make_conn("https", "2001:db8::1", 443, 3.0, proxy_info)
+            self.assertEqual(conn._tunnel_host, "[2001:db8::1]")
+            self.assertEqual(conn._tunnel_port, 443)
+
+            captured_sni: list[str] = []
+            fake_sock = mock.Mock()
+            fake_ctx = mock.Mock()
+            fake_ctx.wrap_socket.side_effect = lambda s, server_hostname=None: (captured_sni.append(server_hostname) or s)
+            conn._context = fake_ctx
+            conn._create_connection = mock.Mock(return_value=fake_sock)
+            conn._tunnel = mock.Mock()
+            conn.connect()
+            self.assertEqual(captured_sni, ["2001:db8::1"])
+
+            # 2. 无 Location 的 3xx、超限响应体、超限 gzip 解压炸弹均须抛 MarketDataError
+            class _EdgeHandler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format: str, *args) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    if self.path == "/302-no-loc":
+                        self.send_response(302)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if self.path == "/304":
+                        self.send_response(304)
+                        self.end_headers()
+                        return
+                    if self.path == "/too-large":
+                        body = b"x" * 2048
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if self.path == "/gzip-bomb":
+                        # 明文 4096 字节压缩后仅几十字节，能绕过原始字节限制但须被流式解压上限拦截
+                        compressed = gzip.compress(b"\x00" * 4096)
+                        self.send_response(200)
+                        self.send_header("Content-Encoding", "gzip")
+                        self.send_header("Content-Length", str(len(compressed)))
+                        self.end_headers()
+                        self.wfile.write(compressed)
+                        return
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = _CountingHTTPServer(("127.0.0.1", 0), _EdgeHandler)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with mock.patch.object(market_feed, "_MAX_HTTP_BODY_BYTES", 1024):
+                    with self.assertRaisesRegex(market_feed.MarketDataError, "HTTP 302"):
+                        pool.get(f"{base}/302-no-loc", timeout=2.0)
+                    with self.assertRaisesRegex(market_feed.MarketDataError, "HTTP 304"):
+                        pool.get(f"{base}/304", timeout=2.0)
+                    with self.assertRaisesRegex(market_feed.MarketDataError, "超过上限"):
+                        pool.get(f"{base}/too-large", timeout=2.0)
+                    # 超限连接不得归还池中，后续正常请求新建连接成功
+                    self.assertEqual(len(pool._idle.get(("http", "127.0.0.1", port, ""), ())), 0)
+                    with self.assertRaisesRegex(market_feed.MarketDataError, "gzip 解压超过上限"):
+                        pool.get(f"{base}/gzip-bomb", timeout=2.0)
+                    ok_raw = pool.get(f"{base}/ok", timeout=2.0)
+                    self.assertEqual(json.loads(ok_raw.decode("utf-8")), {"ok": True})
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            pool.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,17 +39,33 @@ def enqueue(db, category, key, stamp):
     target = _target(settings)
     event = f'v1:{category}:{key}'
     # 历史 dedup_key 仍可逐单查回；同一业务号在不同类型/目标下另分配唯一键。
+    fallback_key = hashlib.sha256(f'{event}:{target}'.encode()).hexdigest()
     prior = db.execute('SELECT event_key,target_hash FROM v2_alert_logs WHERE dedup_key=?', (key,)).fetchone()
     if prior is not None:
         if prior['event_key'] is None or (prior['event_key'], prior['target_hash']) == (event, target):
             return None
-        key = hashlib.sha256(f'{event}:{target}'.encode()).hexdigest()
+        key = fallback_key
     status = 'queued' if _subscribed(settings, category) else 'unsubscribed'
+    expires_at = _later(stamp, minutes=30)
     cur = db.execute('''INSERT INTO v2_alert_logs
         (dedup_key,event_key,target_hash,category,title,body,status,created_at,expires_at)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(dedup_key) DO NOTHING''',
         (key, event, target, category, TITLES[category], '请登录观市，在通知记录中核对详情。',
-         status, stamp, _later(stamp, minutes=30)))
+         status, stamp, expires_at))
+    if cur.rowcount == 0 and key != fallback_key:
+        # 并发写冲突时回查已占键记录：若归属不同事件或目标，回退到组合哈希键重试。
+        conflict = db.execute('SELECT event_key,target_hash FROM v2_alert_logs WHERE dedup_key=?', (key,)).fetchone()
+        if (
+            conflict is not None
+            and conflict['event_key'] is not None
+            and (conflict['event_key'], conflict['target_hash']) != (event, target)
+        ):
+            key = fallback_key
+            cur = db.execute('''INSERT INTO v2_alert_logs
+                (dedup_key,event_key,target_hash,category,title,body,status,created_at,expires_at)
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(dedup_key) DO NOTHING''',
+                (key, event, target, category, TITLES[category], '请登录观市，在通知记录中核对详情。',
+                 status, stamp, expires_at))
     return key if cur.rowcount == 1 and status == 'queued' else None
 
 
@@ -121,5 +137,10 @@ def due(db, stamp):
     with db_backend.transaction(db):
         db.execute("""UPDATE v2_alert_logs SET status='unknown', error_msg='未取得渠道回执，请人工核对', lease_until=NULL
                       WHERE status='sending' AND (lease_until IS NULL OR lease_until<=?)""", (stamp,))
+        # 先收口已过期的待发/重试任务，防止过期积压占满 LIMIT 100 导致队尾新通知饿死。
+        db.execute("""UPDATE v2_alert_logs SET status='expired', next_attempt_at=NULL, error_msg='通知过期'
+                      WHERE status IN ('queued', 'retry') AND expires_at IS NOT NULL AND expires_at<=?""", (stamp,))
         return [r[0] for r in db.execute("""SELECT dedup_key FROM v2_alert_logs
-                WHERE status='queued' OR (status='retry' AND next_attempt_at<=?) ORDER BY id LIMIT 100""", (stamp,))]
+                WHERE (expires_at IS NULL OR expires_at>?)
+                  AND (status='queued' OR (status='retry' AND next_attempt_at<=?))
+                ORDER BY id LIMIT 100""", (stamp, stamp))]

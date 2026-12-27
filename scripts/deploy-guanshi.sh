@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 
 : "${RELEASE_SHA:?请提供 RELEASE_SHA}"
+[[ "$RELEASE_SHA" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "RELEASE_SHA 包含非法字符" >&2; exit 1; }
 PROJECT_PATH="${PROJECT_PATH:-/root/work_space/smart_stock_helper}"
 GUANSHI_DATA_DIR="${GUANSHI_DATA_DIR:-/opt/guanshi/data}"
 GUANSHI_ENV_FILE="${GUANSHI_ENV_FILE:-/opt/guanshi/guanshi.env}"
@@ -192,10 +193,13 @@ keep_extra="$GUANSHI_KEEP_HISTORY_IMAGES"
 if [[ -n "$PREVIOUS_IMAGE" && "$PREVIOUS_IMAGE" != "$IMAGE_TAG" && "$PREVIOUS_IMAGE" == guanshi:release-* && "$keep_extra" -gt 0 ]]; then
   keep_extra=$((keep_extra - 1))
 fi
-keep_regex="^(${IMAGE_TAG}|${PREVIOUS_IMAGE:-__none__})$"
+keep_args=(-e "$IMAGE_TAG")
+if [[ -n "$PREVIOUS_IMAGE" ]]; then
+  keep_args+=(-e "$PREVIOUS_IMAGE")
+fi
 docker images --format '{{.Repository}}:{{.Tag}}' 'guanshi' \
   | grep '^guanshi:release-' \
-  | grep -Ev "$keep_regex" \
+  | grep -Fvx "${keep_args[@]}" \
   | tail -n +"$((keep_extra + 1))" \
   | xargs -r docker rmi -f >/dev/null 2>&1 || true
 

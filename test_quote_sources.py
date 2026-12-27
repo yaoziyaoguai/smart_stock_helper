@@ -1,5 +1,5 @@
 """P03：以独立的请求和交易所时钟驱动双源行情。"""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -342,3 +342,215 @@ class QuoteSourceTests(unittest.TestCase):
             cache.delete_prefixes((f"p{i}:",))
         self.assertLessEqual(len(cache._prefix_inv_epoch), 4096)
         self.assertGreater(cache._clear_epoch, 0)
+
+    def test_session_info_naive_clock_treated_as_shanghai_under_utc(self):
+        """Fix-4 P2：TZ=UTC 下 naive clock 须直接按上海时间解释，不得偏移 +8h。"""
+        naive_trading = datetime(2026, 12, 11, 10, 0, 0)
+        info_naive = mf.session_info(naive_trading)
+        self.assertEqual(info_naive["now"], "2026-12-11 10:00:00")
+        self.assertEqual(info_naive["today"], "2026-12-11")
+        self.assertEqual(info_naive["state"], "trading")
+        self.assertTrue(info_naive["is_trading_hours"])
+
+        # aware UTC 时钟仍须正确换算为上海时间（02:00 UTC == 10:00 +08:00）
+        aware_utc = datetime(2026, 12, 11, 2, 0, 0, tzinfo=timezone.utc)
+        info_utc = mf.session_info(aware_utc)
+        self.assertEqual(info_utc["now"], "2026-12-11 10:00:00")
+        self.assertEqual(info_utc["state"], "trading")
+        self.assertTrue(info_utc["is_trading_hours"])
+
+    def test_stock_detail_get_or_load_with_state_no_toctou(self):
+        """Fix-4 P1：_TTLCache.get_or_load_with_state 单锁返回 (val, is_stale)，消除 stock_detail TOCTOU。"""
+        mono = [100.0]
+        cache = mf._TTLCache(time_fn=lambda: mono[0])
+        val1, stale1 = cache.get_or_load_with_state("k", lambda: {"v": 1}, fresh_ttl=5.0, stale_ttl=20.0)
+        self.assertEqual((val1, stale1), ({"v": 1}, False))
+
+        mono[0] = 104.0
+        val2, stale2 = cache.get_or_load_with_state("k", lambda: {"v": 2}, fresh_ttl=5.0, stale_ttl=20.0)
+        self.assertEqual((val2, stale2), ({"v": 1}, False))
+
+        # 过期但未超 stale_ttl：原子返回旧值且 is_stale=True
+        mono[0] = 110.0
+        done = mf.threading.Event()
+
+        def _bg_loader():
+            done.set()
+            return {"v": 2}
+
+        val3, stale3 = cache.get_or_load_with_state("k", _bg_loader, fresh_ttl=5.0, stale_ttl=20.0)
+        self.assertEqual((val3, stale3), ({"v": 1}, True))
+        self.assertTrue(done.wait(timeout=2.0))
+        # 等待后台刷新完成写回后立即读取必为新鲜值且 is_stale=False
+        deadline = mf.time.monotonic() + 2.0
+        while mf.time.monotonic() < deadline:
+            v_cur, st_cur = cache.get_or_load_with_state("k", lambda: {"v": 99}, fresh_ttl=5.0, stale_ttl=20.0)
+            if v_cur == {"v": 2}:
+                self.assertFalse(st_cur)
+                break
+            mf.time.sleep(0.005)
+        else:
+            self.fail("后台 SWR 刷新未及时写回")
+
+        # stock_detail 在 fresh -> stale -> miss 切换时严格与返回值一致，且不调用多余 inspect()
+        feed = self.new_feed()
+        d_fresh = feed.stock_detail(CODE)
+        self.assertFalse(d_fresh["stale_quote"])
+        self.assertTrue(d_fresh["tradable"])
+
+        # 推进到 stale 窗口（5s..45s）
+        self.now += timedelta(seconds=10)
+        d_stale = feed.stock_detail(CODE)
+        self.assertTrue(d_stale["stale_quote"])
+        self.assertFalse(d_stale["tradable"])
+
+        # 推进超过 stale_ttl（45s）进入 miss 同步重拉：必须返回新鲜非 stale 视图
+        self.now += timedelta(seconds=60)
+        self.row["f124"] = int(self.now.timestamp()) - 2
+        d_reloaded = feed.stock_detail(CODE)
+        self.assertFalse(d_reloaded["stale_quote"])
+        self.assertTrue(d_reloaded["tradable"])
+
+    def test_cache_isolation_and_pool_snapshot_rev_across_all_endpoints(self):
+        """Fix-4 P1 & 跨工位约定：全缓存接口隔离可变引用，PoolSnapshot 维护单调 _snapshot_rev。"""
+        kline_rows = [
+            f"2026-12-{i + 1:02d},1500.0,1510.0,1520.0,1495.0,1000,150000000,1.6,0.6,10.0,0.5"
+            for i in range(10)
+        ]
+
+        def stub_all(url, timeout=5.0):
+            if "ulist.np/get" in url:
+                return json.dumps({
+                    "data": {
+                        "diff": [
+                            {"f12": "000001", "f13": 1, "f14": "上证指数", "f2": 3600.0, "f3": 0.5, "f4": 18.0, "f6": 8e11,
+                             "f104": 1500, "f105": 600, "f106": 50, "f124": int(self.now.timestamp()) - 10},
+                            {"f12": "399001", "f13": 0, "f14": "深证成指", "f2": 10800.0, "f3": 0.8, "f4": 80.0, "f6": 9e11,
+                             "f104": 1400, "f105": 700, "f106": 40, "f124": int(self.now.timestamp()) - 10},
+                        ]
+                    }
+                }).encode()
+            if "clist/get" in url and "m:90+s:4" in url:
+                return json.dumps({
+                    "data": {
+                        "total": 2,
+                        "diff": [
+                            {"f12": "BK1001", "f14": "半导体", "f2": 100.0, "f3": 3.2, "f128": "寒武纪", "f140": "688256", "f141": 1, "f136": 5.0},
+                            {"f12": "BK1002", "f14": "银行", "f2": 90.0, "f3": -1.1, "f128": "招行", "f140": "600036", "f141": 1, "f136": -0.5},
+                        ],
+                    }
+                }).encode()
+            if "searchapi.eastmoney.com" in url:
+                return json.dumps({
+                    "QuotationCodeTable": {
+                        "Data": [{"Code": "600519", "MktNum": "1", "Name": "贵州茅台", "PinYin": "GZMT",
+                                  "SecurityTypeName": "沪A", "Classify": "AStock"}]
+                    }
+                }).encode()
+            if "RPT_LICO_FN_CPD" in url:
+                return json.dumps({
+                    "result": {
+                        "data": [{"SECUCODE": "600519.SH", "BOARD_NAME": "白酒", "WEIGHTAVG_ROE": 32.0,
+                                  "XSMLL": 91.0, "YSTZ": 15.0, "SJLTZ": 16.0, "REPORTDATE": "2026-09-30",
+                                  "NOTICE_DATE": "2026-10-28"}]
+                    }
+                }).encode()
+            if "stock/kline/get" in url:
+                return json.dumps({"data": {"klines": kline_rows}}).encode()
+            if "stock/trends2/get" in url:
+                return json.dumps({
+                    "data": {"prePrice": 1500.0, "trends": ["2026-12-11 09:30,1501,1502,1503,1500,100,150200,1501.5"]}
+                }).encode()
+            if "qt/clist/get" in url:
+                q = parse_qs(urlsplit(url).query)
+                if q["pn"] != ["1"]:
+                    return json.dumps({"data": {"diff": [], "total": 1}}).encode()
+                is_zz = "BK0701" in q.get("fs", [""])[0]
+                code6 = "000001" if is_zz else "600519"
+                mkt = 0 if is_zz else 1
+                row = dict(self.row, f12=code6, f13=mkt, f14="平安银行" if is_zz else "贵州茅台")
+                return json.dumps({"data": {"diff": [row], "total": 1}}).encode()
+            if "oss-ch.csindex.com.cn" in url:
+                raise mf.MarketDataError("backup unavailable in unit test")
+            raise AssertionError(url)
+
+        feed = mf.MarketFeed(
+            http_get=stub_all,
+            clock=lambda: self.now,
+            time_fn=lambda: self.now.timestamp(),
+            enable_datacenter_funda=True,
+        )
+
+        # 1. market_overview 嵌套 dict/list 隔离
+        ov1 = feed.market_overview()
+        ov1["session"]["state"] = "hacked"
+        ov1["breadth"]["up_count"] = -999
+        ov1["indices"][0]["name"] = "tampered"
+        ov1["leading_sectors"][0]["name"] = "tampered"
+        ov1["lagging_sectors"][0]["name"] = "tampered"
+        ov2 = feed.market_overview()
+        self.assertEqual(ov2["session"]["state"], "trading")
+        self.assertEqual(ov2["breadth"]["up_count"], 2900)
+        self.assertEqual(ov2["indices"][0]["name"], "上证指数")
+        self.assertEqual(ov2["leading_sectors"][0]["name"], "半导体")
+        self.assertEqual(ov2["lagging_sectors"][0]["name"], "银行")
+
+        # 2. search_stocks 隔离
+        s1 = feed.search_stocks("600519")
+        s1[0]["name"] = "hacked"
+        self.assertEqual(feed.search_stocks("600519")[0]["name"], "贵州茅台")
+
+        # 3. batch_fundamentals 冷路径 + 热路径隔离
+        f1 = feed.batch_fundamentals([CODE])
+        f1[CODE]["industry"] = "hacked"
+        f2 = feed.batch_fundamentals([CODE])
+        self.assertEqual(f2[CODE]["industry"], "白酒")
+        f2[CODE]["roe"] = -1.0
+        self.assertEqual(feed.batch_fundamentals([CODE])[CODE]["roe"], 32.0)
+
+        # 4. _fetch_raw_kline / stock_chart(day & intraday) / cached_day_chart / index_bars 隔离
+        raw_k1 = feed._fetch_raw_kline(CODE, "day", 10)
+        raw_k1[0]["close"] = -1.0
+        self.assertEqual(feed._fetch_raw_kline(CODE, "day", 10)[0]["close"], 1510.0)
+
+        c1 = feed.stock_chart(CODE, "day", 10)
+        c1["bars"][0]["close"] = -2.0
+        self.assertEqual(feed.stock_chart(CODE, "day", 10)["bars"][0]["close"], 1510.0)
+        cached_c = feed.cached_day_chart(CODE, 10)
+        self.assertIsNotNone(cached_c)
+        cached_c["bars"][0]["close"] = -3.0
+        self.assertEqual(feed.cached_day_chart(CODE, 10)["bars"][0]["close"], 1510.0)
+
+        i1 = feed.stock_chart(CODE, "intraday")
+        i1["points"][0]["price"] = -4.0
+        self.assertEqual(feed.stock_chart(CODE, "intraday")["points"][0]["price"], 1502.0)
+
+        idx1 = feed.index_bars("sh.000001", 10)
+        idx1[0]["close"] = -5.0
+        self.assertEqual(feed.index_bars("sh.000001", 10)[0]["close"], 1510.0)
+
+        # 5. pool_snapshot 隔离 + PoolSnapshot._snapshot_rev 跨工位约定
+        hs1 = feed.pool_snapshot("hs300")
+        self.assertIsInstance(hs1, mf.PoolSnapshot)
+        self.assertIsInstance(hs1._snapshot_rev, int)
+        hs1[0]["name"] = "hacked"
+        hs2 = feed.pool_snapshot("hs300")
+        self.assertEqual(hs2[0]["name"], "贵州茅台")
+        self.assertEqual(hs2._snapshot_rev, hs1._snapshot_rev)
+        self.assertEqual((hs2.expected, hs2.sample), (hs1.expected, hs1.sample))
+
+        zz1 = feed.pool_snapshot("zz500")
+        self.assertGreater(zz1._snapshot_rev, hs1._snapshot_rev)
+
+        csi1 = feed.pool_snapshot("csi800")
+        self.assertEqual(csi1._snapshot_rev, (hs1._snapshot_rev, zz1._snapshot_rev))
+        self.assertEqual(csi1.expected, 800)
+        csi1[0]["name"] = "hacked-csi"
+        csi2 = feed.pool_snapshot("csi800")
+        self.assertEqual(csi2[0]["name"], "贵州茅台")
+        self.assertEqual(csi2._snapshot_rev, (hs1._snapshot_rev, zz1._snapshot_rev))
+
+        # 缓存清空重载后 _snapshot_rev 单调递增
+        feed._cache.clear()
+        hs3 = feed.pool_snapshot("hs300")
+        self.assertGreater(hs3._snapshot_rev, zz1._snapshot_rev)

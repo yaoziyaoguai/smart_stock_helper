@@ -10,6 +10,8 @@ from decimal import Decimal, ROUND_HALF_UP
 import functools
 import gzip
 from http.client import BadStatusLine, HTTPConnection, HTTPException, HTTPSConnection, RemoteDisconnected
+import io
+import itertools
 import json
 import logging
 import math
@@ -53,13 +55,17 @@ CORE_INDICES = (
     ("sh.000688", "1.000688", "sh000688", "科创50"),
 )
 
+_POOL_REV_SEQ = itertools.count(1)
+
+
 class PoolSnapshot(list):
     """覆盖范围随同一份行情传递，避免并发切池读到另一个请求的状态。"""
 
-    def __init__(self, rows, *, expected=None, sample=False):
+    def __init__(self, rows, *, expected=None, sample=False, snapshot_rev=None):
         super().__init__(rows)
         self.expected = expected
         self.sample = sample
+        self._snapshot_rev = next(_POOL_REV_SEQ) if snapshot_rev is None else snapshot_rev
 
 
 POOL_DEFS = {
@@ -427,6 +433,49 @@ class _DaemonFuture:
 
 
 _FLIGHT_LOCAL = threading.local()
+_EXEC_LOCAL = threading.local()
+
+
+class _InlineFuture:
+    """在当前线程惰性执行的轻量 Future，用于避免同线程池嵌套提交触发线程饥饿死锁。"""
+
+    __slots__ = ("_fn", "_args", "_kwargs", "_state", "_result", "_exc")
+
+    def __init__(self, fn, args: tuple, kwargs: dict) -> None:
+        self._fn = fn
+        self._args = args
+        self._kwargs = kwargs
+        self._state = _FUT_PENDING
+        self._result: object = None
+        self._exc: BaseException | None = None
+
+    def cancel(self) -> bool:
+        if self._state != _FUT_PENDING:
+            return False
+        self._state = _FUT_CANCELLED
+        return True
+
+    def cancelled(self) -> bool:
+        return self._state == _FUT_CANCELLED
+
+    def done(self) -> bool:
+        return self._state in (_FUT_FINISHED, _FUT_CANCELLED)
+
+    def result(self, timeout: float | None = None):
+        if self._state == _FUT_CANCELLED:
+            raise CancelledError("任务已取消")
+        if self._state == _FUT_PENDING:
+            self._state = _FUT_RUNNING
+            try:
+                self._result = self._fn(*self._args, **self._kwargs)
+            except BaseException as exc:
+                self._exc = exc
+                self._state = _FUT_FINISHED
+                raise
+            self._state = _FUT_FINISHED
+        if self._exc is not None:
+            raise self._exc
+        return self._result
 
 
 class _DaemonThreadPoolExecutor:
@@ -444,6 +493,10 @@ class _DaemonThreadPoolExecutor:
         self._sem = threading.BoundedSemaphore(self._max_workers * 16)
         self._closed = False
 
+    def in_worker(self) -> bool:
+        active = getattr(_EXEC_LOCAL, "active", None)
+        return active is not None and id(self) in active
+
     def _spawn_worker_locked(self) -> None:
         self._num_threads += 1
         self._worker_seq += 1
@@ -459,6 +512,12 @@ class _DaemonThreadPoolExecutor:
         work_q = self._queue
         bg_sem = self._sem
         cur_thread = threading.current_thread()
+        active = getattr(_EXEC_LOCAL, "active", None)
+        if active is None:
+            active = set()
+            _EXEC_LOCAL.active = active
+        exec_id = id(self)
+        active.add(exec_id)
         try:
             while True:
                 item = work_q.get()
@@ -486,6 +545,7 @@ class _DaemonThreadPoolExecutor:
                     with self._lock:
                         self._active_tasks -= 1
         finally:
+            active.discard(exec_id)
             with self._lock:
                 self._num_threads -= 1
                 self._threads.discard(cur_thread)
@@ -531,6 +591,14 @@ class _DaemonThreadPoolExecutor:
 
 _SWR_EXECUTOR = _DaemonThreadPoolExecutor(max_workers=8, thread_name_prefix="guanshi-swr")
 _IO_EXECUTOR = _DaemonThreadPoolExecutor(max_workers=24, thread_name_prefix="guanshi-io")
+_POOL_COORD_EXECUTOR = _DaemonThreadPoolExecutor(max_workers=8, thread_name_prefix="guanshi-pool-coord")
+
+
+def _submit_io(fn, /, *args, **kwargs):
+    """向 _IO_EXECUTOR 提交子任务；若已在 _IO_EXECUTOR 工作线程中则当前线程顺序执行，杜绝嵌套死锁。"""
+    if _IO_EXECUTOR.in_worker():
+        return _InlineFuture(fn, args, kwargs)
+    return _IO_EXECUTOR.submit(fn, *args, **kwargs)
 
 
 class _SingleFlight:
@@ -833,7 +901,7 @@ class _TTLCache:
 
         self._submit_refresh(key, flight, loader)
 
-    def get_or_load(
+    def get_or_load_with_state(
         self,
         key: str,
         loader,
@@ -841,7 +909,8 @@ class _TTLCache:
         stale_ttl: float | None = None,
         *,
         ttl_resolver=None,
-    ):
+    ) -> tuple[object, bool]:
+        """单锁返回 (value, is_stale)，消除 inspect() 与 get_or_load() 间的 TOCTOU 竞态。"""
         eff_stale = stale_ttl if stale_ttl is not None else max(fresh_ttl * 6.0, 30.0)
         resolve = ttl_resolver if ttl_resolver is not None else lambda _: (fresh_ttl, eff_stale)
         now_t = self._time()
@@ -859,7 +928,7 @@ class _TTLCache:
             if hit is not None:
                 fresh_exp, stale_exp, cached_val = hit
                 if now_t < fresh_exp:
-                    return cached_val
+                    return cached_val, False
                 if now_t < stale_exp:
                     stale_value = cached_val
                     has_stale = True
@@ -882,14 +951,26 @@ class _TTLCache:
         if has_stale:
             if bg_flight is not None:
                 self._submit_refresh(key, bg_flight, loader, resolve)
-            return stale_value
+            return stale_value, True
 
         if sync_flight is None:
-            return loader()
+            return loader(), False
         if not is_leader:
-            return self._wait_flight(key, sync_flight)
+            return self._wait_flight(key, sync_flight), False
 
-        return self._run_flight(key, sync_flight, loader, resolve)
+        return self._run_flight(key, sync_flight, loader, resolve), False
+
+    def get_or_load(
+        self,
+        key: str,
+        loader,
+        fresh_ttl: float,
+        stale_ttl: float | None = None,
+        *,
+        ttl_resolver=None,
+    ):
+        val, _ = self.get_or_load_with_state(key, loader, fresh_ttl, stale_ttl, ttl_resolver=ttl_resolver)
+        return val
 
 
 _SSL_LOCK = threading.Lock()
@@ -1017,7 +1098,12 @@ class _FastHTTPSConnection(HTTPSConnection):
                 self.sock = self._context.wrap_socket(self.sock, server_hostname=self._proxy_tls_host)
             if self._tunnel_host:
                 self._tunnel()
-            server_hostname = self._tunnel_host if self._tunnel_host else self.host
+            raw_hostname = self._tunnel_host if self._tunnel_host else self.host
+            server_hostname = (
+                raw_hostname[1:-1]
+                if raw_hostname.startswith("[") and raw_hostname.endswith("]")
+                else raw_hostname
+            )
             self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
         except (OSError, TimeoutError, HTTPException):
             if self.sock is not None:
@@ -1027,6 +1113,24 @@ class _FastHTTPSConnection(HTTPSConnection):
 
 
 _PoolKey = tuple[str, str, int, str]
+_MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _decompress_gzip_bounded(raw: bytes, max_bytes: int = _MAX_HTTP_BODY_BYTES) -> bytes:
+    """流式解压 gzip 响应体并严格限制明文上限，防止恶意解压炸弹耗尽内存。"""
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+        while True:
+            remaining = max_bytes - total + 1
+            chunk = gz.read(min(65536, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise MarketDataError(f"行情响应 gzip 解压超过上限（>{max_bytes} 字节）")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class _KeepAliveHTTPPool:
@@ -1064,7 +1168,8 @@ class _KeepAliveHTTPPool:
                 context=ctx,
                 proxy_tls_host=p_host if p_scheme == "https" else None,
             )
-            conn.set_tunnel(host, port, headers=auth_headers if auth_headers else None)
+            tunnel_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            conn.set_tunnel(tunnel_host, port, headers=auth_headers if auth_headers else None)
             return conn
 
         if p_scheme == "https":
@@ -1156,7 +1261,10 @@ class _KeepAliveHTTPPool:
                 try:
                     conn.request("GET", req_target, headers=req_headers)
                     resp = conn.getresponse()
-                    raw = resp.read()
+                    raw = resp.read(_MAX_HTTP_BODY_BYTES + 1)
+                    if len(raw) > _MAX_HTTP_BODY_BYTES:
+                        conn.close()
+                        raise MarketDataError(f"行情响应体超过上限（>{_MAX_HTTP_BODY_BYTES} 字节）")
                     break
                 except (RemoteDisconnected, BadStatusLine, ConnectionError, TimeoutError, OSError, HTTPException) as exc:
                     conn.close()
@@ -1178,13 +1286,13 @@ class _KeepAliveHTTPPool:
                     cur_url = urljoin(cur_url, loc.strip())
                     continue
 
-            if resp.status < 200 or resp.status >= 400:
+            if resp.status < 200 or resp.status >= 300:
                 raise MarketDataError(f"行情接口请求失败：HTTP {resp.status} {resp.reason}")
 
             enc_hdr = resp.getheader("Content-Encoding")
             if enc_hdr is not None and "gzip" in enc_hdr.lower() and raw:
                 try:
-                    return gzip.decompress(raw)
+                    return _decompress_gzip_bounded(raw, _MAX_HTTP_BODY_BYTES)
                 except (OSError, EOFError, zlib.error) as exc:
                     raise MarketDataError(f"行情响应 gzip 解压失败：{exc}") from exc
             return raw
@@ -1363,7 +1471,12 @@ def quote_is_fresh(q: dict, now: datetime, *, max_age_seconds: int = 180) -> boo
 
 
 def session_info(clock: datetime | None = None, latest_trade_date: str | None = None) -> dict:
-    now_dt = clock.astimezone(SHANGHAI) if clock is not None else datetime.now(SHANGHAI)
+    if clock is None:
+        now_dt = datetime.now(SHANGHAI)
+    elif clock.tzinfo is None:
+        now_dt = clock.replace(tzinfo=SHANGHAI)
+    else:
+        now_dt = clock.astimezone(SHANGHAI)
     today_str = now_dt.date().isoformat()
     now_str = f"{today_str} {now_dt.hour:02d}:{now_dt.minute:02d}:{now_dt.second:02d}"
     wd = now_dt.weekday()
@@ -2011,16 +2124,26 @@ class MarketFeed:
             return self._cache.singleflight(f"bq:{','.join(chunk)}", lambda: self._fetch_quote_chunk(chunk),
                                             executor=executor)
 
-        tail_futs = [fetch(ch, executor=_IO_EXECUTOR) for ch in chunks[1:]]
         failure = None
-        for future in [None, *tail_futs]:
-            try:
-                fetched = fetch(chunks[0]) if future is None else future.result()
-            except MarketDataError as exc:
-                failure = exc
-                continue
-            for canon, parsed in fetched.items():
-                results[canon] = self._quote_view(parsed)
+        if _IO_EXECUTOR.in_worker():
+            for ch in chunks:
+                try:
+                    fetched = fetch(ch)
+                except MarketDataError as exc:
+                    failure = exc
+                    continue
+                for canon, parsed in fetched.items():
+                    results[canon] = self._quote_view(parsed)
+        else:
+            tail_futs = [fetch(ch, executor=_IO_EXECUTOR) for ch in chunks[1:]]
+            for future in [None, *tail_futs]:
+                try:
+                    fetched = fetch(chunks[0]) if future is None else future.result()
+                except MarketDataError as exc:
+                    failure = exc
+                    continue
+                for canon, parsed in fetched.items():
+                    results[canon] = self._quote_view(parsed)
         if failure is not None and not results:
             raise failure
         return results
@@ -2106,64 +2229,68 @@ class MarketFeed:
                     pass
                 return self._fetch_qq_sectors()
 
-            sec_fut = _IO_EXECUTOR.submit(_fetch_sectors)
+            sec_fut = _submit_io(_fetch_sectors)
 
             try:
-                idx_url = (
-                    "https://push2.eastmoney.com/api/qt/ulist.np/get?"
-                    "fltt=2&secids=1.000001,0.399001,0.399006,1.000688"
-                    "&fields=f12,f13,f14,f2,f3,f4,f6,f104,f105,f106,f124"
-                )
-                data = self._get_em_json(idx_url, timeout=5.5)
-                diff = _list_node(_dict_node(data, "data"), "diff")
-                code_map = {"000001": "sh.000001", "399001": "sz.399001", "399006": "sz.399006", "000688": "sh.000688"}
-                for row in diff:
-                    c6 = str(row.get("f12", ""))
-                    canon = code_map.get(c6)
-                    if canon is None:
-                        continue
-                    amt = _num(row.get("f6"))
-                    amt_yi = round(amt / 1e8, 2) if amt is not None else 0.0
-                    if c6 in ("000001", "399001"):
-                        values = [_num(row.get(key)) for key in ("f104", "f105", "f106")]
-                        stamp = _num(row.get("f124"))
-                        if (c6 in counts or not stamp or stamp <= 1_000_000_000
-                                or any(v is None or v < 0 or not v.is_integer() for v in values)
-                                or not sum(values)):
-                            invalid_counts = True
-                        else:
-                            counts[c6] = (datetime.fromtimestamp(stamp, SHANGHAI).date().isoformat(), values)
-                        total_turnover_yi += amt_yi
-                    ts = _num(row.get("f124"))
-                    if ts is not None and ts > 1_000_000_000:
-                        trade_date = datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
-                    indices.append(
-                        {
-                            "code": canon,
-                            "name": str(row.get("f14", canon)),
-                            "price": _num(row.get("f2")),
-                            "change": _num(row.get("f4")),
-                            "pct_change": _num(row.get("f3")),
-                            "turnover_yi": amt_yi,
-                        }
+                try:
+                    idx_url = (
+                        "https://push2.eastmoney.com/api/qt/ulist.np/get?"
+                        "fltt=2&secids=1.000001,0.399001,0.399006,1.000688"
+                        "&fields=f12,f13,f14,f2,f3,f4,f6,f104,f105,f106,f124"
                     )
-            except MarketDataError:
-                # 东财异常时回退腾讯四大指数实时报价
-                q_str = ",".join(item[2] for item in CORE_INDICES)
-                raw = self._http_get(f"https://qt.gtimg.cn/q={q_str}", timeout=5.5)
-                qq_lines = self._parse_qq_raw_map(raw)
-                for canon, _, qq_sym, _ in CORE_INDICES:
-                    body = qq_lines.get(qq_sym)
-                    if body is None:
-                        continue
-                    parsed = self._parse_qq_line(canon, body, is_index=True)
-                    if parsed is not None:
-                        trade_date = parsed["trade_date"]
-                        if canon in ("sh.000001", "sz.399001") and parsed["turnover_yi"] is not None:
-                            total_turnover_yi += parsed["turnover_yi"]
-                        indices.append(parsed)
+                    data = self._get_em_json(idx_url, timeout=5.5)
+                    diff = _list_node(_dict_node(data, "data"), "diff")
+                    code_map = {"000001": "sh.000001", "399001": "sz.399001", "399006": "sz.399006", "000688": "sh.000688"}
+                    for row in diff:
+                        c6 = str(row.get("f12", ""))
+                        canon = code_map.get(c6)
+                        if canon is None:
+                            continue
+                        amt = _num(row.get("f6"))
+                        amt_yi = round(amt / 1e8, 2) if amt is not None else 0.0
+                        if c6 in ("000001", "399001"):
+                            values = [_num(row.get(key)) for key in ("f104", "f105", "f106")]
+                            stamp = _num(row.get("f124"))
+                            if (c6 in counts or not stamp or stamp <= 1_000_000_000
+                                    or any(v is None or v < 0 or not v.is_integer() for v in values)
+                                    or not sum(values)):
+                                invalid_counts = True
+                            else:
+                                counts[c6] = (datetime.fromtimestamp(stamp, SHANGHAI).date().isoformat(), values)
+                            total_turnover_yi += amt_yi
+                        ts = _num(row.get("f124"))
+                        if ts is not None and ts > 1_000_000_000:
+                            trade_date = datetime.fromtimestamp(ts, SHANGHAI).date().isoformat()
+                        indices.append(
+                            {
+                                "code": canon,
+                                "name": str(row.get("f14", canon)),
+                                "price": _num(row.get("f2")),
+                                "change": _num(row.get("f4")),
+                                "pct_change": _num(row.get("f3")),
+                                "turnover_yi": amt_yi,
+                            }
+                        )
+                except MarketDataError:
+                    # 东财异常时回退腾讯四大指数实时报价
+                    q_str = ",".join(item[2] for item in CORE_INDICES)
+                    raw = self._http_get(f"https://qt.gtimg.cn/q={q_str}", timeout=5.5)
+                    qq_lines = self._parse_qq_raw_map(raw)
+                    for canon, _, qq_sym, _ in CORE_INDICES:
+                        body = qq_lines.get(qq_sym)
+                        if body is None:
+                            continue
+                        parsed = self._parse_qq_line(canon, body, is_index=True)
+                        if parsed is not None:
+                            trade_date = parsed["trade_date"]
+                            if canon in ("sh.000001", "sz.399001") and parsed["turnover_yi"] is not None:
+                                total_turnover_yi += parsed["turnover_yi"]
+                            indices.append(parsed)
 
-            leading_sectors, lagging_sectors = sec_fut.result()
+                leading_sectors, lagging_sectors = sec_fut.result()
+            except BaseException:
+                sec_fut.cancel()
+                raise
 
         pcts = [float(i["pct_change"]) for i in indices if i.get("pct_change") is not None]
         avg_pct = (sum(pcts) / len(pcts)) if pcts else 0.0
@@ -2200,15 +2327,38 @@ class MarketFeed:
             "lagging_sectors": lagging_sectors,
         }
 
+    @staticmethod
+    def _clone_overview(ov: dict) -> dict:
+        out = dict(ov)
+        if isinstance(ov.get("session"), dict):
+            out["session"] = dict(ov["session"])
+        if isinstance(ov.get("breadth"), dict):
+            out["breadth"] = dict(ov["breadth"])
+        for list_key in ("indices", "leading_sectors", "lagging_sectors"):
+            seq = ov.get(list_key)
+            if isinstance(seq, list):
+                out[list_key] = [dict(item) if isinstance(item, dict) else item for item in seq]
+        return out
+
+    @staticmethod
+    def _clone_chart(chart: dict) -> dict:
+        out = dict(chart)
+        if isinstance(chart.get("bars"), list):
+            out["bars"] = [dict(b) for b in chart["bars"]]
+        if isinstance(chart.get("points"), list):
+            out["points"] = [dict(p) for p in chart["points"]]
+        return out
+
     def market_overview(self) -> dict:
         """获取四大核心指数、两市成交额与涨跌家数温度、领涨与领跌一级行业（并行 1-RTT + SWR 缓存）。"""
-        return self._cache.get_or_load(
+        ov = self._cache.get_or_load(
             "overview",
             self._load_overview,
             fresh_ttl=8.0,
             stale_ttl=60.0,
             ttl_resolver=lambda ov: (8.0, 60.0) if ov["session"]["is_trading_hours"] else (45.0, 300.0),
         )
+        return self._clone_overview(ov)
 
     def search_stocks(self, query: str, limit: int = 12) -> list[dict]:
         """支持 6 位代码、中文简称或拼音首字母检索全 A 股票。"""
@@ -2290,7 +2440,7 @@ class MarketFeed:
             return items
 
         res = self._cache.get_or_load(cache_key, _load, fresh_ttl=300.0, stale_ttl=1800.0)
-        return list(res)
+        return [dict(x) for x in res]
 
     def _fetch_funda_chunk(self, chunk: list[str]) -> dict[str, dict]:
         if not chunk:
@@ -2326,8 +2476,8 @@ class MarketFeed:
                 "revenue_yoy": _num(r.get("YSTZ")),
                 "net_profit_yoy": _num(r.get("SJLTZ")),
             }
-            out[canon] = rec
-            self._funda_cache.set(f"funda:{canon}", rec, ttl=21600.0, stale_ttl=86400.0)
+            out[canon] = dict(rec)
+            self._funda_cache.set(f"funda:{canon}", dict(rec), ttl=21600.0, stale_ttl=86400.0)
         for canon in chunk:
             if canon not in out:
                 self._funda_cache.set(f"funda:{canon}", {}, ttl=3600.0, stale_ttl=7200.0)
@@ -2364,10 +2514,15 @@ class MarketFeed:
             results.update(self._fetch_funda_chunk(chunks[0]))
             return results
 
-        futs = [_IO_EXECUTOR.submit(self._fetch_funda_chunk, ch) for ch in chunks[1:]]
-        results.update(self._fetch_funda_chunk(chunks[0]))
-        for fut in futs:
-            results.update(fut.result())
+        futs = [_submit_io(self._fetch_funda_chunk, ch) for ch in chunks[1:]]
+        try:
+            results.update(self._fetch_funda_chunk(chunks[0]))
+            for fut in futs:
+                results.update(fut.result())
+        except BaseException:
+            for fut in futs:
+                fut.cancel()
+            raise
         return results
 
     def _enrich_items_meta(self, items: list[dict], *, fetch_funda: bool = True) -> None:
@@ -2426,7 +2581,7 @@ class MarketFeed:
         state, cached = self._cache.inspect(f"chart:{canon}:day:{limit}")
         if state in ("fresh", "stale"):
             assert isinstance(cached, dict)
-            return dict(cached)
+            return self._clone_chart(cached)
         return None
 
     def _current_events(self, canon: str, day: str) -> dict | None:
@@ -2531,9 +2686,8 @@ class MarketFeed:
             return detail
 
         key = f"detail:{canon}"
-        state, _ = self._cache.inspect(key)
-        res = self._cache.get_or_load(key, _load_and_enrich, fresh_ttl=5.0, stale_ttl=45.0)
-        return self._quote_view(res, stale=state == "stale")
+        res, is_stale = self._cache.get_or_load_with_state(key, _load_and_enrich, fresh_ttl=5.0, stale_ttl=45.0)
+        return self._quote_view(res, stale=is_stale)
 
     def _fetch_raw_kline(
         self, canon: str, period: str, limit: int, *, is_index: bool = False, unadjusted: bool = False,
@@ -2659,7 +2813,7 @@ class MarketFeed:
                 return bars
 
         res = self._cache.get_or_load(cache_key, _load, fresh_ttl=15.0, stale_ttl=120.0)
-        return list(res)
+        return [dict(b) for b in res]
 
     def stock_raw_day_bars(self, code: str, limit: int = 160) -> list[dict]:
         """历史持仓按当日股数计价，直接读取未复权日线。"""
@@ -2751,7 +2905,7 @@ class MarketFeed:
                 }
 
             intra = self._cache.get_or_load(cache_key, _load_intra, fresh_ttl=6.0, stale_ttl=45.0)
-            return dict(intra)
+            return self._clone_chart(intra)
 
         if period not in ("day", "week", "month"):
             raise ValueError("K 线周期须为 intraday、day、week 或 month")
@@ -2770,7 +2924,7 @@ class MarketFeed:
             }
 
         chart = self._cache.get_or_load(chart_key, _load_chart, fresh_ttl=15.0, stale_ttl=120.0)
-        return dict(chart)
+        return self._clone_chart(chart)
 
     def stock_detail_and_chart(self, code: str, period: str = "day", limit: int = 160) -> tuple[dict, dict, dict]:
         """并行拉取单股实时盘口、日 K 线及目标周期图表，将串行多轮请求压缩至单次 RTT。"""
@@ -2778,25 +2932,35 @@ class MarketFeed:
         if period not in ("intraday", "day", "week", "month"):
             raise ValueError("K 线周期须为 intraday、day、week 或 month")
         if period == "day":
-            day_fut = _IO_EXECUTOR.submit(self.stock_chart, canon, "day", limit)
-            detail = self.stock_detail(canon)
-            day_chart = day_fut.result()
-            return detail, day_chart, day_chart
+            day_fut = _submit_io(self.stock_chart, canon, "day", limit)
+            try:
+                detail = self.stock_detail(canon)
+                day_chart = day_fut.result()
+            except BaseException:
+                day_fut.cancel()
+                raise
+            return detail, day_chart, self._clone_chart(day_chart)
 
-        day_fut = _IO_EXECUTOR.submit(self.stock_chart, canon, "day", limit)
-        target_fut = _IO_EXECUTOR.submit(self.stock_chart, canon, period, limit)
-        detail = self.stock_detail(canon)
-        return detail, day_fut.result(), target_fut.result()
+        day_fut = _submit_io(self.stock_chart, canon, "day", limit)
+        target_fut = _submit_io(self.stock_chart, canon, period, limit)
+        try:
+            detail = self.stock_detail(canon)
+            return detail, day_fut.result(), target_fut.result()
+        except BaseException:
+            day_fut.cancel()
+            target_fut.cancel()
+            raise
 
     def index_bars(self, code: str, limit: int = 160) -> list[dict]:
         """获取指定大盘指数（如 sh.000001 / sz.399001 / sz.399006 / sh.000688 / sh.000300）日线序列（带 SWR 缓存）。"""
         canon = normalize_symbol(code)
-        return self._cache.get_or_load(
+        res = self._cache.get_or_load(
             f"idx_kline:{canon}:{limit}",
             lambda: self._fetch_raw_kline(canon, "day", limit, is_index=True),
             fresh_ttl=30.0,
             stale_ttl=300.0,
         )
+        return [dict(b) for b in res]
 
     def benchmark_bars(self, limit: int = 160) -> list[dict]:
         """获取沪深 300 指数 (sh.000300) 日线序列作为策略回测与模拟账户净值对比基准。"""
@@ -2814,7 +2978,7 @@ class MarketFeed:
         return list(res)
 
     def _prefetch_all_constituents(self) -> None:
-        futs = [_IO_EXECUTOR.submit(self._get_csindex_codes, idx_code) for idx_code in CSINDEX_URLS]
+        futs = [_submit_io(self._get_csindex_codes, idx_code) for idx_code in CSINDEX_URLS]
         for fut in futs:
             try:
                 fut.result()
@@ -2829,7 +2993,7 @@ class MarketFeed:
             except MarketDataError:
                 pass
             default_watch = ("sh.600519", "sh.688256", "sz.300750", "sz.002594", "sh.600036")
-            futs = [_IO_EXECUTOR.submit(self.stock_chart, c, "day", 160) for c in default_watch]
+            futs = [_submit_io(self.stock_chart, c, "day", 160) for c in default_watch]
             for fut in futs:
                 try:
                     fut.result()
@@ -3109,14 +3273,20 @@ class MarketFeed:
                                   fetched_at=self._now().isoformat(timespec="seconds"),
                                   from_date=None, through_date=today_str if error is None else None)
 
-            f_bonus = _IO_EXECUTOR.submit(_observe, _fetch_bonus)
-            f_unlock = _IO_EXECUTOR.submit(_observe, _fetch_unlocks)
-            f_earn = _IO_EXECUTOR.submit(_observe, _fetch_earnings)
+            f_bonus = _submit_io(_observe, _fetch_bonus)
+            f_unlock = _submit_io(_observe, _fetch_unlocks)
+            f_earn = _submit_io(_observe, _fetch_earnings)
             sources = {}
-            anns, sources["announcements"] = _observe(_fetch_ann)
-            actions, sources["bonus"] = f_bonus.result()
-            unlocks, sources["unlocks"] = f_unlock.result()
-            earnings, sources["earnings"] = f_earn.result()
+            try:
+                anns, sources["announcements"] = _observe(_fetch_ann)
+                actions, sources["bonus"] = f_bonus.result()
+                unlocks, sources["unlocks"] = f_unlock.result()
+                earnings, sources["earnings"] = f_earn.result()
+            except BaseException:
+                f_bonus.cancel()
+                f_unlock.cancel()
+                f_earn.cancel()
+                raise
             # 有限页只证明实际覆盖区间，不能把更早的公司行动当作已排除。
             if len(actions) == 6:
                 sources["bonus"]["from_date"] = min(a["ex_date"] for a in actions)
@@ -3351,7 +3521,7 @@ class MarketFeed:
         elif norm_pool == "zz500":
             _extend_unique(self._get_csindex_codes("000905"))
         elif norm_pool == "csi800":
-            fut_500 = _IO_EXECUTOR.submit(self._get_csindex_codes, "000905")
+            fut_500 = _submit_io(self._get_csindex_codes, "000905")
             try:
                 _extend_unique(self._get_csindex_codes("000300"))
                 _extend_unique(fut_500.result())
@@ -3365,7 +3535,7 @@ class MarketFeed:
                 pass
             _extend_unique(c for c in _KCCY_FALLBACK_CODES if c.startswith("sz.30"))
         elif norm_pool == "kccy":
-            fut_931 = _IO_EXECUTOR.submit(self._get_csindex_codes, "931643")
+            fut_931 = _submit_io(self._get_csindex_codes, "931643")
             got_any = False
             try:
                 _extend_unique(self._get_csindex_codes("000688"))
@@ -3383,7 +3553,7 @@ class MarketFeed:
         elif bcode is not None:
             raise MarketDataError("暂时无法核实该板块成分，请稍后重试或切换股票池")
         elif norm_pool == "active":
-            fut_688 = _IO_EXECUTOR.submit(self._get_csindex_codes, "000688")
+            fut_688 = _submit_io(self._get_csindex_codes, "000688")
             try:
                 _extend_unique(self._get_csindex_codes("000300"))
             except MarketDataError:
@@ -3434,21 +3604,38 @@ class MarketFeed:
             return PoolSnapshot(rows, expected=len(codes))
 
         if norm_pool == "csi800":
-            fut_500 = _IO_EXECUTOR.submit(self.pool_snapshot, "zz500")
-            try:
-                rows_300 = self.pool_snapshot("hs300")
-                rows_500 = fut_500.result()
-            except BaseException:
-                fut_500.cancel()
-                raise
-            merged: list[dict] = []
-            seen: set[str] = set()
-            for row in (*rows_300, *rows_500):
-                code = row.get("code")
-                if code and code not in seen:
-                    seen.add(code)
-                    merged.append(row)
-            return PoolSnapshot(merged, expected=800)
+            def _load_csi800() -> PoolSnapshot:
+                # 独立外层协调池并行拉取 zz500，避免占用 _IO_EXECUTOR 与内层分页/批量行情互等死锁。
+                hs_warm = self._cache.inspect("pool:hs300")[0] in ("fresh", "stale")
+                zz_warm = self._cache.inspect("pool:zz500")[0] in ("fresh", "stale")
+                if (hs_warm and zz_warm) or _POOL_COORD_EXECUTOR.in_worker() or _IO_EXECUTOR.in_worker():
+                    rows_300 = self.pool_snapshot("hs300")
+                    rows_500 = self.pool_snapshot("zz500")
+                else:
+                    fut_500 = _POOL_COORD_EXECUTOR.submit(self.pool_snapshot, "zz500")
+                    try:
+                        rows_300 = self.pool_snapshot("hs300")
+                        rows_500 = fut_500.result()
+                    except BaseException:
+                        fut_500.cancel()
+                        raise
+                merged: list[dict] = []
+                seen: set[str] = set()
+                for row in (*rows_300, *rows_500):
+                    code = row.get("code")
+                    if code and code not in seen:
+                        seen.add(code)
+                        merged.append(row)
+                rev = (getattr(rows_300, "_snapshot_rev", None), getattr(rows_500, "_snapshot_rev", None))
+                return PoolSnapshot(merged, expected=800, snapshot_rev=rev)
+
+            res = self._cache.singleflight("pool:csi800", _load_csi800)
+            return PoolSnapshot(
+                [dict(x) for x in res],
+                expected=res.expected,
+                sample=res.sample,
+                snapshot_rev=getattr(res, "_snapshot_rev", None),
+            )
 
         def _load_pool() -> list[dict]:
             if self._is_em_in_cooldown():
@@ -3474,13 +3661,17 @@ class MarketFeed:
                 total = _num(node.get("total"))
                 return _list_node(node, "diff"), int(total) if total and total > 0 else None
 
+            tail = [_submit_io(_fetch_page, pn) for pn in range(2, pages + 1)]
             try:
-                tail = [_IO_EXECUTOR.submit(_fetch_page, pn) for pn in range(2, pages + 1)]
                 batches = [_fetch_page(1), *(f.result() for f in tail)]
             except MarketDataError:
                 for f in tail:
                     f.cancel()
                 return self._load_pool_tencent(norm_pool)
+            except BaseException:
+                for f in tail:
+                    f.cancel()
+                raise
             raw_rows = [row for rows, _ in batches for row in rows]
             expected = {"hs300": 300, "zz500": 500}.get(norm_pool)
             declared = max((n for _, n in batches if n), default=None)
@@ -3565,7 +3756,14 @@ class MarketFeed:
             return pool_rows
 
         res = self._cache.get_or_load(f"pool:{norm_pool}", _load_pool_enriched, fresh_ttl=12.0, stale_ttl=90.0)
-        return PoolSnapshot(res, expected=res.expected, sample=res.sample) if isinstance(res, PoolSnapshot) else list(res)
+        if isinstance(res, PoolSnapshot):
+            return PoolSnapshot(
+                [dict(x) for x in res],
+                expected=res.expected,
+                sample=res.sample,
+                snapshot_rev=getattr(res, "_snapshot_rev", None),
+            )
+        return [dict(x) for x in res]
 
 
 _ART_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{2,80}$")

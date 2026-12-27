@@ -583,6 +583,22 @@ function resolveKeyboardShortcut(ev, state) {
   return action;
 }
 
+function isPlanBuyDirection(dir) {
+  return dir === 'buy_dip' || dir === 'buy_breakout';
+}
+
+function planQtyConstraint(code, dir) {
+  if (!isPlanBuyDirection(dir)) {
+    return {min: '1', step: '1'};
+  }
+  const star = isStarCode(code);
+  const bse = isBseCode(code);
+  return {
+    min: star ? '200' : '100',
+    step: (star || bse) ? '1' : '100',
+  };
+}
+
 // 客户端内存 SWR 缓存（6s 内新鲜直出，6s–60s 秒开直出并静默后台刷新，写操作立即失效）
 const SWR_FRESH_MS = 6000;
 const SWR_STALE_MS = 60000;
@@ -1128,7 +1144,9 @@ function getTopOpenModal() {
 }
 
 function hasOpenModal() {
-  return getTopOpenModal() !== null || Boolean(byId('quick-dialog')?.open);
+  return getTopOpenModal() !== null
+    || Boolean(byId('quick-dialog')?.open)
+    || Boolean(byId('quant-copy-dialog')?.open);
 }
 
 function isInteractiveKeyTarget(el) {
@@ -1168,7 +1186,7 @@ function openKbHelpModal() {
   openModalEl(modal, byId('kb-help-close'));
 }
 
-function handleKeyboardShortcut(ev) {
+function buildKeyboardShortcutState(ev, route = '') {
   const active = document.activeElement;
   const target = ev.target && ev.target.nodeType === 1 ? ev.target : active;
   const editableSel = '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
@@ -1178,7 +1196,7 @@ function handleKeyboardShortcut(ev) {
     || (active && active.closest && active.closest(editableSel))
     || (target && target.closest && target.closest(editableSel))
   );
-  const state = {
+  return {
     tagName,
     isContentEditable,
     modalOpen: hasOpenModal(),
@@ -1186,8 +1204,13 @@ function handleKeyboardShortcut(ev) {
     guideOpen: (typeof Guide !== 'undefined' && Boolean(Guide && typeof Guide.active === 'function' && Guide.active()))
       || Boolean(byId('term-explanation')),
     interactive: isInteractiveKeyTarget(active) || isInteractiveKeyTarget(target),
-    route: parseRoute().route,
+    route,
   };
+}
+
+function handleKeyboardShortcut(ev) {
+  const active = document.activeElement;
+  const state = buildKeyboardShortcutState(ev, parseRoute().route);
   const action = resolveKeyboardShortcut(ev, state);
   if (!action) return;
   if (action === 'help.open') {
@@ -1359,16 +1382,23 @@ function closeQuantBotModal() {
 }
 
 function closeActionModals() {
+  const quickDlg = byId('quick-dialog');
+  if (quickDlg && quickDlg.open) quickDlg.close();
+  closeQuantCopyDialog();
   closeModalEl(byId('onboard-modal'));
   closeBacktestModal();
   closeQuickPlanModal();
   closeQuantBacktestModal();
   closeQuantBotModal();
+  closeModalEl(byId('import-choice'));
   closeModalEl(byId('import-pos-modal'));
   closeModalEl(byId('price-alert-modal'));
   closeModalEl(byId('adjust-pos-modal'));
   closeModalEl(byId('pk-modal'));
   closeModalEl(byId('kb-help-modal'));
+  if (!hasOpenModal() && typeof document !== 'undefined' && document.body?.style) {
+    document.body.style.overflow = '';
+  }
 }
 
 function initActionModals() {
@@ -1438,6 +1468,7 @@ function initActionModals() {
       return;
     }
     if (ev.key === 'Escape') {
+      if (ev.isComposing || ev.keyCode === 229) return;
       const topM = getTopOpenModal();
       if (topM) closeModalEl(topM);
       return;
@@ -2039,14 +2070,11 @@ function openQuickPlanModal(detail, score, position, minLot) {
   const sellableQty = hasPos ? Number(position.sellable_qty || 0) : 0;
   const initQty = hasPos ? (sellableQty > 0 ? sellableQty : (position.quantity || minLot)) : minLot;
   const initDate = nextWeekdayStr(detail.trade_date);
-  const star = isStarCode(detail.code);
-  const bse = isBseCode(detail.code);
   const pDigits = priceDigitsForCode(detail.code);
   const pStep = pDigits === 3 ? '0.001' : '0.01';
-  const qtyStep = (star || bse) ? '1' : '100';
-  const qtyMin = (hasPos && (dir === 'take_profit' || dir === 'stop_loss') && sellableQty > 0 && sellableQty < minLot)
-    ? String(sellableQty)
-    : String(minLot);
+  const initQtyRule = planQtyConstraint(detail.code, dir);
+  const qtyStep = initQtyRule.step;
+  const qtyMin = initQtyRule.min;
 
   titleEl.textContent = `记入明日计划 · ${detail.name}（${detail.code}）`;
   const rationaleHint = (detail && (detail.rationale || detail.action_guide)) || (score && score.action_guide) || '例如：缩量回踩支撑位分批低吸，有效跌破止损位无条件离场';
@@ -2125,10 +2153,10 @@ function openQuickPlanModal(detail, score, position, minLot) {
         if (nextP) trigInp.value = Number(nextP).toFixed(pDigits);
       }
       if (qtyInp) {
+        const rule = planQtyConstraint(detail.code, dir);
         const isSellDir = dir === 'take_profit' || dir === 'stop_loss';
-        const allowOdd = isSellDir && sellableQty > 0 && sellableQty < minLot;
-        qtyInp.min = allowOdd ? String(sellableQty) : String(minLot);
-        qtyInp.step = (star || bse || allowOdd) ? '1' : '100';
+        qtyInp.min = rule.min;
+        qtyInp.step = rule.step;
         if (dir === 'watch') {
           qtyInp.value = '';
         } else if (!qtyInp.value) {
@@ -2455,12 +2483,10 @@ function initGlobalSearch() {
   window.addEventListener('hashchange', closeBox);
 
   document.addEventListener('keydown', ev => {
-    if (hasOpenModal()) return;
-    const tag = document.activeElement ? document.activeElement.tagName : '';
-    if (ev.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
-      ev.preventDefault();
-      input.focus();
-    }
+    if (ev.key !== '/') return;
+    if (!shortcutKeyAllowed(ev, buildKeyboardShortcutState(ev))) return;
+    ev.preventDefault();
+    input.focus();
   });
 }
 
@@ -5854,6 +5880,7 @@ function mountScreenerDom(screen, seq, data) {
       }, 220);
     });
     sqInput.addEventListener('keydown', ev => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Enter') {
         ev.preventDefault();
         clearTimeout(screenerSearchTimer);
@@ -6729,7 +6756,11 @@ function mountReviewDom(screen, seq, rev, params) {
               </label>
               <label class="v2-field">
                 <span>计划股数</span>
-                <input type="number" name="quantity" id="pf-qty" step="${(isStarCode(presetPlanCode) || isBseCode(presetPlanCode)) ? 1 : 100}" min="${isStarCode(presetPlanCode) ? 200 : 100}" placeholder="如 ${isStarCode(presetPlanCode) ? 200 : 100}">
+                ${(() => {
+                  const initPlanDir = rev.directions[0]?.id || 'buy_dip';
+                  const initPfRule = planQtyConstraint(presetPlanCode, initPlanDir);
+                  return `<input type="number" name="quantity" id="pf-qty" step="${initPfRule.step}" min="${initPfRule.min}" placeholder="${isPlanBuyDirection(initPlanDir) ? `如 ${initPfRule.min}` : '选填'}">`;
+                })()}
               </label>
             </div>
             <label class="v2-field">
@@ -6884,7 +6915,7 @@ function mountReviewDom(screen, seq, rev, params) {
       const bfDate = backfillCandBtn.dataset.bfDate || rev.trade_date;
       backfillCandBtn.disabled = true;
       try {
-        await api('/api/v2/candidates/backfill', 'POST', {dates: [bfDate], mode: currentMode, pool: 'hs300', top_n: 8});
+        await api('/api/v2/candidates/backfill', 'POST', {snapshot_dates: [bfDate], mode: currentMode, pool: 'hs300', top_n: 8});
         invalidateDataCache();
         if (seq !== navGeneration) return;
         showToast(`已按历史日线补算 ${bfDate} 收盘候选，不计入当晚记录`);
@@ -7005,11 +7036,10 @@ function mountReviewDom(screen, seq, rev, params) {
 
   function syncPlanFormRules() {
     const codeVal = byId('pf-code').value.trim();
+    const dirVal = byId('pf-dir')?.value || 'buy_dip';
     if (linkedPlanSnapCode && normalizeCodeClient(codeVal) !== linkedPlanSnapCode) {
       setPlanSnapLink('', '', '');
     }
-    const star = isStarCode(codeVal);
-    const bse = isBseCode(codeVal);
     const pStep = priceDigitsForCode(codeVal) === 3 ? '0.001' : '0.01';
     const trigEl = byId('pf-trig');
     const stopEl = byId('pf-stop');
@@ -7017,13 +7047,15 @@ function mountReviewDom(screen, seq, rev, params) {
     if (trigEl) { trigEl.step = pStep; trigEl.min = pStep; }
     if (stopEl) { stopEl.step = pStep; stopEl.min = pStep; }
     if (qtyEl) {
-      qtyEl.min = star ? '200' : '100';
-      qtyEl.step = (star || bse) ? '1' : '100';
-      qtyEl.placeholder = star ? '如 200' : '如 100';
+      const qtyRule = planQtyConstraint(codeVal, dirVal);
+      qtyEl.min = qtyRule.min;
+      qtyEl.step = qtyRule.step;
+      qtyEl.placeholder = isPlanBuyDirection(dirVal) ? `如 ${qtyRule.min}` : '选填';
     }
   }
   syncPlanFormRules();
   byId('pf-code').addEventListener('input', syncPlanFormRules);
+  byId('pf-dir')?.addEventListener('change', syncPlanFormRules);
 
   for (const fb of screen.querySelectorAll('[data-fill-plan]')) {
     fb.onclick = () => {
@@ -7720,6 +7752,25 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
 }
 
 let quantCopyDialogSeq = 0;
+let quantCopyPreviewTimer = null;
+
+function clearQuantCopyPreviewTimer() {
+  if (quantCopyPreviewTimer !== null) {
+    clearInterval(quantCopyPreviewTimer);
+    quantCopyPreviewTimer = null;
+  }
+}
+
+function closeQuantCopyDialog() {
+  ++quantCopyDialogSeq;
+  clearQuantCopyPreviewTimer();
+  const dlg = byId('quant-copy-dialog');
+  if (dlg && dlg.open) {
+    dlg.close();
+  }
+  const bodyEl = byId('qcopy-body');
+  if (bodyEl) bodyEl.innerHTML = '';
+}
 
 function ensureQuantCopyDialog() {
   let dlg = byId('quant-copy-dialog');
@@ -7749,22 +7800,14 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
   if (!dlg || !bodyEl) return;
 
   ++quantCopyDialogSeq;
+  clearQuantCopyPreviewTimer();
   let submitting = false;
   let currentPreview = null;
-  let previewTimer = null;
-  const clearPreviewTimer = () => {
-    if (previewTimer !== null) {
-      clearInterval(previewTimer);
-      previewTimer = null;
-    }
-  };
 
   const closeDialog = () => {
-    ++quantCopyDialogSeq;
-    clearPreviewTimer();
     submitting = false;
     currentPreview = null;
-    if (dlg.open) dlg.close();
+    closeQuantCopyDialog();
     if (triggerEl && triggerEl.isConnected && typeof triggerEl.focus === 'function') {
       triggerEl.focus();
     }
@@ -7777,6 +7820,7 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
     closeDialog();
   };
   dlg.onkeydown = ev => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
@@ -7791,7 +7835,7 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
 
   async function loadPreview(staleNotice = '') {
     const reqSeq = ++quantCopyDialogSeq;
-    clearPreviewTimer();
+    clearQuantCopyPreviewTimer();
     currentPreview = null;
     submitting = false;
     dlg.dataset.state = 'loading';
@@ -7895,9 +7939,9 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
       const confirmBtn = byId('qcopy-confirm');
       if (ttlSec > 0) {
         let rem = ttlSec;
-        previewTimer = setInterval(() => {
+        quantCopyPreviewTimer = setInterval(() => {
           if (reqSeq !== quantCopyDialogSeq || !dlg.open || submitting) {
-            clearPreviewTimer();
+            clearQuantCopyPreviewTimer();
             return;
           }
           rem -= 1;
@@ -7906,7 +7950,7 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
           if (rem > 0) {
             if (remEl) remEl.textContent = String(rem);
           } else {
-            clearPreviewTimer();
+            clearQuantCopyPreviewTimer();
             currentPreview = null;
             if (ttlBox) {
               ttlBox.classList.add('expired');
@@ -7924,7 +7968,7 @@ function openQuantCopyConfirmDialog({reqPayload, triggerEl = null, onSuccess = n
       if (confirmBtn) {
         confirmBtn.onclick = async () => {
           if (submitting || !currentPreview?.can_submit || !currentPreview?.confirm_token) return;
-          clearPreviewTimer();
+          clearQuantCopyPreviewTimer();
           submitting = true;
           confirmBtn.disabled = true;
           confirmBtn.textContent = '提交中…';
@@ -8689,13 +8733,17 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       try {
         const next = await api('/api/v2/quant/bots/action', 'POST', {action: 'sync_all'});
         invalidateDataCache();
+        if (seq !== navGeneration || redirectingToAuth || tradeTab !== 'quant') return;
         const waiting = next.bots.filter(bot => bot.pending_close_date).length;
         showToast(`已同步 ${next.synced_count} 个运行中策略舱${waiting ? `，另有 ${waiting} 个待结算` : ''}`);
         mountQuantAutoDom(screen, seq, next, params);
       } catch (err) {
+        if (seq !== navGeneration || redirectingToAuth || tradeTab !== 'quant') return;
         showToast(displayError(err));
-        syncAllBtn.disabled = false;
-        syncAllBtn.textContent = '同步全部运行策略';
+        if (syncAllBtn.isConnected) {
+          syncAllBtn.disabled = false;
+          syncAllBtn.textContent = '同步全部运行策略';
+        }
       }
     };
   }
@@ -8735,11 +8783,13 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       try {
         const updated = await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotSync), action: 'sync'});
         invalidateDataCache();
+        if (seq !== navGeneration || redirectingToAuth) return;
         showToast(updated.pending_close_date ? `「${updated.name}」收盘待结算` : `已同步「${updated.name}」至最新交易日`);
         renderRoute(false);
       } catch (err) {
+        if (seq !== navGeneration || redirectingToAuth) return;
         showToast(displayError(err));
-        b.disabled = false;
+        if (b.isConnected) b.disabled = false;
       }
     };
   }
@@ -8750,11 +8800,13 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       try {
         await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotToggle), action: b.dataset.nextAct});
         invalidateDataCache();
+        if (seq !== navGeneration || redirectingToAuth) return;
         showToast(b.dataset.nextAct === 'pause' ? '已暂停自动运行' : '已恢复自动运行');
         renderRoute(false);
       } catch (err) {
+        if (seq !== navGeneration || redirectingToAuth) return;
         showToast(displayError(err));
-        b.disabled = false;
+        if (b.isConnected) b.disabled = false;
       }
     };
   }
@@ -8765,11 +8817,13 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       try {
         await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotDel), action: 'delete'});
         invalidateDataCache();
+        if (seq !== navGeneration || redirectingToAuth) return;
         showToast('策略舱已归档，保留历史订单和净值');
         renderRoute(false);
       } catch (err) {
+        if (seq !== navGeneration || redirectingToAuth) return;
         showToast(displayError(err));
-        b.disabled = false;
+        if (b.isConnected) b.disabled = false;
       }
     };
   }
@@ -11360,7 +11414,6 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
   cancelScreenerChunkRender();
   const opts = navOpts || {};
   Guide.stop(false);
-  closeModalEl(byId('import-choice'));
   closeActionModals();
   const routeCtx = parseRoute();
   const {route, params} = routeCtx;

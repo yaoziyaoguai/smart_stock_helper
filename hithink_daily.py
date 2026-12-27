@@ -1,5 +1,5 @@
 """盘后资料。采集与账户分离，页面只读已存结果。"""
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta
 import http.client
 import json
@@ -448,25 +448,59 @@ def _portfolio(db, report, stamp):
                 valuation_degraded=any(p["valuation_status"] in ("stale","unpriced") for p in positions))), watchlist
 
 
+def _is_index_only_note(note) -> bool:
+    text = str(note or "")
+    return "沪深300" in text or "中证名单" in text
+
+
 class _Research:
     shared = False
     coverage = 30
 
-    def patrol(self, db, clock=now):
+    def patrol(self, db, clock=now, *, include_index=True):
         """提醒中心仅读任务元数据，不解码组合、候选或历史行情。"""
         import workbench_v2
         stamp = clock().strftime("%F %T")
         day = stamp[:10]
         state = dict(status="waiting", note="等待首次更新", at=None, automatic=bool(self.request))
-        if self.shared or self.path.is_file():
-            with closing(store.connect(self.directory)) as cache:
+        reuse_pg = self.shared and db_backend.is_postgres_conn(db)
+        if reuse_pg or self.shared or self.path.is_file():
+            cache_cm = nullcontext(db) if reuse_pg else closing(store.connect(self.directory))
+            with cache_cm as cache:
                 if store.exists(cache,"daily_updates"):
                     p = store.prefix(cache)
-                    last = cache.execute(f"""SELECT day,updated,status,note FROM {p}daily_updates
-                                         WHERE updated<=? ORDER BY day DESC LIMIT 1""",(stamp,)).fetchone()
+                    has_index = bool(p and store.exists(cache, "index_reports"))
+                    if not include_index and has_index:
+                        # 非管理员跳过管理员专属沪深 300 截面任务记录，防止泄露 hs300 核对进度摘要。
+                        last = cache.execute(f"""SELECT u.day,u.updated,u.status,u.note FROM {p}daily_updates u
+                                             WHERE u.updated<=? AND NOT EXISTS (
+                                                 SELECT 1 FROM public.hithink_index_reports ir
+                                                 WHERE ir.day=u.day AND ir.updated<=?
+                                             ) ORDER BY u.day DESC LIMIT 1""", (stamp, stamp)).fetchone()
+                    else:
+                        last = cache.execute(f"""SELECT day,updated,status,note FROM {p}daily_updates
+                                             WHERE updated<=? ORDER BY day DESC LIMIT 1""", (stamp,)).fetchone()
+                    skipped_today_index = False
+                    if not include_index and last and _is_index_only_note(last[3]):
+                        skipped_today_index = last[0] == day
+                        last = None
+                    if not include_index and store.exists(cache, "daily_research"):
+                        fallback = cache.execute(
+                            f"""SELECT day,updated,status,note FROM {p}daily_research
+                                WHERE updated<=? ORDER BY day DESC LIMIT 1""",
+                            (stamp,),
+                        ).fetchone()
+                        if fallback and (last is None or fallback[0] > last[0]):
+                            last = fallback
                     if last:
                         state.update(status=last[2],note=last[3],at=last[1])
-                        if store.exists(cache,"daily_usage"):
+                        hide_today_usage = skipped_today_index or bool(
+                            not include_index and has_index and cache.execute(
+                                "SELECT 1 FROM public.hithink_index_reports WHERE day=? AND updated<=?",
+                                (day, stamp),
+                            ).fetchone()
+                        )
+                        if not hide_today_usage and store.exists(cache,"daily_usage"):
                             usage = cache.execute(f"""SELECT calls,ceiling,retry_at,changed FROM {p}daily_usage
                                                    WHERE day=? AND changed<=?""",(day,stamp)).fetchone()
                             if usage:

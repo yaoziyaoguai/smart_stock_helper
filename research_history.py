@@ -817,31 +817,54 @@ def _append_day(db, api, day):
             if code in prior_bars:
                 prev_close_val, prev_factor = prior_bars[code]
                 raw_pre = daily[code]["preclose"]
-                pre_val = float(raw_pre) if raw_pre not in ("", None) else prev_close_val
+                pre_val = bs_source._number(daily[code], "preclose") if raw_pre not in ("", None) else prev_close_val
                 factor, _ = _step_causal_factor(prev_factor, prev_factor, changes[code], 1.0, prev_close_val, pre_val)
             else:
-                factor = changes[code]
+                last_bar = db.execute(
+                    "SELECT close, back_adjust_factor FROM bars WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
+                    (code, day),
+                ).fetchone()
+                if last_bar is not None:
+                    last_close, last_factor = last_bar
+                    raw_pre = daily[code]["preclose"]
+                    pre_val = bs_source._number(daily[code], "preclose") if raw_pre not in ("", None) else last_close
+                    factor, _ = _step_causal_factor(last_factor, last_factor, changes[code], 1.0, last_close, pre_val)
+                else:
+                    factor = changes[code]
         elif code in prior:
             prev_close_val, prev_factor = prior_bars[code]
             raw_pre = daily[code]["preclose"]
-            pre_val = float(raw_pre) if raw_pre not in ("", None) else prev_close_val
-            # 供应商当日复权列表未返回但前收价与昨日收盘出现断层时，实时回查该股历史复权事件并登记修订记录。
+            pre_val = bs_source._number(daily[code], "preclose") if raw_pre not in ("", None) else prev_close_val
+            # 供应商当日复权列表未返回但前收价与昨日收盘出现断层时，实时回查该股历史复权事件并做因果步进与修订留痕。
             if prev_close_val is not None and abs(pre_val - prev_close_val) >= 0.01:
                 events = bs_source._events(api, code, day)
                 refreshed = bs_source._factor(events[-1]) if events else prev_factor
-                factor = refreshed
+                factor, _ = _step_causal_factor(prev_factor, prev_factor, refreshed, 1.0, prev_close_val, pre_val)
                 db.execute(
                     "INSERT INTO revision_notes(detected_at,date,code,kind,old_value,new_value,source) VALUES(?,?,?,?,?,?,?)",
                     (detected_at, day, code, "preclose_discontinuity_recheck",
                      f"prev_close={prev_close_val},factor={prev_factor}",
-                     f"preclose={pre_val},factor={refreshed}", "BaoStock query_adjust_factor"),
+                     f"preclose={pre_val},factor={factor}", "BaoStock query_adjust_factor"),
                 )
             else:
                 factor = prev_factor
         else:
-            # 不连续的复牌或恢复报价期间有可能除权，重新核实该证券的历史事件。
+            # 不连续的复牌或恢复报价期间有可能除权，重新核实该证券的历史事件并沿最近历史因子做因果步进。
             dates = bs_source._events(api, code, day)
-            factor = bs_source._factor(dates[-1]) if dates else 1.0
+            cur_vendor = bs_source._factor(dates[-1]) if dates else 1.0
+            last_bar = db.execute(
+                "SELECT date, close, back_adjust_factor FROM bars WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
+                (code, day),
+            ).fetchone()
+            if last_bar is not None:
+                last_date, last_close, last_factor = last_bar
+                prev_vendor = _expected_factor_at(dates, last_date)
+                scale = 1.0 if prev_vendor <= 0.0 or abs(last_factor - prev_vendor) <= 1e-9 else (last_factor / prev_vendor)
+                raw_pre = daily[code]["preclose"]
+                pre_val = bs_source._number(daily[code], "preclose") if raw_pre not in ("", None) else last_close
+                factor, _ = _step_causal_factor(last_factor, prev_vendor, cur_vendor, scale, last_close, pre_val)
+            else:
+                factor = cur_vendor
         db.execute(INSERT_BAR, _price_tuple(daily[code], factor))
     # ETF 按相同后复权定义核实除权，比对当日未复权 OHLC，不借用指数收盘价。
     for etf_code in sorted(tracked_etfs):

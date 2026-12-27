@@ -48,6 +48,21 @@ _FIFO_ATTR_CACHE: dict[tuple, dict] = {}
 _CORR_MATRIX_CACHE: dict[tuple, tuple[weakref.ReferenceType | None, list[list[float | None]], list[dict], float | None, dict]] = {}
 
 
+def _clone_fifo_attr(attr: dict) -> dict:
+    return {
+        **attr,
+        "by_style": [dict(x) for x in attr["by_style"]],
+        "recent_closed": [
+            {
+                **x,
+                "sources": [dict(s) for s in x["sources"]],
+                "cost_styles": list(x["cost_styles"]),
+            }
+            for x in attr["recent_closed"]
+        ],
+    }
+
+
 def _clone_volatility_xray(vx: dict) -> dict:
     return {
         **vx,
@@ -62,8 +77,19 @@ def _compute_volatility_xray(
     *,
     total_assets: float,
     valuation_degraded: bool,
+    total_positions: int | None = None,
 ) -> dict:
     """基于近 60 日共同日线做持仓年化波动率的欧拉边际风险贡献拆解（零外部依赖、严格诚实降级）。"""
+    total_pos = len(top_holdings) if total_positions is None else max(len(top_holdings), int(total_positions))
+    uncovered_count = max(0, total_pos - len(top_holdings))
+
+    def _coverage_note(cov_pct: float | None) -> str | None:
+        if uncovered_count <= 0:
+            return None
+        if cov_pct is not None:
+            return f"仅覆盖前 {len(top_holdings)} 大持仓（占总资产 {cov_pct:.1f}%），其余 {uncovered_count} 只持仓未计入折算。"
+        return f"仅检查前 {len(top_holdings)} 大持仓，其余 {uncovered_count} 只持仓未计入折算。"
+
     if not top_holdings:
         return {
             "status": "empty",
@@ -71,6 +97,8 @@ def _compute_volatility_xray(
             "basket_vol_pct": None,
             "account_vol_pct": None,
             "covered_weight_pct": 0.0,
+            "uncovered_count": uncovered_count,
+            "coverage_note": None,
             "items": [],
             "summary": "当前空仓，买入或导入持仓后自动拆解波动风险来源。",
         }
@@ -81,6 +109,8 @@ def _compute_volatility_xray(
             "basket_vol_pct": None,
             "account_vol_pct": None,
             "covered_weight_pct": None,
+            "uncovered_count": uncovered_count,
+            "coverage_note": _coverage_note(None),
             "items": [],
             "summary": "部分持仓实时估值缺失，暂不估算组合波动风险拆解。",
         }
@@ -94,6 +124,8 @@ def _compute_volatility_xray(
                 "basket_vol_pct": None,
                 "account_vol_pct": None,
                 "covered_weight_pct": None,
+                "uncovered_count": uncovered_count,
+                "coverage_note": _coverage_note(None),
                 "items": [],
                 "summary": "部分持仓实时估值缺失，暂不估算组合波动风险拆解。",
             }
@@ -105,6 +137,8 @@ def _compute_volatility_xray(
                 "basket_vol_pct": None,
                 "account_vol_pct": None,
                 "covered_weight_pct": None,
+                "uncovered_count": uncovered_count,
+                "coverage_note": _coverage_note(None),
                 "items": [],
                 "summary": "部分持仓实时估值缺失，暂不估算组合波动风险拆解。",
             }
@@ -113,6 +147,7 @@ def _compute_volatility_xray(
     basket_mv = math.fsum(mvs)
     invested_ratio = min(1.0, basket_mv / total_assets)
     covered_weight_pct = round(invested_ratio * 100.0, 1)
+    coverage_note = _coverage_note(covered_weight_pct)
     codes = [p["code"] for p in top_holdings]
     common = [d for d in ordered_dates if all(d in ret_maps.get(c, {}) for c in codes)][-60:]
     n_days = len(common)
@@ -123,6 +158,8 @@ def _compute_volatility_xray(
             "basket_vol_pct": None,
             "account_vol_pct": None,
             "covered_weight_pct": covered_weight_pct,
+            "uncovered_count": uncovered_count,
+            "coverage_note": coverage_note,
             "items": [],
             "summary": f"持仓共同历史日线仅 {n_days} 个交易日（需至少 20 日），暂不拆解波动风险。",
         }
@@ -139,6 +176,8 @@ def _compute_volatility_xray(
             "basket_vol_pct": 0.0,
             "account_vol_pct": 0.0,
             "covered_weight_pct": covered_weight_pct,
+            "uncovered_count": uncovered_count,
+            "coverage_note": coverage_note,
             "items": [],
             "summary": f"近 {n_days} 日持仓走势几乎无波动，暂不拆解风险占比。",
         }
@@ -182,6 +221,8 @@ def _compute_volatility_xray(
             f"按近 {n_days} 日共同走势估算，账户整体年化波动约 {account_vol_pct:.1f}%（持仓篮子 {basket_vol_pct:.1f}%）；"
             f"{top_r['name']} 占持仓 {top_r['basket_weight_pct']:.1f}%，贡献了 {top_r['risk_share_pct']:.1f}% 的波动风险。"
         )
+    if coverage_note:
+        summary = f"{summary}{coverage_note}"
 
     return {
         "status": "ready",
@@ -189,6 +230,8 @@ def _compute_volatility_xray(
         "basket_vol_pct": basket_vol_pct,
         "account_vol_pct": account_vol_pct,
         "covered_weight_pct": covered_weight_pct,
+        "uncovered_count": uncovered_count,
+        "coverage_note": coverage_note,
         "items": items,
         "summary": summary,
     }
@@ -304,11 +347,7 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
         with _ANALYTICS_LOCK:
             hit_attr = _FIFO_ATTR_CACHE.get(fifo_sig)
             if hit_attr is not None:
-                attr_cached = {
-                    **hit_attr,
-                    "by_style": [dict(x) for x in hit_attr["by_style"]],
-                    "recent_closed": [dict(x) for x in hit_attr["recent_closed"]],
-                }
+                attr_cached = _clone_fifo_attr(hit_attr)
 
     if attr_cached is None:
         filled_orders = db.execute(
@@ -322,18 +361,20 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
         for change in changes:
             resets.setdefault(change["code"], deque()).append(change)
         plan_by_order = dict(plan_links_tuple)
-        splits_by_code: dict[str, list[tuple[str, float, list[bool]]]] = {}
+        splits_by_code: dict[str, list[tuple[str, float, int, int, list[bool]]]] = {}
         for sr in corp_splits:
             bonus_10 = float(sr["bonus_per_10"] or 0.0)
             pre_q = int(sr["pre_qty"])
             post_q = int(sr["post_qty"])
-            if bonus_10 > 0.0:
-                mult = 1.0 + bonus_10 / 10.0
-            elif pre_q > 0 and post_q > pre_q:
+            if pre_q > 0 and post_q > 0 and post_q != pre_q:
                 mult = post_q / pre_q
+            elif bonus_10 != 0.0 and bonus_10 > -10.0:
+                if pre_q > 0 and post_q == pre_q:
+                    continue
+                mult = 1.0 + bonus_10 / 10.0
             else:
                 continue
-            splits_by_code.setdefault(str(sr["code"]), []).append((str(sr["ex_date"]), mult, [False]))
+            splits_by_code.setdefault(str(sr["code"]), []).append((str(sr["ex_date"]), mult, pre_q, post_q, [False]))
 
         buy_lots: dict[str, deque[list]] = {}
         closed_trades: list[dict] = []
@@ -349,8 +390,17 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
             day_s = str(r[7] or r[8] or r[9])[:10]
             note = str(r[10] or "")
             # 导入和手工校准会重设持仓，不能延用旧买入批次的风格和持有日。
+            # 先按 trade_date 判前后，仅同日再以 _fill_before_event 判先后，杜绝缺序号旧单误弹未来事件。
             events = resets.get(code)
-            while events and not wb._fill_before_event(r, events[0]["account_sequence"], events[0]["occurred_at"]):
+            while events:
+                ev_day = str(events[0]["trade_date"] or "")[:10]
+                if ev_day and day_s:
+                    if ev_day > day_s:
+                        break
+                    if ev_day == day_s and wb._fill_before_event(r, events[0]["account_sequence"], events[0]["occurred_at"]):
+                        break
+                elif wb._fill_before_event(r, events[0]["account_sequence"], events[0]["occurred_at"]):
+                    break
                 change = events.popleft()
                 buy_lots[code] = deque()
                 if change["quantity_after"]:
@@ -359,11 +409,31 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
                                                lock_day=change["trade_date"], style="导入或校准",
                                                buy_id=None, source_snapshot_id=None))
             if code in splits_by_code:
-                for ex_d, mult, done_flag in splits_by_code[code]:
+                for ex_d, mult, pre_q, post_q, done_flag in splits_by_code[code]:
                     if not done_flag[0] and day_s >= ex_d:
-                        for lot in buy_lots.get(code, ()):
-                            if lot["day"] < ex_d:
-                                lot["open_qty"] = max(1, int(round(lot["open_qty"] * mult)))
+                        eligible_lots = [lot for lot in buy_lots.get(code, ()) if lot["day"] < ex_d]
+                        if eligible_lots:
+                            total_pre = sum(lot["open_qty"] for lot in eligible_lots)
+                            if total_pre > 0:
+                                if pre_q > 0 and post_q > 0 and total_pre == pre_q:
+                                    target_total = post_q
+                                else:
+                                    target_total = max(1, int(round(total_pre * mult)))
+                                exact_vals = [lot["open_qty"] * target_total / total_pre for lot in eligible_lots]
+                                floors = [int(math.floor(v)) for v in exact_vals]
+                                rem = target_total - sum(floors)
+                                if rem > 0:
+                                    order_idx = sorted(
+                                        range(len(eligible_lots)),
+                                        key=lambda idx: (-(exact_vals[idx] - floors[idx]), idx),
+                                    )
+                                    for idx in order_idx[:rem]:
+                                        floors[idx] += 1
+                                for lot, new_q in zip(eligible_lots, floors):
+                                    lot["open_qty"] = new_q
+                                    if lot["locked_qty"] > new_q:
+                                        lot["locked_qty"] = new_q
+                                buy_lots[code] = deque(lot for lot in buy_lots[code] if lot["open_qty"] > 0)
                         done_flag[0] = True
             style = _classify_order_style(note, plan_by_order.get(oid))
             if side == "buy":
@@ -464,11 +534,7 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
             with _ANALYTICS_LOCK:
                 if len(_FIFO_ATTR_CACHE) >= 64:
                     _FIFO_ATTR_CACHE.clear()
-                _FIFO_ATTR_CACHE[fifo_sig] = {
-                    **attr_cached,
-                    "by_style": [dict(x) for x in attr_cached["by_style"]],
-                    "recent_closed": [dict(x) for x in attr_cached["recent_closed"]],
-                }
+                _FIFO_ATTR_CACHE[fifo_sig] = _clone_fifo_attr(attr_cached)
 
     total_plans = len(plans)
     actionable_plans = [p for p in plans if str(p["direction"]) != "watch"]
@@ -558,6 +624,7 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
             int(time.monotonic() // 15.0) if type(feed) is market_feed.MarketFeed else 0,
             round(total_assets, 2),
             valuation_degraded,
+            len(positions),
             tuple((p["code"], p["name"], p.get("price"), p.get("quantity"), p.get("market_value")) for p in top_holdings),
         )
         corr_hit = None
@@ -628,6 +695,7 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
                 ordered_dates,
                 total_assets=total_assets,
                 valuation_degraded=valuation_degraded,
+                total_positions=len(positions),
             )
             try:
                 feed_ref: weakref.ReferenceType | None = weakref.ref(feed)

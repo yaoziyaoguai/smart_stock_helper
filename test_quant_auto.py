@@ -4700,6 +4700,7 @@ class QuantAutoTests(unittest.TestCase):
         for clear in (False, True):
             with (self.subTest(clear=clear), ThreadPoolExecutor(1) as io,
                   mock.patch.object(market_feed, "_IO_EXECUTOR", io)):
+                io.in_worker = lambda: False
                 release = Event()
                 io.submit(release.wait, 5)
 
@@ -4895,6 +4896,195 @@ class QuantAutoTests(unittest.TestCase):
 
         # J4 P2 #3：亏损 PE 不残留旧正 ROE。
         self.assertIsNone(quant_auto._chart_facts("2026-12-10", {}, (), -5.0, 1.6)["roe"])
+
+    def test_fix3_create_bot_concurrent_max_bots_limit(self):
+        """Fix-3 P2-3：并发 create_bot 在事务内复检 MAX_BOTS_PER_USER，严格守住 12 舱上限。"""
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        for i in range(quant_auto.MAX_BOTS_PER_USER - 2):
+            quant_auto.create_bot(
+                self.db,
+                {"strategy_id": "etf_rotation", "name": f"预置舱-{i + 1}"},
+                feed=self.feed,
+            )
+
+        workers = 6
+        barrier = threading.Barrier(workers)
+
+        def _spawn(idx: int):
+            conn = guanshi.connect(self.db_path)
+            try:
+                barrier.wait(timeout=5)
+                bot = quant_auto.create_bot(
+                    conn,
+                    {"strategy_id": "etf_rotation", "name": f"并发舱-{idx}"},
+                    feed=self.feed,
+                )
+                return ("ok", bot["id"])
+            except ValueError as exc:
+                return ("err", str(exc))
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_spawn, range(workers)))
+
+        ok_ids = [val for kind, val in results if kind == "ok"]
+        err_msgs = [val for kind, val in results if kind == "err"]
+        self.assertEqual(len(ok_ids), 2, results)
+        self.assertEqual(len(err_msgs), workers - 2, results)
+        for msg in err_msgs:
+            self.assertIn(str(quant_auto.MAX_BOTS_PER_USER), msg)
+        active_cnt = self.db.execute(
+            "SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL"
+        ).fetchone()[0]
+        self.assertEqual(active_cnt, quant_auto.MAX_BOTS_PER_USER)
+
+    def test_fix3_score_universe_deterministic_tie_breaking_all_five_strategies(self):
+        """Fix-3 P2-4：5 个股票策略在同分时按 code 升序确定性排序，不受 series 插入顺序影响。"""
+        days = _weekdays("2026-01-05", 80)
+        codes = ["sz.000002", "sh.600001", "sh.600000", "sz.000001"]
+        bench_code = quant_auto.BENCHMARK_CODE
+
+        def _make_panel(order: list[str], closes: list[float], highs: list[float], vols: list[float]):
+            n = len(days)
+            charts = {
+                bench_code: (
+                    "沪深300ETF",
+                    [
+                        dict(
+                            date=days[i], open=4.0 + i * 0.01, high=4.05 + i * 0.01,
+                            low=3.95 + i * 0.01, close=4.0 + i * 0.01,
+                            previous_close=4.0 + max(0, i - 1) * 0.01,
+                            volume=100_000.0, turnover_rate=1.0, tradable=True, price_basis="qfq",
+                        )
+                        for i in range(n)
+                    ],
+                    {"is_st": False, "adjusted": True},
+                )
+            }
+            for c in order:
+                charts[c] = (
+                    c,
+                    [
+                        dict(
+                            date=days[i], open=closes[i], high=highs[i], low=closes[i] * 0.99,
+                            close=closes[i], previous_close=closes[max(0, i - 1)],
+                            volume=vols[i], turnover_rate=1.5, tradable=True, price_basis="qfq",
+                            pe_ttm=15.0, pb=1.8, roe=12.0,
+                        )
+                        for i in range(n)
+                    ],
+                    {"is_st": False, "adjusted": True},
+                )
+            return quant_auto._build_panel_from_charts(charts, bench_code=bench_code, data_source="live_pool")
+
+        n = len(days)
+        up_closes = [round(10.0 + i * 0.1, 2) for i in range(n)]
+        up_highs = [round(c + 0.05, 2) for c in up_closes]
+        up_vols = [100_000.0] * (n - 1) + [180_000.0]
+
+        rev_closes = [10.0] * (n - 6) + [10.0, 9.8, 9.6, 9.4, 9.2, 9.0]
+        rev_highs = [round(c + 0.05, 2) for c in rev_closes]
+        rev_vols = [100_000.0] * n
+
+        breakout_closes = [10.0] * (n - 1) + [10.8]
+        breakout_highs = [10.2] * (n - 1) + [10.85]
+        breakout_vols = [100_000.0] * (n - 1) + [160_000.0]
+
+        cases = (
+            ("rsrs_timing", up_closes, up_highs, up_vols),
+            ("low_vol_value", up_closes, up_highs, up_vols),
+            ("steady_momentum", up_closes, up_highs, up_vols),
+            ("short_reversal", rev_closes, rev_highs, rev_vols),
+            ("turtle_breakout", breakout_closes, breakout_highs, breakout_vols),
+        )
+        expected_order = sorted(codes)
+        for sid, cs, hs, vs in cases:
+            with self.subTest(strategy_id=sid):
+                params = quant_auto.normalize_strategy_params(sid, {"market_filter": False})
+                p_fwd = _make_panel(codes, cs, hs, vs)
+                p_rev = _make_panel(list(reversed(codes)), cs, hs, vs)
+                _, _, s_fwd = quant_auto._score_universe_at(p_fwd, n - 1, sid, params, prev_regime="risk_on")
+                _, _, s_rev = quant_auto._score_universe_at(p_rev, n - 1, sid, params, prev_regime="risk_on")
+                self.assertEqual([x["code"] for x in s_fwd], expected_order)
+                self.assertEqual([x["code"] for x in s_rev], expected_order)
+
+    def test_fix3_secondary_robustness_now_iso_deepcopy_and_research_cache_epoch(self):
+        """Fix-3 P2-5：_now_iso 时区转换、copy_signal_to_manual 重放深拷贝隔离、_load_research_panel epoch 守卫。"""
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        # 1) _now_iso：UTC aware datetime 必须转换到 Asia/Shanghai，naive datetime 保持不报错。
+        class _ClockFeed:
+            def __init__(self, dt):
+                self._dt = dt
+            def _now(self):
+                return self._dt
+
+        self.assertEqual(
+            quant_auto._now_iso(_ClockFeed(datetime(2026, 12, 10, 7, 30, 0, tzinfo=timezone.utc))),
+            "2026-12-10 15:30:00",
+        )
+        self.assertEqual(
+            quant_auto._now_iso(_ClockFeed(datetime(2026, 12, 10, 15, 30, 0))),
+            "2026-12-10 15:30:00",
+        )
+
+        # 2) copy_signal_to_manual：修改首次返回或重放返回中的嵌套字典不得污染 _COPY_PREVIEW_STORE。
+        target_code = "sh.600036"
+        pv = quant_auto.preview_copy_signal_to_manual(
+            self.db,
+            {"strategy_id": "low_vol_value", "code": target_code, "side": "buy", "quantity": 100},
+            feed=self.feed,
+        )
+        self.assertTrue(pv["can_submit"])
+        token = pv["confirm_token"]
+        first = quant_auto.copy_signal_to_manual(
+            self.db, {"code": target_code, "side": "buy", "confirm_token": token}, feed=self.feed
+        )
+        self.assertFalse(first["replayed"])
+        orig_order_code = first["order"]["code"]
+        orig_cash = first["account"]["summary"]["available_cash"]
+        first["order"]["code"] = "MUTATED_FIRST"
+        first["account"]["summary"]["available_cash"] = -999_999.0
+
+        replayed1 = quant_auto.copy_signal_to_manual(
+            self.db, {"code": target_code, "side": "buy", "confirm_token": token}, feed=self.feed
+        )
+        self.assertTrue(replayed1["replayed"])
+        self.assertEqual(replayed1["order"]["code"], orig_order_code)
+        self.assertEqual(replayed1["account"]["summary"]["available_cash"], orig_cash)
+        replayed1["order"]["code"] = "MUTATED_REPLAY"
+        replayed1["account"]["summary"]["available_cash"] = -1.0
+
+        replayed2 = quant_auto.copy_signal_to_manual(
+            self.db, {"code": target_code, "side": "buy", "confirm_token": token}, feed=self.feed
+        )
+        self.assertTrue(replayed2["replayed"])
+        self.assertEqual(replayed2["order"]["code"], orig_order_code)
+        self.assertEqual(replayed2["account"]["summary"]["available_cash"], orig_cash)
+
+        # 3) _load_research_panel：加载期间发生 invalidate_quant_caches() 时，过期结果不得写回 _PANEL_CACHE。
+        with self._research_fixture():
+            pass
+        quant_auto.invalidate_quant_caches()
+        probed = quant_auto._probe_research_store(self.db)
+        self.assertIsNotNone(probed)
+        _, cache_key, _, _ = probed
+        orig_stream = quant_auto._stream_research_bundle_from_cursor
+
+        def _stream_with_invalidation(*args, **kwargs):
+            res = orig_stream(*args, **kwargs)
+            quant_auto.invalidate_quant_caches()
+            return res
+
+        with mock.patch.object(quant_auto, "_stream_research_bundle_from_cursor", side_effect=_stream_with_invalidation):
+            panel = quant_auto._load_research_panel(self.db, pool="hs300")
+        self.assertIsNotNone(panel)
+        with quant_auto._PANEL_LOCK:
+            self.assertNotIn(cache_key, quant_auto._PANEL_CACHE)
 
 
 if __name__ == "__main__":

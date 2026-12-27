@@ -405,6 +405,105 @@ class PersonalCases:
         self.assertEqual(len(res["items"]), 3)
         self.assertTrue(all(it["classification"] == "new" for it in res["items"]))
 
+    def test_revoked_entry_allows_corrected_reimport_while_blocking_exact_resurrection(self):
+        """撤销错误交割凭证后，放行修改字段的更正单（含不同 entry_key 与同 entry_key），同时拦截原样重传防误复活。"""
+        self.apply("\n".join((HEADER, BUY_A)))
+        key = self.book()["entries"][0]["entry_key"]
+        self.later()
+        self.post("revoke", entry_key=key, version=1, reason="证券或委托号录错")
+        self.assertEqual(self.book()["entries"], [])
+
+        # 原样重传（含同委托号与省略委托号变体）仍标为 duplicate，防止已撤销凭证误复活
+        for same_raw in (
+            "\n".join((HEADER, BUY_A)),
+            "\n".join((HEADER, BUY_A.replace("A01,", ","))),
+        ):
+            pv_same = self.post("preview", kind="statement", raw_text=same_raw)
+            self.assertEqual(pv_same["errors"], [])
+            self.assertEqual(pv_same["items"][0]["classification"], "duplicate")
+            self.assertEqual(self.apply(same_raw)["imported"], 0)
+            self.assertEqual(self.book()["entries"], [])
+
+        # 场景 1：不同 entry_key 的更正单（改委托编号 + 证券代码/方向）放行导入，不报“疑似重复，需核实原件”
+        corrected_diff_key = "\n".join(
+            (HEADER, "2026-12-07,10:10:01,买入,深市,002415,B01,X01,100,10.00,1000.00,1.66,-1001.66")
+        )
+        pv_diff = self.post("preview", kind="statement", raw_text=corrected_diff_key)
+        self.assertEqual(pv_diff["errors"], [])
+        self.assertEqual(pv_diff["items"][0]["classification"], "new")
+        self.assertNotEqual(pv_diff["items"][0]["entry_key"], key)
+        self.assertEqual(self.apply(corrected_diff_key)["imported"], 1)
+        entries = self.book()["entries"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["code"], "sz.002415")
+
+        # 更正单生效后，再次同成交号改证券代码仍正常拦截“疑似重复，需核实原件”
+        live_conflict = self.post(
+            "preview",
+            kind="statement",
+            raw_text="\n".join((HEADER, "2026-12-07,10:10:01,买入,深市,000001,B01,X01,100,10.00,1000.00,1.66,-1001.66")),
+        )
+        self.assertTrue(live_conflict["errors"])
+        self.assertIn("疑似重复", live_conflict["errors"][0]["reason"])
+
+        # 场景 2：同 entry_key（同日同市场同委托号同成交号）撤销后修正证券代码/方向，也放行升级版本导入
+        self.account_id = self.post("accounts", alias="同键撤销更正")["account"]["id"]
+        self.apply("\n".join((HEADER, BUY_A)))
+        same_key = self.book()["entries"][0]["entry_key"]
+        self.later()
+        self.post("revoke", entry_key=same_key, version=1, reason="原单标的有误")
+        corrected_same_key = "\n".join((HEADER, BUY_A.replace("000001", "002415")))
+        pv_same_key = self.post("preview", kind="statement", raw_text=corrected_same_key)
+        self.assertEqual(pv_same_key["errors"], [])
+        self.assertEqual(pv_same_key["items"][0]["entry_key"], same_key)
+        self.assertEqual(pv_same_key["items"][0]["classification"], "new")
+        self.assertEqual(pv_same_key["items"][0]["version"], 3)
+        self.assertEqual(self.apply(corrected_same_key)["imported"], 1)
+        self.assertEqual(self.book()["entries"][0]["code"], "sz.002415")
+
+    def test_undated_batch_balance_anchor_aligns_with_same_day_timed_trades(self):
+        """10 位无时间 balance_at 与同日 19 位带时间戳流水混用时按日终口径归并，不虚报差额也不清空已实现盈亏。"""
+        # 场景 1：10 位日期作起点锚点 + 同日带时间戳买入 + 次日带时间戳卖出
+        self.apply("\n".join((HEADER, BUY_A, BUY_B)))
+        deposit_raw = "\n".join((HEADER, "2026-12-07,,入金,,,,M01,,,10000.00,,10000.00"))
+        pv_dep = self.post("preview", kind="statement", raw_text=deposit_raw, balance="6974.99")
+        self.assertEqual(pv_dep["errors"], [])
+        self.post("confirm", kind="statement", raw_text=deposit_raw, balance="6974.99", preview_token=pv_dep["preview_token"])
+        sell_raw = "\n".join((HEADER, SELL))
+        pv_sell = self.post("preview", kind="statement", raw_text=sell_raw, balance="10118.39")
+        self.assertEqual(pv_sell["errors"], [])
+        self.post("confirm", kind="statement", raw_text=sell_raw, balance="10118.39", preview_token=pv_sell["preview_token"])
+        s1 = self.book()["summary"]
+        self.assertEqual(s1["balance_difference_fen"], 0)
+        self.assertEqual(len(s1["balance_intervals"]), 1)
+        self.assertEqual(s1["balance_intervals"][0]["status"], "balanced")
+        self.assertEqual(s1["balance_intervals"][0]["difference_fen"], 0)
+        self.assertEqual(s1["realized_pnl_fen"], 11839)
+        self.assertEqual(s1["gaps"], [])
+
+        # 场景 2：19 位时间作起点锚点 + 次日带时间戳买入与无时间分红 + 10 位日期作终点锚点
+        self.account_id = self.post("accounts", alias="无时间终点余额")["account"]["id"]
+        open_snap = dict(
+            kind="snapshot",
+            raw_text="000001 100 10",
+            as_of="2026-12-06 15:00:00",
+            cost_basis="inclusive",
+            balance="10000.00",
+        )
+        self.post("confirm", **open_snap, preview_token=self.post("preview", **open_snap)["preview_token"])
+        self.apply("\n".join((HEADER, BUY_A)))
+        div_raw = "\n".join((HEADER, "2026-12-07,,分红,深市,000001,,D01,,,200.00,,200.00"))
+        pv_div = self.post("preview", kind="statement", raw_text=div_raw, balance="9198.34")
+        self.assertEqual(pv_div["errors"], [])
+        self.post("confirm", kind="statement", raw_text=div_raw, balance="9198.34", preview_token=pv_div["preview_token"])
+        s2 = self.book()["summary"]
+        self.assertEqual(s2["balance_difference_fen"], 0)
+        self.assertEqual(len(s2["balance_intervals"]), 1)
+        self.assertEqual(s2["balance_intervals"][0]["status"], "balanced")
+        self.assertEqual(s2["balance_intervals"][0]["difference_fen"], 0)
+        self.assertEqual(s2["realized_pnl_fen"], 20000)
+        self.assertEqual(s2["gaps"], [])
+
 
 class SQLitePersonal(PersonalCases, unittest.TestCase):
     def setup_target(self):

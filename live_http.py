@@ -39,6 +39,7 @@ _RE_LLM_PROVIDER_DEL = re.compile(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]
 ASSETS = frozenset("""app.css live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js hithink_view.js hithink_portfolio.js hithink_portfolio.css hithink_research.js hithink_research.css selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 GZIP_MIN_BYTES = 512
+MAX_BACKFILL_DATES = 30
 _TIMED_READS = frozenset({"/api/v2/bootstrap", "/api/v2/stock", "/api/v2/screener", "/api/v2/review"})
 
 _ASSET_CACHE_LOCK = threading.Lock()
@@ -133,7 +134,7 @@ def _fast_llm_active_summary(db, *, cli_model: str | None = None) -> tuple[str, 
             hit = _LLM_FILE_SUMMARY_CACHE.get(key)
             if hit is not None and (hit[0], hit[1], hit[2]) == sig:
                 return hit[3], hit[4]
-        info = llm_provider.public_config(cfg_target, cli_model=cli_model)
+        info = llm_provider.public_config(cfg_target, cli_model=cli_model, db=db)
         with _LLM_SUMMARY_LOCK:
             _LLM_FILE_SUMMARY_CACHE[key] = (sig[0], sig[1], sig[2], info["active_mode"], info["active_id"])
         return info["active_mode"], info["active_id"]
@@ -144,11 +145,11 @@ def _fast_llm_active_summary(db, *, cli_model: str | None = None) -> tuple[str, 
             hit_pg = _LLM_PG_SUMMARY_CACHE.get(key_pg)
             if hit_pg is not None and now_m < hit_pg[0]:
                 return hit_pg[1], hit_pg[2]
-        info = llm_provider.public_config(cfg_target, cli_model=cli_model)
+        info = llm_provider.public_config(cfg_target, cli_model=cli_model, db=db)
         with _LLM_SUMMARY_LOCK:
             _LLM_PG_SUMMARY_CACHE[key_pg] = (now_m + 3.0, info["active_mode"], info["active_id"])
         return info["active_mode"], info["active_id"]
-    info = llm_provider.public_config(cfg_target, cli_model=cli_model)
+    info = llm_provider.public_config(cfg_target, cli_model=cli_model, db=db)
     return info["active_mode"], info["active_id"]
 
 
@@ -223,6 +224,17 @@ class _SessionAuthCache:
         with self._lock:
             self._settings_entry = (now_m + self.ttl_seconds, dict(settings))
         return settings
+
+
+def _parse_backfill_snapshot_dates(body: dict) -> list[str]:
+    raw_dates = body.get("snapshot_dates")
+    if isinstance(raw_dates, list):
+        if len(raw_dates) > MAX_BACKFILL_DATES:
+            raise ValueError(f"单次回填日期数量不能超过 {MAX_BACKFILL_DATES} 个")
+        return [str(x) for x in raw_dates]
+    if body.get("snapshot_date"):
+        return [str(body["snapshot_date"])]
+    raise ValueError("历史回填请指定 snapshot_date 或 snapshot_dates")
 
 
 def string_field(body, key):
@@ -547,13 +559,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             raise ValueError("top_n 须为正整数")
         prov = str(body.get("provenance") or "live_frozen").strip().lower()
         if prov == "backfill":
-            raw_dates = body.get("snapshot_dates")
-            if isinstance(raw_dates, list):
-                dates_in = [str(x) for x in raw_dates]
-            elif body.get("snapshot_date"):
-                dates_in = [str(body["snapshot_date"])]
-            else:
-                raise ValueError("历史回填请指定 snapshot_date 或 snapshot_dates")
+            dates_in = _parse_backfill_snapshot_dates(body)
             bf_res = workbench_v2.backfill_closing_candidates(
                 db,
                 dates_in,
@@ -577,13 +583,7 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         raw_top = body.get("top_n", 8)
         if isinstance(raw_top, bool) or type(raw_top) is not int:
             raise ValueError("top_n 须为正整数")
-        raw_dates = body.get("snapshot_dates")
-        if isinstance(raw_dates, list):
-            dates_in = [str(x) for x in raw_dates]
-        elif body.get("snapshot_date"):
-            dates_in = [str(body["snapshot_date"])]
-        else:
-            raise ValueError("历史回填请指定 snapshot_date 或 snapshot_dates")
+        dates_in = _parse_backfill_snapshot_dates(body)
         return workbench_v2.backfill_closing_candidates(
             db,
             dates_in,
@@ -716,10 +716,10 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None,
     if path.startswith("/api/v2/"):
         return _dispatch_v2(db, method, path, query, body, model=model, user=user, feed=feed, external=external)
     if path == "/api/status" and method == "GET":
-        cfg_info = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
+        cfg_info = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model, db=db)
         return dict(app.status(db), assistant_mode=cfg_info["active_mode"], active_provider_id=cfg_info["active_id"])
     if path == "/api/llm-config" and method == "GET":
-        cfg = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model)
+        cfg = llm_provider.public_config(llm_provider.db_config_path(db), cli_model=model, db=db)
         ai_quota = auth_service.get_user_ai_quota(db, int(user["id"])) if user is not None else None
         if user is not None and user["role"] != "admin":
             return {
@@ -740,7 +740,7 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None,
         cfg_path = llm_provider.db_config_path(db)
         if cfg_path is None:
             raise ValueError("内存数据库不支持持久化模型配置")
-        res = dict(llm_provider.upsert_provider(cfg_path, body, cli_model=model), can_manage=True)
+        res = dict(llm_provider.upsert_provider(cfg_path, body, cli_model=model, db=db), can_manage=True)
         _invalidate_llm_summary_cache()
         return res
     if path == "/api/llm-config/active" and method == "POST":
@@ -752,13 +752,13 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None,
         if raw_id is not None and (not isinstance(raw_id, str) or not raw_id.strip()):
             raise ValueError("请提供有效的模型配置标识，或传 null 切回内置离线研究工具")
         pid = raw_id.strip().lower() if isinstance(raw_id, str) else None
-        res = dict(llm_provider.set_active_provider(cfg_path, pid, cli_model=model), can_manage=True)
+        res = dict(llm_provider.set_active_provider(cfg_path, pid, cli_model=model, db=db), can_manage=True)
         _invalidate_llm_summary_cache()
         return res
     if path == "/api/llm-config/test" and method == "POST":
         _require_admin(user)
         cfg_path = llm_provider.db_config_path(db)
-        test_cfg = llm_provider.resolve_test_config(cfg_path, body)
+        test_cfg = llm_provider.resolve_test_config(cfg_path, body, db=db)
         return llm_provider.build_adapter(test_cfg).test_connection()
     if method == "DELETE" and _RE_LLM_PROVIDER_DEL.fullmatch(path):
         _require_admin(user)
@@ -767,7 +767,7 @@ def dispatch(db, method, path, query, body, *, model=None, user=None, feed=None,
             raise ValueError("内存数据库不支持持久化模型配置")
         pid = path.rsplit("/", 1)[1]
         try:
-            res = dict(llm_provider.delete_provider(cfg_path, pid, cli_model=model), can_manage=True)
+            res = dict(llm_provider.delete_provider(cfg_path, pid, cli_model=model, db=db), can_manage=True)
             _invalidate_llm_summary_cache()
             return res
         except KeyError as exc:
@@ -1335,19 +1335,28 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                             run_detached_alert_test = True
                     timings = (queue_ms, db_started, auth_started, time.perf_counter()) if timed else None
                     scan_request = None
+                    run_research_status = False
+                    research_status_target = None
                     if self.command == "GET" and url.path == "/api/v2/screener" and "scan_id" in query:
                         # 先在当前账户中核对所有者，释放连接后再执行慢行情请求。
                         scan_request = _screen_request(db, query, session_user)
+                    elif self.command == "GET" and url.path == "/api/research/status":
+                        # 释放主连接后再查询研究库状态，彻底避免同线程双占连接槽位。
+                        run_research_status = True
+                        research_status_target = live_research.research_path(db)
                     elif not run_detached_alert_test:
                         data = dispatch(db, self.command, url.path, query, body, model=model, user=session_user, external=True)
                         if url.path == "/api/v2/patrol/health" and self.command == "GET" and local_reader(session_user):
                             try:
-                                data["hithink"] = hithink.patrol(db)
+                                is_admin = session_user is None or session_user.get("role") == "admin"
+                                data["hithink"] = hithink.patrol(db, include_index=is_admin)
                             except (ValueError,OSError,sqlite3.Error,db_backend.psycopg.Error) as exc:
                                 log.warning("盘后资料状态不可读 %s",type(exc).__name__)
                                 data["hithink"] = dict(status="unknown",note="暂时无法读取采集状态")
                 if scan_request is not None:
                     data = workbench_v2.resume_screen(*scan_request, market_feed.default_feed())
+                if run_research_status:
+                    data = live_research.status(research_status_target)
                 if run_detached_alert_test:
                     data = workbench_v2.send_test_alert_detached(
                         path, body, schema_name=alert_detached_schema
@@ -1390,7 +1399,8 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
             except db_backend.IntegrityError as exc:
                 if not body_consumed:
                     self.close_connection = True
-                self.as_json(409, {"error": str(exc) or "数据状态冲突，请刷新后重试"})
+                log.warning("数据完整性冲突 path=%s err=%s", url.path, exc)
+                self.as_json(409, {"error": "数据状态冲突，请刷新后重试"})
             except (llm_provider.ProviderError, market_feed.MarketDataError, db_backend.TenantWorkspaceError) as exc:
                 if not body_consumed:
                     self.close_connection = True

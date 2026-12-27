@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import copy
 from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -607,6 +608,8 @@ def invalidate_quant_caches() -> None:
 
 def _now_iso(feed: market_feed.MarketFeed | None = None) -> str:
     now = feed._now() if feed is not None else datetime.now(SHANGHAI)
+    if now.tzinfo is not None:
+        now = now.astimezone(market_feed.SHANGHAI)
     return now.strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -1657,10 +1660,12 @@ def _load_research_panel(db, pool: str = "hs300") -> _MarketPanel | None:
             if isinstance(cached_obj, _ResearchPanelBundle):
                 return cached_obj.get(pool)
             return cached_obj if pool == "hs300" else None  # type: ignore[return-value]
-        flight = _PANEL_INFLIGHT.get(cache_key)
+        epoch = _CACHE_EPOCH
+        flight_key = f"{epoch}:{cache_key}"
+        flight = _PANEL_INFLIGHT.get(flight_key)
         if flight is None:
             flight = _PanelFlight()
-            _PANEL_INFLIGHT[cache_key] = flight
+            _PANEL_INFLIGHT[flight_key] = flight
             is_leader = True
 
     if not is_leader:
@@ -1765,15 +1770,15 @@ def _load_research_panel(db, pool: str = "hs300") -> _MarketPanel | None:
     except BaseException as exc:
         with _PANEL_LOCK:
             flight.error = exc
-            _PANEL_INFLIGHT.pop(cache_key, None)
+            _PANEL_INFLIGHT.pop(flight_key, None)
             flight.event.set()
         raise
 
     with _PANEL_LOCK:
-        if bundle is not None:
+        if bundle is not None and epoch == _CACHE_EPOCH:
             _cache_put(_PANEL_CACHE, cache_key, bundle, 900.0, _PANEL_CACHE_MAX)
         flight.value = bundle
-        _PANEL_INFLIGHT.pop(cache_key, None)
+        _PANEL_INFLIGHT.pop(flight_key, None)
         flight.event.set()
     return bundle.get(pool) if bundle is not None else None
 
@@ -2827,7 +2832,7 @@ def _score_universe_at(
                     "reason": f"RSRS多头共振 · 20日涨{r20*100:+.1f}%/波动{v20*100:.1f}%",
                 }
             )
-        scored.sort(key=lambda x: x["score"], reverse=True)
+        scored.sort(key=lambda x: (-x["score"], x["code"]))
         return regime, regime_note, scored
 
     if strategy_id == "low_vol_value":
@@ -2911,7 +2916,7 @@ def _score_universe_at(
                         "reason": f"低波防守（日波{vol60*100:.1f}% · 回撤{dd60*100:.1f}% · 历史期纯价量）",
                     }
                 )
-        scored.sort(key=lambda x: x["score"], reverse=True)
+        scored.sort(key=lambda x: (-x["score"], x["code"]))
         return regime, regime_note, scored
 
     if strategy_id == "steady_momentum":
@@ -2936,7 +2941,7 @@ def _score_universe_at(
                     "reason": f"稳健动量（{lb}日{ret*100:+.1f}% · 回撤{dd*100:.1f}%）",
                 }
             )
-        scored.sort(key=lambda x: x["score"], reverse=True)
+        scored.sort(key=lambda x: (-x["score"], x["code"]))
         return regime, regime_note, scored
 
     if strategy_id == "short_reversal":
@@ -2971,7 +2976,7 @@ def _score_universe_at(
                     "reason": f"短期超跌低吸（5日{r5*100:+.1f}% · RSI6={rsi6:.0f} · 量比{vol_ratio:.2f}）",
                 }
             )
-        scored.sort(key=lambda x: x["score"], reverse=True)
+        scored.sort(key=lambda x: (-x["score"], x["code"]))
         return regime, regime_note, scored
 
     if strategy_id == "turtle_breakout":
@@ -3013,7 +3018,7 @@ def _score_universe_at(
                     "reason": f"突破20日新高 +{breakout_pct:.1f}%（量比{vol_ratio:.2f} · ATR等风险配权）",
                 }
             )
-        scored.sort(key=lambda x: x["score"], reverse=True)
+        scored.sort(key=lambda x: (-x["score"], x["code"]))
         return regime, regime_note, scored
 
     # 6. multifactor_core：价值 + 质量 + 低波低换手 + 中期动量/短期反转四维截面合成
@@ -5369,7 +5374,7 @@ def _live_signals_for_bot(
     for attempt in range(2):
         if etf:
             panel = _load_etf_panel(feed, limit=limit)
-            if history_since and history_since < panel.dates[0] and limit < 640:
+            if history_since and panel.dates and history_since < panel.dates[0] and limit < 640:
                 limit = 640
                 panel = _load_etf_panel(feed, limit=limit)
         else:
@@ -5756,9 +5761,22 @@ def _verify_held_etf_basis_continuity(
                         raise market_feed.MarketDataError(f"{code} 缺少连续昨收且存在未核实的折算断层，暂不结算")
         if not previous and not q_prev:
             missing_both.add(code)
+        # 建仓早于完整图表窗口的长期持仓：昨日已有正式净值、双侧昨收一致且窗口内连续历史已核验，
+        # 可由昨日正式净值与连续日K锚定；异常截短图表或窗口内缺买价依据仍严格拦截。
+        long_held_anchored = (
+            bool(panel.dates)
+            and opened < panel.dates[0]
+            and len(panel.dates) >= 250
+            and not missing_prev_bar
+            and t_prev >= 0
+            and bool(previous)
+            and bool(q_prev)
+            and last_nav_row is not None
+            and last_nav_row["d"] == panel.dates[t_prev]
+        )
         # 买价只能证明成交，不能给缺少前日 K 的多只 ETF 分别补证昨收。
         if ((not previous and (q.get("source") != "fixture" or not checked_buy or not q_prev))
-                or (not checked_buy and (not q_prev or opened < panel.dates[0]))):
+                or (not checked_buy and (not q_prev or (opened < panel.dates[0] and not long_held_anchored)))):
             need_anchor.add(code)
         else:
             independent.add(code)
@@ -5898,13 +5916,25 @@ def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None,
     raw_name = str(payload.get("name") or "").strip()
     bot_name = raw_name[:32] if raw_name else f"{spec['name']} · #{existing_cnt + 1}"
 
-    signal_input = _live_signals_for_bot(db, strategy_id, eff_pool, clean_params, [], prev_regime='risk_on', feed=feed)
+    is_etf_bot = spec["asset_class"] == "etf" or eff_pool == "etf_core"
+    etf_actions = _bot_actions(list(CORE_ETF_NAMES), feed, _now_iso(feed)[:10]) if is_etf_bot else None
+    signal_input = _live_signals_for_bot(
+        db, strategy_id, eff_pool, clean_params, [],
+        prev_regime='risk_on', feed=feed, verified_actions=etf_actions,
+    )
     stamp = _now_iso(feed)
     latest_date = signal_input[0]
     if latest_date > stamp[:10]:
         raise ValueError('策略数据日期晚于当前日期')
     params_json = json.dumps(clean_params, ensure_ascii=False)
     with db_backend.transaction(db):
+        if db_backend.is_postgres_conn(db):
+            db.execute("SELECT id FROM v2_account WHERE id = 1 FOR UPDATE").fetchone()
+        active_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        if active_cnt >= MAX_BOTS_PER_USER:
+            raise ValueError(f"每个账户最多同时维护 {MAX_BOTS_PER_USER} 个自动策略舱，请先删除不需要的策略")
+        if not raw_name:
+            bot_name = f"{spec['name']} · #{active_cnt + 1}"
         returning = ' RETURNING id' if db_backend.is_postgres_conn(db) else ''
         cur = db.execute("""INSERT INTO v2_quant_bots(
             name, strategy_id, status, pool, initial_cash, cash, params_json, started_date,
@@ -6263,6 +6293,70 @@ def _opening_quotes(codes, quotes, actions, panel, day, stamp):
     return result
 
 
+def _bot_etf_history_since(db, bot_id: int, last_run_date: str | None, day: str) -> str | None:
+    """计算 ETF 持仓连续性核验所需覆盖的最早历史日期（覆盖上次运行、当前持仓与未上市送转原仓）。"""
+    candidates: list[str] = []
+    if isinstance(last_run_date, str) and last_run_date:
+        candidates.append(last_run_date)
+    pos_rows = db.execute(
+        "SELECT code, opened_date, entry_reason FROM v2_quant_positions WHERE bot_id=?",
+        (bot_id,),
+    ).fetchall()
+    etf_pos = {
+        str(r["code"]): dict(r)
+        for r in pos_rows
+        if market_feed.is_etf_code(str(r["code"]))
+    }
+    for pos in etf_pos.values():
+        opened = pos.get("opened_date")
+        if isinstance(opened, str) and opened:
+            candidates.append(opened)
+    unlisted = {
+        c for c in workbench_v2.quant_bot_unlisted_shares(db, bot_id, day)
+        if market_feed.is_etf_code(c)
+    }
+    if etf_pos or unlisted:
+        ledger: dict[str, list] = {}
+        for row in db.execute(
+            """SELECT code, ex_date, bonus_per_10, cash_per_10, pre_qty, post_qty, share_listing_date,
+                      record_date, bonus_opened_date, bonus_posted_at, bonus_entitled_qty
+               FROM v2_corp_actions_applied WHERE scope_key=? AND ex_date<=? ORDER BY ex_date""",
+            (f"bot:{bot_id}", day),
+        ):
+            code = str(row["code"])
+            if code in etf_pos or code in unlisted:
+                ledger.setdefault(code, []).append(row)
+        for code, rows in ledger.items():
+            pos = etf_pos.get(code)
+            for row in rows:
+                if (row["bonus_entitled_qty"] or 0) <= 0:
+                    continue
+                posted = (row["bonus_posted_at"] or "")[:10]
+                is_unlisted = code in unlisted and (not posted or posted > day)
+                is_rebuilt = (
+                    pos is not None
+                    and pos.get("entry_reason") == "送转份额上市"
+                    and (row["share_listing_date"] == pos.get("opened_date") or posted == pos.get("opened_date"))
+                )
+                is_merged_bonus = (
+                    pos is not None
+                    and bool(posted)
+                    and isinstance(pos.get("opened_date"), str)
+                    and pos["opened_date"] <= posted <= day
+                )
+                if not (is_unlisted or is_rebuilt or is_merged_bonus):
+                    continue
+                origin = row["bonus_opened_date"]
+                if not origin:
+                    try:
+                        origin = _bonus_cycle_start(db, bot_id, code, row, rows)
+                    except market_feed.MarketDataError:
+                        origin = row["ex_date"]
+                if isinstance(origin, str) and origin:
+                    candidates.append(origin)
+    return min(candidates) if candidates else None
+
+
 def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_feed.MarketFeed | None = None) -> dict:
     """开盘按冻结顺序独立入账。所有到期信号有结论后，才允许归档收盘并冻结下一期。"""
     import quant_open
@@ -6288,8 +6382,9 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
     actions = _bot_actions(needed, feed, day)
     open_etf_panel = None
     if any(market_feed.is_etf_code(c) for c in needed):
+        open_history_since = _bot_etf_history_since(db, bot_id, meta["last_run_date"], day)
         open_etf_panel = _load_etf_panel(feed, limit=250)
-        if meta["last_run_date"] and meta["last_run_date"] < open_etf_panel.dates[0]:
+        if open_history_since and open_etf_panel.dates and open_history_since < open_etf_panel.dates[0]:
             open_etf_panel = _load_etf_panel(feed, limit=640)
     checked = _checked_bot_quotes(feed, open_etf_panel, quotes, actions, day, stamp)
     notice = None
@@ -6340,10 +6435,21 @@ def sync_bot(db, bot_id: int, *, force_rebalance: bool = False, feed: market_fee
     if ready:
         held = [r[0] for r in db.execute('SELECT code FROM v2_quant_positions WHERE bot_id=?', (bot_id,))]
         held = list(dict.fromkeys([*held, *workbench_v2.quant_bot_unlisted_shares(db, bot_id, day)]))
-        closing_actions = _bot_actions(list(dict.fromkeys([*held, *_bot_entitlement_codes(db, bot_id, day)])), feed, day)
+        is_etf_bot = bot['strategy_id'] == 'etf_rotation' or bot['pool'] == 'etf_core'
+        action_codes = list(dict.fromkeys([
+            *held,
+            *_bot_entitlement_codes(db, bot_id, day),
+            *(CORE_ETF_NAMES if is_etf_bot else ()),
+        ]))
+        closing_actions = _bot_actions(action_codes, feed, day)
+        close_history_since = (
+            _bot_etf_history_since(db, bot_id, bot["last_run_date"], day)
+            if is_etf_bot
+            else bot["last_run_date"]
+        )
         cycle = _live_signals_for_bot(db, bot['strategy_id'], bot['pool'], json.loads(bot['params_json']), held,
                                       prev_regime=bot['regime_state'], feed=feed, verified_actions=closing_actions,
-                                      bot_id=bot_id, history_since=bot["last_run_date"])
+                                      bot_id=bot_id, history_since=close_history_since)
         if cycle[0] == day:
             closing_quotes = _checked_bot_quotes(feed, cycle[-1], cycle[4], closing_actions, day, _now_iso(feed))
             with db_backend.transaction(db):
@@ -7626,7 +7732,9 @@ def copy_signal_to_manual(
                 ):
                     raise ValueError("确认权重与试算记录不一致，请重新试算")
             if state == "committed":
-                return dict(rec["result"], replayed=True)
+                replayed_res = copy.deepcopy(rec["result"])
+                replayed_res["replayed"] = True
+                return replayed_res
             if state == "in_flight":
                 wait_flight = rec["flight"]
             elif state != "pending":
@@ -7643,7 +7751,9 @@ def copy_signal_to_manual(
             wait_flight.event.wait()
             with _COPY_PREVIEW_LOCK:
                 if rec["state"] == "committed":
-                    return dict(rec["result"], replayed=True)
+                    replayed_res = copy.deepcopy(rec["result"])
+                    replayed_res["replayed"] = True
+                    return replayed_res
                 err = wait_flight.error
             if err is not None:
                 raise err
@@ -7700,11 +7810,11 @@ def copy_signal_to_manual(
             raise
         with _COPY_PREVIEW_LOCK:
             rec["state"] = "committed"
-            rec["result"] = final_res
+            rec["result"] = copy.deepcopy(final_res)
             rec["committed_mono"] = time.monotonic()
-            flight.value = final_res
+            flight.value = rec["result"]
             flight.event.set()
-        return dict(final_res)
+        return copy.deepcopy(final_res)
 
     # 旧接口兼容路径（无 confirm_token），统一复用试算风控（含目标估值缺失禁比例跟单）。
     parsed = _parse_copy_payload(payload)

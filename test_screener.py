@@ -254,3 +254,38 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(market.call_count, 1)
         for table in ('v2_equity_curve', 'v2_orders'):
             self.assertEqual(self.db.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
+
+    def test_scan_page_clones_nested_mutable_fields_and_respects_missing_volume_turnover(self):
+        """Scan.page 必须隔离 metrics_ext/highlights/risks 等嵌套可变字段；缺失换手率与量比不编造默认值。"""
+        token = self.api(interactive='1', enrich_bars='1', limit='6')['scan_id']
+        page1 = self.api(scan_id=token, advance='0')
+        while page1['scan']['pending']:
+            page1 = self.api(scan_id=token, advance=str(page1['scan']['checked']))
+        r0 = page1['rows'][0]
+        orig_ext = dict(r0['metrics_ext'])
+        orig_hl = list(r0['highlights'])
+        orig_rk = list(r0['risks'])
+
+        r0['metrics_ext']['bias20_pct'] = -9999.0
+        r0['highlights'].append('poison_hl')
+        r0['risks'].append('poison_rk')
+        r0['dimensions']['trend'] = -1
+        r0['levels']['support_price'] = -1
+        r0['event_risks'].append('poison_ev')
+
+        page2 = self.api(scan_id=token, limit='6')
+        r0_again = next(x for x in page2['rows'] if x['code'] == r0['code'])
+        self.assertEqual(r0_again['metrics_ext'], orig_ext)
+        self.assertEqual(r0_again['highlights'], orig_hl)
+        self.assertEqual(r0_again['risks'], orig_rk)
+        self.assertNotIn('poison_ev', r0_again['event_risks'])
+
+        # 缺失 turnover_rate / volume_ratio 在筛选器中被诚实识别为 missing_metrics，不再回填 1.5 / 1.0
+        self.feed.quotes['sh.600519']['turnover_rate'] = None
+        self.feed.quotes['sh.600519']['volume_ratio'] = None
+        self.assertEqual(self.read(min_turnover=1.0)['scan']['missing_metrics'], 1)
+        self.assertEqual(self.read(min_vol_ratio=1.0)['scan']['missing_metrics'], 1)
+        plain = self.read()
+        row_519 = next(r for r in plain['rows'] if r['code'] == 'sh.600519')
+        self.assertIsNone(row_519['turnover_rate'])
+        self.assertIsNone(row_519['volume_ratio'])

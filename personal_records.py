@@ -283,17 +283,30 @@ def _conflicts(active):
     return problems
 
 
+def _balance_key(at: str) -> str:
+    # 无时间锚点（10 位日期）按该日日终口径参与排序与区间边界比较，避免同日带时间戳流水被重复扣减或漏计。
+    return at + " 23:59:59" if len(at) == 10 else at
+
+
 def _balances(summary, entries, anchors):
-    # 每一笔现金只推进一次。相同时间的余额仅在数值相同的情况下合并。
+    # 每一笔现金只推进一次。相同时间的余额仅在数值相同的情况下合并；10 位无时间锚点按日终口径统一归并。
     groups = defaultdict(dict)
+    labels = {}
     for at, cash, source in anchors:
-        groups[at][source] = cash
+        bound = _balance_key(at)
+        groups[bound][source] = cash
+        if bound not in labels or len(at) > len(labels[bound]):
+            labels[bound] = at
     times = sorted(groups)
     conflicts = {at for at, values in groups.items() if len(set(values.values())) > 1}
     spans = []
-    summary.update(balance_difference_fen=None, balance_intervals=spans, balance_conflicts=sorted(conflicts))
+    summary.update(
+        balance_difference_fen=None,
+        balance_intervals=spans,
+        balance_conflicts=[labels[at] for at in sorted(conflicts)],
+    )
     for at in sorted(conflicts):
-        summary["gaps"].append(f"{at} 同一时点余额冲突，需核对原件")
+        summary["gaps"].append(f"{labels[at]} 同一时点余额冲突，需核对原件")
     i, total, complete = 0, 0, True
     for start, end in zip(times, times[1:]):
         delta = 0
@@ -314,16 +327,16 @@ def _balances(summary, entries, anchors):
             status = "conflict"
         elif missing:
             status = "missing"
-            summary["gaps"].append(f"{start} 至 {end} 区间现金凭证不全")
+            summary["gaps"].append(f"{labels[start]} 至 {labels[end]} 区间现金凭证不全")
         else:
             diff = next(iter(groups[end].values())) - next(iter(groups[start].values())) - delta
             status = "difference" if diff else "balanced"
             if diff:
-                summary["gaps"].append(f"{end} 余额待查差额 {diff:+d} 分，未创建调整流水")
+                summary["gaps"].append(f"{labels[end]} 余额待查差额 {diff:+d} 分，未创建调整流水")
         spans.append(
             dict(
-                start_at=start,
-                end_at=end,
+                start_at=labels[start],
+                end_at=labels[end],
                 difference_fen=diff,
                 status=status,
                 source_ids=[*groups[start], *groups[end]],
@@ -711,8 +724,18 @@ def _preview(db, account, body, now):
         candidate = _candidate(row)
         group = candidates[candidate] if candidate else {}
         live = {k: v for k, v in group.items() if v.get("status") != "revoked"}
-        matches = live or group
-        match = matches.get(key) or next(iter(matches.values()), None)
+        if live:
+            matches = live
+            match = matches.get(key) or next(iter(matches.values()), None)
+        else:
+            # 同成交编号旧凭证均已撤销时，仅拦与已撤销记录内容完全一致的原样重传防误复活，放行修改字段后的更正单。
+            rev_same_key = group.get(key)
+            if rev_same_key is not None and not _differences(row, rev_same_key):
+                same_revoked = rev_same_key
+            else:
+                same_revoked = next((v for v in group.values() if not _differences(row, v)), None)
+            matches = {same_revoked["entry_key"]: same_revoked} if same_revoked is not None else {}
+            match = same_revoked
         if match:
             fields = _differences(row, match)
             row["candidate_batch"] = match.get("batch_digest", digest)
@@ -745,7 +768,7 @@ def _preview(db, account, body, now):
             and existing["fingerprint"] == row["fingerprint"]
         ):
             classification = "duplicate"
-        elif existing is not None:
+        elif existing is not None and existing["status"] != "revoked":
             classification = "conflict"
         elif row["identity"] is None:
             classification = "unidentified"

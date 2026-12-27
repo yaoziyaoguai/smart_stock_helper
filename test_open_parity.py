@@ -2663,3 +2663,142 @@ class OpeningParity(unittest.TestCase):
                 self.assertEqual(tuple(state), (before['cash'], before['last_run_date']))
                 self.assertIsNone(self.db.execute('SELECT 1 FROM v2_corp_actions_applied WHERE scope_key=?',
                                                   (f'bot:{bot_id}',)).fetchone())
+
+    def test_unheld_core_etf_dividend_parity_on_create_and_sync(self):
+        """Fix-3 P1-1：未持仓核心 ETF 除权/分红后，create_bot 与 sync_bot 的选股均与回测 100% 一致且不误记账。"""
+        # 1) create_bot 路径：CSI500 在创建日发生 10 送 10 原价折半，但复权动量排第一。
+        feed = EtfScenarioFeed(GOLD, CSI300)
+        bars_500 = feed.bars_by_code[CSI500]
+        n = len(bars_500)
+        for i, b in enumerate(bars_500[:-1]):
+            close = round(7.0 + 0.025 * i, 3)
+            prev = round(7.0 + 0.025 * (i - 1), 3) if i else close
+            b.update(feed._bar(b['date'], prev, prev, close))
+        ex_day = feed.trade_date
+        prior_500 = bars_500[-2]['close']
+        ex_ref = workbench_v2._ex_right_price(prior_500, 10.0, 0.0, 3)
+        bars_500[-1].update(feed._bar(ex_day, ex_ref, ex_ref, round(ex_ref + 0.05, 3)))
+        feed._quote(CSI500, bars_500[-1])
+        self._events(feed, dict(ex_date=ex_day, bonus_share_per_10=10.0, cash_div_per_10=0.0), target=CSI500)
+
+        params = dict(max_positions=2, rebalance_days=5, single_cap_pct=50, stop_loss_pct=12)
+        bot = qa.create_bot(self.db, dict(strategy_id='etf_rotation', initial_cash=500_000, params=params), feed=feed)
+        bt = qa.run_portfolio_backtest(
+            self.db, 'etf_rotation', params=bot['params'], initial_cash=500_000,
+            start_date=feed.days[-30], end_date=ex_day, slippage_bps=0, feed=feed,
+        )
+        bot_buys = [s['code'] for s in bot['pending_signals'] if s['side'] == 'buy']
+        bt_buys = [s['code'] for s in bt['current_signals']]
+        self.assertIn(CSI500, bot_buys)
+        self.assertEqual(bot_buys, bt_buys)
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM v2_corp_actions_applied WHERE scope_key=?", (f"bot:{bot['id']}",)).fetchone()[0],
+            0,
+        )
+
+        # 2) sync_bot 路径：持仓为 GOLD+CSI300，调仓日收盘时未持仓的 CSI500 发生 10 派 10 除息但复权动量最强。
+        feed2 = EtfScenarioFeed(GOLD, CSI300)
+        bot2 = qa.create_bot(self.db, dict(strategy_id='etf_rotation', initial_cash=500_000, params=params), feed=feed2)
+        self.assertEqual({s['code'] for s in bot2['pending_signals']}, {GOLD, CSI300})
+        feed2.advance()
+        bot2 = qa.sync_bot(self.db, bot2['id'], feed=feed2)
+        self.assertEqual({p['code'] for p in bot2['positions']}, {GOLD, CSI300})
+        for step in range(1, 4):
+            feed2.advance({
+                CSI500: round(5.0 + 0.05 * step, 3),
+                CSI300: round(10.0 - 0.15 * step, 3),
+            })
+            bot2 = qa.sync_bot(self.db, bot2['id'], feed=feed2)
+        # 第 5 个交易日到达调仓周期，CSI300 跌破动量转负出局，未持仓的 CSI500 除息 10 派 10（每股派 1.00 元），
+        # 原价跳低 18% 但复权后稳步上涨排第二，若未预取全 6 只核心 ETF 除权事件则会被误判为负动量落选。
+        prior_close = feed2.bars_by_code[CSI500][-1]['close']
+        ex_px = workbench_v2._ex_right_price(prior_close, 0.0, 10.0, 3)
+        feed2.advance(
+            {CSI500: round(ex_px + 0.05, 3), CSI300: 9.40},
+            previous={CSI500: ex_px},
+        )
+        ex_day2 = feed2.trade_date
+        self._events(feed2, dict(ex_date=ex_day2, bonus_share_per_10=0.0, cash_div_per_10=10.0), target=CSI500)
+        bot2 = qa.sync_bot(self.db, bot2['id'], feed=feed2)
+        bt2 = qa.run_portfolio_backtest(
+            self.db, 'etf_rotation', params=bot2['params'], initial_cash=500_000,
+            start_date=feed2.days[-30], end_date=ex_day2, slippage_bps=0, feed=feed2,
+        )
+        pending_buys2 = [s['code'] for s in bot2['pending_signals'] if s['side'] == 'buy']
+        bt_target_codes2 = [s['code'] for s in bt2['current_signals']]
+        self.assertIn(CSI500, pending_buys2)
+        self.assertIn(CSI500, bt_target_codes2)
+        # 未持仓 ETF 绝不能被误记入 v2_corp_actions_applied。
+        self.assertEqual(
+            self.db.execute(
+                "SELECT COUNT(*) FROM v2_corp_actions_applied WHERE scope_key=? AND code=?",
+                (f"bot:{bot2['id']}", CSI500),
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_two_held_etfs_over_250_and_640_sessions_do_not_stall(self):
+        """Fix-3 P1-2：连续持有 2 只 ETF 超过 250 及 640 个交易日不再卡死，且未核实价格断层仍严格拦截。"""
+        # Subtest A：连续持有 2 只 ETF 超过 250 个交易日（自动升级至 limit=640 覆盖建仓日）。
+        feed = EtfScenarioFeed(GOLD, CSI300, start='2025-05-01')
+        feed.stock_events = market_feed.MarketFeed.stock_events.__get__(feed)
+        params = dict(max_positions=2, rebalance_days=60, single_cap_pct=50, stop_loss_pct=20)
+        bot = qa.create_bot(self.db, dict(strategy_id='etf_rotation', initial_cash=500_000, params=params), feed=feed)
+        feed.advance()
+        bot = qa.sync_bot(self.db, bot['id'], feed=feed)
+        self.assertEqual({p['code'] for p in bot['positions']}, {GOLD, CSI300})
+        opened_day = bot['positions'][0]['opened_date']
+
+        for i in range(1, 259):
+            feed.advance({GOLD: round(10.0 + i * 0.002, 3), CSI300: round(10.0 + i * 0.002, 3)})
+        bot = qa.sync_bot(self.db, bot['id'], feed=feed)
+        self.assertEqual(bot['last_run_date'], feed.trade_date)
+        self.assertEqual({p['code'] for p in bot['positions']}, {GOLD, CSI300})
+        panel_250 = qa._load_etf_panel(feed, limit=250)
+        panel_640 = qa._load_etf_panel(feed, limit=640)
+        self.assertLess(opened_day, panel_250.dates[0])
+        self.assertGreaterEqual(opened_day, panel_640.dates[0])
+
+        # 第 260 日正常推进：last_run_date 虽在 250 窗口内，但 opened_date 在外；sync_bot 自动升级 640 不卡死。
+        feed.advance({GOLD: round(10.0 + 259 * 0.002, 3), CSI300: round(10.0 + 259 * 0.002, 3)})
+        settled_260 = qa.sync_bot(self.db, bot['id'], feed=feed)
+        self.assertEqual(settled_260['last_run_date'], feed.trade_date)
+        self.assertEqual({p['code'] for p in settled_260['positions']}, {GOLD, CSI300})
+
+        # Subtest B：连续持有 2 只 ETF 超过最大 640 日窗口，由昨日正式净值与连续日K锚定；制造未核实断层仍拦截。
+        with self.db:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO trading_calendar(day, is_open, source, updated_at) "
+                "VALUES (?, 1, 'test', '2026-01-01 00:00:00')",
+                ((d,) for d in _weekdays('2023-06-01', 900)),
+            )
+        feed_long = EtfScenarioFeed(GOLD, CSI300, start='2023-06-01')
+        feed_long.stock_events = market_feed.MarketFeed.stock_events.__get__(feed_long)
+        bot_long = qa.create_bot(
+            self.db, dict(strategy_id='etf_rotation', initial_cash=500_000, params=params), feed=feed_long
+        )
+        feed_long.advance()
+        bot_long = qa.sync_bot(self.db, bot_long['id'], feed=feed_long)
+        self.assertEqual({p['code'] for p in bot_long['positions']}, {GOLD, CSI300})
+        opened_long = bot_long['positions'][0]['opened_date']
+
+        # 快速推进至第 638 个交易日（仍在 640 窗口内），同步建立正式净值，再跨过 640 窗口逐日同步至第 645 天。
+        for i in range(1, 638):
+            feed_long.advance({GOLD: round(10.0 + i * 0.002, 3), CSI300: round(10.0 + i * 0.002, 3)})
+        bot_long = qa.sync_bot(self.db, bot_long['id'], feed=feed_long)
+        self.assertEqual(bot_long['last_run_date'], feed_long.trade_date)
+        for i in range(638, 645):
+            feed_long.advance({GOLD: round(10.0 + i * 0.002, 3), CSI300: round(10.0 + i * 0.002, 3)})
+            bot_long = qa.sync_bot(self.db, bot_long['id'], feed=feed_long)
+            self.assertEqual(bot_long['last_run_date'], feed_long.trade_date)
+        panel_max = qa._load_etf_panel(feed_long, limit=640)
+        self.assertLess(opened_long, panel_max.dates[0])
+        self.assertEqual(len(panel_max.dates), 640)
+        self.assertEqual({p['code'] for p in bot_long['positions']}, {GOLD, CSI300})
+
+        # 负例：超最大窗口后若出现未核实的昨收断层，仍须严格拦截且账本 0 写入。
+        feed_long.advance(previous={CSI300: 9.00})
+        saved = _bot_ledger(self.db, bot_long['id'])
+        with self.assertRaisesRegex(market_feed.MarketDataError, r'sh\.510300.*未核实.*断层'):
+            qa.sync_bot(self.db, bot_long['id'], feed=feed_long)
+        self.assertEqual(_bot_ledger(self.db, bot_long['id']), saved)
