@@ -1196,6 +1196,13 @@ class FeedPerfTests(unittest.TestCase):
             self.assertIn(b"CONNECT [2001:db8::1]:443 HTTP/1.1\r\n", wire)
             self.assertIn(b"Host: [2001:db8::1]:443\r\n", wire)
             self.assertEqual(captured_sni, ["2001:db8::1"])
+            self.assertEqual(conn._tunnel_host, "2001:db8::1")
+            sent_bytes.clear()
+            conn.putrequest("GET", "/ping")
+            conn.endheaders()
+            inner_wire = b"".join(sent_bytes)
+            self.assertIn(b"Host: [2001:db8::1]\r\n", inner_wire)
+            self.assertNotIn(b"[[2001:db8::1]]", inner_wire)
 
             # 2. 无 Location 的 3xx、超限响应体、超限 gzip 解压炸弹均须抛 MarketDataError
             class _EdgeHandler(BaseHTTPRequestHandler):

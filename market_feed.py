@@ -1097,7 +1097,19 @@ class _FastHTTPSConnection(HTTPSConnection):
             if self._proxy_tls_host is not None:
                 self.sock = self._context.wrap_socket(self.sock, server_hostname=self._proxy_tls_host)
             if self._tunnel_host:
-                self._tunnel()
+                orig_th = (
+                    self._tunnel_host[1:-1]
+                    if self._tunnel_host.startswith("[") and self._tunnel_host.endswith("]")
+                    else self._tunnel_host
+                )
+                # Python 3.12.3+ 的 _get_hostport 会剥离 IPv6 方括号但 _tunnel() 未补回，
+                # 隧道建立期间临时包方括号以符合 RFC 7231，结束后恢复无括号供 SNI 与 putrequest 单层加括号。
+                if ":" in orig_th and not hasattr(self, "_wrap_ipv6"):
+                    self._tunnel_host = f"[{orig_th}]"
+                try:
+                    self._tunnel()
+                finally:
+                    self._tunnel_host = orig_th
             raw_hostname = self._tunnel_host if self._tunnel_host else self.host
             server_hostname = (
                 raw_hostname[1:-1]
@@ -1168,8 +1180,11 @@ class _KeepAliveHTTPPool:
                 context=ctx,
                 proxy_tls_host=p_host if p_scheme == "https" else None,
             )
-            tunnel_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-            conn.set_tunnel(tunnel_host, port, headers=auth_headers if auth_headers else None)
+            bare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+            tunnel_headers = dict(auth_headers) if auth_headers else {}
+            if ":" in bare_host and not any(k.lower() == "host" for k in tunnel_headers):
+                tunnel_headers["Host"] = f"[{bare_host}]:{port}"
+            conn.set_tunnel(bare_host, port, headers=tunnel_headers if tunnel_headers else None)
             return conn
 
         if p_scheme == "https":
