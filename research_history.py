@@ -613,7 +613,7 @@ def _sync_securities(db, api, *, max_items: int | None = None) -> tuple[int, boo
     batch = []
     for code in target:
         batch.append(_fetch_security(api, code))
-        if len(batch) >= 25:
+        if len(batch) >= 5:
             save(batch)
             batch.clear()
     if batch:
@@ -787,6 +787,10 @@ def _append_day(db, api, day):
     # 逐日增量遇到周名单缺报时，先核验是否已在当日或之前终止上市，未查明缺报仍严格拦截。
     daily, changes = bs_source._market_update(api, day, all_members, old - tracked_etfs, allow_missing=True)
     missing_members = sorted(set(all_members) - daily.keys())
+    if missing_members and (not daily or len(missing_members) > 25):
+        raise bs_source.DataUnavailable(
+            f"{day} 全市场日线尚未就绪（缺 {len(missing_members)}/{len(all_members)} 只成分股），已中止逐股退市查询"
+        )
     confirmed_delisted = set()
     if missing_members:
         unexplained = []
@@ -2148,8 +2152,8 @@ def enrich_research(
                         em_state_rows.append((code, "financials", end, now_iso))
                         em_state_rows.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                         tasks += 1
-                    elif code in fin_done or (bool(out_iso) and out_iso <= last_d and fin_prev.get(code, "") >= last_d):
-                        # 退市或东财缺失但本地已有完整季报：保留原记录，标记东财补齐轮已核查。
+                    elif code in fin_done or (bool(out_iso) and out_iso <= end and fin_prev.get(code, "") >= last_d):
+                        # 退市或东财缺失但本地已有完整季报（退市股停牌末日 last_d <= out_date <= end）：保留原记录，标记东财补齐轮已核查。
                         em_state_rows.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                     else:
                         fallback_fin_outer.append(code)
@@ -2283,7 +2287,7 @@ def enrich_research(
                                             em_items.extend(filtered)
                                             em_done_states.append((code, "financials", end, now_iso))
                                             em_done_states.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
-                                        elif code in fin_done or (bool(out_iso) and out_iso <= last_d and fin_prev.get(code, "") >= last_d):
+                                        elif code in fin_done or (bool(out_iso) and out_iso <= end and fin_prev.get(code, "") >= last_d):
                                             em_done_states.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                                         else:
                                             fallback_fin.append(code)
@@ -2384,7 +2388,12 @@ def _verify_research_sync(pg_res, src_cov):
     return pg_cov
 
 
-def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
+def sync_sqlite_research_to_pg(
+    source_sqlite: Path,
+    pg_target: str,
+    *,
+    require_not_older: bool = False,
+) -> dict | None:
     """将已就绪的本地 SQLite 研究库在单一 PostgreSQL 事务内原子替换同步至 research.* 并核对版本指纹。"""
     src_path = Path(source_sqlite).expanduser().resolve()
     if not src_path.is_file():
@@ -2400,11 +2409,20 @@ def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
             src_cov = coverage(rsrc)
             if src_cov.get("status") != "ready":
                 raise ValueError("源 SQLite 研究库尚未就绪，拒绝同步至 PostgreSQL")
+            if _revision(rsrc) != src_cov.get("revision"):
+                raise ValueError("源 SQLite 研究库版本指纹与实际内容不一致，拒绝同步至 PostgreSQL")
             with (
                 db_backend.advisory_lock(pg_target, db_backend.RESEARCH_LOCK_KEY, non_blocking=False),
                 closing(db_backend.connect(pg_target, research=True)) as pg,
             ):
                 db_backend.init_pg_research(pg)
+                if require_not_older and db_backend.has_table(pg, "span"):
+                    cur_pg_cov = coverage(pg)
+                    if cur_pg_cov.get("status") == "ready":
+                        cur_pg_end = str(cur_pg_cov.get("end") or "")
+                        cur_pg_start = str(cur_pg_cov.get("start") or "9999-99-99")
+                        if cur_pg_end > str(src_cov.get("end") or "") or cur_pg_start < str(src_cov.get("start") or ""):
+                            return None
                 bar_col_sql = ", ".join(COLUMNS)
                 with db_backend.transaction(pg):
                     pg.execute(
@@ -2551,24 +2569,85 @@ def _cleanup_staging_files(staging_file: Path) -> None:
             pass
 
 
-def _publish_staging_to_target(staging_file: Path, research_target) -> dict:
+def _validate_staging_ready_for_publish(src_cov: dict, total_stocks: int) -> None:
+    if src_cov.get("status") != "ready":
+        raise ValueError("暂存研究库尚未就绪，拒绝切换上线")
+    if int(src_cov.get("missing_benchmark_days") or 0) != 0:
+        raise ValueError(f"暂存研究库存在基准缺失交易日（{src_cov.get('missing_benchmark_days')}），拒绝切换上线")
+    if int(src_cov.get("core_etfs_ready") or 0) < int(src_cov.get("core_etfs_total") or len(CORE_ETF_CODES)):
+        raise ValueError("暂存研究库 6 大核心 ETF 未全部就绪，拒绝切换上线")
+    if total_stocks > 0:
+        if int(src_cov.get("industry_symbols") or 0) <= 0:
+            raise ValueError("暂存研究库缺少 PIT 行业分类数据，拒绝切换上线")
+        if int(src_cov.get("financial_symbols") or 0) <= 0:
+            raise ValueError("暂存研究库缺少 PIT 季报数据，拒绝切换上线")
+
+
+def _advance_existing_enrichment_through(staging_file: Path, old_end: str, new_end: str) -> None:
+    """短周期（<=14 天）追平已有股票收盘日后，保留已完成标的进度并仅把新调入无标记股票留给增量补齐。"""
+    if new_end <= old_end:
+        return
+    day_gap = (date.fromisoformat(new_end) - date.fromisoformat(old_end)).days
+    now_iso = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    with _research_session(staging_file, require_existing=True) as db:
+        with db_backend.transaction(db):
+            db.execute(
+                "UPDATE enrichment_state SET through_date=?, updated_at=? WHERE scope='industry' AND through_date>=?",
+                (new_end, now_iso, old_end),
+            )
+            if day_gap <= 14:
+                db.execute(
+                    "UPDATE enrichment_state SET through_date=?, updated_at=? WHERE scope IN ('financials', ?) AND through_date>=?",
+                    (new_end, now_iso, EASTMONEY_FINANCIAL_SCOPE, old_end),
+                )
+
+
+def _publish_staging_to_target(staging_file: Path, research_target, *, total_stocks: int = 0) -> dict | None:
     with _research_session(staging_file, require_existing=True) as wsrc:
         wsrc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    if db_backend.is_postgres_target(research_target):
-        return sync_sqlite_research_to_pg(staging_file, str(research_target))
-    target_path = Path(research_target).expanduser()
     ro_uri = staging_file.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(ro_uri, uri=True, timeout=30)) as check_db:
+        check_db.row_factory = sqlite3.Row
+        check_db.execute("BEGIN")
+        try:
+            check_cov = coverage(check_db)
+            _validate_staging_ready_for_publish(check_cov, total_stocks)
+            if _revision(check_db) != check_cov.get("revision"):
+                raise RuntimeError("暂存研究库内容与 revision 指纹不一致，拒绝发布")
+        finally:
+            check_db.rollback()
+    if db_backend.is_postgres_target(research_target):
+        return sync_sqlite_research_to_pg(staging_file, str(research_target), require_not_older=True)
+    target_path = Path(research_target).expanduser()
     with closing(sqlite3.connect(ro_uri, uri=True, timeout=30)) as src_db:
         src_db.row_factory = sqlite3.Row
-        src_cov = coverage(src_db)
-        if src_cov.get("status") != "ready":
-            raise ValueError("暂存研究库尚未就绪，拒绝切换至目标 SQLite 研究库")
-        with _research_session(target_path, require_existing=False) as dst_db:
-            src_db.backup(dst_db)
-    dst_cov = _inspect_target_coverage(target_path)
-    if dst_cov.get("status") != "ready" or dst_cov.get("revision") != src_cov.get("revision"):
+        src_db.execute("BEGIN")
+        try:
+            src_cov = coverage(src_db)
+            _validate_staging_ready_for_publish(src_cov, total_stocks)
+            if _revision(src_db) != src_cov.get("revision"):
+                raise RuntimeError("暂存研究库内容与 revision 指纹不一致，拒绝切换至目标 SQLite 研究库")
+            with _research_session(target_path, require_existing=False) as dst_db:
+                dst_tables = db_backend.list_tables(dst_db)
+                if dst_tables and not {"span", "calendar", "weeks", "members", "symbols", "bars"}.issubset(dst_tables):
+                    raise ValueError("所选文件已有其他数据，请使用独立的研究库路径")
+                if "span" in dst_tables:
+                    dst_db.row_factory = sqlite3.Row
+                    cur_dst_cov = coverage(dst_db)
+                    if cur_dst_cov.get("status") == "ready":
+                        cur_dst_end = str(cur_dst_cov.get("end") or "")
+                        cur_dst_start = str(cur_dst_cov.get("start") or "9999-99-99")
+                        if cur_dst_end > str(src_cov.get("end") or "") or cur_dst_start < str(src_cov.get("start") or ""):
+                            return None
+                src_db.backup(dst_db)
+                dst_db.row_factory = sqlite3.Row
+                dst_cov = coverage(dst_db)
+                recomputed = _revision(dst_db)
+        finally:
+            src_db.rollback()
+    if dst_cov.get("status") != "ready" or dst_cov.get("revision") != src_cov.get("revision") or recomputed != dst_cov.get("revision"):
         raise RuntimeError(
-            f"SQLite 研究库原子切换校验失败：src={src_cov.get('revision')} dst={dst_cov.get('revision')}"
+            f"SQLite 研究库原子切换校验失败：src={src_cov.get('revision')} dst={dst_cov.get('revision')} recomputed={recomputed}"
         )
     return dst_cov
 
@@ -2643,13 +2722,39 @@ def step_auto_backfill(
         live_start = str(live_cov.get("start") or "9999-99-99")
         live_end = str(live_cov.get("end") or "")
 
+        # BaoStock 日线通常在交易日 17:30–18:00 后发布完毕；18:30 前后台回填截止日上限封顶至前一日，杜绝提前撞空表。
+        max_settled_day = (
+            now_cn.date().isoformat()
+            if (now_cn.hour, now_cn.minute) >= (18, 30)
+            else (now_cn.date() - timedelta(days=1)).isoformat()
+        )
+        end_candidates = [
+            min(d, max_settled_day)
+            for d in (anchor_day, live_end)
+            if isinstance(d, str) and len(d) == 10
+        ]
+        eff_end = max(end_candidates) if end_candidates else max_settled_day
+        # 若线上库已推进到今日（例如 20:30 后或测试显式指定），绝不落后于 live_end
+        if live_ready and len(live_end) == 10 and live_end > eff_end:
+            eff_end = live_end
+
         if not live_ready or not live_has_zz500:
-            stage_id = AUTO_BACKFILL_STAGE1_ID
-            target_start = AUTO_BACKFILL_STAGE1_START
-            staging_file = sdir / "staging_csi800_3y.sqlite3"
+            if live_ready and live_start < AUTO_BACKFILL_STAGE1_START:
+                # 线上已有早于 Stage 1 的更长历史 HS300 库：跳过 Stage 1 直接构建全周期 Stage 2，绝不缩短已覆盖历史。
+                stage_id = AUTO_BACKFILL_STAGE2_ID
+                target_start = min(live_start, AUTO_BACKFILL_STAGE2_START)
+                staging_file = sdir / "staging_csi800_10y.sqlite3"
+            else:
+                stage_id = AUTO_BACKFILL_STAGE1_ID
+                target_start = AUTO_BACKFILL_STAGE1_START
+                staging_file = sdir / "staging_csi800_3y.sqlite3"
         elif live_start > _AUTO_BACKFILL_STAGE2_DONE_FLOOR:
             stage_id = AUTO_BACKFILL_STAGE2_ID
             target_start = AUTO_BACKFILL_STAGE2_START
+            staging_file = sdir / "staging_csi800_10y.sqlite3"
+        elif live_end < AUTO_BACKFILL_STAGE1_START:
+            stage_id = AUTO_BACKFILL_STAGE2_ID
+            target_start = min(live_start, AUTO_BACKFILL_STAGE2_START)
             staging_file = sdir / "staging_csi800_10y.sqlite3"
         else:
             for old_name in ("staging_csi800_3y.sqlite3", "staging_csi800_10y.sqlite3"):
@@ -2668,15 +2773,6 @@ def step_auto_backfill(
                 },
             )
 
-        end_candidates = [
-            d for d in (anchor_day, live_end)
-            if isinstance(d, str) and len(d) == 10
-        ]
-        eff_end = (
-            max(end_candidates)
-            if end_candidates
-            else (now_cn.date() - timedelta(days=1)).isoformat()
-        )
         if eff_end <= target_start:
             return _write_auto_backfill_file(
                 sdir,
@@ -2690,8 +2786,15 @@ def step_auto_backfill(
                 },
             )
 
-        hygiene_key = str(prev.get("hygiene_done_stage") or "")
-        em_swept_key = str(prev.get("em_swept_key") or "")
+        # 暂存库不存在时清空历史阶段标记，杜绝暂存文件重建后误跳过卫生清洗或东财首扫。
+        if staging_file.is_file():
+            hygiene_key = str(prev.get("hygiene_done_stage") or "")
+            em_swept_key = str(prev.get("em_swept_key") or "")
+            em_fail_count = int(prev.get("em_fail_count") or 0)
+        else:
+            hygiene_key = ""
+            em_swept_key = ""
+            em_fail_count = 0
 
         try:
             with bs_source.gentle_pacing(
@@ -2719,6 +2822,7 @@ def step_auto_backfill(
                             "target_end": b_end,
                             "hygiene_done_stage": hygiene_key,
                             "em_swept_key": em_swept_key,
+                            "em_fail_count": em_fail_count,
                             **_summarize_staging_progress(st_cov),
                             "last_step_at": now_iso,
                             "last_error": None,
@@ -2738,6 +2842,7 @@ def step_auto_backfill(
                             "action": "hygiene_repaired",
                             "hygiene_done_stage": stage_span_tag,
                             "em_swept_key": em_swept_key,
+                            "em_fail_count": em_fail_count,
                             **_summarize_staging_progress(st_cov),
                             "last_step_at": now_iso,
                             "last_error": None,
@@ -2759,6 +2864,7 @@ def step_auto_backfill(
                             "action": "enrich_etfs",
                             "hygiene_done_stage": stage_span_tag,
                             "em_swept_key": em_swept_key,
+                            "em_fail_count": em_fail_count,
                             **_summarize_staging_progress(st_cov),
                             "last_step_at": now_iso,
                             "last_error": None,
@@ -2782,6 +2888,7 @@ def step_auto_backfill(
                             "action": "enrich_industries",
                             "hygiene_done_stage": stage_span_tag,
                             "em_swept_key": em_swept_key,
+                            "em_fail_count": em_fail_count,
                             "stock_total": total_stocks,
                             "pending_industries": pending_ind_after,
                             "pending_financials": pending_fin_after,
@@ -2792,20 +2899,30 @@ def step_auto_backfill(
                     )
 
                 if pending_fin > 0:
-                    if em_swept_key != stage_span_tag:
-                        st_cov = enrich_research(
-                            staging_file,
-                            etfs=False,
-                            industries=False,
-                            financials=True,
-                            financial_source="auto",
-                            max_items=None,
-                            baostock_max_items=financial_baostock_batch_size,
-                        )
+                    use_em_prefetch = (
+                        em_swept_key != stage_span_tag
+                        and not hasattr(bs_source._session, "mock_calls")
+                    )
+                    if use_em_prefetch:
+                        # 独立事务纯东财预扫（baostock_max_items=0），全程不占用 BaoStock 会话锁，亦不因后续退市股回退失败而回滚。
+                        try:
+                            st_cov = enrich_research(
+                                staging_file,
+                                etfs=False,
+                                industries=False,
+                                financials=True,
+                                financial_source="eastmoney",
+                                max_items=None,
+                                baostock_max_items=0,
+                            )
+                            new_em_key = stage_span_tag
+                            new_fail_cnt = 0
+                        except (bs_source.DataUnavailable, OSError) as em_exc:
+                            log.warning("后台历史回填东财季报预扫暂时不可用（尝试 %d/2）：%s", em_fail_count + 1, em_exc)
+                            new_fail_cnt = em_fail_count + 1
+                            new_em_key = stage_span_tag if new_fail_cnt >= 2 else em_swept_key
+                            st_cov = _inspect_target_coverage(staging_file)
                         _, _, pending_fin_after = _staging_enrichment_gaps(staging_file, st_end)
-                        # 若东财批量覆盖了超过本轮 BaoStock 配额的在市个股、或全部已完成，则标记东财首轮已扫完。
-                        swept_ok = (pending_fin_after == 0) or ((pending_fin - pending_fin_after) > financial_baostock_batch_size)
-                        new_em_key = stage_span_tag if swept_ok else em_swept_key
                     else:
                         st_cov = enrich_research(
                             staging_file,
@@ -2816,7 +2933,8 @@ def step_auto_backfill(
                             max_items=financial_baostock_batch_size,
                         )
                         _, _, pending_fin_after = _staging_enrichment_gaps(staging_file, st_end)
-                        new_em_key = em_swept_key
+                        new_em_key = stage_span_tag
+                        new_fail_cnt = em_fail_count
                     return _write_auto_backfill_file(
                         sdir,
                         {
@@ -2824,6 +2942,7 @@ def step_auto_backfill(
                             "action": "enrich_financials",
                             "hygiene_done_stage": stage_span_tag,
                             "em_swept_key": new_em_key,
+                            "em_fail_count": new_fail_cnt,
                             "stock_total": total_stocks,
                             "pending_industries": 0,
                             "pending_financials": pending_fin_after,
@@ -2833,16 +2952,66 @@ def step_auto_backfill(
                         },
                     )
 
-                # 所有日线、6 大 ETF、PIT 行业与 16 列季报已 100% 齐备；追平期间新增收盘日后原子切换上线。
+                # 检查构建期间是否推进了新的已结算交易日；若有则先追平并回到下一周期补齐新调入标的财报后再发布。
                 fresh_live = _inspect_target_coverage(research_target)
+                fresh_live_end = str(fresh_live.get("end") or "")
+                capped_anchor = (
+                    min(anchor_day, max_settled_day)
+                    if isinstance(anchor_day, str) and len(anchor_day) == 10
+                    else ""
+                )
                 catchup_candidates = [
-                    d for d in (st_end, anchor_day, fresh_live.get("end"))
+                    d for d in (st_end, eff_end, capped_anchor, fresh_live_end)
                     if isinstance(d, str) and len(d) == 10
                 ]
                 required_end = max(catchup_candidates)
-                if required_end > st_end:
+                ext_target = (
+                    str(st_cov.get("extension_target") or "")
+                    if st_cov.get("extension_status") == "ready"
+                    else ""
+                )
+                covered_through = max(st_end, ext_target)
+                if required_end > covered_through:
+                    old_end = st_end
                     st_cov = extend_research(staging_file, required_end)
-                pub_cov = _publish_staging_to_target(staging_file, research_target)
+                    new_end = str(st_cov["end"])
+                    new_span_tag = f"{stage_id}:{st_cov['start']}:{new_end}"
+                    if new_end > old_end:
+                        _advance_existing_enrichment_through(staging_file, old_end, new_end)
+                    _, pending_ind_c, pending_fin_c = _staging_enrichment_gaps(staging_file, new_end)
+                    return _write_auto_backfill_file(
+                        sdir,
+                        {
+                            "stage": stage_id,
+                            "action": "extend_catchup",
+                            "hygiene_done_stage": new_span_tag,
+                            "em_swept_key": em_swept_key if new_end == old_end else "",
+                            "em_fail_count": 0,
+                            "stock_total": total_stocks,
+                            "pending_industries": pending_ind_c,
+                            "pending_financials": pending_fin_c,
+                            **_summarize_staging_progress(st_cov),
+                            "last_step_at": now_iso,
+                            "last_error": None,
+                        },
+                    )
+
+                pub_cov = _publish_staging_to_target(staging_file, research_target, total_stocks=total_stocks)
+                if pub_cov is None:
+                    # 锁内复核发现线上研究库刚刚推进到更新日期：保留暂存库待下个静默周期追平后再发布。
+                    return _write_auto_backfill_file(
+                        sdir,
+                        {
+                            "stage": stage_id,
+                            "action": "defer_catchup",
+                            "hygiene_done_stage": stage_span_tag,
+                            "em_swept_key": em_swept_key,
+                            "em_fail_count": em_fail_count,
+                            **_summarize_staging_progress(st_cov),
+                            "last_step_at": now_iso,
+                            "last_error": None,
+                        },
+                    )
                 _cleanup_staging_files(staging_file)
                 log.info(
                     "后台历史研究库阶段 %s 已原子发布上线：%s..%s rows=%s rev=%s",

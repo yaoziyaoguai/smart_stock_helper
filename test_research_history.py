@@ -2114,15 +2114,15 @@ class BaoStockGuardTests(unittest.TestCase):
             self.assertEqual(v.calls, [])
             source.clear_cooldown(cooldown_path=state_dir / "baostock-cooldown.json")
 
-            # 2) Stage 1 按 build_batch_size=2 分步推进：包含 securities 亦按每步 <=2 只蚂蚁搬家，期间线上库保持只读原版本
+            # 2) Stage 1 先以 FRI 构建完成财报，随后收盘日推进到 MON，验证 extend_catchup -> 新调入股补齐财报 -> published
             stage1_actions: list[str] = []
             max_basic_per_step = 0
-            for _ in range(30):
+            cur_anchor = FRI
+            for _ in range(35):
                 v.basic_calls.clear()
-                # 模拟回填途中新收盘日推进到 MON，验证发布前自动 extend_research 追平至 MON
                 res = h.step_auto_backfill(
                     live_db,
-                    anchor_day=MON,
+                    anchor_day=cur_anchor,
                     state_dir=state_dir,
                     build_batch_size=2,
                     industry_batch_size=2,
@@ -2130,6 +2130,9 @@ class BaoStockGuardTests(unittest.TestCase):
                 )
                 stage1_actions.append(res["action"])
                 max_basic_per_step = max(max_basic_per_step, len(v.basic_calls))
+                # 当 FRI 的财报全部补完（pending_financials == 0）后，模拟新收盘日 MON 到来，触发真实追平分支
+                if res["action"] == "enrich_financials" and res.get("pending_financials") == 0 and cur_anchor == FRI:
+                    cur_anchor = MON
                 if res["action"] != "published":
                     cur_live = h._inspect_target_coverage(live_db)
                     self.assertEqual(cur_live["revision"], orig_rev)
@@ -2141,7 +2144,7 @@ class BaoStockGuardTests(unittest.TestCase):
             self.assertIn("hygiene_repaired", stage1_actions)
             self.assertIn("enrich_industries", stage1_actions)
             self.assertIn("enrich_financials", stage1_actions)
-            # build_batch_size=2 时单步 query_stock_basic 调用绝不超过 2（加上 extend_research 追平 MON 时最多 1 只 zz_new + B = 2）
+            self.assertIn("extend_catchup", stage1_actions)
             self.assertLessEqual(max_basic_per_step, 2)
             self.assertFalse((state_dir / "staging_csi800_3y.sqlite3").exists())
 
@@ -2149,9 +2152,23 @@ class BaoStockGuardTests(unittest.TestCase):
             self.assertEqual((after_s1["status"], after_s1["start"], after_s1["end"]), ("ready", THU, MON))
             self.assertTrue(after_s1["has_zz500"])
             self.assertEqual(after_s1["core_etfs_ready"], 6)
-            self.assertGreaterEqual(after_s1["industry_symbols"], 2)
-            self.assertGreaterEqual(after_s1["financial_symbols"], 2)
+            # MON 新调入的 B 与 zz_new 均已在追平后补齐季报与行业，合计 4 只个股全部具备财报
+            self.assertEqual(after_s1["industry_symbols"], 4)
+            self.assertEqual(after_s1["financial_symbols"], 4)
             s1_rev = after_s1["revision"]
+
+            # 验证真实 MarketFeed 在 research 库就绪后读取 PIT 基本面回退（无 NameError: closing）及缓存失效
+            import market_feed
+            mf = market_feed.MarketFeed(
+                http_get=lambda url, timeout=5.0: (_ for _ in ()).throw(market_feed.MarketDataError("offline")),
+                enable_datacenter_funda=True,
+                research_fallback_target=live_db,
+            )
+            funda_res = mf.batch_fundamentals([A, zz_new])
+            self.assertIn(A, funda_res)
+            self.assertIn(zz_new, funda_res)
+            self.assertAlmostEqual(funda_res[zz_new]["cfo_to_or"], 22.0, places=3)
+            mf.invalidate_research_caches()
 
             # 3) 继续触发自动进入 Stage 2（更长历史区间 stage2_start..MON），全部封口后原子升级上线
             stage2_actions: list[str] = []
@@ -2183,3 +2200,25 @@ class BaoStockGuardTests(unittest.TestCase):
             done_res = h.step_auto_backfill(live_db, anchor_day=MON, state_dir=state_dir)
             self.assertEqual((done_res["stage"], done_res["action"]), ("completed", "noop_completed"))
             self.assertEqual((v.calls, v.basic_calls), ([], []))
+
+            # 5) 保护非研究 SQLite 文件不被影子发布覆盖，以及未结算日全市场空表立即中止不触发百次 query_stock_basic
+            foreign_db = Path(tmp_dir) / "foreign.sqlite3"
+            with closing(sqlite3.connect(foreign_db)) as fdb:
+                fdb.execute("CREATE TABLE personal_notes(id INTEGER PRIMARY KEY, note TEXT)")
+                fdb.execute("INSERT INTO personal_notes VALUES(1, 'keep')")
+                fdb.commit()
+            with self.assertRaisesRegex(ValueError, "独立的研究库"):
+                h._publish_staging_to_target(live_db, foreign_db, total_stocks=4)
+            with closing(sqlite3.connect(foreign_db)) as fdb:
+                self.assertEqual(fdb.execute("SELECT COUNT(*) FROM personal_notes").fetchone()[0], 1)
+
+            v.basic_calls.clear()
+            big_pool = {f"sh.60{i:04d}": f"样本{i}" for i in range(1, 40)}
+            unsettled_db = Path(tmp_dir) / "unsettled.sqlite3"
+            with patch.object(source, "_members", return_value=(big_pool, "2024-12-09")):
+                h.build_research(unsettled_db, THU, FRI, universe="hs300")
+                v.basic_calls.clear()
+                with patch.object(v, "query_daily_history_k_AStock", return_value=Result([])):
+                    with self.assertRaisesRegex(source.DataUnavailable, "全市场日线尚未就绪"):
+                        h.extend_research(unsettled_db, MON)
+                self.assertEqual(v.basic_calls, [])

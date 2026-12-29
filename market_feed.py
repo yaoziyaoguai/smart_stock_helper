@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 from concurrent.futures import CancelledError
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import date, datetime, time as day_time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import functools
@@ -2202,6 +2202,13 @@ class MarketFeed:
             if state=="fresh":
                 result[code]=self._quote_view(row)
         return result
+
+    def invalidate_research_caches(self) -> None:
+        """历史研究库原子切换发布后清理进程内 PIT 回退快照、基本面与指数成分派生缓存。"""
+        with _RESEARCH_FALLBACK_LOCK:
+            _RESEARCH_PIT_CACHE.clear()
+        self._funda_cache.delete_prefixes(("funda:",))
+        self._cache.delete_prefixes(("cons:", "pool:"))
 
     def batch_quotes(self, codes: list[str]) -> dict[str, dict]:
         """批量查询多只 A 股实时盘口（支持 SWR 零阻塞返回与分批 Singleflight 合并）。"""

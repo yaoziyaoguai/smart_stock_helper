@@ -278,6 +278,10 @@ class _PacedBaoStock:
                             cooldown_path=self._cooldown_path,
                             cooldown_seconds=self._cooldown_seconds,
                         )
+                try:
+                    setattr(res, "_guanshi_pacer", self)
+                except AttributeError:
+                    pass
                 return res
             return _paced_query
         return attr
@@ -328,13 +332,95 @@ def _check(
 
 def _rows(result, label):
     _check(result, label)
-    while result.next():
+    pacer = getattr(result, "_guanshi_pacer", None)
+    while True:
+        if pacer is not None:
+            data_buf = getattr(result, "data", None)
+            cur_idx = getattr(result, "cur_row_num", None)
+            per_page = getattr(result, "per_page_count", None)
+            if isinstance(data_buf, list) and isinstance(cur_idx, int) and len(data_buf) > 0 and cur_idx >= len(data_buf):
+                try:
+                    page_cap = int(per_page) if per_page is not None else 2000
+                except (TypeError, ValueError):
+                    page_cap = 2000
+                if len(data_buf) == page_cap:
+                    pacer._pace()
+        if not result.next():
+            break
         _check(result, label)
         values = result.get_row_data()
         if len(values) != len(result.fields):
             raise DataUnavailable(f"{label}：字段与返回行不一致")
         yield dict(zip(result.fields, values, strict=True))
     _check(result, label)
+
+
+def _make_safe_baostock_send_msg(context_mod, cons_mod):
+    """修复 BaoStock 0.9.4 socketutil.send_msg 在 TCP EOF (b'') 下无限死循环及吞没传输异常返回 None 导致翻页静默截断的缺陷。"""
+    import zlib
+
+    header_len = int(cons_mod.MESSAGE_HEADER_LENGTH)
+    split_sep = cons_mod.MESSAGE_SPLIT
+    compressed_types = cons_mod.COMPRESSED_MESSAGE_TYPE_TUPLE
+
+    def _safe_send_msg(msg: str) -> str:
+        sock_obj = getattr(context_mod, "default_socket", None)
+        if sock_obj is None:
+            raise DataUnavailable("BaoStock 未建立有效 TCP 连接")
+        try:
+            sock_obj.sendall((msg + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            tail = b""
+            total_bytes = 0
+            while True:
+                chunk = sock_obj.recv(8192)
+                if not chunk:
+                    raise DataUnavailable("BaoStock TCP 连接提前关闭（EOF）")
+                chunks.append(chunk)
+                total_bytes += len(chunk)
+                if total_bytes > 64 * 1024 * 1024:
+                    raise DataUnavailable("BaoStock 单次响应超过 64 MiB 安全上限")
+                tail = (tail + chunk)[-13:]
+                if tail == b"<![CDATA[]]>\n":
+                    break
+            receive = b"".join(chunks)
+            if len(receive) < header_len:
+                raise DataUnavailable("BaoStock 响应报文头不完整")
+            head_str = receive[:header_len].decode("utf-8")
+            head_arr = head_str.split(split_sep)
+            if len(head_arr) < 3:
+                raise DataUnavailable("BaoStock 响应报文头格式异常")
+            if head_arr[1] in compressed_types:
+                head_inner_len = int(head_arr[2])
+                comp_slice = receive[header_len : header_len + head_inner_len]
+                if len(comp_slice) < head_inner_len:
+                    raise DataUnavailable("BaoStock 压缩响应体被截断")
+                body_str = zlib.decompress(comp_slice).decode("utf-8")
+                return head_str + body_str
+            return receive.decode("utf-8")
+        except DataUnavailable:
+            raise
+        except (OSError, zlib.error, UnicodeDecodeError, ValueError) as exc:
+            raise DataUnavailable(f"BaoStock 传输异常：{exc}") from exc
+
+    return _safe_send_msg
+
+
+@contextmanager
+def _baostock_transport_guard(bs):
+    if not _is_real_baostock(bs):
+        yield
+        return
+    import baostock.common.contants as bs_cons
+    import baostock.common.context as bs_ctx
+    import baostock.util.socketutil as bs_sock
+
+    orig_send_msg = bs_sock.send_msg
+    bs_sock.send_msg = _make_safe_baostock_send_msg(bs_ctx, bs_cons)
+    try:
+        yield
+    finally:
+        bs_sock.send_msg = orig_send_msg
 
 
 @contextmanager
@@ -364,7 +450,7 @@ def _session(
         tok_path = _ACTIVE_COOLDOWN_PATH.set(cd_path)
         tok_sec = _ACTIVE_COOLDOWN_SECONDS.set(eff_cooldown)
         try:
-            with redirect_stdout(sys.stderr):
+            with redirect_stdout(sys.stderr), _baostock_transport_guard(bs):
                 prev_timeout = socket.getdefaulttimeout()
                 socket.setdefaulttimeout(30.0)
                 try:
@@ -384,7 +470,7 @@ def _session(
                     finally:
                         try:
                             bs.logout()
-                        except (OSError, RuntimeError, AttributeError):
+                        except (OSError, RuntimeError, AttributeError, DataUnavailable):
                             logging.getLogger("guanshi.provider_baostock").warning("BaoStock 登出清理失败", exc_info=True)
                 finally:
                     socket.setdefaulttimeout(prev_timeout)

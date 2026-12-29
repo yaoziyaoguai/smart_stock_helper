@@ -1575,41 +1575,14 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 last_selection_try = -9999.0
                 last_eod_try_m = -9999.0
                 last_auto_try_m = -9999.0
-                # 启动满 2 分钟后在静默窗口执行首步低频回填，之后严格按 25 分钟间隔蚂蚁搬家推进。
-                last_backfill_try_m = time.monotonic() - 1380.0
                 while not bg_stop.wait(60.0):
                     _OPS_HEARTBEAT["quant_bg_last_tick_at"] = app.now().isoformat(timespec="seconds")
                     now_cn = app.now()
-                    hm = (now_cn.hour, now_cn.minute)
-                    now_m = time.monotonic()
-                    is_weekday = now_cn.weekday() < 5
-                    in_backfill_busy_window = is_weekday and (
-                        ((9, 10) <= hm <= (15, 35))
-                        or ((20, 15) <= hm <= (21, 15))
-                    )
-                    if (
-                        research_history.is_auto_backfill_enabled()
-                        and not in_backfill_busy_window
-                        and (now_m - last_backfill_try_m) >= 1500.0
-                    ):
-                        last_backfill_try_m = now_m
-                        try:
-                            res_t = path if db_backend.is_postgres_target(path) else Path(str(path)).with_name("research.sqlite3")
-                            latest_arch_day = None
-                            try:
-                                with closing(app.connect(path)) as bf_db:
-                                    arow = bf_db.execute("SELECT MAX(day) FROM archives").fetchone()
-                                    latest_arch_day = str(arow[0]) if arow and arow[0] else None
-                            except (*db_backend.OperationalError, ValueError):
-                                latest_arch_day = None
-                            bf_res = research_history.step_auto_backfill(res_t, anchor_day=latest_arch_day)
-                            if bf_res.get("action") == "published":
-                                quant_auto.invalidate_quant_caches()
-                        except (*db_backend.OperationalError, OSError, ValueError, RuntimeError):
-                            log.warning("后台静默历史研究库回填单步未完成，将在下个静默周期续跑", exc_info=True)
-                    if not is_weekday:
+                    if now_cn.weekday() >= 5:
                         continue
                     day_str = now_cn.strftime("%Y-%m-%d")
+                    hm = (now_cn.hour, now_cn.minute)
+                    now_m = time.monotonic()
                     in_session = ((9, 28) <= hm <= (11, 32)) or ((12, 58) <= hm <= (15, 6))
                     if in_session and (now_m - last_patrol_m) >= 180.0:
                         try:
@@ -1663,6 +1636,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                                     financials=True,
                                     financial_source="eastmoney",
                                     max_items=40,
+                                    baostock_max_items=0,
                                 )
                                 last_enrich_day = day_str
                             elif r_info.get("status") in {"missing", "empty"}:
@@ -1677,6 +1651,57 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
             qt = threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True)
             qt.start()
             bg_threads.append(qt)
+
+            def _auto_backfill_bg_worker() -> None:
+                import research_history
+
+                # 跨重启继承上次落盘的步进时间，避免连续发版在 25 分钟内重复敲击上游；首次启动延迟 2 分钟开始。
+                last_try_m = time.monotonic() - 1380.0
+                try:
+                    st_init = research_history.get_auto_backfill_status()
+                    raw_last = st_init.get("last_step_at")
+                    if isinstance(raw_last, str) and raw_last:
+                        elapsed = (app.now() - datetime.fromisoformat(raw_last)).total_seconds()
+                        if 0.0 <= elapsed < 1500.0:
+                            last_try_m = time.monotonic() - elapsed
+                except (ValueError, TypeError, OSError):
+                    pass
+
+                while not bg_stop.wait(60.0):
+                    try:
+                        if not research_history.is_auto_backfill_enabled():
+                            continue
+                        now_cn = app.now()
+                        hm = (now_cn.hour, now_cn.minute)
+                        now_m = time.monotonic()
+                        is_weekday = now_cn.weekday() < 5
+                        # 提前 15 分钟停止发起新批次，确保 09:32 开盘同步与 20:30 前瞻归档零等待锁竞争。
+                        in_busy_window = is_weekday and (
+                            ((8, 55) <= hm <= (15, 35))
+                            or ((20, 0) <= hm <= (21, 15))
+                        )
+                        if in_busy_window or (now_m - last_try_m) < 1500.0:
+                            continue
+                        last_try_m = now_m
+                        res_t = path if db_backend.is_postgres_target(path) else Path(str(path)).with_name("research.sqlite3")
+                        latest_arch_day = None
+                        try:
+                            with closing(app.connect(path)) as bf_db:
+                                arow = bf_db.execute("SELECT MAX(day) FROM archives").fetchone()
+                                latest_arch_day = str(arow[0]) if arow and arow[0] else None
+                        except (*db_backend.OperationalError, ValueError):
+                            latest_arch_day = None
+                        bf_res = research_history.step_auto_backfill(res_t, anchor_day=latest_arch_day)
+                        if bf_res.get("action") == "published":
+                            quant_auto.invalidate_quant_caches()
+                            market_feed.default_feed().invalidate_research_caches()
+                            workbench_v2.invalidate_scored_pool_cache()
+                    except Exception:
+                        log.warning("独立后台历史研究库低频回填单步异常，已隔离不影响主调度并将自动重试", exc_info=True)
+
+            bft = threading.Thread(target=_auto_backfill_bg_worker, name="guanshi-auto-backfill", daemon=True)
+            bft.start()
+            bg_threads.append(bft)
             if hithink and hithink.request:
                 worker = threading.Thread(target=hithink.scheduled, args=(path, bg_stop),
                                           name="guanshi-hithink", daemon=True)

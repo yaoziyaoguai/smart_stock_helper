@@ -323,6 +323,82 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(data._ACTIVE_COOLDOWN_SECONDS.get(), data.DEFAULT_COOLDOWN_SECONDS)
             self.assertIsNone(data._ACTIVE_COOLDOWN_PATH.get())
 
+    def test_safe_baostock_transport_handles_eof_and_multipage_pacing(self):
+        """回归验证：TCP EOF (b'') 立即抛出 DataUnavailable 不死循环；满 2000 行翻页严格触发 _pace() 节流。"""
+        import types
+
+        fake_cons = types.SimpleNamespace(
+            MESSAGE_HEADER_LENGTH=10,
+            MESSAGE_SPLIT="\x01",
+            COMPRESSED_MESSAGE_TYPE_TUPLE=(),
+        )
+
+        class EofSocket:
+            def __init__(self):
+                self.recv_calls = 0
+
+            def sendall(self, _payload):
+                pass
+
+            def recv(self, _bufsize):
+                self.recv_calls += 1
+                if self.recv_calls > 3:
+                    raise AssertionError("EOF 未及时退出，触发死循环")
+                return b""
+
+        eof_sock = EofSocket()
+        fake_ctx = types.SimpleNamespace(default_socket=eof_sock)
+        safe_send = data._make_safe_baostock_send_msg(fake_ctx, fake_cons)
+        with self.assertRaisesRegex(data.DataUnavailable, "EOF"):
+            safe_send("login")
+        self.assertEqual(eof_sock.recv_calls, 1)
+
+        # 验证 2000 行分页边界在请求第 2 页前强制调用 pacer._pace()
+        sleeps: list[float] = []
+        now_box = [50.0]
+
+        def fake_clock():
+            return now_box[0]
+
+        def fake_sleep(sec):
+            sleeps.append(round(sec, 6))
+            now_box[0] += sec
+
+        class MultiPageResult:
+            def __init__(self):
+                self.fields = ["code", "date"]
+                self.error_code = "0"
+                self.error_msg = ""
+                self.per_page_count = "2"
+                self.data = [["sh.600000", DAYS[0]], ["sh.600000", DAYS[1]]]
+                self.cur_row_num = 0
+                self._page = 1
+
+            def next(self):
+                if self.cur_row_num < len(self.data):
+                    self._cur = self.data[self.cur_row_num]
+                    self.cur_row_num += 1
+                    return True
+                if self._page == 1 and len(self.data) == 2:
+                    self._page = 2
+                    self.data = [["sh.600000", DAYS[2]]]
+                    self.cur_row_num = 1
+                    self._cur = self.data[0]
+                    return True
+                return False
+
+            def get_row_data(self):
+                return self._cur
+
+        raw_sdk = Mock()
+        raw_sdk.query_trade_dates.return_value = MultiPageResult()
+        paced = data._PacedBaoStock(raw_sdk, min_interval_sec=1.25, clock=fake_clock, sleeper=fake_sleep)
+        res = paced.query_trade_dates()
+        now_box[0] += 0.25  # 距第 1 页仅过 0.25s，跨页进入第 2 页前必须补睡 1.0s
+        rows = list(data._rows(res, "多页节流测试"))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(sleeps, [1.0])
+
 
 if __name__ == "__main__":
     unittest.main()

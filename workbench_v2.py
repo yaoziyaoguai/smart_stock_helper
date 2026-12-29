@@ -6961,6 +6961,14 @@ def _load_pool_alpha_bars_tail(
     return out
 
 
+def invalidate_scored_pool_cache() -> None:
+    """历史研究库发布新版本后清空内存股票池 V3 截面评分缓存。"""
+    with _SCORED_POOL_LOCK:
+        _SCORED_POOL_CACHE.clear()
+    with _RESEARCH_ALPHA_TAIL_LOCK:
+        _RESEARCH_ALPHA_TAIL_CACHE.clear()
+
+
 def _lookup_cached_pool_alpha(feed, code: str, mode: str, *, db=None) -> dict | None:
     """从同 feed 已缓存的多行业股票池评分中提取该股的 V3 截面阿尔法行，供个股与复盘复用统一口径。"""
     try:
