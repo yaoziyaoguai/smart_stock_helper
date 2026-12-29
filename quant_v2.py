@@ -2471,6 +2471,31 @@ def blend_bar_score_with_alpha(
     out["sector_percentile"] = pool_alpha_row.get("sector_percentile")
     out["alpha_grade"] = pool_alpha_row.get("alpha_grade")
     out["alpha_blended"] = True
+    # 同步刷新 verdict 文本，确保本地诊断正文与评分卡分数/评级完全一致（避免残留融合前旧分）。
+    lv = out.get("levels") if isinstance(out.get("levels"), dict) else {}
+    mode_label = str(out.get("mode_label") or ("短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)"))
+    if is_st:
+        out["verdict"] = f"{mode_label}综合评分 {blended} 分（{meta['label']}）：ST/*ST 标的退市与波动风险极高，建议观望回避。"
+    elif not tradable:
+        out["verdict"] = f"{mode_label}综合评分 {blended} 分（{meta['label']}）：当前停牌不可交易，复牌后再结合量价重新评估。"
+    elif new_rating == "strong_bull":
+        out["verdict"] = (
+            f"{mode_label}综合评分 {blended} 分（{meta['label']}）：趋势与量价共振向上，"
+            f"可关注 {lv.get('entry_low')}–{lv.get('entry_high')} 元支撑带承接，"
+            f"上方目标看 {lv.get('resistance_price')} 元，破 {lv.get('stop_loss_price')} 元止损。"
+        )
+    elif new_rating == "pullback_watch":
+        out["verdict"] = (
+            f"{mode_label}综合评分 {blended} 分（{meta['label']}）：整体结构稳健，建议不追高、"
+            f"耐心等回踩 {lv.get('support_price')} 元附近缩量企稳再介入，破 {lv.get('stop_loss_price')} 元防守。"
+        )
+    elif new_rating == "neutral":
+        out["verdict"] = (
+            f"{mode_label}综合评分 {blended} 分（{meta['label']}）：多空力量均衡，"
+            f"当前处于 {lv.get('support_price')}–{lv.get('resistance_price')} 元箱体震荡，宜等放量方向确认。"
+        )
+    else:
+        out["verdict"] = f"{mode_label}综合评分 {blended} 分（{meta['label']}）：均线或量价结构偏弱，右侧企稳信号出现前建议观望回避。"
     return out
 
 

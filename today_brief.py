@@ -152,44 +152,121 @@ def _build_risk_alerts(db, *, now_iso: str, user=None) -> dict:
     }
 
 
-def _enrich_stop_levels(feed: market_feed.MarketFeed, code: str, price: float, mode: str, row_levels: dict | None) -> dict:
+def _enrich_opportunity_with_bars(
+    row: dict,
+    detail: dict | None,
+    bars: list[dict] | None,
+    *,
+    price: float,
+    mode: str,
+) -> dict:
     fallback_mult = 0.94 if mode == "swing" else 0.92
     fallback_stop = round(price * fallback_mult, 2)
     fallback_sup = round(price * (0.97 if mode == "swing" else 0.95), 2)
     fallback_res = round(price * (1.08 if mode == "swing" else 1.15), 2)
-    try:
-        chart = feed.stock_chart(code, period="day", limit=160)
-        bars = chart.get("bars") if isinstance(chart, dict) else None
-    except (market_feed.MarketDataError, ValueError, KeyError):
-        bars = None
+    code = str(row.get("code") or "")
+    row_levels = row.get("levels")
+    quote_detail = detail if isinstance(detail, dict) else row
 
+    scored: dict | None = None
     if bars:
-        lv = quant_v2.compute_price_levels(bars, price, mode=mode)
+        bar_sc = quant_v2.score_stock_with_bars(quote_detail, bars, mode=mode)
+        if row.get("alpha_blended"):
+            bar_sc = quant_v2.blend_bar_score_with_alpha(
+                bar_sc,
+                row,
+                mode=mode,
+                is_st=bool(quote_detail.get("is_st")),
+                tradable=bool(quote_detail.get("tradable", True)),
+            )
+        scored = bar_sc
+        lv = bar_sc.get("levels") if isinstance(bar_sc.get("levels"), dict) else {}
         sl = lv.get("stop_loss_price")
         if sl is not None and math.isfinite(float(sl)) and 0.0 < float(sl) < price:
-            return {
+            stop_info = {
                 "stop_loss_price": round(float(sl), 2),
                 "support_price": lv.get("support_price") or lv.get("entry_low") or fallback_sup,
                 "resistance_price": lv.get("resistance_price") or fallback_res,
                 "stop_source": "kline_atr",
             }
-
-    if isinstance(row_levels, dict):
+        else:
+            stop_info = {
+                "stop_loss_price": fallback_stop,
+                "support_price": lv.get("support_price") or lv.get("entry_low") or fallback_sup,
+                "resistance_price": lv.get("resistance_price") or fallback_res,
+                "stop_source": "pct_ref",
+            }
+    elif isinstance(row_levels, dict):
         sl = row_levels.get("stop_loss_price")
         if sl is not None and math.isfinite(float(sl)) and 0.0 < float(sl) < price:
-            return {
+            stop_info = {
                 "stop_loss_price": round(float(sl), 2),
                 "support_price": row_levels.get("support_price") or row_levels.get("entry_low") or fallback_sup,
                 "resistance_price": row_levels.get("resistance_price") or fallback_res,
                 "stop_source": "pct_ref",
             }
+        else:
+            stop_info = {
+                "stop_loss_price": fallback_stop,
+                "support_price": row_levels.get("support_price") or row_levels.get("entry_low") or fallback_sup,
+                "resistance_price": row_levels.get("resistance_price") or fallback_res,
+                "stop_source": "pct_ref",
+            }
+    else:
+        stop_info = {
+            "stop_loss_price": fallback_stop,
+            "support_price": fallback_sup,
+            "resistance_price": fallback_res,
+            "stop_source": "pct_ref",
+        }
 
-    return {
-        "stop_loss_price": fallback_stop,
-        "support_price": fallback_sup,
-        "resistance_price": fallback_res,
-        "stop_source": "pct_ref",
+    if scored is not None:
+        hl_list = scored.get("highlights")
+        highlight = (
+            str(hl_list[0])
+            if isinstance(hl_list, list) and hl_list
+            else str(scored.get("highlight") or row.get("highlight") or "")
+        )
+        total_score = scored.get("total_score", row.get("total_score"))
+        rating_label = scored.get("rating_label", row.get("rating_label"))
+        rating_tone = scored.get("rating_tone", row.get("rating_tone"))
+        setup_tag = scored.get("setup_tag") or row.get("setup_tag") or ""
+        action_guide = scored.get("action_guide") or row.get("action_guide") or ""
+        score_basis = "kline_deep"
+    else:
+        highlight = row.get("highlight") or ""
+        total_score = row.get("total_score")
+        rating_label = row.get("rating_label")
+        rating_tone = row.get("rating_tone")
+        setup_tag = row.get("setup_tag") or ""
+        action_guide = row.get("action_guide") or ""
+        score_basis = "snapshot_quick"
+
+    item = {
+        "code": code,
+        "name": str(row.get("name") or code),
+        "industry": str(row.get("industry") or "—"),
+        "price": round(price, 3 if market_feed.is_etf_code(code) else 2),
+        "pct_change": row.get("pct_change"),
+        "total_score": total_score,
+        "rating_label": rating_label,
+        "rating_tone": rating_tone,
+        "highlight": highlight,
+        "setup_tag": setup_tag,
+        "action_guide": action_guide,
+        "stop_loss_price": stop_info["stop_loss_price"],
+        "support_price": stop_info["support_price"],
+        "resistance_price": stop_info["resistance_price"],
+        "stop_source": stop_info["stop_source"],
+        "score_basis": score_basis,
     }
+    if row.get("alpha_grade") is not None:
+        item["alpha_grade"] = row.get("alpha_grade")
+    if row.get("sector_percentile") is not None:
+        item["sector_percentile"] = row.get("sector_percentile")
+    if row.get("alpha_score") is not None:
+        item["alpha_score"] = row.get("alpha_score")
+    return item
 
 
 def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list[dict]:
@@ -206,7 +283,7 @@ def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list
         return []
 
     rows = screen.get("rows") if isinstance(screen, dict) else []
-    opps: list[dict] = []
+    valid_candidates: list[tuple[dict, float, str]] = []
     for row in rows or []:
         raw_price = row.get("price")
         if raw_price is None:
@@ -220,34 +297,39 @@ def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list
         code = str(row.get("code") or "")
         if not code:
             continue
-        lv = _enrich_stop_levels(feed, code, price, mode, row.get("levels"))
-        item = {
-            "code": code,
-            "name": str(row.get("name") or code),
-            "industry": str(row.get("industry") or "—"),
-            "price": round(price, 3 if market_feed.is_etf_code(code) else 2),
-            "pct_change": row.get("pct_change"),
-            "total_score": row.get("total_score"),
-            "rating_label": row.get("rating_label"),
-            "rating_tone": row.get("rating_tone"),
-            "highlight": row.get("highlight") or "",
-            "setup_tag": row.get("setup_tag") or "",
-            "action_guide": row.get("action_guide") or "",
-            "stop_loss_price": lv["stop_loss_price"],
-            "support_price": lv["support_price"],
-            "resistance_price": lv["resistance_price"],
-            "stop_source": lv["stop_source"],
-        }
-        if row.get("alpha_grade") is not None:
-            item["alpha_grade"] = row.get("alpha_grade")
-        if row.get("sector_percentile") is not None:
-            item["sector_percentile"] = row.get("sector_percentile")
-        if row.get("alpha_score") is not None:
-            item["alpha_score"] = row.get("alpha_score")
-        opps.append(item)
-        if len(opps) >= 4:
+        valid_candidates.append((row, price, code))
+        if len(valid_candidates) >= 12:
             break
-    return opps
+
+    if not valid_candidates:
+        return []
+
+    # 并发复用日 K 与原始报价缓存，使今日简报前排机会与个股详情页、K线深评保持 100% 同一评分与止损口径。
+    cand_codes = [c for _, _, c in valid_candidates]
+    try:
+        raw_quotes = feed.batch_quotes(cand_codes)
+    except (market_feed.MarketDataError, ValueError, KeyError):
+        raw_quotes = {}
+    chart_bars, chart_futs = workbench_v2._submit_day_charts(
+        cand_codes,
+        feed=feed,
+        allow_fetch=True,
+        inline_single=True,
+    )
+    bars_by_code = workbench_v2._collect_day_charts(chart_bars, chart_futs)
+
+    opps = [
+        _enrich_opportunity_with_bars(row, raw_quotes.get(code), bars_by_code.get(code), price=price, mode=mode)
+        for row, price, code in valid_candidates
+    ]
+    opps.sort(
+        key=lambda x: (
+            -float(x["total_score"] if x.get("total_score") is not None else -1.0),
+            -float(x["pct_change"] if x.get("pct_change") is not None else -999.0),
+            str(x.get("code") or ""),
+        )
+    )
+    return opps[:4]
 
 
 def _build_quant_highlights(db, *, capital: float, feed: market_feed.MarketFeed) -> tuple[list[dict], list[dict]]:

@@ -823,7 +823,8 @@ const HithinkView = (() => {
     if (codes.length && codes.length <= 10) {
       const help = el(doc, 'details', 'ht-help');
       help.appendChild(el(doc, 'summary', '', '报告从哪来？'));
-      help.appendChild(el(doc, 'p', '', '在电脑的观市项目目录运行下面的命令，按提示输入同花顺 API Key。只向同花顺查询列出的股票，不发送持仓或金额。'));
+      help.appendChild(el(doc, 'p', '', '日常看盘无需操作，系统已内置行情与财务评分。仅进阶用户需要对照同花顺本地离线年报时，才需在电脑的观市项目目录运行下面的命令：'));
+      help.appendChild(el(doc, 'p', '', '按提示输入同花顺 API Key。只向同花顺查询列出的股票，不发送持仓或金额。'));
       help.appendChild(el(doc, 'code', '', `.venv/bin/python guanshi.py hithink-check --codes ${codes.join(',')} --report "$HOME/guanshi-${codes[0].slice(3)}.html"`));
       help.appendChild(el(doc, 'p', '', '选择生成的 HTML 文件，手机可用电脑传来的原文件。同名文件不会被覆盖，再次生成请换个文件名。报告只在当前标签页使用，刷新后清空。'));
       bar.appendChild(help);

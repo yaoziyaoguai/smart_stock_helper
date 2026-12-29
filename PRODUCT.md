@@ -2,6 +2,16 @@
 
 面向个人投资者的 A 股投研工作台。盘后先核对市场、持仓和自选，再记下一交易日的观察条件。手动模拟、自动策略与券商交割凭证分账保存。
 
+## 全链路小白真机体验打磨与 AI 无感本地降级闭环 · 2026-12-29
+
+- **AI 额度无感收口与 18 类小白多概念白话问答（`live_http.py` / `workbench_v2.py` / `live.js` / `today_brief.py`）**：
+  - 全站隐藏面向普通用户的 AI 配额胶囊与剩余额度提示，非管理员 `#settings` 展示极简就绪卡片；`/api/v2/ai/{stock,chat,review}` 在上游 429/502/503 或配额耗尽时自动无感静默切换本地结构化规则引擎（`local_fallback: true`，同步补齐 `ai_digest` 与白话概念百科 `_answer_beginner_concept_question`，支持单句多概念拆解）。
+- **小白试用八轮全场景修复与双端细节收口（`quant_v2.py` / `quant_auto.py` / `wb_analytics.py` / `live.css` / `workspace.css` / `guide.js` / `personal.js` / `periodic.js` / `selection.js` / `hithink_view.js` / `auth.html`）**：
+  - 修复 `quant_v2.blend_bar_score_with_alpha` 评级映射（`strong_bull`）使 `#brief` 精选卡片规避高分误标 `avoid`；`today_brief.py` 对 `avoid` 标的不再追加「入低吸区」标签，科创板按最低 `200` 股起算破位风险提示，支持自定义本金（如 `35万`）胶囊联动；
+  - 新增 `quant_auto.unarchive_bot`（`POST /api/v2/quant/bots/<id>/unarchive`）与 `#q-archived-shelf` 已归档策略舱恢复架；
+  - 修复手机 `390×844` `.pk-table[data-pk-cols="2"]` 双列挤压、选股实验室 `.sl-form` 本金输入框裁切、网格复选框右漂移、`#watch` 盯盘提醒角标同步、`#periodic` 股票中文名称补齐，并清理模拟归因页「欧拉风险贡献」术语。
+- **验证范围**：隔离 SQLite 全量 `911` 项（非 PG `793/793` 通过）、临时 PostgreSQL 15 全量 `910/911` + 独立 `test_feed_perf` `13/13` 通过、`node --test` `56/56` 通过、19 组双视口 Playwright 回归与第八轮双源隔离真机全页面盲测（桌面 137 步 + 手机 78 步）`0 errors / 0px overflow` 通过。
+
 ## 四路实证调研与代际升级：V3 行业中性选股、核心-卫星双舱、滚动样本外引擎与 3 分钟今日简报 · 2026-12-29
 
 - **量化底座与数据根基加固（`research_history.py` / `provider_baostock.py` / `research_eval.py`）**：

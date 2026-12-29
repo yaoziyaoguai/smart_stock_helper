@@ -7010,6 +7010,21 @@ def delete_bot(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -
     return {'ok': True, 'deleted_id': bot_id, 'archived_at': stamp}
 
 
+def unarchive_bot(db, bot_id: int, *, feed: market_feed.MarketFeed | None = None) -> dict:
+    """将已归档的 open-v2 策略舱恢复至列表（恢复后保持暂停态，待用户确认再启动运行）。"""
+    workbench_v2.ensure_v2_schema(db, feed=feed)
+    with db_backend.transaction(db):
+        row = _lock_bot(db, bot_id)
+        if row['execution_version'] != 'open-v2':
+            raise ValueError('仅新版独立策略舱支持取消归档恢复')
+        if row['archived_at'] is not None:
+            active_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+            if active_cnt >= 20:
+                raise ValueError('当前策略舱数量已达上限（20个），请先归档其他策略舱后再恢复')
+            db.execute("UPDATE v2_quant_bots SET archived_at=NULL, status='paused' WHERE id=?", (bot_id,))
+    return get_bot_detail(db, bot_id, feed=feed)
+
+
 def _index_closes(feed: market_feed.MarketFeed) -> dict[str, float]:
     """模拟收益只用指数日线。策略信号和历史净值表内的 ETF 报价仍按原口径保存。"""
     try:
@@ -7641,6 +7656,29 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None, capita
             start, end = etf_range
             research_etf_span = {"start": res_panel.dates[start], "end": res_panel.dates[end - 1]}
     research_pools = list(research_pool_spans)
+    archived_rows = db.execute(
+        """
+        SELECT id, name, strategy_id, pool, initial_cash, cash, archived_at, execution_version
+        FROM v2_quant_bots
+        WHERE archived_at IS NOT NULL
+        ORDER BY archived_at DESC, id DESC
+        LIMIT 20
+        """
+    ).fetchall()
+    archived_bots = [
+        {
+            "id": int(r["id"]),
+            "name": str(r["name"] or ""),
+            "strategy_id": str(r["strategy_id"] or ""),
+            "pool": str(r["pool"] or ""),
+            "pool_label": POOL_LABELS.get(str(r["pool"] or ""), str(r["pool"] or "")),
+            "initial_cash": round(float(r["initial_cash"] or 0.0), 2),
+            "cash": round(float(r["cash"] or 0.0), 2),
+            "archived_at": str(r["archived_at"] or ""),
+            "execution_version": str(r["execution_version"] or "open-v2"),
+        }
+        for r in archived_rows
+    ]
     return {
         "session": manual["session"],
         "pools": [{"id": k, "label": v} for k, v in POOL_LABELS.items() if k != "etf_core"],
@@ -7652,6 +7690,7 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None, capita
         "recommendations": recommendations,
         "core_satellite": core_satellite,
         "bots": bots,
+        "archived_bots": archived_bots,
         "arena": {
             "benchmark_code": SIMULATION_INDEX,
             "common_start_date": all_days[0] if len(all_days) >= 2 else None,

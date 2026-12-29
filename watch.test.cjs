@@ -2683,10 +2683,10 @@ test('3 分钟今日简报、50 万风险预算仓位试算、双舱横幅、研
   assert.ok(unaff.minLotCost > 150000);
   assert.match(unaff.summaryText, /超出/);
 
-  // 3. 路由与导航归属：#brief -> route 'brief'，Guide.parent('brief') === 'watch'
+  // 3. 路由与导航归属：#brief -> route 'brief'，Guide.parent('brief') === 'brief'（不误高亮盯盘·看股）
   assert.equal(normRoute('#brief', '').route, 'brief');
   const guideApi = runInNewContext(guideSrc + '\nGuide', {resolveTradeTab: p => p.get('tab') || 'manual'});
-  assert.equal(guideApi.parent('brief'), 'watch');
+  assert.equal(guideApi.parent('brief'), 'brief');
 
   // 看盘 1 行仓位试算条（零网络请求、无违禁词）
   const watchBarHtml = tb.renderWatchSizingBar({code: 'sz.000333', price: 72}, {stop_loss_price: 67}, 75);
@@ -3013,4 +3013,158 @@ test('Stage-3 UX 收口：#brief 就地预填计划弹窗、#watch V3 徽标与�
   assert.match(acBusyVisible, /data-event="ev1"/);
   assert.match(acBusyVisible, /class="daily-next"/);
   assert.doesNotMatch(acBusyVisible, BANNED_RE);
+
+  // 6. 第三轮小白验收回归：待成交买单预估风险敞口 + Guide.term 悬浮后点击固定 + #brief 导航归属 + 错峰二次确认 + 去黑话
+  const pendingSleHtml = sleCtx.__renderSle({
+    total_max_loss_yuan: 0,
+    total_max_loss_pct: 0,
+    conditional_protected_count: 0,
+    unprotected_count: 0,
+    items: [],
+    pending_buy_count: 1,
+    pending_buy_max_loss_yuan: 5564.08,
+    pending_buy_max_loss_pct: 0.56,
+    pending_items: [
+      {order_id: 1, code: 'sh.601857', name: '中国石油', quantity: 7700, order_price: 12.89, stop_price: 12.18, stop_source: 'bracket', max_loss_yuan: 5564.08, max_loss_pct: 0.56},
+    ],
+  });
+  assert.match(pendingSleHtml, /在途买单预估 1 笔/);
+  assert.match(pendingSleHtml, /5,564\.08/);
+  assert.match(pendingSleHtml, /已挂联动止损/);
+  assert.doesNotMatch(pendingSleHtml, BANNED_RE);
+
+  // Guide.term：先 pointerover 再 click（即使无 pointerType）必须保持 #term-explanation 固定展开，再点才收起
+  const guideSrc = readFileSync(join(__dirname, 'guide.js'), 'utf8');
+  const docListeners = {};
+  let appendedPopup = null;
+  const fakeBtn = {
+    dataset: {term: 'score'},
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    getBoundingClientRect: () => ({left: 120, right: 145, top: 80, bottom: 105}),
+    closest: sel => (sel === '[data-term]' ? fakeBtn : null),
+    contains: el => el === fakeBtn,
+  };
+  const guideCtx = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    escapeHtml: v => String(v),
+    byId: () => ({childElementCount: 0, innerHTML: ''}),
+    resolveTradeTab: () => 'manual',
+    Onboarding: {tip: () => ''},
+    closeGuideModal: () => {},
+    hasOpenModal: () => false,
+    getTopOpenModal: () => null,
+    showToast: () => {},
+    window: {addEventListener: () => {}},
+    document: {
+      addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+      createElement() {
+        return {
+          style: {},
+          offsetWidth: 260,
+          offsetHeight: 80,
+          isConnected: true,
+          contains: () => false,
+          remove() { this.isConnected = false; appendedPopup = null; },
+        };
+      },
+      body: {append(el) { appendedPopup = el; }},
+    },
+  };
+  const GuideMod = runInNewContext(guideSrc + '\nGuide', guideCtx);
+  GuideMod.init();
+  assert.equal(GuideMod.parent('brief'), 'brief');
+  assert.match(GuideMod.term('alpha'), /data-term="alpha"/);
+  assert.match(GuideMod.term('rsrs'), /data-term="rsrs"/);
+  assert.match(GuideMod.term('sharpe'), /data-term="sharpe"/);
+  // 模拟鼠标移入（pointerover）紧接着点击（click，pointerType 为空字符串）
+  for (const fn of docListeners.pointerover || []) fn({pointerType: 'mouse', target: fakeBtn});
+  assert.ok(appendedPopup && appendedPopup.isConnected, 'pointerover 后应展开气泡');
+  for (const fn of docListeners.click || []) fn({isTrusted: true, pointerType: '', target: fakeBtn});
+  assert.ok(appendedPopup && appendedPopup.isConnected, '先悬浮再点击不应立即关闭气泡，应保持固定');
+  // 鼠标移出后因已固定不应关闭
+  for (const fn of docListeners.pointerout || []) fn({pointerType: 'mouse', target: fakeBtn, relatedTarget: null});
+  assert.ok(appendedPopup && appendedPopup.isConnected, '固定后鼠标移出仍应保持显示');
+  // 再次点击同一按钮应关闭
+  for (const fn of docListeners.click || []) fn({isTrusted: true, pointerType: 'mouse', target: fakeBtn});
+  assert.equal(appendedPopup, null, '二次点击同一已固定按钮应关闭气泡');
+
+  // 确认错峰 3 子舱二次确认逻辑存在且不含“已原子启动”黑话
+  assert.match(liveSrc, /dataset\.staggerConfirm !== '1'/);
+  assert.doesNotMatch(liveSrc, /已原子启动/);
+  assert.doesNotMatch(liveSrc, /不消耗 AI 次数/);
+});
+
+test('Round-5 UX 终审回归：零配额暴露、AI 静默降级、条件单空仓防错、归档恢复与手机布局', () => {
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const guideSrc = readFileSync(join(__dirname, 'guide.js'), 'utf8');
+  const cssSrc = readFileSync(join(__dirname, 'live.css'), 'utf8');
+  const briefSrc = readFileSync(join(__dirname, 'today_brief.js'), 'utf8');
+  const personalSrc = readFileSync(join(__dirname, 'personal.js'), 'utf8');
+  const section = (start, end) => liveSrc.slice(liveSrc.indexOf(start), liveSrc.indexOf(end, liveSrc.indexOf(start)));
+
+  // 1. quotaPillHtml 始终返回空字符串；isAiQuotaOrUpstreamError 准确识别 429/502/503/AI-403；formatRoePeriodTag 准确映射报告期
+  const utilCtx = {};
+  runInNewContext([
+    "'use strict';",
+    section('function quotaPillHtml(', 'function syncAiQuota('),
+  ].join('\n'), utilCtx);
+  assert.equal(utilCtx.quotaPillHtml({ai_enabled: true, ai_quota_usd: 20, ai_spent_usd: 20, ai_remaining_usd: 0}), '');
+  assert.equal(utilCtx.quotaPillHtml({ai_enabled: false, ai_quota_usd: 20, ai_spent_usd: 0, ai_remaining_usd: 20}), '');
+  assert.equal(utilCtx.isAiQuotaOrUpstreamError({status: 429, message: '配额已用完'}), true);
+  assert.equal(utilCtx.isAiQuotaOrUpstreamError({status: 503, message: 'upstream down'}), true);
+  assert.equal(utilCtx.isAiQuotaOrUpstreamError({status: 403, message: '您的 AI 已暂停'}), true);
+  assert.equal(utilCtx.isAiQuotaOrUpstreamError({status: 400, message: '参数错误'}), false);
+  assert.equal(utilCtx.isAiQuotaOrUpstreamError({status: 401, message: '未登录'}), false);
+  assert.equal(utilCtx.formatRoePeriodTag('2026-09-30'), '三季报累计');
+  assert.equal(utilCtx.formatRoePeriodTag('2026-06-30'), '中报累计');
+  assert.equal(utilCtx.formatRoePeriodTag('2026-03-31'), '一季报累计');
+  assert.equal(utilCtx.formatRoePeriodTag('2025-12-31'), '年报');
+  assert.equal(utilCtx.formatRoePeriodTag(null), '');
+
+  // 2. 所有 3 处 AI 调用均接入 local_fallback: true 静默降级；普通用户设置页不渲染 quotaBox / 配额
+  const fallbackMatches = liveSrc.match(/local_fallback:\s*true/g) || [];
+  assert.equal(fallbackMatches.length, 3, 'stock / chat / review 三处均须支持 local_fallback 静默降级');
+  const nonAdminSettings = section('if (!state.can_manage) {', 'const presetOpts = state.presets');
+  assert.match(nonAdminSettings, /智能投研与量化解读/);
+  assert.doesNotMatch(nonAdminSettings, /quotaBlock|配额|API Key/);
+
+  // 3. 归档策略舱折叠区不含 data-qbot-id（不干扰既有归档移除断言），并提供 unarchive 恢复按钮
+  const archivedBlock = section('const archivedBots =', 'const coreStrategies =');
+  assert.match(archivedBlock, /id="q-archived-shelf"/);
+  assert.match(archivedBlock, /data-qbot-unarchive/);
+  assert.doesNotMatch(archivedBlock, /data-qbot-id/);
+
+  // 4. 关键 UX 文案与布局契约：guide 无“点蜡烛”，today_brief 透传 &bt= 与 onSaved，personal 显示文件名，live.css 580px 单列
+  assert.doesNotMatch(guideSrc, /点蜡烛/);
+  assert.match(briefSrc, /#trade\?tab=quant&bt=/);
+  assert.match(personalSrc, /已读取 \$\{selected\.name\}/);
+  const media580 = cssSrc.slice(cssSrc.indexOf('@media(max-width:580px)'), cssSrc.indexOf('@media(max-width:370px)'));
+  assert.match(media580, /\.sl-form\s*\{\s*display:grid;\s*grid-template-columns:minmax\(0,1fr\);/);
+
+  // 5. Round-7 回归：自定义本金 35 万回显、科创板最低 200 股措辞、归因页无欧拉黑话、PK 表手机换行、复选框 CSS Grid 左对齐
+  const tbCtx = {
+    escapeHtml: s => String(s ?? ''),
+    currentUser: {id: 7},
+    localStorage: {
+      store: {},
+      getItem(k) { return this.store[k] ?? null; },
+      setItem(k, v) { this.store[k] = String(v); },
+    },
+  };
+  const TodayBriefMod = runInNewContext(briefSrc + '\nTodayBrief', tbCtx);
+  TodayBriefMod.RefCapital.set({capital: 350000});
+  const sizingHtml = TodayBriefMod.renderWatchSizingBar(
+    {code: 'sh.688256', name: '寒武纪', price: 800},
+    {stop_loss_price: 720},
+    75,
+  );
+  assert.match(sizingHtml, /ws-cap-pill active[^>]*>35万</);
+  assert.match(sizingHtml, /最低200股破位约亏/);
+  assert.doesNotMatch(sizingHtml, /1手破位约亏/);
+  assert.doesNotMatch(liveSrc, /欧拉风险贡献/);
+  assert.match(cssSrc, /\.pk-table\[data-pk-cols="2"\]\s+td,[\s\S]*?white-space:\s*normal\s*!important;/);
+  assert.doesNotMatch(liveSrc, /<label class="v2-field" style="justify-content:flex-end">/);
 });

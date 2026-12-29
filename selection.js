@@ -4,7 +4,7 @@ const SelectionLab = (() => {
   const reset = () => { query = null; };
   const pct = v => v == null ? '—' : fmtPct(v);
   const pp = v => v == null ? '—' : fmtExcess(v) + ' 个百分点';
-  const metric = (label, value) => `<div><small>${label}</small><b>${value}</b></div>`;
+  const metric = (label, value, tip = '') => `<div${tip ? ` title="${escapeHtml(tip)}"` : ''}><small>${label}</small><b>${value}</b></div>`;
   const rate = v => `<span class="${signClass(v)}">${pct(v)}</span>`;
 
   function candidateList(set) {
@@ -14,7 +14,7 @@ const SelectionLab = (() => {
     return `<section class="v2-card sl-box">
       <h2>截止日候选 <small>按空仓试算</small></h2>
       <p>${escapeHtml(previous)}这里按策略分 ${escapeHtml(set.slots)} 份，单只最多 ${escapeHtml(set.cap_pct)}%，每席约 ${escapeHtml(fmtMoney(set.slot_budget))} · ${set.affordable} / ${set.slots} 席够最低股数 · 跳过或留现 ${set.skipped} 只</p>
-      <p>已有行业资料 ${set.classified} / ${set.affordable} 只${sectors.length ? ' · '+sectors.map(([k,n])=>escapeHtml(k)+' '+n+' 只').join('，') : ''}</p>
+      <p>已有行业资料 ${set.classified} / ${set.affordable} 只${sectors.length ? ' · '+sectors.map(([k,n])=>escapeHtml(k)+' '+n+' 只').join('，') : (set.classified === 0 && set.affordable > 0 ? '（历史周成分暂缺行业映射，不影响打分与回测排序）' : '')}</p>
       <div class="sl-stocks">${set.rows.map(item => {
         const status = !item.affordable ? '预算不足' : item.replacement ? '顺延入选' : '达到门槛';
         const f = item.factors;
@@ -64,9 +64,9 @@ const SelectionLab = (() => {
       ${renderMultiCurveSvg(d.dates,lines)}
       ${monthGrid(item)}
       <div class="sl-stats">
-        ${metric('单边滑点升至万十五', rate(item.stress))}
-        ${metric('移除前三贡献股重选', rate(diag.without_three))}
-        ${metric('移除银行组重选', rate(diag.without_banks))}
+        ${metric('单边滑点升至万十五', rate(item.stress), '压力测试：假设每次买卖成交滑点提高到三倍（0.15%）后的累计收益')}
+        ${metric('移除前三贡献股重选', rate(diag.without_three), '检验策略收益是否只靠少数几只大牛股撑起来')}
+        ${metric('移除银行组重选', rate(diag.without_banks), '剔除银行股后重算，检验收益是否过度依赖银行板块')}
         ${metric('模拟交易费用',fmtMoney(diag.fees_fen/100))}
         ${metric('日均仓位', fmtNum(diag.invested_pct)+'%')}
         ${metric('累计涉及股票',diag.stock_count+' 只')}

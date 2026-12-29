@@ -6,7 +6,7 @@ const Guide = (() => {
     watch: [
       ['.temp-card, .mobile-market-compact', '先看大盘温度', '涨跌家数和成交额说明今天的市场环境。缺行情时，先确认数据日期。'],
       ['.score-core', '看评分，也看短板', '比较四个分项，再看支撑带、压力和止损参考。分数不代表上涨概率，点位也不会自动下单。'],
-      ['#kline-stage', '把参考位放回图中', '日 K 图可以打开点位线。有字母标记时，点蜡烛查看当天的分红、财报或解禁事件。'],
+      ['#kline-stage', '把参考位放回图中', '日 K 图可以打开点位线。有字母标记时，点日 K 柱查看当天的分红、财报或解禁事件。'],
       ['#open-palert-btn', '设提醒，或今天就看到这里', '核对股票代码，再选提醒方向和价格。保存后只发提醒，不占资金。想写观察条件，可以记明日计划。']
     ],
     brief: [
@@ -42,7 +42,7 @@ const Guide = (() => {
     actions: [
       ['.ac-header h1', '今天需要处理什么', '看日期与范围。没有记录也可能是尚未检查。'],
       ['#ac-filter, .ac-header input', '查看依据', '打开一条行动核对来源和发生时间。标记已读不会下单。'],
-      ['#ac-preferences summary, .ac-header h1', '定时盯盘', '在上班族模式选择检查时间。想收到外部消息，还要绑定渠道并开启外发。']
+      ['#ac-preferences summary, .ac-header h1', '上班族定时检查', '在上班族模式选择检查时间。想收到外部消息，还要绑定渠道并开启外发。']
     ],
     personal: [
       ['[data-trade-tab=personal]', '真实交割单单独记账', '记录你在券商完成的交易，不会改变模拟仓位。'],
@@ -117,10 +117,13 @@ const Guide = (() => {
     settings: ['确认渠道','配置通知','安排检查时间']
   };
   const terms = {
-    oco: ['OCO 双边止盈止损','给同一笔可卖股票设两个退出条件。一边触发并提交模拟委托，就撤销另一边。委托不保证成交。'],
-    t1: ['T+1 锁仓','模拟盘中，当天买入的 A 股通常下一个交易日才可卖。请看账户里的可卖股数。'],
-    score: ['盘口快评 / K线深评','快评按当前行情和基本面筛选。深评补充近 160 日走势。数据时间、历史长度和评分周期不同，分数会变化。'],
-    evidence: ['两类历史记录','当晚存档留下了当时看到的排名。事后补算只能作参考，不能当作当晚已经选中。']
+    oco: ['OCO 双边止盈止损', '给同一笔可卖股票同时挂止盈和止损两个退出条件。哪一边先触达并提交模拟委托，另一边就会自动撤销。'],
+    t1: ['T+1 锁仓', '模拟盘按真实 A 股规则：当天买入的股票，下一个交易日才能卖出；可卖数量以账户里的「可卖股数」为准。'],
+    score: ['盘口快评 / K线深评', '「盘口快评」用当前实时盘口与财务数据快速打分；开启「K线深评」或点进个股页、今日简报、盘后复盘时，会补算近 160 日 K 线趋势与真实波幅止损，分数和止损价会更贴近走势。'],
+    evidence: ['两类历史记录', '「当晚存档」保留了当时看到的排名，可用来核对真实表现；「事后补算」仅作历史对照，不能当作当晚已经选中。'],
+    alpha: ['同业阿尔法分级', '把股票放回所属行业里比性价比、盈利质量与资金动量：Alpha A 代表同业前 20% 优选，B 为前 50%，C/D 表示在同业中相对偏弱。'],
+    rsrs: ['市场趋势择时 (RSRS)', '衡量大盘支撑与压力强弱的趋势温度计：数值偏高（如 > +0.7）表示大盘处于顺风上涨区间；偏低时策略会自动降仓防守。'],
+    sharpe: ['夏普比率（收益性价比）', '每承担 1 份波动换来的超额收益。通常大于 1.0 说明赚钱过程更平稳，数值越高越“拿得住”。']
   };
   function term(key) {
     return `<button type="button" class="term-help" data-term="${escapeHtml(key)}" aria-label="解释${escapeHtml(terms[key][0])}" aria-expanded="false">?</button>`;
@@ -131,8 +134,13 @@ const Guide = (() => {
     if (route === 'trade') return resolveTradeTab(params) === 'manual' ? 'trade' : resolveTradeTab(params);
     return route;
   }
-  const parent = view => ({brief:'watch',actions:'review',periodic:'review',simulation:'review',analytics:'trade',personal:'trade',quant:'trade',selection:'screener'})[view] || view;
+  const parent = view => ({actions:'review',periodic:'review',simulation:'review',analytics:'trade',personal:'trade',quant:'trade',selection:'screener'})[view] || view;
   function tabs(view) {
+    if (view === 'brief') {
+      const items = [['brief','#brief','⚡ 3 分钟今日简报'],['watch','#watch','盯盘 · 看股'],['screener','#screener','选股雷达'],['review','#review','复盘 · 计划']];
+      return `<nav aria-label="本栏功能" class="work-tabs">${items.map(([key,href,name]) =>
+        `<a href="${escapeHtml(href)}"${key === 'brief' ? ' aria-current="page"' : ''}>${escapeHtml(name)}</a>`).join('')}</nav>`;
+    }
     const root = parent(view);
     const group = root === 'review' ? [['review','#review','盘后 3 步复盘'],['actions','#actions','今日待办'],['periodic','#periodic?source=simulation','周月总结']]
       : root === 'screener' ? [['screener','#screener','实时选股榜'],['selection','#screener?view=selection','选股实验室 · 多规则回测']] : [];
@@ -143,6 +151,7 @@ const Guide = (() => {
       (summary ? row([['simulation','#periodic?source=simulation','模拟盘归因'],['periodic','#periodic?source=personal','实盘凭证复盘']],'复盘数据来源',view) : '');
   }
   let current, waiting, running, bubble, ring, tipButton, popup, frame;
+  let tipPinned = false;
   let paintedHtml = '';
   function paint(view) {
     current = view;
@@ -193,14 +202,21 @@ const Guide = (() => {
       <div class="lesson-path" ${folded ? 'hidden' : ''} data-tip="${escapeHtml(view)}">${pathItems(view)}</div>
       <button class="lesson-replay" type="button" data-tour="${escapeHtml(view)}">▶ 跟着走一遍</button></div>`;
   }
-  function showTerm(button) {
+  function showTerm(button, pinned = false) {
+    const entry = button && terms[button.dataset.term];
+    if (!entry) return;
+    if (tipButton === button && popup?.isConnected) {
+      if (pinned) tipPinned = true;
+      return;
+    }
     hideTerm();
     tipButton = button;
+    tipPinned = Boolean(pinned);
     popup = document.createElement('aside');
     popup.className = 'term-popup';
     popup.id = 'term-explanation';
     popup.role = 'tooltip';
-    popup.textContent = terms[button.dataset.term][1];
+    popup.textContent = entry[1];
     button.setAttribute('aria-expanded','true');
     button.setAttribute('aria-describedby',popup.id);
     document.body.append(popup);
@@ -209,10 +225,12 @@ const Guide = (() => {
     popup.style.top = (r.bottom+popup.offsetHeight+72 < innerHeight ? r.bottom+8 : Math.max(8,r.top-popup.offsetHeight-8))+'px';
   }
   function hideTerm() {
+    tipPinned = false;
     if (!tipButton) return;
     tipButton.setAttribute('aria-expanded','false');
     tipButton.removeAttribute('aria-describedby');
-    popup.remove();
+    popup?.remove();
+    popup = null;
     tipButton = null;
   }
 
@@ -358,8 +376,13 @@ const Guide = (() => {
     }, true);
     document.addEventListener('click', ev => {
       const termBtn = ev.target.closest('[data-term]');
-      if (termBtn && termBtn !== tipButton) showTerm(termBtn);
-      else if (!termBtn || ev.pointerType !== 'mouse') hideTerm();
+      if (termBtn) {
+        // 即使鼠标移入时 pointerover 已预览展开，首次点击仍固定气泡；再次点击同一已固定按钮才收起。
+        if (termBtn === tipButton && tipPinned) hideTerm();
+        else showTerm(termBtn, true);
+      } else if (!popup?.contains(ev.target)) {
+        hideTerm();
+      }
       if (ev.isTrusted && running?.target.contains(ev.target)) {
         if (ev.target.closest('[data-qstrat-bt], [data-fill-plan], [data-pk-toggle]')) move(2);
         else if (ev.target.closest('#qbt-launch-btn')) stop(false);
@@ -376,10 +399,10 @@ const Guide = (() => {
     });
     document.addEventListener('pointerover', ev => {
       const button = ev.target.closest('[data-term]');
-      if (ev.pointerType === 'mouse' && button && button !== tipButton) showTerm(button);
+      if (ev.pointerType === 'mouse' && !tipPinned && button && button !== tipButton) showTerm(button, false);
     });
     document.addEventListener('pointerout', ev => {
-      if (ev.pointerType === 'mouse' && tipButton?.contains(ev.target) && !tipButton.contains(ev.relatedTarget)) hideTerm();
+      if (ev.pointerType === 'mouse' && !tipPinned && tipButton?.contains(ev.target) && !tipButton.contains(ev.relatedTarget)) hideTerm();
     });
     document.addEventListener('keydown', ev => {
       if (ev.isComposing || ev.keyCode === 229) return;

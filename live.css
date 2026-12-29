@@ -258,7 +258,8 @@ html[data-theme="dark"] {
   color: var(--text);
   font-size: 12px;
   font-weight: 600;
-  max-width: 190px;
+  max-width: 240px;
+  flex-shrink: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -373,11 +374,11 @@ html[data-theme="dark"] {
 }
 
 .idx-card {
-  padding: 8px 12px;
+  padding: 8px 11px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 3px;
+  justify-content: center;
+  gap: 4px;
 }
 .idx-head {
   display: flex;
@@ -1202,6 +1203,7 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
 }
 .review-step-card {
   padding: 18px 20px;
+  scroll-margin-top: 108px;
 }
 .step-kicker {
   display: inline-flex;
@@ -1878,6 +1880,10 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
   gap: 10px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+.trade-mode-bar .v2-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .trade-subnav {
   display: inline-flex;
@@ -3438,7 +3444,16 @@ tr.order-row-highlight {
   }
   .pk-table[data-pk-cols="2"] td,
   .pk-table[data-pk-cols="2"] th {
+    white-space: normal !important;
     overflow-wrap: anywhere;
+    word-break: break-word;
+    vertical-align: top;
+  }
+  .pk-table[data-pk-cols="2"] :is(.pill, .alpha-pill, .board-tag) {
+    white-space: normal;
+    max-width: 100%;
+    height: auto;
+    line-height: 1.35;
   }
   .mobile-stock-focus-bar {
     display: flex;
@@ -3749,9 +3764,9 @@ tr.order-row-highlight {
   .sl-options small { font-size:12px; }
 }
 @media(max-width:580px){
-  .sl-form { display:grid; grid-template-columns:minmax(0,1fr) auto; }
+  .sl-form { display:grid; grid-template-columns:minmax(0,1fr); }
   .sl-form input { min-width:0; width:100%; font-size:16px; }
-  .sl-presets button { padding:5px 8px; }
+  .sl-presets button { padding:5px 8px; flex:1; }
   .sl-stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .sl-box .nav-svg-wrap { height:145px; }
   .sl-grid .nav-svg-wrap svg { width:100%; height:100%; }

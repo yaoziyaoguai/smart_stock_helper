@@ -1154,7 +1154,7 @@ function ensureSession() {
         if (badge) {
           const roleTag = currentUser.role === 'admin' ? '<span class="user-role-tag">管理员</span>' : '';
           badge.innerHTML = `${escapeHtml(currentUser.display_name)}${roleTag}`;
-          badge.title = currentUser.email;
+          badge.title = `${currentUser.display_name} (${currentUser.email})`;
           badge.hidden = false;
         }
         if (logoutBtn) logoutBtn.hidden = false;
@@ -1569,7 +1569,7 @@ function renderPatrolHealth({jobs, delivery, hithink}) {
       hithink.calls != null && `今日请求 ${hithink.calls}/${hithink.limit} 次`,
       hithink.retry_at && '重试时间 '+hithink.retry_at,
     ].filter(Boolean).join(' · '))}</div></div>` : '';
-  return notice + study + Object.entries(names).map(([key, name]) => {
+  return `<div class="pa-jobs-sub" style="font-size:11.5px;color:var(--text-sub);margin-bottom:4px">系统后台自动检查记录（无需手动操作）</div>` + notice + study + Object.entries(names).map(([key, name]) => {
     const job = jobs[key];
     if (job === null) return `<div data-job="${key}">${name} · 未运行或无记录</div>`;
     return `<div data-job="${key}">
@@ -1670,6 +1670,17 @@ function openGlobalPriceAlertsModal() {
           alertVer += 1;
           items = items.filter(x => x.id !== idNum);
           syncGlobalPriceAlertsBadge(items);
+          const watchBtn = byId('open-palert-btn');
+          if (watchBtn && currentCode) {
+            const normCur = normalizeCodeClient(currentCode);
+            const curItems = items.filter(x => normalizeCodeClient(x.code) === normCur);
+            const curActive = curItems.filter(x => x.status === 'active').length;
+            watchBtn.textContent = curActive > 0 ? `到价提醒 (${curActive})` : '到价提醒';
+            const hit = readCache(stockCacheKey(normCur, currentPeriod, currentMode));
+            if (hit && hit.data && Array.isArray(hit.data.price_alerts)) {
+              hit.data.price_alerts.splice(0, hit.data.price_alerts.length, ...curItems);
+            }
+          }
           showToast('已移除该条到价提醒');
           paintListOnly();
         } catch (err) {
@@ -1970,7 +1981,7 @@ function openPkCompareModal() {
   const rowBuilder = (label, renderCell) => `<tr><td style="font-weight:700;color:var(--text-sub);white-space:nowrap">${label}</td>${list.map(renderCell).join('')}</tr>`;
 
   body.innerHTML = `
-    <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px">同组表现较好的指标会高亮，不消耗 AI 次数${mixedScoreBasis ? '；<span style="color:var(--watch-c);font-weight:650">提示：评分依据不同，请先看各分项，总分不排高低</span>' : ''}</div>
+    <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px">同组占优指标会高亮对比 · 综合总分 = 65% 四维（趋势/量价/动量/基本面）加权 + 35% 同业阿尔法排名${mixedScoreBasis ? '；<span style="color:var(--watch-c);font-weight:650">提示：评分依据不同，请先看各分项，总分不排高低</span>' : ''}</div>
     ${list.length > 2 ? '<div class="pk-scroll-hint" aria-hidden="true">← 左右滑动查看全部对比标的 →</div>' : ''}
     <div class="v2-table-wrap">
       <table class="v2-table pk-table" data-pk-cols="${list.length}">
@@ -1980,6 +1991,12 @@ function openPkCompareModal() {
           ${rowBuilder('四维拆解 (趋/量/动/基)', r => {
             const d = r.dimensions || {};
             return `<td style="font-size:12px">趋势 <b>${d.trend ?? '—'}</b> · 量价 <b>${d.volume ?? '—'}</b><br>动量 <b>${d.momentum ?? '—'}</b> · 基本面 <b>${d.fundamental ?? '—'}</b></td>`;
+          })}
+          ${rowBuilder('同业阿尔法排名', r => {
+            if (!r.alpha_grade) return '<td style="font-size:12px;color:var(--text-sub)">—</td>';
+            const topPct = r.sector_percentile != null ? `同业前 ${Math.max(1, Math.round(100 - Number(r.sector_percentile)))}%` : '';
+            const aScore = r.alpha_score != null ? `（${fmtNum(r.alpha_score, 1)}分）` : '';
+            return `<td style="font-size:12px"><span class="alpha-pill alpha-${escapeHtml(String(r.alpha_grade).toLowerCase())}">Alpha ${escapeHtml(r.alpha_grade)}${topPct ? ' · ' + topPct : ''}</span>${escapeHtml(aScore)}</td>`;
           })}
           ${rowBuilder('现价 / 今日涨跌', r => `<td><b class="${signClass(r.pct_change)}">${fmtNum(r.price, priceDigitsForCode(r.code))}</b> <span class="${signClass(r.pct_change)}">(${fmtPct(r.pct_change)})</span></td>`)}
           ${rowBuilder('5日 / 60日动量', r => `<td><span class="${signClass(r.chg_5d)}">${fmtPct(r.chg_5d, 1)}</span>${tagBest(maxChg5 !== null && Number(r.chg_5d) === maxChg5, '短强')} / <span class="${signClass(r.chg_60d)}">${fmtPct(r.chg_60d, 1)}</span>${tagBest(maxChg60 !== null && Number(r.chg_60d) === maxChg60, '中强')}</td>`)}
@@ -2110,7 +2127,7 @@ const PLAN_DIR_OPTIONS = [
   {id: 'watch', label: '观察等待'},
 ];
 
-function openQuickPlanModal(detail, score, position, minLot, initialQtyOverride) {
+function openQuickPlanModal(detail, score, position, minLot, initialQtyOverride, onSaved = null) {
   const modal = byId('plan-modal');
   const titleEl = byId('plan-modal-title');
   const bodyEl = byId('plan-modal-body');
@@ -2264,6 +2281,7 @@ function openQuickPlanModal(detail, score, position, minLot, initialQtyOverride)
       Onboarding.done('plan',detail.code,savedPlan);
       closeQuickPlanModal();
       showToast(`已保存「${detail.name}」明日计划，可在「每日复盘」自动核验或一键转模拟单`);
+      if (typeof onSaved === 'function') onSaved(savedPlan);
     } catch (err) {
       showToast(displayError(err));
       submitBtn.disabled = false;
@@ -2657,7 +2675,7 @@ function renderMarketStripHtml(overview) {
     ? `
         <div class="temp-top">
           <span>市场温度 <strong>${b.temperature}°</strong> <span class="pill ${tempTone}">${escapeHtml(b.temperature_label)}</span> ${trafficBadgeHtml}</span>
-          <span>两市 <strong>${hasTurnover ? `${fmtNum(b.total_turnover_yi / 10000, 2)}万亿` : '—'}</strong></span>
+          <span class="temp-turnover">两市 <strong>${hasTurnover ? `${fmtNum(b.total_turnover_yi / 10000, 2)}万亿` : '—'}</strong></span>
         </div>
         <div class="temp-bar" aria-hidden="true">
           <i class="b-up" style="width:${upW}%"></i>
@@ -2676,7 +2694,7 @@ function renderMarketStripHtml(overview) {
     : `
         <div class="temp-top">
           <span>市场温度 <span class="pill neutral">${escapeHtml(b.temperature_label || '历史未存档')}</span></span>
-          <span>两市 <strong>${hasTurnover ? `${fmtNum(b.total_turnover_yi / 10000, 2)}万亿` : '未存档'}</strong></span>
+          <span class="temp-turnover">两市 <strong>${hasTurnover ? `${fmtNum(b.total_turnover_yi / 10000, 2)}万亿` : '未存档'}</strong></span>
         </div>
         <div class="temp-foot" style="margin-top:8px">
           <span class="flat">涨跌家数与盘中温度缺失</span>
@@ -3809,19 +3827,24 @@ function estimateAiCallsLeft(remUsd, spentUsd = 0, callCount = 0) {
 }
 
 function quotaPillHtml(q) {
-  if (!q || !cachedAiPaidEngine) return '';
-  if (!q.ai_enabled) {
-    return '<span class="pill bear" id="ai-quota-pill">AI 已暂停</span>';
-  }
-  const rem = Number(q.ai_remaining_usd || 0);
-  const lim = Number(q.ai_quota_usd || 0);
-  if (lim <= 0 || rem <= 0) {
-    return `<span class="pill bear" id="ai-quota-pill">配额已用完</span>`;
-  }
-  const ratio = lim > 0 ? Number(q.ai_spent_usd || 0) / lim : 0;
-  const cls = ratio >= 0.8 ? 'watch' : 'neutral';
-  const estCalls = estimateAiCallsLeft(rem, Number(q.ai_spent_usd || 0), Number(q.call_count || 0));
-  return `<span class="pill ${cls}" id="ai-quota-pill" title="剩余 ${fmtUsd(rem)}（已用 ${fmtUsd(q.ai_spent_usd)} / 限额 ${fmtUsd(lim)}），按均值约可诊断 ${estCalls} 次">约剩 ${estCalls} 次</span>`;
+  return '';
+}
+
+function isAiQuotaOrUpstreamError(err) {
+  if (!err) return false;
+  const st = Number(err.status || 0);
+  if (st === 429 || st === 502 || st === 503) return true;
+  if (st === 403 && /配额|暂停|AI/i.test(String(err.message || ''))) return true;
+  return false;
+}
+
+function formatRoePeriodTag(finStatDate) {
+  if (!finStatDate || typeof finStatDate !== 'string') return '';
+  if (finStatDate.endsWith('-03-31')) return '一季报累计';
+  if (finStatDate.endsWith('-06-30')) return '中报累计';
+  if (finStatDate.endsWith('-09-30')) return '三季报累计';
+  if (finStatDate.endsWith('-12-31')) return '年报';
+  return '';
 }
 
 function syncAiQuota(q) {
@@ -3909,7 +3932,11 @@ function renderStockEvidence({code, price, quote_status, quote_at, position, eve
 }
 
 function renderAnalysisText({content, source, model}) {
-  return `<div class="analysis-note">${source === 'ai' ? '模型解读，仅供参考。数字和事件以本地核验为准。' : '本地规则解读'} · ${escapeHtml(model)}</div>
+  const head = source === 'ai'
+    ? '模型解读，仅供参考。数字和事件以本地核验为准。'
+    : '本地量化规则解读';
+  const tail = model ? ` · ${escapeHtml(model)}` : '';
+  return `<div class="analysis-note">${head}${tail}</div>
     <div class="ai-body" style="white-space:normal">${renderRichText(content)}</div>`;
 }
 
@@ -4357,7 +4384,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
           <div class="fund-grid">
             <div class="fund-cell"><span>动态市盈率 PE</span><strong>${fmtNum(detail.pe_dynamic, 1)}</strong></div>
             <div class="fund-cell"><span>市净率 PB</span><strong>${fmtNum(detail.pb, 2)}</strong></div>
-            <div class="fund-cell"><span>净资产收益率 ROE</span><strong class="${signClass(detail.roe)}">${detail.roe !== null && detail.roe !== undefined ? fmtNum(detail.roe, 2) + '%' : '—'}</strong></div>
+            <div class="fund-cell" title="按最近已披露财报累计口径统计；年报为全年，季报/中报为当年累计值"><span>净资产收益率 ROE${(() => { const tag = formatRoePeriodTag(detail.fin_stat_date); return tag ? ` <small class="flat">(${escapeHtml(tag)})</small>` : ''; })()}</span><strong class="${signClass(detail.roe)}">${detail.roe !== null && detail.roe !== undefined ? fmtNum(detail.roe, 2) + '%' : '—'}</strong></div>
             <div class="fund-cell"><span>销售毛利率</span><strong>${detail.gross_margin !== null && detail.gross_margin !== undefined ? fmtNum(detail.gross_margin, 2) + '%' : '—'}</strong></div>
             <div class="fund-cell"><span>营收同比增速</span><strong class="${signClass(detail.revenue_yoy)}">${fmtPct(detail.revenue_yoy, 1)}</strong></div>
             <div class="fund-cell"><span>净利同比增速</span><strong class="${signClass(detail.net_profit_yoy)}">${fmtPct(detail.net_profit_yoy, 1)}</strong></div>
@@ -4439,7 +4466,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
               </label>
             </div>
             <label class="v2-field">
-              <span>股数 <small id="qo-cap-hint">可用 ${fmtMoney(accSummary.available_cash)}</small><a href="#trade?tab=manual&open_reset=1" class="qo-edit-cap-link" id="qo-edit-cap-link" title="调整模拟初始本金（如 20万 / 50万 / 100万）或重置模拟账户">改本金</a></span>
+              <span>股数 <small id="qo-cap-hint">模拟可用 ${fmtMoney(accSummary.available_cash)}</small><a href="#trade?tab=manual&open_reset=1" class="qo-edit-cap-link" id="qo-edit-cap-link" title="调整模拟初始本金（如 20万 / 50万 / 100万）或重置模拟账户">改本金</a></span>
               <input type="number" name="quantity" id="qo-qty" step="${(starStock || bseStock) ? 1 : 100}" min="${minLot}" value="${minLot}">
             </label>
             <div class="qty-presets" id="qo-presets">
@@ -4480,7 +4507,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
             <button type="button" class="copilot-quick-btn" data-ai-q="请为 ${escapeHtml(detail.name)}(${escapeHtml(detail.code)}) 制定并保存一张回踩低吸的明日交易计划卡">生成明日计划卡</button>
           </div>
           <form class="ai-ask-row" id="ai-ask-form">
-            <input type="text" id="ai-ask-input" maxlength="600" placeholder="支持跨全市场查盘口、多股PK、条件选股、诊断持仓或直接生成明日计划卡…">
+            <input type="text" id="ai-ask-input" maxlength="600" placeholder="可问「什么是止损/ROE」、查个股盘口、多股PK、诊断持仓或生成明日计划…">
             <button type="submit" class="v2-btn sm primary">提问</button>
           </form>
         </div>
@@ -4547,19 +4574,29 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
 
   const modeKey = `guanshi_watch_full:${currentUser?.id ?? 'local'}`;
   const switcher = byId('watch-layout');
-  function setLayout(full) {
+  const prevQuickDealOpen = Boolean(screen._quickDealUserOpen);
+  function setLayout(full, fromToggle = false) {
     screen.classList.toggle('watch-simple', !full);
     switcher.setAttribute('aria-pressed', String(full));
     switcher.textContent = full ? '切到简洁看盘' : '展开完整交易台';
-    for (const panel of screen.querySelectorAll('[data-simple]')) panel.open = full;
+    for (const panel of screen.querySelectorAll('[data-simple]')) {
+      panel.open = (!fromToggle && panel.id === 'quick-deal' && prevQuickDealOpen) ? true : full;
+    }
   }
   let full = false;
   try { full = localStorage.getItem(modeKey) === '1'; }
   catch (error) { logBackgroundWarning(error); }
-  setLayout(full);
+  setLayout(full, false);
+  const quickDealEl = byId('quick-deal');
+  if (quickDealEl) {
+    quickDealEl.ontoggle = () => {
+      if (!full) screen._quickDealUserOpen = Boolean(quickDealEl.open);
+    };
+  }
   switcher.onclick = () => {
     full = !full;
-    setLayout(full);
+    screen._quickDealUserOpen = false;
+    setLayout(full, true);
     try { localStorage.setItem(modeKey, full ? '1' : '0'); }
     catch (error) { logBackgroundWarning(error); showToast('当前浏览器无法记住看盘偏好'); }
   };
@@ -4681,9 +4718,15 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
           }
         }
       }
-      rows = cachedHotPool.slice(0, 30).map(r => ({
-        code: r.code, name: r.name, price: r.price, pct: r.pct_change, badge: `${r.total_score}分`, tone: r.rating_tone, radarTag: null, radarTone: 'neutral',
-      }));
+      rows = cachedHotPool.slice(0, 30).map(r => {
+        const cachedWs = readCache(stockCacheKey(r.code, 'day', currentMode))?.data;
+        const deepScore = cachedWs?.score;
+        const badge = deepScore ? `${deepScore.total_score}分` : `快评 ${r.total_score}分`;
+        const tone = deepScore ? deepScore.rating_tone : r.rating_tone;
+        return {
+          code: r.code, name: r.name, price: r.price, pct: r.pct_change, badge, tone, radarTag: null, radarTone: 'neutral',
+        };
+      });
     }
 
     if (!rows.length) {
@@ -5165,14 +5208,21 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     aiBtn.disabled = true;
     aiRequestInFlight += 1;
     const prevTxt = aiBtn.textContent;
-    aiBtn.textContent = 'AI 分析中…';
-    aiBox.innerHTML = '<div style="font-size:12.5px;color:var(--text-sub)">正在调用大模型综合 K 线均线、量价与财务数据生成研判…</div>';
+    aiBtn.textContent = '分析中…';
+    aiBox.innerHTML = '<div style="font-size:12.5px;color:var(--text-sub)">正在综合 K 线均线、量价与财务数据生成研判…</div>';
     try {
-      const res = await api('/api/v2/ai/stock', 'POST', {
+      const reqBody = {
         code: codeSnap,
         mode: modeSnap,
         force: Boolean(stockWs.cached_ai),
-      });
+      };
+      let res;
+      try {
+        res = await api('/api/v2/ai/stock', 'POST', reqBody);
+      } catch (firstErr) {
+        if (!isAiQuotaOrUpstreamError(firstErr)) throw firstErr;
+        res = await api('/api/v2/ai/stock', 'POST', {...reqBody, local_fallback: true});
+      }
       if (!await currentAnalysisView(seq, owner, aiBox)) return;
       if (res.ai_quota) syncAiQuota(res.ai_quota);
       if (res.ai_digest !== stockWs.ai_digest) {
@@ -5258,12 +5308,19 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
       const compactHistory = threadHistory
         .slice(Math.max(0, threadHistory.length - 7), -1)
         .map(m => ({role: m.role, content: String(m.content || '').slice(0, 1200)}));
-      const res = await api('/api/v2/ai/chat', 'POST', {
+      const chatPayload = {
         code: detail.code,
         mode: modeSnap,
         question: q,
         history: compactHistory,
-      });
+      };
+      let res;
+      try {
+        res = await api('/api/v2/ai/chat', 'POST', chatPayload);
+      } catch (firstErr) {
+        if (!isAiQuotaOrUpstreamError(firstErr)) throw firstErr;
+        res = await api('/api/v2/ai/chat', 'POST', {...chatPayload, local_fallback: true});
+      }
       if (!await currentAnalysisView(seq, owner, threadEl)) return;
       if (JSON.stringify(res.facts) !== JSON.stringify(stockWs.ai_facts)) {
         showToast('本次核验依据已变化，正在刷新最新数据。');
@@ -5710,6 +5767,7 @@ function mountScreenerDom(screen, seq, data) {
             ${screenerFilters.above_ma20 ? 'disabled title="移除均线条件后可单独切换深评"' : 'title="补充近 160 日走势，重新计算评分"'}>
             ${screenerFilters.above_ma20 ? '均线筛选含深评' : screenerFilters.enrich_bars ? '已开 K线深评' : '开启 K线深评'}
           </button>
+          <span style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-sub)">Alpha分级 ${Guide.term('alpha')}</span>
           <button type="button" class="v2-btn sm${isAdvOpen || activeFilterCnt > 0 ? ' primary' : ''}" id="sc-toggle-adv">
             多因子筛选${activeFilterCnt > 0 ? ` (${activeFilterCnt})` : ''}
           </button>
@@ -5776,7 +5834,7 @@ function mountScreenerDom(screen, seq, data) {
     <section class="v2-card gs-candidates">
       <div class="radar-results" aria-live="polite">
         <div>${summary.unknown ? '<b>筛选结果待核实</b>' : `<b>${data.scan.pending ? '快评预览' : escapeHtml(summary.active)} · ${escapeHtml(data.matched_count)} 只</b>
-        <small>已显示 ${escapeHtml(data.rows.length)} 只${data.has_more ? '，还有 '+escapeHtml(data.matched_count-data.rows.length)+' 只' : ''}</small>`}</div>
+        <small>已显示 ${escapeHtml(data.rows.length)} 只${data.has_more ? '，还有 '+escapeHtml(data.matched_count-data.rows.length)+' 只' : ''}${data.pool_scope_note ? ` · ${escapeHtml(data.pool_scope_note)}` : ''}</small>`}</div>
         ${data.has_more ? `<button type="button" class="v2-btn sm primary" id="screener-show-all">展开全部 ${escapeHtml(data.matched_count)} 只</button>` : ''}
       </div>
       <div class="gs-mobile-sort">
@@ -6855,7 +6913,7 @@ function mountReviewDom(screen, seq, rev, params) {
         <h2 class="section-h2"><span>制定下一交易日（${escapeHtml(rev.next_target_date)}${rev.next_target_date_confirmed === false ? ' · 日历待确认' : ''}）应对计划</span></h2>
 
         <div class="plan-layout">
-          <form id="plan-form" class="v2-card side-card v2-form-grid" style="background:var(--surface-2)">
+          <form id="plan-form" class="v2-card side-card v2-form-grid" style="background:var(--surface-2)" novalidate>
             <input type="hidden" name="source_snapshot_id" id="pf-snap-id" value="">
             <div id="pf-snap-pill" class="pill bull" hidden style="justify-self:start"></div>
             <label class="v2-field">
@@ -6897,7 +6955,8 @@ function mountReviewDom(screen, seq, rev, params) {
               <textarea name="rationale" rows="2" maxlength="220" placeholder="例如：缩量回踩20日线低吸，跌破止损位无条件离场"></textarea>
             </label>
             <label class="ac-check"><input type="checkbox" id="pf-notify" ${isHistView ? 'disabled' : ''}>到价提醒${isHistView ? '（历史复盘不启用）' : '（仅目标日，不下单）。未开启时，成交可独立记账，但缺少盘中触价证据'}</label>
-            <button type="submit" class="v2-btn primary">保存明日计划</button>
+            <div id="pf-error" class="form-inline-error" role="alert" hidden></div>
+            <button type="submit" class="v2-btn primary">${isHistView ? '记录观察计划' : '保存明日计划'}</button>
           </form>
 
           <div class="v2-table-wrap">
@@ -7123,7 +7182,14 @@ function mountReviewDom(screen, seq, rev, params) {
       btn.textContent = 'AI 正在撰写复盘…';
       try {
         const owner = currentUser;
-        const res = await api('/api/v2/ai/review', 'POST', {mode: currentMode, force: rev.market_wrap_source === 'ai'});
+        const revBody = {mode: currentMode, force: rev.market_wrap_source === 'ai'};
+        let res;
+        try {
+          res = await api('/api/v2/ai/review', 'POST', revBody);
+        } catch (firstErr) {
+          if (!isAiQuotaOrUpstreamError(firstErr)) throw firstErr;
+          res = await api('/api/v2/ai/review', 'POST', {...revBody, local_fallback: true});
+        }
         if (!await currentAnalysisView(seq, owner, box)) return;
         if (res.ai_quota) syncAiQuota(res.ai_quota);
         if (res.ai_digest !== rev.ai_digest) {
@@ -7232,17 +7298,46 @@ function mountReviewDom(screen, seq, rev, params) {
     };
   }
 
+  const pfErrorEl = byId('pf-error');
+  const setPlanFormError = msg => {
+    if (!pfErrorEl) return;
+    if (msg) {
+      pfErrorEl.textContent = msg;
+      pfErrorEl.hidden = false;
+    } else {
+      pfErrorEl.textContent = '';
+      pfErrorEl.hidden = true;
+    }
+  };
+  byId('plan-form').addEventListener('input', () => setPlanFormError(''));
   byId('plan-form').onsubmit = async ev => {
     ev.preventDefault();
     const form = ev.currentTarget;
+    const codeRaw = form.elements.code.value.trim();
+    if (!codeRaw) {
+      const msg = '请先填写股票代码（如 600519，或点击上方「填入计划」自动带入）';
+      setPlanFormError(msg);
+      showToast(msg);
+      byId('pf-code')?.focus();
+      return;
+    }
+    const targetDateVal = form.elements.target_date.value;
+    if (!targetDateVal) {
+      const msg = '请先选择目标执行日';
+      setPlanFormError(msg);
+      showToast(msg);
+      form.elements.target_date?.focus();
+      return;
+    }
+    setPlanFormError('');
     const submitBtn = form.querySelector('button[type="submit"]');
     submitBtn.disabled = true;
     try {
       const snapIdVal = byId('pf-snap-id')?.value.trim();
       const savedPlan = await api('/api/v2/plans', 'POST', {
-        code: form.elements.code.value.trim(),
+        code: codeRaw,
         direction: form.elements.direction.value,
-        target_date: form.elements.target_date.value,
+        target_date: targetDateVal,
         notify_on_hit: byId('pf-notify').checked,
         trigger_price: form.elements.trigger_price.value || null,
         stop_price: form.elements.stop_price.value || null,
@@ -7252,12 +7347,14 @@ function mountReviewDom(screen, seq, rev, params) {
       });
       if (seq !== navGeneration) return;
       invalidateDataCache();
-      Onboarding.done('plan',form.elements.code.value,savedPlan);
+      Onboarding.done('plan',codeRaw,savedPlan);
       showToast('已保存明日计划，下方可查看核验状态');
       navigateTo('review',{plan_id:savedPlan.plan_id});
     } catch (err) {
       if (seq !== navGeneration) return;
-      showToast(displayError(err));
+      const errMsg = displayError(err);
+      setPlanFormError(errMsg);
+      showToast(errMsg);
       if (submitBtn.isConnected) submitBtn.disabled = false;
     }
   };
@@ -7532,27 +7629,27 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         </label>
       ` : ''}
       ${!isEtf ? `
-      <label class="v2-field" style="justify-content:flex-end">
+      <div class="v2-field" style="align-content:end">
         <span>大盘风控过滤</span>
         <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
           <input type="checkbox" id="qbt-mfilter" ${dp.market_filter ? 'checked' : ''} style="width:auto;min-height:auto">
           <span>弱市自动避险</span>
         </label>
-      </label>
-      <label class="v2-field" style="justify-content:flex-end">
+      </div>
+      <div class="v2-field" style="align-content:end">
         <span>赛道集中度保护</span>
         <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
           <input type="checkbox" id="qbt-indcap" ${Number(dp.industry_cap_pct) > 0 && Number(dp.industry_cap_pct) < 100 ? 'checked' : ''} style="width:auto;min-height:auto">
           <span>单行业上限 45%</span>
         </label>
-      </label>
-      <label class="v2-field" style="justify-content:flex-end">
+      </div>
+      <div class="v2-field" style="align-content:end">
         <span>财报排雷保护</span>
         <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
           <input type="checkbox" id="qbt-finguard" ${dp.financial_filter ? 'checked' : ''} style="width:auto;min-height:auto">
           <span>剔除业绩双杀与高债失血</span>
         </label>
-      </label>
+      </div>
       ` : ''}
       <div class="qbt-budget">
         <span>试算本金</span>
@@ -7569,6 +7666,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       </div>
       <span id="qbt-meta-hint" style="font-size:11.5px;color:var(--text-sub)">收盘后出信号，下一交易日开盘模拟成交，计入模拟税费和万分之五滑点</span>
     </div>
+    <div id="qbt-stagger-confirm-note" class="status-notice-banner" hidden style="margin-bottom:10px"></div>
     <div id="qbt-result" role="region" aria-label="历史回测结果" tabindex="0"></div>
   `;
 
@@ -7622,8 +7720,30 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   let testedConfig = null;
   let comparisonKey = null;
   const comparison = new Map();
+  let staggerArmedKey = '';
+  let staggerArmTimer = null;
+
+  function resetStaggerConfirm() {
+    staggerArmedKey = '';
+    if (staggerArmTimer) {
+      clearTimeout(staggerArmTimer);
+      staggerArmTimer = null;
+    }
+    const staggerBtn = byId('qbt-stagger-btn');
+    if (staggerBtn && staggerBtn.dataset.staggerConfirm === '1') {
+      staggerBtn.dataset.staggerConfirm = '0';
+      staggerBtn.classList.remove('primary');
+      staggerBtn.textContent = '错峰 3 子舱启动（≥50万）';
+    }
+    const noteEl = byId('qbt-stagger-confirm-note');
+    if (noteEl) {
+      noteEl.hidden = true;
+      noteEl.textContent = '';
+    }
+  }
 
   function syncStaggerBtn() {
+    resetStaggerConfirm();
     const staggerBtn = byId('qbt-stagger-btn');
     const launchBtn = byId('qbt-launch-btn');
     if (!staggerBtn) return;
@@ -7959,6 +8079,27 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         showToast(gate.reason);
         return;
       }
+      const cfgKey = JSON.stringify(testedConfig);
+      const stepDays = Math.max(3, Math.floor(Number(testedConfig.params?.rebalance_days || 9) / 3));
+      const perCap = Number(testedConfig.initial_cash || 0) / 3;
+      const perWan = (perCap / 10000).toFixed(1).replace(/\.0$/, '');
+      if (staggerBtnEl.dataset.staggerConfirm !== '1' || staggerArmedKey !== cfgKey) {
+        staggerArmedKey = cfgKey;
+        staggerBtnEl.dataset.staggerConfirm = '1';
+        staggerBtnEl.classList.add('primary');
+        staggerBtnEl.textContent = `确认拆 3 舱（每舱约 ${perWan}万 · 错开 ${stepDays} 日）`;
+        const noteEl = byId('qbt-stagger-confirm-note');
+        if (noteEl) {
+          noteEl.textContent = `二次确认：将用独立量化模拟资金新建 3 个子舱（每舱约 ${fmtMoney(perCap)}），每隔 ${stepDays} 个交易日轮流换仓，避免单日买在波动高点；再次点击上方按钮正式启动。`;
+          noteEl.hidden = false;
+        }
+        if (staggerArmTimer) clearTimeout(staggerArmTimer);
+        staggerArmTimer = setTimeout(() => {
+          if (staggerBtnEl.isConnected && !staggerBtnEl.disabled) resetStaggerConfirm();
+        }, 8000);
+        return;
+      }
+      resetStaggerConfirm();
       const runBtn = byId('qbt-run-btn');
       staggerBtnEl.disabled = true;
       if (launchBtn) launchBtn.disabled = true;
@@ -7979,8 +8120,8 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         manualDirty = false;
         modalCloseHooks.delete(modal);
         closeQuantBacktestModal();
-        const stepDays = Number(res?.step_days) || Math.max(3, Math.floor(Number(config.params?.rebalance_days || 9) / 3));
-        showToast(`已原子启动 3 个错峰子舱（间隔 ${stepDays} 个交易日）`);
+        const actualStepDays = Number(res?.step_days) || stepDays;
+        showToast(`已启动 3 个分批错峰子舱（每舱约 ${perWan}万，间隔 ${actualStepDays} 个交易日轮流调仓）`);
         if (onBotCreated) onBotCreated(res);
       } catch (err) {
         if (launchSeq !== qbtReqSeq || !qbtForm.isConnected || modal.hidden) return;
@@ -8687,15 +8828,16 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     ? rec.featured.filter(f => !incompleteIds.has(String(f.strategy_id)))
     : [];
   const recIdSet = new Set(featured.map(f => String(f.strategy_id)));
+  const termHelp = k => (typeof Guide !== 'undefined' && Guide && typeof Guide.term === 'function' ? Guide.term(k) : '');
   const weatherTone = weather?.code === 'bull_attack' ? 'bull' : (weather?.code === 'bear_defensive' ? 'bear' : 'watch');
   const recBarHtml = (weather || featured.length) ? `
       <section class="v2-card q-rec-bar" data-quant-recommender>
         <div class="q-rec-weather">
-          <span class="q-rec-kicker">今日大盘温度</span>
+          <span class="q-rec-kicker">今日大盘温度 ${termHelp('rsrs')}</span>
           <div class="q-rec-weather-head">
             <span class="pill ${weatherTone}" data-weather-code="${escapeHtml(weather?.code || '')}">${escapeHtml(weather?.label || '数据待刷新')}</span>
           </div>
-          ${weather?.summary ? `<p class="q-rec-summary">${escapeHtml(weather.summary)}</p>` : ''}
+          ${weather?.summary ? `<p class="q-rec-summary">${escapeHtml(weather.summary)}</p><small class="q-rec-hint">注：大盘温度看全市场涨跌广度，RSRS 看沪深 300 趋势强弱，两者从不同维度互相印证。</small>` : ''}
         </div>
         <div class="q-rec-picks">
           ${featured.length ? featured.map(f => {
@@ -8900,7 +9042,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           <div class="q-kpi-cell"><span>历史年化</span><strong class="${signClass(m.annual_return_pct)}">${fmtQuantPct(m.annual_return_pct)}</strong></div>
           <div class="q-kpi-cell"><span>区间累计超额（较 510300）</span><strong class="${signClass(m.excess_return_pct)}">${excessHtml}</strong></div>
           <div class="q-kpi-cell"><span>最大回撤</span><strong class="${isFiniteQuantNum(m.max_drawdown_pct) ? 'down' : 'flat'}">${isFiniteQuantNum(m.max_drawdown_pct) ? '-' + fmtNum(m.max_drawdown_pct) + '%' : '—'}</strong></div>
-          <div class="q-kpi-cell"><span>夏普比率</span><strong>${fmtNum(m.sharpe_ratio, 2)}</strong></div>
+          <div class="q-kpi-cell"><span>夏普(性价比) ${termHelp('sharpe')}</span><strong>${fmtNum(m.sharpe_ratio, 2)}</strong></div>
         </div>
         <div class="q-signal-row" data-qstrat-sig-count="${allSigs.length}">
           <span>${sigTitle}</span>
@@ -8917,6 +9059,27 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       </div>
     `;
   };
+
+  const archivedBots = Array.isArray(quantData.archived_bots) ? quantData.archived_bots : [];
+  const archivedShelfHtml = archivedBots.length
+    ? `<details class="q-archived-shelf" id="q-archived-shelf">
+        <summary>已归档策略舱（${archivedBots.length}）· 保留历史记录，可随时恢复</summary>
+        <div class="q-archived-list">
+          ${archivedBots.map(ab => `
+            <div class="q-archived-row" data-qarchived-id="${ab.id}">
+              <div>
+                <b>${escapeHtml(ab.name)}</b>
+                <span class="board-tag">${escapeHtml(ab.pool_label)}</span>
+                <small class="flat">初始 ${fmtMoney(ab.initial_cash)} · 归档于 ${escapeHtml((ab.archived_at || '').slice(0, 16))}</small>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                ${ab.execution_version === 'open-v2' ? `<button type="button" class="v2-btn sm" data-qbot-unarchive="${ab.id}">恢复到列表</button>` : ''}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </details>`
+    : '';
 
   const coreStrategies = strategies.filter(st => st.shelf_tier !== 'research_control');
   const controlStrategies = strategies.filter(st => st.shelf_tier === 'research_control');
@@ -8957,7 +9120,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
             <div class="cs-preset-metrics">
               <span>年化 <strong class="${signClass(cs.annual_return_pct)}">${fmtQuantPct(cs.annual_return_pct)}</strong></span>
               <span>最大回撤 <strong class="down">${isFiniteQuantNum(cs.max_drawdown_pct) ? '-' + fmtNum(cs.max_drawdown_pct) + '%' : '—'}</strong></span>
-              <span>夏普 <strong>${fmtNum(cs.sharpe_ratio, 2)}</strong></span>
+              <span>夏普(性价比) ${termHelp('sharpe')} <strong>${fmtNum(cs.sharpe_ratio, 2)}</strong></span>
             </div>
             <div class="cs-preset-foot">
               <button type="button" class="v2-btn sm primary" data-cs-launch="${escapeHtml(pid)}" data-cs-confirm="0">一键启动双舱</button>
@@ -8982,7 +9145,9 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       <section class="quant-arena-grid">
         <div class="v2-card side-card">
           <h2><span>同场竞技 · 手动 vs 量化收益曲线</span>${commonRangeShort ? `<span class="board-tag">共同区间 ${escapeHtml(commonRangeShort)}</span>` : ''}</h2>
-          ${renderMultiCurveSvg(arena.dates, arena.series)}
+          ${arena.dates.length < 2
+            ? '<div style="padding:26px 14px;text-align:center;color:var(--text-sub);font-size:12.5px">刚新建策略舱，需积累至少 2 个共同交易日后绘制同场对比曲线（可先查看下方历史回测与当前模拟持仓）。</div>'
+            : renderMultiCurveSvg(arena.dates, arena.series)}
         </div>
         <div class="v2-card side-card">
           <h2><span>模拟账户区间排名</span>${commonRangeShort ? `<span class="board-tag">共同区间 ${escapeHtml(commonRangeShort)}</span>` : (arena.dates.length ? `<span class="board-tag">${escapeHtml(arena.dates[0])} 至 ${escapeHtml(arena.dates.at(-1))}</span>` : '')}</h2>
@@ -9003,6 +9168,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           <span style="font-size:12px;color:var(--text-sub);font-weight:500">盘后生成信号，按下一交易日可核实的开盘价模拟成交。待执行信号不计入成交或收益。</span>
         </h2>
         <div class="quant-bots-grid">${botsHtml}</div>
+        ${archivedShelfHtml}
       </section>
 
       <section class="v2-card side-card">
@@ -9128,7 +9294,24 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotDel), action: 'delete'});
         invalidateDataCache();
         if (seq !== navGeneration || redirectingToAuth) return;
-        showToast('策略舱已归档，保留历史订单和净值');
+        showToast('策略舱已归档，可在下方「已归档策略舱」随时恢复');
+        renderRoute(false);
+      } catch (err) {
+        if (seq !== navGeneration || redirectingToAuth) return;
+        showToast(displayError(err));
+        if (b.isConnected) b.disabled = false;
+      }
+    };
+  }
+
+  for (const b of screen.querySelectorAll('[data-qbot-unarchive]')) {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        const restored = await api('/api/v2/quant/bots/action', 'POST', {bot_id: Number(b.dataset.qbotUnarchive), action: 'unarchive'});
+        invalidateDataCache();
+        if (seq !== navGeneration || redirectingToAuth) return;
+        showToast(`已恢复策略舱「${restored.name || ''}」（当前为已暂停状态，可按需点恢复运行）`);
         renderRoute(false);
       } catch (err) {
         if (seq !== navGeneration || redirectingToAuth) return;
@@ -9224,7 +9407,8 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
             other.textContent = '一键启动双舱';
           }
           lb.dataset.csConfirm = '1';
-          lb.textContent = `确认建 2 舱（共 ${Math.round(csCapital / 10000)}万）`;
+          const halfWan = (csCapital / 20000).toFixed(1).replace(/\.0$/, '');
+          lb.textContent = `确认建 2 舱（底仓${halfWan}万+卫星${halfWan}万）`;
           return;
         }
         lb.disabled = true;
@@ -9249,6 +9433,15 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           }
         }
       };
+    }
+  }
+
+  const btParam = params && typeof params.get === 'function' ? params.get('bt') : null;
+  if (btParam) {
+    const btTarget = strategies.find(x => x.id === btParam && x.status !== 'unavailable' && x.available !== false && Boolean(x.metrics));
+    if (btTarget) {
+      window.history.replaceState(null, '', '#trade?tab=quant');
+      openQuantBacktestModal(btTarget, quantData.pools || [], refreshQuantInPlace, false, csDefaultCap);
     }
   }
 }
@@ -9426,6 +9619,7 @@ function openImportPositionsModal(onImported) {
       prevBox.innerHTML = `
         <strong>代码 ${col(res.mapping.code)} · 股数 ${col(res.mapping.quantity)} · 成本价 ${col(res.mapping.avg_cost)}</strong>
         <div>可用现金 ${fmtMoney(res.cash_before)} → ${fmtMoney(res.cash_after)}</div>
+        <div style="font-size:12px;color:var(--text-sub)">说明：导入持仓成本会同步计入账户期初投入基准，用于准确核算后续盈亏；留空现金时可用现金保持不变。</div>
         <div>清单市值 ${res.total_market_value === null ? '待估值' : fmtMoney(res.total_market_value)} · 保留 ${res.retained.length} 只 ${res.retained.map(escapeHtml).join('、')}</div>
         ${res.preview_token === null ? '<strong class="imp-warn">请修正以下问题后重新预览。</strong>' : ''}
         ${res.warnings.map(msg => `<div class="imp-warn">${escapeHtml(msg)}</div>`).join('')}
@@ -9470,16 +9664,58 @@ function openImportPositionsModal(onImported) {
 function renderStopLossExposureCardHtml(sle) {
   if (!sle || typeof sle !== 'object') return '';
   const items = Array.isArray(sle.items) ? sle.items : [];
+  const pendingItems = Array.isArray(sle.pending_items) ? sle.pending_items : [];
   const totalLossYuan = Number(sle.total_max_loss_yuan ?? 0);
   const totalLossPct = Number(sle.total_max_loss_pct ?? 0);
   const protectedCnt = Number(sle.conditional_protected_count ?? 0);
   const unprotectedCnt = Number(sle.unprotected_count ?? 0);
+  const pendingCnt = Number(sle.pending_buy_count ?? pendingItems.length);
+  const pendingLossYuan = Number(sle.pending_buy_max_loss_yuan ?? 0);
+  const pendingLossPct = Number(sle.pending_buy_max_loss_pct ?? 0);
+
+  const pendingBlockHtml = pendingItems.length ? `
+    <div class="sl-exposure-pending">
+      <div class="sl-exposure-total">
+        <span class="pill watch">在途买单预估 ${escapeHtml(pendingCnt)} 笔</span>
+        <span>若按挂单价成交并触发止损，预计最多亏损</span>
+        <strong class="down">${pendingLossYuan > 0 ? '-' + fmtMoney(pendingLossYuan) : fmtMoney(0)}</strong>
+        <small>约占总资产 <b>${fmtNum(pendingLossPct, 2)}%</b>（含双边税费）</small>
+      </div>
+      <div class="sl-exposure-list">
+        ${pendingItems.map(it => {
+          const code = String(it.code || '');
+          const digits = priceDigitsForCode(code);
+          const srcBadge = it.stop_source === 'bracket'
+            ? '<span class="pill bull">已挂联动止损</span>'
+            : '<span class="pill neutral">按参考止损 (-8%)</span>';
+          return `
+            <div class="sl-exposure-row">
+              <div class="sl-exposure-sym">
+                <a href="#watch?code=${encodeURIComponent(code)}">${escapeHtml(it.name || code)}</a>
+                <small>${escapeHtml(code)} · 挂买 ${escapeHtml(it.quantity)} 股</small>
+                ${srcBadge}
+              </div>
+              <div class="sl-exposure-px">
+                <span>挂单价 <b>${fmtNum(it.order_price, digits)}</b></span>
+                <span>止损 <b class="down">${fmtNum(it.stop_price, digits)}</b></span>
+              </div>
+              <div class="sl-exposure-loss">
+                <strong class="down">-${fmtMoney(it.max_loss_yuan || 0)}</strong>
+                <small>占资产 ${fmtNum(it.max_loss_pct || 0, 2)}%</small>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  ` : '';
 
   if (!items.length) {
     return `
       <section class="v2-card side-card sl-exposure-card" id="ana-sl-exposure" style="margin-bottom:14px">
-        <h2><span>持仓破位最大风险敞口</span><span class="board-tag">空仓</span></h2>
-        <div class="sl-exposure-empty">当前空仓，破位风险敞口 ¥0.00</div>
+        <h2><span>持仓破位最大风险敞口</span><span class="board-tag">${pendingItems.length ? `空仓 · 含 ${pendingCnt} 笔在途买单` : '空仓'}</span></h2>
+        <div class="sl-exposure-empty">当前空仓，破位风险敞口 ¥0.00${pendingItems.length ? '（收盘后挂单将在下一交易日开盘撮合，下方为成交后预估风险）' : ''}</div>
+        ${pendingBlockHtml}
       </section>
     `;
   }
@@ -9538,6 +9774,7 @@ function renderStopLossExposureCardHtml(sle) {
         </div>
       </div>
       <div class="sl-exposure-list">${rowsHtml}</div>
+      ${pendingBlockHtml}
     </section>
   `;
 }
@@ -9616,7 +9853,7 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
       xrayHtml = `
         <p class="xray-summary">${escapeHtml(vx.summary || '')}</p>
         <div class="exposure-list">${xrayRows}</div>
-        <div class="xray-foot">口径：按前 10 大持仓近 ${escapeHtml(vx.sample_days)} 个共同交易日收益率协方差拆解（欧拉风险贡献，合计 100%）。占比明显高于持仓比例的个股是账户主要波动源；负贡献（绿色）表示与其他持仓走势对冲。</div>
+        <div class="xray-foot">口径：按前 10 大持仓近 ${escapeHtml(vx.sample_days)} 个共同交易日的联动涨跌幅度拆解波动占比（合计 100%）。占比明显高于持仓比例的个股是账户主要波动源；负值（绿色）表示与其他持仓走势互补、能平抑波动。</div>
       `;
     } else if (vx.summary) {
       xrayTag = vx.status === 'degraded' ? '估值暂缺' : (vx.status === 'insufficient_history' ? '样本不足' : '风险透视');
@@ -9678,7 +9915,7 @@ function mountTradeAnalyticsDom(screen, seq, ana, params) {
       <div class="v2-card metric-tile">
         <span>保护条件覆盖全部股数的持仓</span>
         <strong>${pr.position_count ? `${escapeHtml(disc.fully_protected)}/${escapeHtml(pr.position_count)} 只` : '暂无持仓'}</strong>
-        <small>买入计划已写止损 ${disc.buy_plans ? `${escapeHtml(disc.plans_with_stop)}/${escapeHtml(disc.buy_plans)}` : '—'}</small>
+        <small title="统计本账户全部历史买入计划中已填写止损价的比例">历史买入计划含止损 ${disc.buy_plans ? `${escapeHtml(disc.plans_with_stop)}/${escapeHtml(disc.buy_plans)}` : '—'}</small>
         <details><summary>看保护数量和计划执行</summary>
           ${disc.protection.map(p => `<div>${escapeHtml(p.code)} · 已设 ${escapeHtml(p.configured_qty)} 股，扣除在途卖单后覆盖 ${escapeHtml(p.protected_qty)}/${escapeHtml(p.quantity)} 股，现可卖 ${escapeHtml(p.sellable_qty)} 股</div>`).join('')}
           <small>监控中的保护条件仍受可卖股数和成交条件限制。</small>
@@ -9942,7 +10179,11 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
       <div class="v2-card metric-tile">
         <span>总资产（初始 ${fmtNum(s.initial_cash / 10000, 0)} 万）</span>
         <strong>${fmtMoney(s.total_assets)}</strong>
-        <small>总仓位 ${fmtNum(s.position_ratio_pct, 1)}%</small>
+        <small>总仓位 ${fmtNum(s.position_ratio_pct, 1)}%${(() => {
+          const refCap = (typeof TodayBrief !== 'undefined' && TodayBrief.RefCapital) ? TodayBrief.RefCapital.get().capital : null;
+          if (!refCap || acc.positions.length || acc.orders.length || Math.abs(refCap - Number(s.initial_cash || 0)) < 1) return '';
+          return ` · <button type="button" class="link-inline-btn" id="quick-sync-ref-cap" data-sync-cap="${Math.round(refCap)}">改按 ${Math.round(refCap / 10000)}万 模拟</button>`;
+        })()}</small>
       </div>
       <div class="v2-card metric-tile">
         <span>累计总盈亏</span>
@@ -10081,6 +10322,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
           <div id="tt-plain-preview" class="plain-script-box" hidden></div>
           <div id="tt-session-hint"></div>
           <div id="tt-est-fee" style="font-size:12px;color:var(--text-sub)"></div>
+          <div id="tt-form-error" class="form-inline-error" role="alert" hidden></div>
           <button type="button" class="v2-btn ${initSide === 'buy' ? 'buy-btn' : 'sell-btn'}" id="tt-submit">
             ${initSide === 'buy' ? '提交买入委托' : '提交卖出委托'}
           </button>
@@ -10198,6 +10440,16 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
     cancelReset();
     resetBox.hidden = !resetBox.hidden;
   };
+  const quickSyncCapBtn = byId('quick-sync-ref-cap');
+  if (quickSyncCapBtn) {
+    quickSyncCapBtn.onclick = () => {
+      cancelReset();
+      resetBox.hidden = false;
+      resetForm.elements.initial_cash.value = quickSyncCapBtn.dataset.syncCap;
+      resetBox.scrollIntoView({behavior: 'smooth', block: 'center'});
+      resetForm.elements.initial_cash?.focus();
+    };
+  }
   if (params && params.get('open_reset') === '1' && resetBox) {
     resetBox.hidden = false;
     requestAnimationFrame(() => {
@@ -10240,6 +10492,9 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
         try {
           await api('/api/v2/account/reset', 'POST', {initial_cash, preview_token, confirm_reset: true});
           if (seq !== navGeneration) return;
+          if (typeof TodayBrief !== 'undefined' && TodayBrief.RefCapital) {
+            TodayBrief.RefCapital.set({capital: initial_cash});
+          }
           activeOrderDirty = false;
           showToast(`模拟账户已重置为 ${fmtMoney(initial_cash)}`);
           renderRoute(true);
@@ -10269,7 +10524,18 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
   const ttQty = byId('tt-qty');
   const ttQuoteBox = byId('tt-quote-box');
   const ttEst = byId('tt-est-fee');
+  const ttFormError = byId('tt-form-error');
   const ttSubmit = byId('tt-submit');
+  const setTicketError = msg => {
+    if (!ttFormError) return;
+    if (msg) {
+      ttFormError.textContent = msg;
+      ttFormError.hidden = false;
+    } else {
+      ttFormError.textContent = '';
+      ttFormError.hidden = true;
+    }
+  };
   const ttMaxHint = byId('tt-max-hint');
   const ttSidesWrap = byId('tt-sides-wrap');
   const ttNormalFields = byId('tt-normal-fields');
@@ -10525,12 +10791,21 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
   for (const mb of screen.querySelectorAll('#tt-mode-tabs button')) {
     mb.onclick = () => {
       activeOrderDirty = true;
+      setTicketError('');
       ticketMode = mb.dataset.tmode === 'cond' ? 'cond' : 'normal';
       for (const x of screen.querySelectorAll('#tt-mode-tabs button')) {
         x.classList.toggle('active', x === mb);
       }
-      if (ticketMode === 'cond' && activeQuote && activeQuote.price) {
-        seedCondDefaultsFromPrice(Number(activeQuote.price), priceDigitsForCode(activeQuote.code));
+      if (ticketMode === 'cond') {
+        const curCodeStr = normalizeCodeClient(activeQuote ? activeQuote.code : ttCode.value);
+        const curPos = acc.positions.find(p => normalizeCodeClient(p.code) === curCodeStr);
+        const curHeldQty = curPos ? Number(curPos.quantity || 0) : 0;
+        if (curHeldQty <= 0 && tcCtype && tcCtype.value !== 'breakout_buy') {
+          tcCtype.value = 'breakout_buy';
+        }
+        if (activeQuote && activeQuote.price) {
+          seedCondDefaultsFromPrice(Number(activeQuote.price), priceDigitsForCode(activeQuote.code));
+        }
       }
       updateEst();
     };
@@ -10538,6 +10813,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
   if (tcCtype) {
     tcCtype.onchange = () => {
       activeOrderDirty = true;
+      setTicketError('');
       if (activeQuote && activeQuote.price) {
         seedCondDefaultsFromPrice(Number(activeQuote.price), priceDigitsForCode(activeQuote.code));
       }
@@ -10546,8 +10822,8 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
   }
 
   const tradeForm = byId('trade-ticket-form');
-  tradeForm.addEventListener('input', () => { activeOrderDirty = true; });
-  tradeForm.addEventListener('change', () => { activeOrderDirty = true; });
+  tradeForm.addEventListener('input', () => { activeOrderDirty = true; setTicketError(''); });
+  tradeForm.addEventListener('change', () => { activeOrderDirty = true; setTicketError(''); });
   tradeForm.addEventListener('keydown', ev => {
     if (ev.key === 'Enter' && ev.target && ev.target.tagName === 'INPUT') {
       ev.preventDefault();
@@ -10694,31 +10970,73 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
 
   async function submitTradeTicket() {
     if (ttSubmit.disabled) return;
+    setTicketError('');
     const effSnapId = (linkedSnapshotId !== null && normalizeCodeClient(ttCode.value) === linkedSnapshotCode)
       ? linkedSnapshotId
       : null;
     if (ticketMode === 'cond') {
       const ct = tcCtype.value;
+      const codeTrim = ttCode.value.trim();
+      if (!codeTrim) {
+        const msg = '请先输入 6 位 A 股股票代码';
+        setTicketError(msg);
+        showToast(msg);
+        ttCode.focus();
+        return;
+      }
+      const normCodeCond = normalizeCodeClient(codeTrim);
+      const foundPosCond = acc.positions.find(p => normalizeCodeClient(p.code) === normCodeCond);
+      const heldQtyCond = foundPosCond ? Number(foundPosCond.quantity || 0) : 0;
+      if (ct !== 'breakout_buy' && heldQtyCond <= 0) {
+        const msg = '当前未持有该股，无法设置卖出止盈/止损条件单；请先买入持仓，或改选「突破压力位自动追买」';
+        setTicketError(msg);
+        showToast(msg);
+        tcCtype?.focus();
+        return;
+      }
       const qtyNum = Number(ttQty.value);
       if (!Number.isInteger(qtyNum) || qtyNum <= 0) {
-        showToast('请填写有效的正整数委托股数');
+        const msg = '请填写有效的正整数委托股数';
+        setTicketError(msg);
+        showToast(msg);
         ttQty.focus();
         return;
       }
       const body = {
-        code: ttCode.value.trim(),
+        code: codeTrim,
         quantity: qtyNum,
         order_price_mode: tcPmode.value,
       };
       if (effSnapId) body.source_snapshot_id = effSnapId;
       if (ct === 'oco') {
+        if (!(Number(tcTpPrice.value) > 0) || !(Number(tcSlPrice.value) > 0)) {
+          const msg = '请填写有效的止盈价和止损价';
+          setTicketError(msg);
+          showToast(msg);
+          (!(Number(tcTpPrice.value) > 0) ? tcTpPrice : tcSlPrice).focus();
+          return;
+        }
         body.oco_pair = true;
         body.take_profit_price = tcTpPrice.value;
         body.stop_loss_price = tcSlPrice.value;
       } else if (ct === 'trailing_stop') {
+        if (!(Number(tcTrailPct.value) >= 1 && Number(tcTrailPct.value) <= 35)) {
+          const msg = '最高点回撤触发比例需在 1%–35% 之间';
+          setTicketError(msg);
+          showToast(msg);
+          tcTrailPct.focus();
+          return;
+        }
         body.cond_type = 'trailing_stop';
         body.trail_pct = tcTrailPct.value;
       } else {
+        if (!(Number(tcTrigPrice.value) > 0)) {
+          const msg = '请填写有效的触发价格';
+          setTicketError(msg);
+          showToast(msg);
+          tcTrigPrice.focus();
+          return;
+        }
         body.cond_type = ct;
         body.trigger_price = tcTrigPrice.value;
       }
@@ -10732,7 +11050,9 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
         renderRoute(true);
       } catch (err) {
         if (seq !== navGeneration) return;
-        showToast(displayError(err));
+        const errMsg = displayError(err);
+        setTicketError(errMsg);
+        showToast(errMsg);
         if (ttSubmit.isConnected) ttSubmit.disabled = false;
       }
       return;
@@ -10750,6 +11070,7 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
       sellableQty: sellable,
     });
     if (!check.ok) {
+      setTicketError(check.message);
       showToast(check.message);
       if (check.field === 'code') ttCode.focus();
       else if (check.field === 'price') ttPrice.focus();
@@ -10779,7 +11100,9 @@ function mountTradeDom(screen, seq, acc, quoteInfo, params, orderFocus = null) {
       renderRoute(true);
     } catch (err) {
       if (seq !== navGeneration) return;
-      showToast(displayError(err));
+      const errMsg = displayError(err);
+      setTicketError(errMsg);
+      showToast(errMsg);
       if (ttSubmit.isConnected) ttSubmit.disabled = false;
     }
   }
@@ -10908,13 +11231,13 @@ function renderAlertSettingsCardHtml(alertCfg, alertLoadErr = null) {
               ${channels.map(ch => `<option value="${escapeHtml(ch.id)}"${ch.id === alertCfg.channel_type ? ' selected' : ''}>${escapeHtml(ch.label)}</option>`).join('')}
             </select>
           </label>
-          <label class="v2-field" style="justify-content:flex-end">
+          <div class="v2-field" style="align-content:end">
             <span>全局推送总开关</span>
             <label style="display:inline-flex;align-items:center;gap:7px;min-height:35px;font-size:13px;font-weight:680;cursor:pointer">
               <input type="checkbox" id="al-enabled" ${alertCfg.enabled ? 'checked' : ''} style="width:auto;min-height:auto">
               <span>启用后台盯盘与成交推送</span>
             </label>
-          </label>
+          </div>
         </div>
         <div class="llm-form-row-2">
           <label class="v2-field">
@@ -10970,7 +11293,7 @@ function renderRequestTimings() {
   }
   if (!records.length) return '';
   return `<details id="request-timings" class="v2-card side-card" style="grid-column:1 / -1">
-    <summary>最近请求耗时</summary>
+    <summary>最近请求耗时（技术诊断，普通用户可忽略）</summary>
     <p class="muted">本页已记录的成功请求，最新在前。差额可能来自网络、代理或未计时的环节。单位为毫秒，不含页面绘制。</p>
     <ol>${records.join('')}</ol>
   </details>`;
@@ -11058,6 +11381,15 @@ function mountSettingsDom(screen, seq, llmData, adminData, alertData = null, ale
     form.onsubmit = ev => ev.preventDefault();
     byId('al-save-btn').onclick = async () => {
       if (!form.reportValidity()) return;
+      const urlVal = byId('al-url').value.trim();
+      if (byId('al-enabled').checked && !urlVal && !latestAlert?.has_webhook) {
+        const msg = '开启后台推送前，请先填写 HTTPS Webhook 地址';
+        notice.textContent = msg;
+        notice.dataset.status = 'failed';
+        showToast(msg);
+        byId('al-url')?.focus();
+        return;
+      }
       setAlertBtnsDisabled(true);
       try {
         latestAlert = await api('/api/v2/alerts/settings', 'POST', collectAlertPayload());
@@ -11073,6 +11405,15 @@ function mountSettingsDom(screen, seq, llmData, adminData, alertData = null, ale
     };
     byId('al-test-btn').onclick = async () => {
       if (!form.reportValidity()) return;
+      const urlVal = byId('al-url').value.trim();
+      if (!urlVal && !latestAlert?.has_webhook) {
+        const msg = '请先填写 HTTPS Webhook 地址后再试发';
+        notice.textContent = msg;
+        notice.dataset.status = 'failed';
+        showToast(msg);
+        byId('al-url')?.focus();
+        return;
+      }
       setAlertBtnsDisabled(true);
       notice.textContent = '等待渠道回执…';
       delete notice.dataset.status;
@@ -11137,9 +11478,9 @@ function mountSettingsDom(screen, seq, llmData, adminData, alertData = null, ale
       screen.innerHTML = `
         <div class="settings-grid">
           <section class="v2-card side-card" style="grid-column:1 / -1">
-            <h2><span>AI 模型与配额空间</span><span class="pill bull">${escapeHtml(state.active_mode)}</span></h2>
-            ${quotaBlock}
-            <p style="margin:10px 0 0;color:var(--text-sub);font-size:12.5px">${escapeHtml(state.privacy_note)}</p>
+            <h2><span>智能投研与量化解读</span><span class="pill bull">已就绪</span></h2>
+            <p style="margin:6px 0 0;color:var(--text-sub);font-size:12.5px">个股深度诊断、盘后复盘与小白术语问答均已开箱可用，系统会自动结合本地量化模型与公开行情生成解读，无需额外配置。</p>
+            <p style="margin:8px 0 0;color:var(--text-sub);font-size:12.5px">${escapeHtml(state.privacy_note)}</p>
           </section>
           ${alertCardHtml}
           ${renderRequestTimings()}
@@ -11894,6 +12235,10 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
     link.classList.toggle('active', current);
     if (current) link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
+  }
+  const quickGoBtn = byId('quick-go');
+  if (quickGoBtn) {
+    quickGoBtn.classList.toggle('active', view === 'brief');
   }
 
   const screen = byId('screen');

@@ -7182,6 +7182,296 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 # 总资产 = 200000 现金 + 40000 + 100000 + 40000 持仓 = 380000
                 self.assertEqual(sl["total_max_loss_pct"], round(expected_total / 380_000.0 * 100.0, 2))
 
+    def test_novice_r3_pending_buy_exposure_and_cross_page_score_parity(self):
+        """第三轮小白验收回归：
+        1. 空仓但在途买单（含联动止损与 8% 参考止损）时，stop_loss_exposure 返回在途预估风险且不改变已成交空仓口径；
+        2. 同一标的在 today_brief、冷缓存直达 get_stock_workspace、get_daily_review、screen_pool(enrich_bars=True) 四处评分与止损完全一致。
+        """
+        import today_brief
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "r3_parity.sqlite3"
+            guanshi.initialize(db_path)
+            feed = FakeMarketFeed(datetime(2026, 12, 10, 15, 30, tzinfo=SHANGHAI), "2026-12-10")
+            # 补充足够多的行业股票以激活 V3 截面阿尔法混合，并声明 hs300_codes 验证冷缓存预热
+            base_q = dict(feed.quotes["sh.600036"])
+            extra_codes = []
+            for i in range(1, 16):
+                c = f"sh.6001{i:02d}"
+                px = round(10.0 + i * 1.3, 2)
+                feed.quotes[c] = dict(
+                    base_q,
+                    code=c,
+                    name=f"样本股{i}",
+                    industry="银行" if i <= 8 else "医药生物",
+                    price=px,
+                    open=round(px * 0.99, 2),
+                    high=round(px * 1.02, 2),
+                    low=round(px * 0.98, 2),
+                    prev_close=round(px * 0.99, 2),
+                    pe_dynamic=round(8.0 + i * 1.5, 2),
+                    pb=round(1.0 + i * 0.15, 2),
+                    roe=round(18.0 - i * 0.6, 2),
+                    turnover_rate=round(0.8 + i * 0.2, 2),
+                )
+                extra_codes.append(c)
+            feed.hs300_codes = list(feed.quotes.keys())
+
+            with guanshi.connect(db_path) as db:
+                workbench_v2.ensure_v2_schema(db, feed=feed)
+                # 1. 空仓 + 1 笔在途买单（带联动止损）+ 1 笔无联动止损在途买单（走真实 submit_order 盘后排队）
+                feed.quotes["sh.600036"] = dict(feed.quotes["sh.600036"], price=40.0, limit_up=44.0, limit_down=36.0)
+                feed.quotes["sh.600519"] = dict(feed.quotes["sh.600519"], price=1500.0, limit_up=1650.0, limit_down=1350.0)
+                r1 = workbench_v2.submit_order(
+                    db,
+                    dict(code="sh.600036", side="buy", order_type="limit", limit_price=40.0, quantity=1000, stop_loss_price=37.5),
+                    feed=feed,
+                )
+                r2 = workbench_v2.submit_order(
+                    db,
+                    dict(code="sh.600519", side="buy", order_type="limit", limit_price=1500.0, quantity=100),
+                    feed=feed,
+                )
+                self.assertEqual(r1["order"]["status"], "pending")
+                self.assertEqual(r2["order"]["status"], "pending")
+                ana = workbench_v2.get_trading_analytics(db, feed=feed)
+                sle = ana["stop_loss_exposure"]
+                self.assertEqual(sle["total_max_loss_yuan"], 0.0)
+                self.assertEqual(sle["pending_buy_count"], 2)
+                p_by_code = {it["code"]: it for it in sle["pending_items"]}
+                self.assertEqual(p_by_code["sh.600036"]["stop_source"], "bracket")
+                self.assertEqual(p_by_code["sh.600036"]["stop_price"], 37.5)
+                self.assertEqual(p_by_code["sh.600519"]["stop_source"], "reference_8pct")
+                self.assertGreater(sle["pending_buy_max_loss_yuan"], 0.0)
+
+                # 2. 冷缓存直达 #watch 与 #review，再对比 #brief 与 #screener(enrich_bars=True) 四处评分完全一致
+                workbench_v2.add_watchlist(db, "sh.600101", feed=feed)
+                with workbench_v2._SCORED_POOL_LOCK:
+                    workbench_v2._SCORED_POOL_CACHE.clear()
+                ws_cold = workbench_v2.inspect_stock_workspace(db, "sh.600101", mode="swing", feed=feed)
+                with workbench_v2._SCORED_POOL_LOCK:
+                    workbench_v2._SCORED_POOL_CACHE.clear()
+                rev_cold = workbench_v2.get_daily_review(db, mode="swing", feed=feed)
+                rev_item = next(it for it in rev_cold["checkup"] if it["code"] == "sh.600101")
+                scr_deep = workbench_v2.screen_pool(db, pool="hs300", mode="swing", q="sh.600101", enrich_bars=True, feed=feed)
+                scr_item = scr_deep["rows"][0]
+                brief = today_brief.build_today_brief(db, mode="swing", capital=500_000.0, feed=feed)
+                self.assertTrue(all(op["score_basis"] == "kline_deep" for op in brief["opportunities"]))
+
+                self.assertEqual(ws_cold["score"]["total_score"], scr_item["total_score"])
+                self.assertEqual(rev_item["total_score"], scr_item["total_score"])
+                self.assertEqual(rev_item["rating_label"], scr_item["rating_label"])
+                self.assertEqual(
+                    ws_cold["score"]["levels"]["stop_loss_price"],
+                    rev_item["levels"]["stop_loss_price"],
+                )
+                # 简报中出现的每一只机会股，其分数与止损价必须与个股详情页 100% 一致
+                for op in brief["opportunities"]:
+                    ws_op = workbench_v2.inspect_stock_workspace(db, op["code"], mode="swing", feed=feed)
+                    self.assertEqual(op["total_score"], ws_op["score"]["total_score"])
+                    self.assertEqual(op["rating_label"], ws_op["score"]["rating_label"])
+                    self.assertEqual(op["stop_loss_price"], round(float(ws_op["score"]["levels"]["stop_loss_price"]), 2))
+
+    def test_round5_beginner_ux_ai_fallback_and_unarchive(self) -> None:
+        """第五轮小白终审回归：blended verdict 同步、小白概念百科、配额耗尽静默本地降级与策略舱归档恢复。"""
+        # 1. blend_bar_score_with_alpha 必须同步更新 verdict 文本中的综合分与评级
+        base_score = {
+            "mode": "swing",
+            "mode_label": "短线波段(5-10日)",
+            "total_score": 75,
+            "rating": "pullback_watch",
+            "rating_label": "回踩低吸",
+            "rating_tone": "watch",
+            "dimensions": {"trend": 78, "volume": 72, "momentum": 74, "fundamental": 76},
+            "verdict": "短线波段(5-10日)综合评分 75 分（回踩低吸）：整体结构稳健。",
+            "levels": {"entry_low": 40.0, "entry_high": 41.0, "support_price": 40.0, "resistance_price": 44.0, "stop_loss_price": 38.5},
+        }
+        alpha_row = {
+            "alpha_blended": True,
+            "alpha_factors": {"fundamental": 94.0, "micro_crowd": 92.0, "on_in_mom": 90.0},
+            "alpha_percentile": 95.0,
+            "sector_percentile": 92.0,
+            "alpha_grade": "A",
+        }
+        blended = quant_v2.blend_bar_score_with_alpha(base_score, alpha_row)
+        self.assertGreater(blended["total_score"], 75)
+        self.assertEqual(blended["rating"], "strong_bull")
+        self.assertIn(f"{blended['total_score']} 分", blended["verdict"])
+        self.assertIn(blended["rating_label"], blended["verdict"])
+        self.assertIn("趋势与量价共振向上", blended["verdict"])
+        self.assertNotIn("观望回避", blended["verdict"])
+        self.assertNotIn("75 分", blended["verdict"])
+
+        # 多概念小白提问应同时覆盖全部命中概念（如回撤 + 夏普比率）
+        multi_ans = workbench_v2._answer_beginner_concept_question(
+            "什么是回撤和夏普比率？",
+            {"name": "招商银行", "code": "sh.600036", "price": 44.22, "roe": 12.93},
+            {"levels": {"stop_loss_price": 42.58, "support_price": 43.0, "resistance_price": 46.5}},
+        )
+        self.assertIsNotNone(multi_ans)
+        self.assertIn("最大回撤", multi_ans)
+        self.assertIn("夏普比率", multi_ans)
+
+        feed = FakeMarketFeed(
+            now_dt=datetime(2026, 3, 18, 16, 0, tzinfo=SHANGHAI),
+            trade_date="2026-03-18",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            import auth_service
+            import db_backend
+            from unittest import mock
+
+            db_path = Path(tmp) / "r5_ux.db"
+            guanshi.initialize(db_path)
+            with guanshi.connect(db_path) as db:
+                auth_service.ensure_auth_schema(db)
+                workbench_v2.ensure_v2_schema(db, feed=feed)
+                auth_service.ensure_admin_user(
+                    db, email="admin@r5.test", password="Password123!", display_name="管理员"
+                )
+                inv_codes, _ = auth_service.create_invite_codes(db, count=1, label="r5")
+                user = auth_service.register_user(
+                    db,
+                    email="novice@r5.test",
+                    display_name="小白用户",
+                    password="Password123!",
+                    invite_code=inv_codes[0]["code"],
+                )
+                # 模拟生产托管 AI 配额已用满 ($20/$20)
+                with db_backend.transaction(db):
+                    db.execute(
+                        "UPDATE auth_users SET ai_quota_usd=20.0, ai_spent_usd=20.0 WHERE id=?",
+                        (int(user["id"]),),
+                    )
+                fake_cfg = llm_provider.ProviderConfig(
+                    id="gemini_paid_test",
+                    label="Gemini Paid",
+                    type="gemini",
+                    model="gemini-2.5-pro",
+                    base_url="https://generativelanguage.googleapis.com",
+                    api_key="dummy-key",
+                )
+                fake_adapter = llm_provider.build_adapter(fake_cfg)
+
+                # 2. 外部托管模型激活且配额耗尽：
+                #    local_fallback=False 时保持原配额门禁（抛 QuotaExceededError -> HTTP 429）；
+                #    local_fallback=True 时跳过外部模型走本地量化/百科，且 ai_digest 与页面初次加载完全一致
+                with mock.patch.object(workbench_v2, "_active_llm_adapter", return_value=fake_adapter):
+                    ws_page = workbench_v2.inspect_stock_workspace(
+                        db, "sh.600519", mode="swing", user=user, feed=feed
+                    )
+                    rev_page = workbench_v2.get_daily_review(
+                        db, mode="swing", user=user, feed=feed
+                    )
+
+                    with self.assertRaises(auth_service.QuotaExceededError):
+                        live_http.dispatch(
+                            db,
+                            "POST",
+                            "/api/v2/ai/stock",
+                            {},
+                            {"code": "sh.600519", "mode": "swing"},
+                            user=user,
+                            feed=feed,
+                        )
+                    with self.assertRaises(auth_service.QuotaExceededError):
+                        live_http.dispatch(
+                            db,
+                            "POST",
+                            "/api/v2/ai/review",
+                            {},
+                            {"mode": "swing"},
+                            user=user,
+                            feed=feed,
+                        )
+
+                    stock_fb = live_http.dispatch(
+                        db,
+                        "POST",
+                        "/api/v2/ai/stock",
+                        {},
+                        {"code": "sh.600519", "mode": "swing", "local_fallback": True},
+                        user=user,
+                        feed=feed,
+                    )
+                    self.assertEqual(stock_fb["source"], "quant_rule")
+                    self.assertEqual(stock_fb["ai_digest"], ws_page["ai_digest"])
+                    self.assertIn("综合评分", stock_fb["content"])
+
+                    rev_fb = live_http.dispatch(
+                        db,
+                        "POST",
+                        "/api/v2/ai/review",
+                        {},
+                        {"mode": "swing", "local_fallback": True},
+                        user=user,
+                        feed=feed,
+                    )
+                    self.assertEqual(rev_fb["source"], "quant_rule")
+                    self.assertEqual(rev_fb["ai_digest"], rev_page["ai_digest"])
+                    self.assertTrue(bool(rev_fb["content"]))
+
+                    # 3. 小白概念问答（止损 / ROE）在本地降级模式下由「本地小白投研百科」精准解答
+                    chat_sl = live_http.dispatch(
+                        db,
+                        "POST",
+                        "/api/v2/ai/chat",
+                        {},
+                        {"code": "sh.600519", "mode": "swing", "question": "什么是止损？", "local_fallback": True},
+                        user=user,
+                        feed=feed,
+                    )
+                    self.assertEqual(chat_sl["source"], "quant_rule")
+                    self.assertIn("本地小白投研百科", chat_sl["tool_traces"])
+                    self.assertIn("止损", chat_sl["answer"])
+                    self.assertIn("贵州茅台", chat_sl["answer"])
+
+                    chat_roe = live_http.dispatch(
+                        db,
+                        "POST",
+                        "/api/v2/ai/chat",
+                        {},
+                        {"code": "sh.600519", "mode": "swing", "question": "ROE是什么意思怎么看？", "local_fallback": True},
+                        user=user,
+                        feed=feed,
+                    )
+                    self.assertIn("本地小白投研百科", chat_roe["tool_traces"])
+                    self.assertIn("净资产收益率", chat_roe["answer"])
+
+                # 4. 量化策略舱归档 -> archived_bots 可见 -> unarchive 恢复到列表（paused 状态）
+                import test_quant_auto as _tqa
+
+                qfeed = _tqa.QuantFakeFeed()
+                bot = quant_auto.create_bot(
+                    db,
+                    {
+                        "strategy_id": "multifactor_core",
+                        "pool": "hs300",
+                        "initial_cash": 500_000,
+                        "name": "测试归档恢复舱",
+                    },
+                    feed=qfeed,
+                )
+                bot_id = int(bot["id"])
+                quant_auto.delete_bot(db, bot_id, feed=qfeed)
+                ov_after_del = quant_auto.get_quant_overview(db, feed=qfeed)
+                self.assertFalse(any(b["id"] == bot_id for b in ov_after_del["bots"]))
+                self.assertTrue(any(ab["id"] == bot_id for ab in ov_after_del["archived_bots"]))
+
+                restored = live_http.dispatch(
+                    db,
+                    "POST",
+                    "/api/v2/quant/bots/action",
+                    {},
+                    {"bot_id": bot_id, "action": "unarchive"},
+                    feed=qfeed,
+                )
+                self.assertEqual(restored["id"], bot_id)
+                self.assertEqual(restored["status"], "paused")
+                ov_after_restore = quant_auto.get_quant_overview(db, feed=qfeed)
+                self.assertTrue(any(b["id"] == bot_id for b in ov_after_restore["bots"]))
+                self.assertFalse(any(ab["id"] == bot_id for ab in ov_after_restore["archived_bots"]))
+
 
 if __name__ == "__main__":
     unittest.main()

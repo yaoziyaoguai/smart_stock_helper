@@ -178,6 +178,7 @@ const PeriodicReview = (() => {
     const data = await api('/api/v2/simulation/review?period='+period);
     if (seq !== navGeneration || !await ActionCenter.sameSession(seq)) return;
     const money = value => value == null ? '待核对' : escapeHtml(fen(value))+' 元';
+    const nameByCode = new Map(data.fills.filter(f => f && f.code && f.name).map(f => [f.code, f.name]));
     summary = {owner:currentUser?.id, period};
     const periods = [['week','本周'],['month','本月']];
     screen.innerHTML = `<section id="sim-summary" class="v2-card ac-panel">
@@ -192,7 +193,7 @@ const PeriodicReview = (() => {
         <p>按成交日统计。已实现盈亏沿用卖单记录，不含未卖持仓的浮动盈亏。费用已计入，不再重复扣除。</p>
         ${data.fills.some(r=>r.estimated_day) ? '<p class="ac-warn">部分旧委托没有单独的成交日，按结算日或提交日推定，请展开逐笔核对。</p>' : ''}
         ${data.sales ? `<h3>哪些股票贡献了已实现盈亏</h3><dl class="ac-facts" id="sim-contributions">
-          ${data.contributions.map(row=>`<dt>${escapeHtml(row.code)} · 卖出 ${escapeHtml(row.sales)} 笔</dt><dd>${money(row.profit)}</dd>`).join('')}</dl>` : ''}
+          ${data.contributions.map(row=>{ const nm = nameByCode.get(row.code); return `<dt>${nm ? escapeHtml(nm) + ' ' : ''}${escapeHtml(row.code)} · 卖出 ${escapeHtml(row.sales)} 笔</dt><dd>${money(row.profit)}</dd>`; }).join('')}</dl>` : ''}
         <details><summary>查看逐笔原单与费用</summary>${data.fills.map(r=>`<div class="pr-item">
           <a href="#trade?tab=manual&order_id=${escapeHtml(r.id)}">${escapeHtml(r.day)}${r.estimated_day?'（推定）':''} · ${escapeHtml(r.name)} ${escapeHtml(r.code)} · ${r.side==='sell'?'卖出':'买入'} #${escapeHtml(r.id)}</a>
           <p>整单净现金 ${money(r.cash)} · 费用 ${money(r.fee)}${r.side==='sell'?' · 已实现盈亏 '+money(r.profit):''}</p></div>`).join('')}</details>`

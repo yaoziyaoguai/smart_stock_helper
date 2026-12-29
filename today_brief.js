@@ -238,7 +238,7 @@ const TodayBrief = (() => {
       minLot,
       minLotCost: oneLot.totalCost,
       affordable: false,
-      summaryText: `最低 ${minLot} 股约 ${fmtWan(oneLot.totalCost)}，超出单股预算或止损限额（1手破位约亏 ${fmtMoneyLocal(oneLot.loss)}）`,
+      summaryText: `最低 ${minLot} 股约 ${fmtWan(oneLot.totalCost)}，超出单股预算或止损限额（最低${minLot}股破位约亏 ${fmtMoneyLocal(oneLot.loss)}）`,
     };
   }
 
@@ -252,10 +252,11 @@ const TodayBrief = (() => {
       price: detail.price,
       stopLoss: levels?.stop_loss_price,
     });
+    const hasPresetMatch = CAPITAL_PRESETS.some(c => Math.abs(cfg.capital - c) < 1);
     const pills = CAPITAL_PRESETS.map(c => {
       const active = Math.abs(cfg.capital - c) < 1;
       return `<button type="button" class="ws-cap-pill${active ? ' active' : ''}" data-ws-cap="${c}" aria-pressed="${active}">${fmtWan(c)}</button>`;
-    }).join('');
+    }).join('') + (hasPresetMatch ? '' : `<span class="ws-cap-pill active" title="当前沿用今日简报自定义参考本金">${esc(fmtWan(cfg.capital))}</span>`);
     const resultHtml = sized.affordable
       ? `<span class="ws-result">参考 <b>${sized.qty} 股</b>（约 ${esc(fmtWan(sized.amount))} · ${sized.weightPct.toFixed(1)}%）· 破位约亏 <b class="down">${esc(fmtMoneyLocal(sized.maxLossYuan))}</b></span>`
       : `<span class="ws-result warn">⚠ ${esc(sized.summaryText)}</span>`;
@@ -302,8 +303,11 @@ const TodayBrief = (() => {
         stopLoss: item.stop_loss_price,
       });
       const alphaHtml = item.alpha_grade
-        ? `<span class="alpha-pill alpha-${esc(String(item.alpha_grade).toLowerCase())}">Alpha ${esc(item.alpha_grade)}${item.sector_percentile != null ? ` · 同业前 ${Math.max(1, Math.round(100 - Number(item.sector_percentile)))}%` : ''}</span>`
+        ? `<span class="alpha-pill alpha-${esc(String(item.alpha_grade).toLowerCase())}" title="把股票放回所属行业里比盈利、估值与量价质量：Alpha A=同业前20%优选，B=前50%，C/D=相对偏弱">Alpha ${esc(item.alpha_grade)}${item.sector_percentile != null ? ` · 同业前 ${Math.max(1, Math.round(100 - Number(item.sector_percentile)))}%` : ''}</span>`
         : '';
+      const basisTag = item.score_basis === 'kline_deep'
+        ? '<span class="board-tag" title="已结合近 160 日 K 线趋势、真实波幅止损与同业阿尔法综合评分，与个股详情页口径一致">K线深评</span>'
+        : '<span class="board-tag subtle" title="基于当前实时盘口与基本面快照快速评分">盘口快评</span>';
       const stopNote = item.stop_source === 'kline_atr' ? '日K支撑止损' : '比例参考止损';
       return `
         <article class="brief-opp-card" data-brief-code="${esc(item.code)}">
@@ -314,6 +318,7 @@ const TodayBrief = (() => {
             </div>
             <div class="brief-opp-badges">
               <span class="pill ${esc(item.rating_tone || 'neutral')}">${esc(item.total_score)}分 · ${esc(item.rating_label || '')}</span>
+              ${basisTag}
               ${alphaHtml}
             </div>
           </div>
@@ -405,7 +410,7 @@ const TodayBrief = (() => {
             <b>${esc(st.name || st.strategy_id)}</b>
             <small>${esc(st.reason || '')}</small>
           </div>
-          <a class="v2-btn sm" href="#trade?tab=quant">查看回测 →</a>
+          <a class="v2-btn sm" href="#trade?tab=quant&bt=${encodeURIComponent(st.strategy_id || '')}">查看回测 →</a>
         </div>
       `),
     ].join('');
@@ -545,6 +550,7 @@ const TodayBrief = (() => {
             null,
             sized.minLot,
             sized.qty >= sized.minLot ? sized.qty : sized.minLot,
+            () => { open(screen, seq).catch(() => {}); },
           );
         } else if (typeof location !== 'undefined') {
           location.hash = '#review';

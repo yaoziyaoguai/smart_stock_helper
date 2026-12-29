@@ -858,6 +858,103 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
         if (total_assets > 0.0 and sl_items)
         else 0.0
     )
+
+    # 在途买单（盘后排队/限价未成交）预估破位风险：独立字段呈现，不改变已成交持仓的风险统计口径。
+    pending_buy_rows = db.execute(
+        """
+        SELECT id, code, name, order_type, limit_price, quantity, frozen_cash
+        FROM v2_orders
+        WHERE side = 'buy' AND status = 'pending'
+        ORDER BY id DESC
+        """
+    ).fetchall()
+    waiting_stop_by_parent: dict[int, float] = {}
+    if pending_buy_rows:
+        for wco in db.execute(
+            """
+            SELECT parent_order_id, trigger_price
+            FROM v2_conditional_orders
+            WHERE status = 'waiting_parent'
+              AND parent_order_id IS NOT NULL
+              AND cond_type IN ('stop_loss', 'trailing_stop')
+            ORDER BY id DESC
+            """
+        ).fetchall():
+            pid = int(wco["parent_order_id"])
+            trig_v = wco["trigger_price"]
+            if pid not in waiting_stop_by_parent and trig_v is not None:
+                tf = float(trig_v)
+                if math.isfinite(tf) and tf > 0.0:
+                    waiting_stop_by_parent[pid] = tf
+
+    pending_quotes: dict[str, dict] = {}
+    pending_codes = sorted({str(r["code"]) for r in pending_buy_rows if r["limit_price"] is None})
+    if pending_codes:
+        try:
+            pending_quotes = feed.batch_quotes(pending_codes)
+        except market_feed.MarketDataError:
+            pending_quotes = {}
+
+    pending_sl_items: list[dict] = []
+    for po in pending_buy_rows:
+        qty = int(po["quantity"] or 0)
+        if qty <= 0:
+            continue
+        code = str(po["code"])
+        is_etf = market_feed.is_etf_code(code)
+        px_dec = 3 if is_etf else 2
+        est_px: float | None = None
+        if po["limit_price"] is not None:
+            lp = float(po["limit_price"])
+            if math.isfinite(lp) and lp > 0.0:
+                est_px = lp
+        if est_px is None:
+            pq = pending_quotes.get(code)
+            if pq and pq.get("price") is not None:
+                pf = float(pq["price"])
+                if math.isfinite(pf) and pf > 0.0:
+                    est_px = pf
+        if est_px is None and po["frozen_cash"] is not None:
+            fc = float(po["frozen_cash"])
+            if math.isfinite(fc) and fc > 0.0:
+                est_px = fc / qty
+        if est_px is None or est_px <= 0.0:
+            continue
+
+        pid = int(po["id"])
+        linked_stop = waiting_stop_by_parent.get(pid)
+        if linked_stop is not None and 0.0 < linked_stop < est_px:
+            eff_stop = round(linked_stop, px_dec)
+            stop_source = "bracket"
+        else:
+            eff_stop = round(est_px * 0.92, px_dec)
+            stop_source = "reference_8pct"
+
+        buy_fee = wb.calc_trade_fee(code, "buy", qty * est_px)
+        sell_fee = wb.calc_trade_fee(code, "sell", qty * eff_stop)
+        max_loss_yuan = round(max(0.0, (est_px - eff_stop) * qty) + buy_fee + sell_fee, 2)
+        max_loss_pct = round(max_loss_yuan / total_assets * 100.0, 2) if total_assets > 0.0 else 0.0
+        pending_sl_items.append(
+            {
+                "order_id": pid,
+                "code": code,
+                "name": str(po["name"] or code),
+                "quantity": qty,
+                "order_price": round(est_px, px_dec),
+                "stop_price": eff_stop,
+                "stop_source": stop_source,
+                "max_loss_yuan": max_loss_yuan,
+                "max_loss_pct": max_loss_pct,
+            }
+        )
+    pending_sl_items.sort(key=lambda x: (-x["max_loss_yuan"], x["code"]))
+    pending_buy_max_loss_yuan = round(math.fsum(it["max_loss_yuan"] for it in pending_sl_items), 2)
+    pending_buy_max_loss_pct = (
+        round(pending_buy_max_loss_yuan / total_assets * 100.0, 2)
+        if (total_assets > 0.0 and pending_sl_items)
+        else 0.0
+    )
+
     stop_loss_exposure = {
         "total_max_loss_yuan": total_max_loss_yuan,
         "total_max_loss_pct": total_max_loss_pct,
@@ -866,6 +963,10 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
         "conditional_protected_count": conditional_protected_count,
         "unprotected_count": unprotected_count,
         "items": sl_items,
+        "pending_buy_count": len(pending_sl_items),
+        "pending_buy_max_loss_yuan": pending_buy_max_loss_yuan,
+        "pending_buy_max_loss_pct": pending_buy_max_loss_pct,
+        "pending_items": pending_sl_items,
     }
 
     fully_protected = sum(p["protected_qty"] == p["quantity"] for p in positions)

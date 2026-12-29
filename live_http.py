@@ -633,12 +633,19 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             string_field(body, "code"),
             mode=str(body.get("mode") or "swing"),
             force=bool(body.get("force")),
+            local_fallback=bool(body.get("local_fallback")),
             user=user,
             feed=feed,
         )
     if path == "/api/v2/ai/review" and method == "POST":
-        return workbench_v2.generate_review_ai(db, mode=body.get("mode", "swing"),
-                                              force=bool(body.get("force")), user=user, feed=feed)
+        return workbench_v2.generate_review_ai(
+            db,
+            mode=body.get("mode", "swing"),
+            force=bool(body.get("force")),
+            local_fallback=bool(body.get("local_fallback")),
+            user=user,
+            feed=feed,
+        )
     if path == "/api/v2/ai/chat" and method == "POST":
         return workbench_v2.chat_stock_ai(db, body, user=user, feed=feed)
     if path == "/api/v2/quant/tonight" and method == "GET":
@@ -719,9 +726,11 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
                 return quant_auto.update_bot_status(db, raw_id, "active", feed=feed)
             if action == "delete":
                 return quant_auto.delete_bot(db, raw_id, feed=feed)
+            if action == "unarchive":
+                return quant_auto.unarchive_bot(db, raw_id, feed=feed)
         except KeyError as exc:
             raise app.NotFound(str(exc)) from exc
-        raise ValueError("action 仅支持 sync / rebalance / pause / resume / delete / restart / cancel_signals / sync_all")
+        raise ValueError("action 仅支持 sync / rebalance / pause / resume / delete / unarchive / restart / cancel_signals / sync_all")
     if path == "/api/v2/quant/copy-order/preview" and method == "POST":
         return quant_auto.preview_copy_signal_to_manual(
             db, body, feed=feed, owner=action_center.workspace(db, user)

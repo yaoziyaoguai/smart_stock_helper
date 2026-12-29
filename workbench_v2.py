@@ -5429,6 +5429,15 @@ def get_watchlist(
             bars = bars_by_code.get(code)
             if bars:
                 scored = quant_v2.score_stock_with_bars(q, bars, mode=mode)
+                alpha_row = _lookup_cached_pool_alpha(feed, code, mode)
+                if alpha_row is not None:
+                    scored = quant_v2.blend_bar_score_with_alpha(
+                        scored,
+                        alpha_row,
+                        mode=mode,
+                        is_st=bool(q.get("is_st")),
+                        tradable=bool(q.get("tradable", True)),
+                    )
                 bar_scored = True
             else:
                 scored = quant_v2.score_pool_item(q, mode=mode)
@@ -5486,7 +5495,12 @@ def get_watchlist(
                 g_abs = abs(float(plan_badge["gap_pct"]))
                 radar_tag = "接近计划价" if g_abs <= 0.35 else f"距计划{g_abs:.1f}%"
             radar_tone = "bull"
-        elif price is not None and levels is not None and float(levels["entry_low"]) <= float(price) <= float(levels["entry_high"]):
+        elif (
+            price is not None
+            and levels is not None
+            and (scored is None or scored.get("rating") != "avoid")
+            and float(levels["entry_low"]) <= float(price) <= float(levels["entry_high"])
+        ):
             radar_tag = "入低吸区"
             radar_tone = "bull"
 
@@ -6828,26 +6842,68 @@ def _pool_snapshot_token(
 
 
 def _lookup_cached_pool_alpha(feed, code: str, mode: str) -> dict | None:
-    """从同 feed 已缓存的多行业股票池评分中提取该股的 V3 截面阿尔法行，供个股工作台复用统一口径。"""
+    """从同 feed 已缓存的多行业股票池评分中提取该股的 V3 截面阿尔法行，供个股与复盘复用统一口径。"""
     try:
         feed_ref = weakref.ref(feed)
     except TypeError:
         return None
+
+    def _find_in_cache() -> tuple[dict | None, bool]:
+        has_hs300 = False
+        with _SCORED_POOL_LOCK:
+            for pool_k in ("hs300", "csi800", "zz500"):
+                hit = _SCORED_POOL_CACHE.get((feed_ref, pool_k, mode))
+                if hit is None:
+                    continue
+                if pool_k == "hs300":
+                    has_hs300 = True
+                search_pairs = hit[1]
+                for row, _ in search_pairs:
+                    if row.get("code") == code:
+                        if row.get("alpha_blended"):
+                            out = dict(row)
+                            if isinstance(row.get("alpha_factors"), dict):
+                                out["alpha_factors"] = dict(row["alpha_factors"])
+                            return out, True
+                        break
+        return None, has_hs300
+
+    found, has_hs300 = _find_in_cache()
+    if found is not None or has_hs300:
+        return found
+
+    # 仅在零外网阻塞风险时（实盘 feed 已有 pool:hs300 内存快照，或离线研究 feed 预载 hs300_codes）预热一次，
+    # 避免用户冷启动直达 #watch / #review 与先看 #brief / #screener 出现评分差。
+    can_warm_locally = (
+        (type(feed) is market_feed.MarketFeed and feed._cache.inspect("pool:hs300")[0] in ("fresh", "stale"))
+        or (type(feed) is not market_feed.MarketFeed and hasattr(feed, "hs300_codes"))
+    )
+    if not can_warm_locally:
+        return None
+    try:
+        snapshot = feed.pool_snapshot("hs300")
+    except (market_feed.MarketDataError, ValueError, KeyError, AttributeError):
+        return None
+    raw_items = [it for it in (snapshot or ()) if _usable_quote(it, allow_stale=True)]
+    if not raw_items:
+        return None
+    raw_by_code = {it["code"]: dict(it) for it in raw_items if it.get("code")}
+    if not raw_by_code:
+        return None
+    industries_in_pool = sorted({it["industry"] for it in raw_items if it.get("industry") not in (None, "", "—")})[:48]
+    scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode)
+    scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] or 0.0), x["code"]))
+    for row in scored:
+        row.update(bar_scored=False, above_ma20=None, event_risks=())
+    search_pairs = [(r, f"{r['code']} {r['name']} {r['industry']}".lower()) for r in scored]
+    token = _pool_snapshot_token(feed, raw_items, snapshot=snapshot)
+    key = (feed_ref, "hs300", mode)
     with _SCORED_POOL_LOCK:
-        for pool_k in ("hs300", "csi800", "zz500"):
-            hit = _SCORED_POOL_CACHE.get((feed_ref, pool_k, mode))
-            if hit is None:
-                continue
-            search_pairs = hit[1]
-            for row, _ in search_pairs:
-                if row.get("code") == code:
-                    if row.get("alpha_blended"):
-                        out = dict(row)
-                        if isinstance(row.get("alpha_factors"), dict):
-                            out["alpha_factors"] = dict(row["alpha_factors"])
-                        return out
-                    break
-    return None
+        if len(_SCORED_POOL_CACHE) >= 64 and key not in _SCORED_POOL_CACHE:
+            _SCORED_POOL_CACHE.clear()
+        _SCORED_POOL_CACHE[key] = (token, search_pairs, raw_by_code, industries_in_pool)
+    found, _ = _find_in_cache()
+    return found
 
 
 def _feed_method_sig(feed: object, attr: str) -> tuple:
@@ -7047,11 +7103,23 @@ def screen_pool(
     else:
         lbl = market_feed.POOL_DEFS[norm_pool]["label"]
 
+    expected_cnt = getattr(snapshot, 'expected', None)
+    is_sample_pool = bool(getattr(snapshot, 'sample', False))
+    pool_scope_note = None
+    if bcode is None and norm_pool != "watchlist":
+        if is_sample_pool or (not is_real_feed and hasattr(feed, "hs300_codes") and norm_pool in ("zz500", "csi800", "active")):
+            pool_scope_note = f"当前为本地研究样本池范围（共 {len(search_pairs)} 只），并非全市场成分股全集"
+        elif norm_pool == "active":
+            pool_scope_note = f"按当日成交活跃与领涨动量截取前 {len(search_pairs)} 只全 A 活跃股"
+        elif expected_cnt and len(search_pairs) < int(expected_cnt):
+            pool_scope_note = f"目标池常规约 {int(expected_cnt)} 只，当前有效行情返回 {len(search_pairs)} 只"
+
     info = dict(pool=norm_pool, board_code=bcode, pool_label=lbl, pools=pool_options,
                 sectors=sectors_list[:24], industries=list(industries_in_pool), mode=mode,
                 mode_label="短线波段(5-10日)" if mode == "swing" else "中线趋势(20-60日)",
                 total_count=len(search_pairs), risk_coverage=risk,
-                expected_count=getattr(snapshot, 'expected', None), sample_pool=getattr(snapshot, 'sample', False),
+                expected_count=expected_cnt, sample_pool=is_sample_pool,
+                pool_scope_note=pool_scope_note,
                 session=session, trade_date=latest_td or session["today"])
     scan = screener.Scan(info, rows, raw_by_code, deep=enrich_bars, above=above_ma20,
                          min_score=min_score, missing=missing_metrics)
@@ -8256,7 +8324,20 @@ def get_daily_review(
             if q is None or (q.get("trade_date") and q["trade_date"] != eff_trade_date):
                 missing_quote(code, "当日报价暂缺")
                 continue
-        scored = quant_v2.score_stock_with_bars(q, bars, mode=mode) if bars else quant_v2.score_pool_item(q, mode=mode)
+        if bars:
+            scored = quant_v2.score_stock_with_bars(q, bars, mode=mode)
+            if not is_historical_view:
+                alpha_row = _lookup_cached_pool_alpha(feed, code, mode)
+                if alpha_row is not None:
+                    scored = quant_v2.blend_bar_score_with_alpha(
+                        scored,
+                        alpha_row,
+                        mode=mode,
+                        is_st=bool(q.get("is_st")),
+                        tradable=bool(q.get("tradable", True)),
+                    )
+        else:
+            scored = quant_v2.score_pool_item(q, mode=mode)
         price = float(q["price"])
         pct = float(q["pct_change"]) if q["pct_change"] is not None else 0.0
         vr = float(q["volume_ratio"]) if q["volume_ratio"] is not None else 1.0
@@ -8316,6 +8397,11 @@ def get_daily_review(
                 "action_note": action_note,
                 "alert_level": alert_level,
                 "bar_scored": bool(bars),
+                **(
+                    {"alpha_grade": scored["alpha_grade"], "sector_percentile": scored.get("sector_percentile")}
+                    if scored.get("alpha_grade") is not None
+                    else {}
+                ),
             }
         )
 
@@ -13360,18 +13446,20 @@ def diagnose_stock_ai(
     *,
     mode: str = "swing",
     force: bool = False,
+    local_fallback: bool = False,
     user: dict | None = None,
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
     """结合实时盘口、复权 K 线指标、四维评分、公告解禁除权雷达与用户持仓，调用模型生成深度诊断并缓存。"""
     feed = feed or market_feed.default_feed()
     ensure_v2_schema(db, feed=feed)
-    adapter = _active_llm_adapter(db)
-    ws = inspect_stock_workspace(db, code, period='day', mode=mode, feed=feed, user=user, ai_model=_model_key(adapter),
+    configured_adapter = _active_llm_adapter(db)
+    adapter = None if local_fallback else configured_adapter
+    ws = inspect_stock_workspace(db, code, period='day', mode=mode, feed=feed, user=user, ai_model=_model_key(configured_adapter),
                                  persist_marks=False, _corp_reconciled=True, _skip_alert_eval=True)
     detail, score, facts = ws['detail'], ws['score'], ws['ai_facts']
     trade_date, cache_key = detail['trade_date'], ws['ai_digest']
-    if not force and ws['cached_ai'] is not None:
+    if not force and not local_fallback and ws['cached_ai'] is not None:
         res = dict(ws['cached_ai'], cached=True, code=detail['code'], mode=mode, ai_digest=cache_key, facts=facts)
         if user is not None:
             res['ai_quota'] = auth_service.get_user_ai_quota(db, int(user['id']))
@@ -13456,16 +13544,18 @@ def generate_review_ai(
     *,
     mode: str = "swing",
     force: bool = False,
+    local_fallback: bool = False,
     user: dict | None = None,
     feed: market_feed.MarketFeed | None = None,
 ) -> dict:
     """使用外部模型生成融合当日大盘温度、领涨主线与用户持仓/自选体检的个性化盘后复盘报告。"""
     feed = feed or market_feed.default_feed()
     ensure_v2_schema(db, feed=feed)
-    adapter = _active_llm_adapter(db)
-    rev = get_daily_review(db, feed=feed, user=user, mode=mode, ai_model=_model_key(adapter))
+    configured_adapter = _active_llm_adapter(db)
+    adapter = None if local_fallback else configured_adapter
+    rev = get_daily_review(db, feed=feed, user=user, mode=mode, ai_model=_model_key(configured_adapter))
     trade_date, cache_key = rev['trade_date'], rev['ai_digest']
-    if not force and rev['market_wrap_source'] == 'ai':
+    if not force and not local_fallback and rev['market_wrap_source'] == 'ai':
         res = dict(_read_ai_cache(db, cache_key, trade_date), cached=True, ai_digest=cache_key)
         if user is not None:
             res['ai_quota'] = auth_service.get_user_ai_quota(db, int(user['id']))
@@ -13884,6 +13974,128 @@ def _chat_evidence(facts: dict) -> str:
     return f"**本地核验** · {facts['code']} {at}：{price}（{status}）" + (f'\n{sources}' if sources else '')
 
 
+def _answer_beginner_concept_question(question: str, detail: dict, score: dict) -> str | None:
+    """回答纯小白关于常见炒股与量化名词的白话百科问题，并结合当前标的给出直观实例。"""
+    q = (question or "").strip()
+    if not q:
+        return None
+    ql = q.lower()
+    is_concept_ask = any(
+        w in q for w in ("什么是", "啥是", "啥意思", "什么意思", "怎么看", "怎么理解", "解释", "看不懂", "不懂", "什么叫", "有什么区别", "区别", "怎么算")
+    ) or (len(q) <= 14 and ("?" in q or "？" in q))
+    if not is_concept_ask:
+        return None
+
+    name = str(detail.get("name") or detail.get("code") or "当前标的")
+    price = detail.get("price")
+    lv = score.get("levels") if isinstance(score.get("levels"), dict) else {}
+    sl = lv.get("stop_loss_price")
+    sup = lv.get("support_price")
+    res = lv.get("resistance_price")
+    pe = detail.get("pe_dynamic")
+    roe = detail.get("roe")
+
+    entries: list[tuple[tuple[str, ...], str]] = [
+        (("止损",), (
+            "### 什么是「止损」？\n"
+            "- **大白话**：买入前先给自己画一条“底线价格”。一旦股价跌破这条线，说明看错方向了，果断卖出把亏损锁在小范围内，防止套牢越亏越多。\n"
+            + (f"- **以当前查看的 {name} 为例**：现价 {price} 元，系统测算的破位止损参考位是 **{sl} 元**；在「3 分钟今日简报」或看盘页的仓位试算条里，系统还会按你可接受的单笔最大亏损（如本金的 1.5%）反推出最多买多少股。" if (price is not None and sl is not None) else "")
+        )),
+        (("止盈",), (
+            "### 什么是「止盈」？\n"
+            "- **大白话**：股票涨到预期目标附近时，提前设好卖出线把账面盈利落袋为安，避免坐“过山车”又跌回成本价。\n"
+            + (f"- **以 {name} 为例**：当前上方压力/参考止盈区在 **{res} 元**附近，买入后可在模拟盘用「移动止盈」让盈利跟着股价上涨自动抬高保护线。" if res is not None else "")
+        )),
+        (("支撑", "压力"), (
+            "### 什么是「支撑位」和「压力位」？\n"
+            "- **支撑位**：历史上跌到这里常有买盘接住、容易止跌反弹的价格带，适合观察是否企稳低吸。\n"
+            "- **压力位**：历史上涨到这里容易遇抛压、涨不动的阻力区，靠近压力位一般不建议盲目追高。\n"
+            + (f"- **以 {name} 为例**：当前支撑参考 **{sup} 元**，上方压力参考 **{res} 元**，破位止损参考 **{sl} 元**。" if (sup is not None and res is not None) else "")
+        )),
+        (("t+1", "锁仓", "可卖"), (
+            "### 什么是 A 股「T+1 锁仓」？\n"
+            "- **大白话**：A 股规定今天（T 日）买入的股票，当天不能卖出，必须等到下一个交易日（T+1 日）才能卖出。\n"
+            "- 观市模拟盘严格按真实 A 股规则执行：当天买完会在持仓里标注「T+1 锁仓」，次日自动解锁变成「可卖股数」。"
+        )),
+        (("oco", "条件单", "双边"), (
+            "### 什么是「智能条件单 / OCO 双边止盈止损」？\n"
+            "- **条件单**：提前设好“触发价格”，平时不锁死资金或股数，等盘中真涨到或跌到那个价时系统才自动帮你报单。\n"
+            "- **OCO 双边单**：给手里的同一笔持仓同时挂「止盈」和「止损」两条线，哪边先触发并报单，另一边就自动撤销，上班不用盯盘也能守纪律。"
+        )),
+        (("回撤", "drawdown"), (
+            "### 什么是「最大回撤」？\n"
+            "- **大白话**：账户从历史最高点一路跌到最低点时，最惨跌掉了百分之多少。比如 50 万涨到 60 万后回落到 48 万，最大回撤就是 `-20%`。\n"
+            "- 挑策略不能只看收益，更要看最大回撤——回撤越小，普通人越拿得住。"
+        )),
+        (("夏普", "sharpe"), (
+            "### 什么是「夏普比率」？\n"
+            "- **大白话**：可以理解为「赚钱的性价比」——每承受 1 份波动换来的超额收益。\n"
+            "- 通常夏普大于 `1.0` 说明赚钱过程相对平稳；同样赚 20%，夏普高的策略坐过山车更少。"
+        )),
+        (("市盈率", "pe"), (
+            "### 什么是「PE（市盈率）」？\n"
+            "- **大白话**：假设公司每年赚的利润不变，按现在股价买下来大约需要多少年「回本」。PE 越低（且为正数）通常估值越便宜，亏损公司 PE 为负。\n"
+            + (f"- **以 {name} 为例**：当前动态 PE 为 **{pe}**；比较 PE 贵不贵要和同行业公司比（银行常在 5–8 倍，科技股常在 30 倍以上）。" if pe is not None else "")
+        )),
+        (("市净率", "pb"), (
+            "### 什么是「PB（市净率）」？\n"
+            "- **大白话**：股价相对每股净资产的倍数。PB 低于 1 称为“破净”，在银行、煤炭、基建等重资产行业里常用来衡量安全边际。"
+        )),
+        (("roe", "净资产收益率"), (
+            "### 什么是「ROE（净资产收益率）」？\n"
+            "- **大白话**：公司用股东的 100 块钱本钱，一年能赚回多少利润。长期稳定在 `12%–15%` 以上的公司通常赚钱能力更强。\n"
+            + (f"- **小贴士**：季报披露的 ROE 是年内累计值（如三季报是前 9 个月），量化评分会自动折算成年化口径与同行对比；{name} 当前披露 ROE 为 **{roe}%**。" if roe is not None else "")
+        )),
+        (("复权", "除权", "除息", "分红"), (
+            "### 什么是「除权 / 除息」和「前复权」？\n"
+            "- 公司分红或送转股当天，股价会按比例往下调（除权除息），但你的总资产并没缩水（现金分红进了余额或股数变多了）。\n"
+            "- **除权校准（前复权）K 线**把历史价格按最新股本对齐，这样看走势图就不会因为分红出现假暴跌缺口。"
+        )),
+        (("rsrs", "大盘温度", "温度"), (
+            "### 什么是「大盘温度」和「RSRS 趋势择时」？\n"
+            "- **大盘温度**：看今天全市场涨跌家数和赚钱效应（0°–100°），温度高适合进攻，温度低建议降仓防守。\n"
+            "- **RSRS**：量化策略用来衡量沪深 300 指数中期支撑与压力强弱的趋势温度计，偏强时顺势持仓，转弱时自动减仓避险。"
+        )),
+        (("alpha", "阿尔法"), (
+            "### 什么是「同业阿尔法分级（Alpha A/B/C/D）」？\n"
+            "- **大白话**：不拿银行和芯片硬比，而是把股票放回**同一个行业里横向打分**（综合估值性价比、盈利现金流质量与量价健康度）。\n"
+            "- **Alpha A** = 同业前 20% 优选，**B** = 前 50%，**C / D** = 在同行业中相对偏弱。"
+        )),
+        (("滑点", "印花税", "手续费", "佣金"), (
+            "### 什么是「手续费、印花税和滑点」？\n"
+            "- A 股买卖主要包含：券商佣金（买卖双边，最低 5 元）、过户费（极低）以及**印花税（仅卖出股票收 0.05%，ETF 免印花税）**。\n"
+            "- **滑点**：回测中预留的成交价偏差（如万分之五），模拟真实下单时买稍贵、卖稍便宜的摩擦成本，让历史回测更贴近现实。"
+        )),
+        (("回踩", "突破", "低吸"), (
+            "### 什么是「回踩低吸」和「放量突破」？\n"
+            "- **回踩低吸**：上涨趋势中的股票暂时小幅回调到支撑线附近、跌不动了再买，成本更安全、止损空间小。\n"
+            "- **放量突破**：股票带着明显放大的成交量冲过长期压力位，说明资金发力上攻，但追高需严守止损。"
+        )),
+        (("换手", "量比"), (
+            "### 什么是「换手率」和「量比」？\n"
+            "- **换手率**：今天成交的股数占流通总股本的比例，反映股票交投有多活跃（过高可能意味着短线过热分歧大）。\n"
+            "- **量比**：今天成交量相对过去 5 天平均成交量的倍数，大于 `1.5` 说明资金明显放量关注。"
+        )),
+        (("整手", "科创板", "200股", "100股"), (
+            "### 什么是「整手限制」与「科创板 200 股」？\n"
+            "- A 股主板和创业板买入必须是 **100 股的整数倍**（1 手 = 100 股）；**科创板（688 开头）**门槛更高，首次买入至少 **200 股**，超过 200 股可按 1 股递增。\n"
+            "- 所以像贵州茅台 1500 多元，买 1 手就需要 15 万多，小资金本金很容易超单票预算。"
+        )),
+        (("三本账", "跟单", "实盘"), (
+            "### 什么是「三本账隔离」？\n"
+            "- 观市把你的资金和记录严格分成三本独立账本：**① 手动模拟盘**（练手下单）、**② 自动量化舱**（策略独立自动跟跑）、**③ 实盘交割记账**（只导入核对你在券商真实完成的交易），三本账互不污染、不混算收益。"
+        )),
+    ]
+
+    matched: list[str] = []
+    for keywords, body in entries:
+        if any(k in ql for k in keywords):
+            matched.append(body)
+            if len(matched) >= 3:
+                break
+    return "\n\n".join(matched) if matched else None
+
+
 def chat_stock_ai(
     db,
     payload: dict,
@@ -13917,7 +14129,7 @@ def chat_stock_ai(
     plan_request = re.search(r'(?:生成|制定|创建|添加|新建|写|保存|落库)[^。！？\n]{0,20}计划', question)
     allow_plan = plan_request is not None and not re.search(
         r'不要|不许|不必|别|不用|无需|不能|禁止|取消|如何|怎么|备注|交割单|公告原文', question[:plan_request.end()])
-    adapter = _active_llm_adapter(db)
+    adapter = None if bool(payload.get("local_fallback")) else _active_llm_adapter(db)
     tool_traces: list[str] = []
     tool_payload_notes: list[str] = []
     created_plans: list[dict] = []
@@ -14086,7 +14298,7 @@ def chat_stock_ai(
             result["ai_quota"] = quota_info
         return result
 
-    # 未配置外部大模型时的增强型本地量化副驾（同样支持持仓诊断、多股对比、选股与计划卡生成！）
+    # 未配置外部大模型（或自动切换本地量化引擎）时的增强型本地副驾：支持小白概念百科、持仓诊断、多股对比、选股与计划卡生成
     q_low = question.lower()
     mentioned_codes: list[str] = []
     for m in _IMPORT_SYM_RE.finditer(question):
@@ -14098,9 +14310,13 @@ def chat_stock_ai(
         except ValueError:
             pass
 
+    concept_ans = _answer_beginner_concept_question(question, detail, score)
     if portfolio_requested:
         tool_traces.append('本地模拟组合分析')
         answer = _local_portfolio_answer(db, feed)
+    elif concept_ans is not None and not allow_plan and len(mentioned_codes) == 0:
+        tool_traces.append('本地小白投研百科')
+        answer = concept_ans
     elif len(mentioned_codes) >= 2 or ("对比" in question and len(mentioned_codes) == 1):
         cmp_list = mentioned_codes if len(mentioned_codes) >= 2 else [detail["code"], mentioned_codes[0]]
         c_data, trace = _execute_copilot_tool(db, 'compare_stocks', {'codes': cmp_list}, mode=mode, feed=feed,

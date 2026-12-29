@@ -216,10 +216,14 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       section.open = true;
       section.querySelector('summary').focus({preventScroll:true});
       section.scrollIntoView({block:'start'});
+      showToast('已展开交割单导入区：选择或粘贴券商 CSV，先预览差异再确认入账');
     } else if (byId('pr-alias')) {
       byId('pr-new').open = true;
       byId('pr-new').dataset.thenImport = 'yes';
+      const hint = byId('pr-new-step-hint');
+      if (hint) hint.hidden = false;
       byId('pr-alias').focus();
+      showToast('第 1 步：先填一个账本别名（如“招商证券”），建好后自动展开交割单上传');
     }
   }
 
@@ -255,7 +259,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
     return `<section id="pr-review" tabindex="-1">
       <h2>核对账户：${escapeHtml(result.account.alias)}</h2>
       ${result.balance_fen === null ? '' : `<p>本次核对余额 ${fen(result.balance_fen)} 元 · 未生成调整单</p>`}
-      <p>${Object.keys(classifications).map(k => `${classifications[k]} ${count(k)}`).join(' · ')} · 未匹配 ${result.unmatched} · 错误 ${result.errors.length}</p>
+      <p>${Object.keys(classifications).map(k => `${classifications[k]} ${count(k)}`).join(' · ')} · <span title="尚未与盘后计划卡关联核对的成交笔数，不影响本次正常入账">待关联计划 ${result.unmatched}</span> · 错误 ${result.errors.length}</p>
       <details><summary>列映射 · ${escapeHtml(result.parser_version)}</summary>${mapping}</details>
       ${result.errors.map(e => `<p class="pr-warning">${e.line === null ? '' : '第 '+e.line+' 行：'}${escapeHtml(e.reason)}</p>`).join('')}
       ${result.items.map(row => {
@@ -310,7 +314,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
         for (const encoding of ['UTF-8','GB18030']) {
           try {
             raw.value = new TextDecoder(encoding, {fatal:true}).decode(reader.result);
-            status.textContent = `已按 ${encoding} 解码，请核对文本`;
+            status.textContent = `已读取 ${selected.name}（${encoding}），请核对文本`;
             return;
           } catch (error) { if (!(error instanceof TypeError)) throw error; }
         }
@@ -416,7 +420,8 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
         <div class="pr-row"><h2>实盘交割记账</h2><div id="pr-switch"></div></div>
         <p>仅登记和核对你在券商独立完成的操作。与手动、自动模拟分账，不合并收益。 ${accounts.length ? '' : '<button type="button" class="v2-btn sm" data-start="receipt">看交割示例</button>'}</p>
         <details id="pr-new" ${accounts.length ? '' : 'open'}><summary>新建个人账户</summary>
-          <form class="pr-row"><input id="pr-alias" aria-label="账户别名" required maxlength="32" placeholder="仅填别名，不填账号"><button id="pr-add" class="v2-btn">新建</button></form></details>
+          <p id="pr-new-step-hint" style="margin:6px 0 8px;font-size:12px;color:var(--text-sub)" ${accounts.length ? 'hidden' : ''}>第 1 步：先给实盘账本起个别名（例如“招商证券”），点击「新建」后即可上传或粘贴交割单 CSV。</p>
+          <form class="pr-row" novalidate><input id="pr-alias" aria-label="账户别名" required maxlength="32" placeholder="仅填别名，不填账号"><button id="pr-add" class="v2-btn">新建</button></form></details>
         <div id="pr-receipt" hidden role="status"></div><div id="pr-error" hidden role="alert"></div>
       </section><div id="pr-body"></div></div>`;
     bindTradeModeBar(screen);
@@ -446,11 +451,19 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
     const create = newBox.querySelector('form');
     create.onsubmit = async event => {
       event.preventDefault();
+      const alias = byId('pr-alias').value.trim();
+      if (!alias) {
+        const msg = '请先填写账户别名（如“招商证券”），不要填写真实券商账号';
+        showError(new Error(msg));
+        if (typeof showToast === 'function') showToast(msg);
+        byId('pr-alias').focus();
+        return;
+      }
       const button = byId('pr-add');
       button.disabled = true;
       const token = revision;
       try {
-        const {account} = await api(base+'accounts','POST',{alias:byId('pr-alias').value.trim()});
+        const {account} = await api(base+'accounts','POST',{alias});
         if (!active(token) || !await ActionCenter.sameSession(seq)) return;
         accounts.push(account);
         create.reset();
