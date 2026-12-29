@@ -60,6 +60,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "name": "全天候自适应阿尔法",
         "category": "旗舰全天候",
         "category_tone": "bull",
+        "shelf_tier": "core",
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "顺势动量 + 低波价值攻守切换，浮盈超 12% 启动回撤锁利，大盘走弱自动降仓避险。",
@@ -77,6 +78,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "name": "RSRS 右偏修正择时",
         "category": "择时风控",
         "category_tone": "bull",
+        "shelf_tier": "research_control",
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "顺势大盘择时：行情走弱强制空仓避险，走强时轮动强势龙头。",
@@ -96,6 +98,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "name": "低波价值 · 估值与波动",
         "category": "防御稳健",
         "category_tone": "neutral",
+        "shelf_tier": "core",
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "比较低波动和低估值，历史盈利能力用 PB/PE 近似，未使用派息数据。",
@@ -113,6 +116,8 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "name": "稳健动量 · 回撤惩罚",
         "category": "趋势进攻",
         "category_tone": "bull",
+        "shelf_tier": "core",
+        "risk_warning": "历史收益高度依赖少数高弹性龙头，回撤偏大，建议控仓搭配",
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "顺势吃主升浪：以区间涨幅扣除最大回撤打分，自动剔除暴涨暴跌题材股。",
@@ -131,6 +136,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "name": "A 股短期超跌反转",
         "category": "震荡套利",
         "category_tone": "watch",
+        "shelf_tier": "research_control",
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "利用 A 股短期过度反应特征：排雷后专挑急跌缩量超卖标的低吸反弹。",
@@ -148,6 +154,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "name": "海龟 · 唐奇安通道突破",
         "category": "经典 CTA",
         "category_tone": "bull",
+        "shelf_tier": "research_control",
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "经典趋势突破法则：创 20 日新高放量进场，按波动大小控仓，跌破 10 日低点离场。",
@@ -165,6 +172,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "name": "多因子截面合成（机构均衡）",
         "category": "全天候多因子",
         "category_tone": "bull",
+        "shelf_tier": "core",
         "asset_class": "stock",
         "default_pool": "hs300",
         "tagline": "均衡综合估值、盈利质量、低波动与动量四维打分，持仓缓冲减少频繁调仓磨损。",
@@ -182,6 +190,7 @@ STRATEGY_SPECS: tuple[dict, ...] = (
         "name": "跨资产 ETF 动量轮动",
         "category": "大类资产防守",
         "category_tone": "neutral",
+        "shelf_tier": "core",
         "asset_class": "etf",
         "default_pool": "etf_core",
         "tagline": "宽基、红利、黄金与国债 ETF 强弱轮动，浮盈回撤自动锁利，空余仓位转国债避险（免印花税）。",
@@ -196,6 +205,36 @@ STRATEGY_SPECS: tuple[dict, ...] = (
     },
 )
 STRATEGY_BY_ID = {s["id"]: s for s in STRATEGY_SPECS}
+
+CORE_SATELLITE_PRESETS: tuple[dict, ...] = (
+    {
+        "id": "balanced_50_50",
+        "name": "核心卫星 50/50 均衡组合",
+        "short_name": "核心卫星均衡",
+        "tagline": "50% 跨资产 ETF 轮动底仓 + 50% 全天候自适应阿尔法卫星，攻守兼备并显著降低回撤。",
+        "core_strategy_id": "etf_rotation",
+        "satellite_strategy_id": "adaptive_alpha",
+        "core_weight": 0.5,
+        "satellite_weight": 0.5,
+        "default_pool": "hs300",
+        "small_capital_threshold": 250_000.0,
+        "small_capital_satellite_params": {"max_positions": 4, "single_cap_pct": 28.0},
+    },
+    {
+        "id": "defensive_50_50",
+        "name": "核心卫星 50/50 稳健防守组合",
+        "short_name": "核心卫星防守",
+        "tagline": "50% 跨资产 ETF 轮动底仓 + 50% 低波价值蓝筹卫星，严格控回撤、低换手穿越震荡。",
+        "core_strategy_id": "etf_rotation",
+        "satellite_strategy_id": "low_vol_value",
+        "core_weight": 0.5,
+        "satellite_weight": 0.5,
+        "default_pool": "hs300",
+        "small_capital_threshold": None,
+        "small_capital_satellite_params": None,
+    },
+)
+CORE_SATELLITE_BY_ID = {p["id"]: p for p in CORE_SATELLITE_PRESETS}
 
 STRATEGY_PLAIN_GUIDES: dict[str, dict[str, str]] = {
     "adaptive_alpha": {
@@ -258,6 +297,7 @@ _SHOWCASE_LOCK = threading.Lock()
 # 策略卡寿命可能超过原面板。只保留末日收盘摘要，不延长整张面板的生命周期。
 _CloseSummary = tuple[str, dict[str, tuple[float | None, bool, bool]]]
 _SHOWCASE_CACHE: dict[str, dict[str, tuple[float, dict, _CloseSummary | None]]] = {}
+_SHOWCASE_CURVES: dict[str, dict[str, tuple[float, tuple[tuple[str, float], ...]]]] = {}
 _SHOWCASE_INFLIGHT: dict[tuple[str, int], _PanelFlight] = {}
 _SHOWCASE_CACHE_MAX = 16
 _QUANT_EXEC = ThreadPoolExecutor(max_workers=12, thread_name_prefix="guanshi-quant")
@@ -602,8 +642,10 @@ def invalidate_quant_caches() -> None:
         _CACHE_EPOCH += 1
         _PANEL_CACHE.clear()
         _SHOWCASE_CACHE.clear()
+        _SHOWCASE_CURVES.clear()
     with _BACKTEST_LOCK:
         _BACKTEST_CACHE.clear()
+        _BACKTEST_DAILY_CURVES.clear()
 
 
 def _now_iso(feed: market_feed.MarketFeed | None = None) -> str:
@@ -1293,7 +1335,8 @@ def _stream_research_bundle_from_cursor(
                 and cl > 0.0
                 and vol_finite_ok
             )
-            st = r[13] == 1
+            # 场内 ETF 不存在 ST 风险警示制度，强制置 False 防止历史脏行误杀 ETF。
+            st = False if (market_feed.is_etf_code(code) or code in CORE_ETF_NAMES) else (r[13] == 1)
             amt = _clean_finite(r[15]) if (has_amount and len(r) > 15) else None
 
             s.open[idx] = op
@@ -1990,7 +2033,8 @@ def _build_panel_from_charts(
         snap_pe = _clean_finite(meta.get("pe_dynamic")) if dated else None
         snap_pb = _clean_finite(meta.get("pb")) if dated else None
         snap_turn = _clean_finite(meta.get("turnover_rate")) if dated else None
-        snap_st = bool(dated and meta.get("is_st", False))
+        is_etf_sym = market_feed.is_etf_code(code) or code in CORE_ETF_NAMES
+        snap_st = False if is_etf_sym else bool(dated and meta.get("is_st", False))
 
         prev_c: float | None = None
         for b in bars:
@@ -2026,7 +2070,7 @@ def _build_panel_from_charts(
             s.turnover[idx] = turn
             s.pe[idx] = pe_v
             s.pb[idx] = pb_v
-            s.is_st[idx] = bool(b["is_st"]) if "is_st" in b else (snap_st if is_latest else False)
+            s.is_st[idx] = False if is_etf_sym else (bool(b["is_st"]) if "is_st" in b else (snap_st if is_latest else False))
             facts = _chart_facts(dates[idx], b, (meta,) if (is_latest and usable_meta) else (), pe_v, pb_v)
             for key, value in facts.items():
                 getattr(s, key)[idx] = value
@@ -2730,6 +2774,7 @@ def _score_universe_at(
         )
         f_mom: dict[str, float] = {}
         f_lowvol: dict[str, float] = {}
+        f_crowd: dict[str, float] = {}
         f_val: dict[str, float] = {}
         f_qual: dict[str, float] = {}
         aa_meta: dict[str, tuple[_Series, float, float, float, float, float | None, float | None, float | None]] = {}
@@ -2751,7 +2796,24 @@ def _score_universe_at(
             if r20 is None or dd20 is None or ma20 is None or ma20 <= 0.0 or er20 is None:
                 continue
             turn20 = _series_avg_turnover(s, t, 20)
+            turn5 = _series_avg_turnover(s, t, 5)
             turn_eff = turn20 if (turn20 is not None and math.isfinite(turn20)) else 1.5
+            if (
+                turn5 is not None
+                and turn20 is not None
+                and math.isfinite(turn5)
+                and math.isfinite(turn20)
+                and turn5 > 0.0
+                and turn20 > 0.0
+            ):
+                crowd_raw = -(
+                    0.6 * max(0.0, math.log(max(turn5, 0.05) / max(turn20, 0.10)))
+                    + 0.4 * math.log(max(turn20, 0.10))
+                )
+                if not math.isfinite(crowd_raw):
+                    crowd_raw = 0.0
+            else:
+                crowd_raw = 0.0
             above_bonus = 0.03 if cl >= ma20 else -0.06
             bias_pen = max(0.0, cl / ma20 - 1.13) * 0.8
             mom_raw = (r20 - 0.85 * dd20 - 0.45 * vol20 + above_bonus - bias_pen) * (0.6 + 0.4 * er20)
@@ -2775,29 +2837,34 @@ def _score_universe_at(
                 f_qual[s.code] = qual_raw
                 f_mom[s.code] = mom_raw
                 f_lowvol[s.code] = lv_raw
+                f_crowd[s.code] = crowd_raw
                 aa_meta[s.code] = (s, vol20, r20, er20, dd20, atr14, pe, roe)
             else:
                 f_mom[s.code] = mom_raw
                 f_lowvol[s.code] = lv_raw
+                f_crowd[s.code] = crowd_raw
                 aa_meta[s.code] = (s, vol20, r20, er20, dd20, atr14, None, None)
 
         zm = _zscore_map(f_mom)
         zl = _zscore_map(f_lowvol)
+        zc = _zscore_map(f_crowd)
         zv = _zscore_map(f_val) if has_pit_val else {}
         zq = _zscore_map(f_qual) if has_pit_val else {}
         scored = []
         for code, (s, vol20, r20, er20, dd20, atr14, pe, roe) in aa_meta.items():
+            # 严格保持 +0.03 轻量拥挤度惩罚（lv_raw 已含 -0.30*log(turn20)，过高权重会破坏动量收益）。
+            crowd_adj = 0.03 * zc.get(code, 0.0)
             if has_pit_val and pe is not None and roe is not None:
                 if is_defensive:
-                    comp = 0.30 * zm[code] + 0.30 * zl[code] + 0.25 * zv[code] + 0.15 * zq[code]
+                    comp = 0.30 * zm[code] + 0.30 * zl[code] + 0.25 * zv[code] + 0.15 * zq[code] + crowd_adj
                 else:
-                    comp = 0.55 * zm[code] + 0.18 * zv[code] + 0.15 * zq[code] + 0.12 * zl[code]
+                    comp = 0.55 * zm[code] + 0.18 * zv[code] + 0.15 * zq[code] + 0.12 * zl[code] + crowd_adj
                 reason = f"自适应四维（20日{r20*100:+.1f}% · 效率{er20:.2f} · PE {pe:.1f} · ROE {roe:.1f}% · 日波{vol20*100:.1f}%）"
             else:
                 if is_defensive:
-                    comp = 0.45 * zm[code] + 0.55 * zl[code]
+                    comp = 0.45 * zm[code] + 0.55 * zl[code] + crowd_adj
                 else:
-                    comp = 0.70 * zm[code] + 0.30 * zl[code]
+                    comp = 0.70 * zm[code] + 0.30 * zl[code] + crowd_adj
                 reason = f"自适应价量（20日{r20*100:+.1f}% · 效率{er20:.2f} · 回撤{dd20*100:.1f}% · 日波{vol20*100:.1f}%）"
             scored.append(
                 {
@@ -3150,6 +3217,7 @@ def _downsample_curve(points: list[dict], max_points: int = 240) -> list[dict]:
 
 _BACKTEST_LOCK = threading.Lock()
 _BACKTEST_CACHE: dict[tuple, dict] = {}
+_BACKTEST_DAILY_CURVES: dict[tuple, tuple[tuple[str, float], ...]] = {}
 
 
 def _clone_backtest_result(bt: dict) -> dict:
@@ -3358,6 +3426,8 @@ def run_portfolio_backtest(
     _panel: _MarketPanel | None = None,
     _pit_panel: _MarketPanel | None = None,
     _close_summaries: dict[str, _CloseSummary] | None = None,
+    _full_curve: bool = False,
+    _daily_curves_out: dict[str, tuple[tuple[str, float], ...]] | None = None,
 ) -> dict:
     """T 日收盘冻结权重、次日开盘撮合。保留默认万五滑点，零滑点用于与自动模拟同口径核对。"""
     if type(slippage_bps) not in (float, int) or not 0 <= slippage_bps < 10_000:
@@ -3518,10 +3588,21 @@ def run_portfolio_backtest(
         eff_n_days,
         pit_panel.panel_seq if pit_panel is not None else None,
         tuple(action_key),
+        bool(_full_curve),
     )
     with _BACKTEST_LOCK:
         bt_hit = None if _study else _BACKTEST_CACHE.get(bt_cache_key)
+        bt_hit_curve = None if (_study or bt_hit is None) else _BACKTEST_DAILY_CURVES.get(bt_cache_key)
     if bt_hit is not None:
+        if _daily_curves_out is not None:
+            if bt_hit_curve is not None:
+                _daily_curves_out[strategy_id] = bt_hit_curve
+            else:
+                _daily_curves_out[strategy_id] = tuple(
+                    (str(pt["date"]), float(init_cash) * (1.0 + float(pt["strategy_return_pct"]) / 100.0))
+                    for pt in (bt_hit.get("equity_curve") or [])
+                    if pt.get("date") and _clean_finite(pt.get("strategy_return_pct")) is not None
+                )
         return _clone_backtest_result(bt_hit)
 
     if explicit_pit_mode:
@@ -3568,6 +3649,7 @@ def run_portfolio_backtest(
             break
 
     curve: list[dict] = []
+    daily_equity_pts: list[tuple[str, float]] = []
     daily_rets: list[float] = []
     trades: list[dict] = []
     latest_ranked: list[dict] = []
@@ -4062,6 +4144,8 @@ def run_portfolio_backtest(
                 "position_ratio_pct": round((mv / equity * 100.0) if equity > 0.0 else 0.0, 1),
             }
         )
+        if math.isfinite(equity):
+            daily_equity_pts.append((day, float(equity)))
 
         if _study:
             curve[-1]["equity_fen"] = round(equity * 100)
@@ -4401,7 +4485,7 @@ def run_portfolio_backtest(
         "signals_blocked": last_day_blocked,
         "regime": regime,
         "regime_note": regime_note,
-        "equity_curve": curve if _study else _downsample_curve(curve),
+        "equity_curve": curve if (_study or _full_curve) else _downsample_curve(curve),
         "recent_trades": list(reversed(trades[-40:])),
         "current_signals": current_signals,
     }
@@ -4442,12 +4526,17 @@ def run_portfolio_backtest(
             "total_fees": stress_bt["total_fees"],
             "return_drop_pct": round(bt_result["total_return_pct"] - stress_bt["total_return_pct"], 2),
         }
+    daily_eq_tuple = tuple(daily_equity_pts)
+    if _daily_curves_out is not None:
+        _daily_curves_out[strategy_id] = daily_eq_tuple
     with _BACKTEST_LOCK:
         if cache_epoch != _CACHE_EPOCH or _panel is not None:
             return bt_result
         if len(_BACKTEST_CACHE) >= 128 and bt_cache_key not in _BACKTEST_CACHE:
             _BACKTEST_CACHE.clear()
+            _BACKTEST_DAILY_CURVES.clear()
         _BACKTEST_CACHE[bt_cache_key] = _clone_backtest_result(bt_result)
+        _BACKTEST_DAILY_CURVES[bt_cache_key] = daily_eq_tuple
     return bt_result
 
 
@@ -4550,8 +4639,11 @@ def build_quant_recommendations(strategies: list[dict], *, reference_capital: fl
     spec_order = {spec["id"]: idx for idx, spec in enumerate(STRATEGY_SPECS)}
 
     # 2. 按当前大盘温度 + 风险收益比（夏普/卡玛/回撤控制）直推前 2 套主力策略
+    # 当存在主力上架策略（非 research_control）时，将研究对照组排除在主推精选之外
+    core_ready_cards = [c for c in ready_cards if c.get("shelf_tier", "core") != "research_control"]
+    recommend_pool = core_ready_cards if core_ready_cards else ready_cards
     scored: list[tuple[float, int, dict, float, float, float]] = []
-    for card in ready_cards:
+    for card in recommend_pool:
         sid = str(card["id"])
         w_score = weather_bonus_map[weather_code].get(sid, 0.0)
         m = card["metrics"]
@@ -4612,6 +4704,7 @@ def _showcase_card_ready(spec: dict, bt: dict) -> dict:
         "name": spec["name"],
         "category": spec["category"],
         "category_tone": spec["category_tone"],
+        "shelf_tier": spec.get("shelf_tier", "core"),
         "asset_class": spec["asset_class"],
         "default_pool": spec["default_pool"],
         "default_pool_label": POOL_LABELS[spec["default_pool"]],
@@ -4653,15 +4746,18 @@ def _showcase_card_ready(spec: dict, bt: dict) -> dict:
         },
         "current_signals": bt["current_signals"],
     }
+    if spec.get("risk_warning"):
+        card["risk_warning"] = spec["risk_warning"]
     return card
 
 
 def _showcase_card_unavailable(spec: dict, reason: str) -> dict:
-    return {
+    card = {
         "id": spec["id"],
         "name": spec["name"],
         "category": spec["category"],
         "category_tone": spec["category_tone"],
+        "shelf_tier": spec.get("shelf_tier", "core"),
         "asset_class": spec["asset_class"],
         "default_pool": spec["default_pool"],
         "default_pool_label": POOL_LABELS[spec["default_pool"]],
@@ -4675,11 +4771,15 @@ def _showcase_card_unavailable(spec: dict, reason: str) -> dict:
         "metrics": None,
         "current_signals": None,
     }
+    if spec.get("risk_warning"):
+        card["risk_warning"] = spec["risk_warning"]
+    return card
 
 
 def _clone_showcase_card(card: dict) -> dict:
-    return {
+    cloned = {
         **card,
+        "shelf_tier": card.get("shelf_tier", STRATEGY_BY_ID.get(str(card["id"]), {}).get("shelf_tier", "core")),
         "default_params": dict(card["default_params"]),
         "plain_guide": dict(card["plain_guide"]) if isinstance(card.get("plain_guide"), dict) else _plain_guide_for(str(card["id"])),
         "metrics": dict(card["metrics"]) if isinstance(card.get("metrics"), dict) else None,
@@ -4689,9 +4789,211 @@ def _clone_showcase_card(card: dict) -> dict:
             else None
         ),
     }
+    if "risk_warning" not in cloned:
+        spec_rw = STRATEGY_BY_ID.get(str(card["id"]), {}).get("risk_warning")
+        if spec_rw:
+            cloned["risk_warning"] = spec_rw
+    return cloned
 
 
-def _showcase_cache_store_locked(scope: str, cards: dict[str, dict], ttl: float = 1800.0, *, summaries=None) -> None:
+def build_core_satellite_overview(
+    db,
+    *,
+    reference_capital: float = 500_000.0,
+    strategies: list[dict] | None = None,
+    feed: market_feed.MarketFeed | None = None,
+) -> list[dict]:
+    """计算核心卫星 50/50 双仓组合在共同交易日交集上的精确合表日频绩效指标。"""
+    ref_cap = float(reference_capital)
+    if not math.isfinite(ref_cap) or ref_cap <= 0.0:
+        raise ValueError("参考本金须为正的有限数字")
+    feed = feed or market_feed.default_feed()
+    core_cash = round(ref_cap / 2.0, 2)
+    sat_cash = round(ref_cap - core_cash, 2)
+    strat_by_id = {str(c["id"]): c for c in (strategies or []) if isinstance(c, dict) and c.get("id")}
+    scope = _showcase_scope(db, feed)
+    now_m = time.monotonic()
+    with _SHOWCASE_LOCK:
+        cached_curves = {
+            sid: pts
+            for sid, (exp, pts) in _SHOWCASE_CURVES.get(scope, {}).items()
+            if exp > now_m and pts
+        }
+    sleeve_curves: dict[tuple, dict[str, float]] = {}
+    out: list[dict] = []
+
+    def _unavail_entry(preset: dict, sat_params: dict | None, reason: str) -> dict:
+        core_id = preset["core_strategy_id"]
+        sat_id = preset["satellite_strategy_id"]
+        return {
+            "preset_id": preset["id"],
+            "name": preset["name"],
+            "tagline": preset["tagline"],
+            "core_strategy_id": core_id,
+            "core_strategy_name": STRATEGY_BY_ID[core_id]["name"],
+            "satellite_strategy_id": sat_id,
+            "satellite_strategy_name": STRATEGY_BY_ID[sat_id]["name"],
+            "core_weight_pct": round(float(preset["core_weight"]) * 100.0, 1),
+            "satellite_weight_pct": round(float(preset["satellite_weight"]) * 100.0, 1),
+            "default_pool": preset["default_pool"],
+            "satellite_params_override": dict(sat_params) if sat_params else None,
+            "reference_capital": round(ref_cap, 2),
+            "core_cash": core_cash,
+            "satellite_cash": sat_cash,
+            "available": False,
+            "reason": reason or "组合回测暂不可用",
+            "period_start": None,
+            "period_end": None,
+            "trading_days": None,
+            "total_return_pct": None,
+            "annual_return_pct": None,
+            "max_drawdown_pct": None,
+            "sharpe_ratio": None,
+            "calmar_ratio": None,
+        }
+
+    for preset in CORE_SATELLITE_PRESETS:
+        core_id = preset["core_strategy_id"]
+        sat_id = preset["satellite_strategy_id"]
+        sat_pool = preset["default_pool"]
+        sat_params: dict | None = None
+        thresh = preset.get("small_capital_threshold")
+        if thresh is not None and ref_cap < float(thresh) and preset.get("small_capital_satellite_params"):
+            sat_params = dict(preset["small_capital_satellite_params"])
+
+        core_card = strat_by_id.get(core_id)
+        sat_card = strat_by_id.get(sat_id)
+        if core_card is not None and not core_card.get("available"):
+            out.append(_unavail_entry(preset, sat_params, str(core_card.get("unavailable_reason") or "底仓策略历史行情暂不可用")))
+            continue
+        if sat_card is not None and not sat_card.get("available"):
+            out.append(_unavail_entry(preset, sat_params, str(sat_card.get("unavailable_reason") or "卫星策略历史行情暂不可用")))
+            continue
+
+        core_key = (core_id, "etf_core", (), core_cash)
+        sat_key = (sat_id, sat_pool, tuple(sorted((sat_params or {}).items())), sat_cash)
+        try:
+            core_map = sleeve_curves.get(core_key)
+            if core_map is None:
+                if core_id in cached_curves:
+                    core_map = {d: eq for d, eq in cached_curves[core_id]}
+                else:
+                    tmp_core: dict[str, tuple[tuple[str, float], ...]] = {}
+                    core_bt = run_portfolio_backtest(
+                        db, core_id, pool="etf_core", initial_cash=core_cash, feed=feed,
+                        _full_curve=True, _daily_curves_out=tmp_core,
+                    )
+                    if core_id in tmp_core and tmp_core[core_id]:
+                        core_map = {d: eq for d, eq in tmp_core[core_id]}
+                    else:
+                        core_map = {
+                            str(pt["date"]): core_cash * (1.0 + float(pt["strategy_return_pct"]) / 100.0)
+                            for pt in (core_bt.get("equity_curve") or [])
+                            if pt.get("date") and _clean_finite(pt.get("strategy_return_pct")) is not None
+                        }
+                sleeve_curves[core_key] = core_map
+            sat_map = sleeve_curves.get(sat_key)
+            if sat_map is None:
+                if sat_params is None and sat_id in cached_curves:
+                    sat_map = {d: eq for d, eq in cached_curves[sat_id]}
+                else:
+                    tmp_sat: dict[str, tuple[tuple[str, float], ...]] = {}
+                    sat_bt = run_portfolio_backtest(
+                        db, sat_id, pool=sat_pool, params=sat_params, initial_cash=sat_cash, feed=feed,
+                        _full_curve=True, _daily_curves_out=tmp_sat,
+                    )
+                    if sat_id in tmp_sat and tmp_sat[sat_id]:
+                        sat_map = {d: eq for d, eq in tmp_sat[sat_id]}
+                    else:
+                        sat_map = {
+                            str(pt["date"]): sat_cash * (1.0 + float(pt["strategy_return_pct"]) / 100.0)
+                            for pt in (sat_bt.get("equity_curve") or [])
+                            if pt.get("date") and _clean_finite(pt.get("strategy_return_pct")) is not None
+                        }
+                sleeve_curves[sat_key] = sat_map
+        except (market_feed.MarketDataError, _ShortHistory, ValueError) as exc:
+            out.append(_unavail_entry(preset, sat_params, str(exc)))
+            continue
+
+        common_dates = sorted(core_map.keys() & sat_map.keys())
+        if len(common_dates) < 2:
+            out.append(_unavail_entry(preset, sat_params, "双仓共同历史交易日不足"))
+            continue
+        d0 = common_dates[0]
+        c0 = core_map[d0]
+        s0 = sat_map[d0]
+        if c0 <= 0.0 or s0 <= 0.0:
+            out.append(_unavail_entry(preset, sat_params, "双仓起始净值异常"))
+            continue
+
+        blended_eq = [core_cash * (core_map[d] / c0) + sat_cash * (sat_map[d] / s0) for d in common_dates]
+        base_eq = core_cash + sat_cash
+        peak = base_eq
+        max_dd = 0.0
+        daily_rets: list[float] = []
+        prev_eq = blended_eq[0]
+        for idx_e, eq_v in enumerate(blended_eq):
+            if eq_v > peak:
+                peak = eq_v
+            if peak > 0.0:
+                dd = (peak - eq_v) / peak
+                if dd > max_dd:
+                    max_dd = dd
+            if idx_e > 0 and prev_eq > 0.0:
+                daily_rets.append(eq_v / prev_eq - 1.0)
+            prev_eq = eq_v
+
+        total_ret = blended_eq[-1] / base_eq - 1.0
+        years = max(len(daily_rets), 1) / 242.0
+        annual_ret = ((1.0 + total_ret) ** (1.0 / years) - 1.0) if total_ret > -0.99 else -0.99
+        if len(daily_rets) >= 5:
+            mean_r = sum(daily_rets) / len(daily_rets)
+            std_r = math.sqrt(sum((r - mean_r) ** 2 for r in daily_rets) / (len(daily_rets) - 1))
+            rf_daily = 0.02 / 242.0
+            sharpe = ((mean_r - rf_daily) / std_r * math.sqrt(242.0)) if std_r > 1e-9 else 0.0
+        else:
+            sharpe = 0.0
+        calmar = (annual_ret / max_dd) if max_dd > 1e-4 else 0.0
+
+        out.append(
+            {
+                "preset_id": preset["id"],
+                "name": preset["name"],
+                "tagline": preset["tagline"],
+                "core_strategy_id": core_id,
+                "core_strategy_name": STRATEGY_BY_ID[core_id]["name"],
+                "satellite_strategy_id": sat_id,
+                "satellite_strategy_name": STRATEGY_BY_ID[sat_id]["name"],
+                "core_weight_pct": round(float(preset["core_weight"]) * 100.0, 1),
+                "satellite_weight_pct": round(float(preset["satellite_weight"]) * 100.0, 1),
+                "default_pool": sat_pool,
+                "satellite_params_override": dict(sat_params) if sat_params else None,
+                "reference_capital": round(ref_cap, 2),
+                "core_cash": core_cash,
+                "satellite_cash": sat_cash,
+                "available": True,
+                "reason": None,
+                "period_start": common_dates[0],
+                "period_end": common_dates[-1],
+                "trading_days": len(common_dates),
+                "total_return_pct": round(total_ret * 100.0, 2),
+                "annual_return_pct": round(annual_ret * 100.0, 2),
+                "max_drawdown_pct": round(max_dd * 100.0, 2),
+                "sharpe_ratio": round(sharpe, 2),
+                "calmar_ratio": round(calmar, 2),
+            }
+        )
+    return out
+
+
+def _showcase_cache_store_locked(
+    scope: str,
+    cards: dict[str, dict],
+    ttl: float = 1800.0,
+    *,
+    summaries=None,
+    curves: dict[str, tuple[tuple[str, float], ...]] | None = None,
+) -> None:
     if not cards:
         return
     now_m = time.monotonic()
@@ -4699,18 +5001,25 @@ def _showcase_cache_store_locked(scope: str, cards: dict[str, dict], ttl: float 
         bucket = _SHOWCASE_CACHE[sc]
         for sid in [k for k, (exp, _, _) in bucket.items() if now_m >= exp]:
             bucket.pop(sid, None)
+            if sc in _SHOWCASE_CURVES:
+                _SHOWCASE_CURVES[sc].pop(sid, None)
         if not bucket:
             _SHOWCASE_CACHE.pop(sc, None)
+            _SHOWCASE_CURVES.pop(sc, None)
     while len(_SHOWCASE_CACHE) >= _SHOWCASE_CACHE_MAX and scope not in _SHOWCASE_CACHE:
         oldest_sc = min(
             _SHOWCASE_CACHE.items(),
             key=lambda item: max((exp for exp, _, _ in item[1].values()), default=0.0),
         )[0]
         _SHOWCASE_CACHE.pop(oldest_sc, None)
+        _SHOWCASE_CURVES.pop(oldest_sc, None)
     bucket = _SHOWCASE_CACHE.setdefault(scope, {})
+    curve_bucket = _SHOWCASE_CURVES.setdefault(scope, {})
     exp = now_m + ttl
     for sid, card in cards.items():
         bucket[sid] = (exp, _clone_showcase_card(card), summaries.get(sid) if summaries else None)
+        if curves and sid in curves:
+            curve_bucket[sid] = (exp, curves[sid])
 
 
 def _showcase_scope(db, feed: market_feed.MarketFeed) -> str:
@@ -4748,6 +5057,7 @@ def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict
             # 不能用上次的核验结论发布推荐，让各来源重新独立取证。
             with _SHOWCASE_LOCK:
                 _SHOWCASE_CACHE.pop(scope, None)
+                _SHOWCASE_CURVES.pop(scope, None)
         else:
             if not panels or not _evict_stale_closes(feed, panels[0], quotes, LIVE_STOCK_CHART_LIMIT):
                 stale = _changed_summary_codes(summaries, quotes, stamp)
@@ -4775,6 +5085,7 @@ def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict
     computed = {}
     failures = {}
     computed_summaries = {}
+    computed_curves: dict[str, tuple[tuple[str, float], ...]] = {}
     try:
         for spec in STRATEGY_SPECS:
             sid = spec["id"]
@@ -4786,7 +5097,12 @@ def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict
             else:
                 try:
                     result = run_portfolio_backtest(
-                        db, sid, pool=spec["default_pool"], feed=feed, _close_summaries=computed_summaries,
+                        db,
+                        sid,
+                        pool=spec["default_pool"],
+                        feed=feed,
+                        _close_summaries=computed_summaries,
+                        _daily_curves_out=computed_curves,
                     )
                 except market_feed.MarketDataError as exc:
                     failures[source] = str(exc) or "上游历史行情暂不可用"
@@ -4798,7 +5114,9 @@ def _strategy_showcase_metrics(db, *, feed: market_feed.MarketFeed) -> list[dict
             cards.append(card)
         with _SHOWCASE_LOCK:
             if key[1] == _CACHE_EPOCH:
-                _showcase_cache_store_locked(scope, computed, summaries=computed_summaries)
+                _showcase_cache_store_locked(
+                    scope, computed, summaries=computed_summaries, curves=computed_curves
+                )
             flight.value = cards
     except BaseException as exc:
         flight.error = exc
@@ -5219,10 +5537,12 @@ def _invalidate_live_closes(feed, stale, limit, panel=None):
             parts = scope.rsplit(":", 4)
             if len(parts) == 5 and parts[1] == uid:
                 del _SHOWCASE_CACHE[scope]
+                _SHOWCASE_CURVES.pop(scope, None)
     with _BACKTEST_LOCK:
         for key in list(_BACKTEST_CACHE):
             if key[0] in stale_seqs:
                 del _BACKTEST_CACHE[key]
+                _BACKTEST_DAILY_CURVES.pop(key, None)
 
 
 def _confirmed_suspension(panel, code, q, day, stamp, *, cached_close=None):
@@ -5946,6 +6266,84 @@ def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None,
         bot = dict(db.execute('SELECT * FROM v2_quant_bots WHERE id=?', (bot_id,)).fetchone())
         _settle_close(db, bot, {}, signal_input, stamp)
     return get_bot_detail(db, bot_id, feed=feed)
+
+
+def launch_core_satellite_bots(db, payload: dict, *, feed: market_feed.MarketFeed | None = None) -> dict:
+    """原子创建核心卫星 50/50 双仓独立 open-v2 策略舱；任一腿失败全量回滚，绝不遗留半套策略舱。"""
+    feed = feed or market_feed.default_feed()
+    workbench_v2.ensure_v2_schema(db, feed=feed)
+    if not isinstance(payload, dict):
+        raise ValueError("组合启动参数须为 JSON 对象")
+    preset_id = str(payload.get("preset_id") or "").strip()
+    if preset_id not in CORE_SATELLITE_BY_ID:
+        raise ValueError(f"未知的核心卫星组合：{preset_id}")
+    preset = CORE_SATELLITE_BY_ID[preset_id]
+
+    raw_cash = payload.get("initial_cash")
+    if isinstance(raw_cash, bool) or not isinstance(raw_cash, (int, float)) or not math.isfinite(float(raw_cash)):
+        raise ValueError("组合总资金须为有效数字")
+    total_cash = round(float(raw_cash), 2)
+    if not (100_000.0 <= total_cash <= 100_000_000.0):
+        raise ValueError("核心卫星组合总资金须在 10 万元至 1 亿元之间")
+
+    pool = str(payload.get("pool") or preset["default_pool"]).strip()
+    if pool not in ("hs300", "zz500", "csi800"):
+        raise ValueError(f"核心卫星组合仅支持 hs300 / zz500 / csi800 标的池：{pool}")
+
+    existing_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+    if existing_cnt + 2 > MAX_BOTS_PER_USER:
+        raise ValueError(
+            f"核心卫星组合需同时创建 2 个自动策略舱，当前已有 {existing_cnt}/{MAX_BOTS_PER_USER} 个，请先删除不需要的策略"
+        )
+
+    core_cash = round(total_cash / 2.0, 2)
+    sat_cash = round(total_cash - core_cash, 2)
+    core_id = preset["core_strategy_id"]
+    sat_id = preset["satellite_strategy_id"]
+
+    sat_params: dict | None = None
+    thresh = preset.get("small_capital_threshold")
+    if thresh is not None and total_cash < float(thresh) and preset.get("small_capital_satellite_params"):
+        sat_params = dict(preset["small_capital_satellite_params"])
+    if isinstance(payload.get("satellite_params"), dict):
+        sat_params = {**(sat_params or {}), **payload["satellite_params"]}
+
+    raw_prefix = str(payload.get("name") or "").strip()
+    prefix = raw_prefix[:20] if raw_prefix else preset["short_name"]
+    core_payload = {
+        "strategy_id": core_id,
+        "pool": "etf_core",
+        "initial_cash": core_cash,
+        "name": f"{prefix}·底仓ETF",
+    }
+    sat_payload = {
+        "strategy_id": sat_id,
+        "pool": pool,
+        "initial_cash": sat_cash,
+        "name": f"{prefix}·卫星股票",
+    }
+    if sat_params is not None:
+        sat_payload["params"] = sat_params
+
+    with db_backend.transaction(db):
+        if db_backend.is_postgres_conn(db):
+            db.execute("SELECT id FROM v2_account WHERE id = 1 FOR UPDATE").fetchone()
+        active_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        if active_cnt + 2 > MAX_BOTS_PER_USER:
+            raise ValueError(
+                f"核心卫星组合需同时创建 2 个自动策略舱，当前已有 {active_cnt}/{MAX_BOTS_PER_USER} 个，请先删除不需要的策略"
+            )
+        core_bot = create_bot(db, core_payload, feed=feed)
+        sat_bot = create_bot(db, sat_payload, feed=feed)
+
+    return {
+        "preset_id": preset_id,
+        "name": preset["name"],
+        "total_cash": total_cash,
+        "core_cash": core_cash,
+        "satellite_cash": sat_cash,
+        "bots": [core_bot, sat_bot],
+    }
 
 
 def _lock_bot(db, bot_id: int) -> dict:
@@ -6983,6 +7381,9 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None, capita
     for card in strategies:
         card["plain_guide"] = _plain_guide_for(str(card["id"]))
     recommendations = build_quant_recommendations(strategies, reference_capital=ref_capital)
+    core_satellite = build_core_satellite_overview(
+        db, reference_capital=ref_capital, strategies=strategies, feed=feed
+    )
     index_closes = _index_closes(feed)
     bots = _read_bots(db, feed, index_closes)
 
@@ -7145,6 +7546,7 @@ def get_quant_overview(db, *, feed: market_feed.MarketFeed | None = None, capita
         "research_span": research_pool_spans.get("hs300"),
         "strategies": strategies,
         "recommendations": recommendations,
+        "core_satellite": core_satellite,
         "bots": bots,
         "arena": {
             "benchmark_code": SIMULATION_INDEX,

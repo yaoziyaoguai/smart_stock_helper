@@ -9,6 +9,11 @@ const Guide = (() => {
       ['#kline-stage', '把参考位放回图中', '日 K 图可以打开点位线。有字母标记时，点蜡烛查看当天的分红、财报或解禁事件。'],
       ['#open-palert-btn', '设提醒，或今天就看到这里', '核对股票代码，再选提醒方向和价格。保存后只发提醒，不占资金。想写观察条件，可以记明日计划。']
     ],
+    brief: [
+      ['#brief-traffic', '先看今日攻守红绿灯', '一眼判断今天偏暖可攻、震荡均衡还是偏冷防守，以及建议总仓位上限。'],
+      ['#brief-alerts', '核对持仓与计划警报', '有待处理风险优先处理，无警报即刻确认安全。'],
+      ['#brief-opps', '按本金算好手数与止损', '切换 20万/50万/100万 档位实时重算整手股数与含费止损预算。']
+    ],
     screener: [
       ['[data-sc-preset="quality"]', '先选股票池，再试一个预设', '可点「高ROE低估值」筛选，也可以保留现有条件。无结果时先放宽条件。'],
       ['.rating-filter-btn:not(.active), .rating-filter-btn', '按关注的信号缩小范围', '点强势或回踩类别查看入选理由。盘口快评只做筛选，K线深评会补充历史走势。'],
@@ -93,6 +98,7 @@ const Guide = (() => {
   const links = {watch:'#watch', screener:'#screener', review:'#review', quant:'#trade?tab=quant'};
   const flows = {
     watch: ['看市场温度','读评分与点位','设提醒或记计划'],
+    brief: ['看盘面红绿灯','核对持仓警报','按本金看手数'],
     screener: ['试预设筛选','按信号缩小范围','多股对比'],
     selection: ['填模拟本金','定截止日','比回撤与收益'],
     review: ['盘面综述','持仓与自选体检','制定与核验计划'],
@@ -125,7 +131,7 @@ const Guide = (() => {
     if (route === 'trade') return resolveTradeTab(params) === 'manual' ? 'trade' : resolveTradeTab(params);
     return route;
   }
-  const parent = view => ({actions:'review',periodic:'review',simulation:'review',analytics:'trade',personal:'trade',quant:'trade',selection:'screener'})[view] || view;
+  const parent = view => ({brief:'watch',actions:'review',periodic:'review',simulation:'review',analytics:'trade',personal:'trade',quant:'trade',selection:'screener'})[view] || view;
   function tabs(view) {
     const root = parent(view);
     const group = root === 'review' ? [['review','#review','盘后 3 步复盘'],['actions','#actions','今日待办'],['periodic','#periodic?source=simulation','周月总结']]

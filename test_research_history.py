@@ -26,9 +26,9 @@ def trading(start, end):
         d += timedelta(days=1)
 
 
-def quote(code, day):
+def quote(code, day, *, preclose="10"):
     return dict(code=code, date=day, open="10", high="11", low="9", close="10",
-                preclose="9.5", volume="1200", tradestatus="1", isST="0", adjustflag="3",
+                preclose=preclose, volume="1200", tradestatus="1", isST="0", adjustflag="3",
                 amount="12000", turn="0", peTTM="", pbMRQ="1.5")
 
 
@@ -47,8 +47,11 @@ class Vendor:
         self.calls.append((code, start_date, end_date))
         if code == self.fail:
             raise source.DataUnavailable("fixture: 行情中断")
-        return Result([quote(code, day) for day in trading(start_date, end_date)
-                       if not (code == B and day == THU)])
+        return Result([
+            quote(code, day, preclose=str(round(10.0 / 1.2, 6)) if day == FRI else "10")
+            for day in trading(start_date, end_date)
+            if not (code == B and day == THU)
+        ])
 
     def query_adjust_factor(self, code, start_date, end_date):
         return Result([dict(code=code, dividOperateDate=FRI, backAdjustFactor="1.2")]
@@ -277,13 +280,34 @@ class HistoryTests(unittest.TestCase):
                 self.assertNotEqual(old_rev, new_rev)
 
     def test_preclose_discontinuity_and_reconcile_recent_factors_record_revision_notes(self):
-        # 复现 P1-6：增量遇到前收断层时实时复核后复权因子并留痕；供应商修订历史因子后回查更新并刷新 revision。
-        base = h.build_research(self.path, THU, FRI)
-        ext = h.extend_research(self.path, MON)
+        # 复现 P1-6：增量遇到前收断层时实时复核后复权因子并留痕；供应商补发/修订历史因子后回查更新并刷新 revision。
+        # FRI 原始除权参考价为 10/1.35，初建时供应商漏发 FRI 复权因子，增量 MON 模拟前收断层 9.90 触发实时复核。
+        fri_pre = str(round(10.0 / 1.35, 6))
+        with (
+            patch.object(
+                self.vendor, "query_history_k_data_plus",
+                side_effect=lambda code, fields, start_date, end_date, frequency, adjustflag: Result([
+                    quote(code, day, preclose=fri_pre if day == FRI else "10")
+                    for day in trading(start_date, end_date)
+                    if not (code == B and day == THU)
+                ]),
+            ),
+            patch.object(self.vendor, "query_adjust_factor", return_value=Result([])),
+            patch.object(
+                self.vendor, "query_daily_history_k_AStock",
+                side_effect=lambda date: Result([
+                    quote(A, date, preclose="9.90"),
+                    quote(B, date, preclose="9.90"),
+                ]),
+            ),
+        ):
+            base = h.build_research(self.path, THU, FRI)
+            self.assertEqual(base["status"], "ready")
+            ext = h.extend_research(self.path, MON)
         with closing(h.open_research(self.path)) as db:
             cov = h.coverage(db)
             self.assertTrue(any(n["kind"] == "preclose_discontinuity_recheck" for n in cov["revision_notes"]))
-        # 模拟供应商事后将 FRI 的后复权因子由 1.2 修订为 1.35，reconcile_recent_factors 须留痕并刷新版本。
+        # 模拟供应商事后补发 FRI 的后复权因子 1.35（与原始除权参考价 10/1.35 一致），reconcile_recent_factors 须留痕并刷新版本。
         with patch.object(
             self.vendor, "query_adjust_factor",
             side_effect=lambda code, start_date, end_date: Result(
@@ -297,25 +321,28 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(any(n["kind"] == "factor_reconcile" and n["new_value"] == "1.35" for n in rec["revision_notes"]))
 
     def test_reconcile_recent_factors_updates_full_history_without_left_boundary_jump(self):
-        # 复现 P1-6：旧除权日（早于 lookback_days 窗口左边界）的因子被供应商上修 10% 时，须对该股全史重算，左边界绝不产生伪 +10% 单日收益。
+        # 复现 P1-6：旧除权日（早于 lookback_days 窗口左边界）的因子被供应商事后补发 1.32 时，须对该股全史重算，左边界绝不产生伪跳空。
         p = Path(self.tmp) / "reconcile_full.db"
         start_d, end_d = "2024-12-09", "2024-12-20"
         old_div_day = "2024-12-10"
-        factor_val = {"v": "1.2"}
+        factor_val = {"v": None}
 
         class FullHistVendor(Vendor):
             def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
                 rows = []
                 px = 10.0
+                prev_px = 10.0
                 for day in trading(start_date, end_date):
                     px = round(px * 1.00287, 4)
+                    pre = round(prev_px / 1.32, 6) if (code == A and day == old_div_day) else prev_px
                     q = quote(code, day)
-                    q.update(open=str(px), high=str(px), low=str(px), close=str(px), preclose=str(px))
+                    q.update(open=str(px), high=str(px), low=str(px), close=str(px), preclose=str(pre))
                     rows.append(q)
+                    prev_px = px
                 return Result(rows)
 
             def query_adjust_factor(self, code, start_date, end_date):
-                if code == A and start_date <= old_div_day <= end_date:
+                if code == A and factor_val["v"] is not None and start_date <= old_div_day <= end_date:
                     return Result([dict(code=code, dividOperateDate=old_div_day, backAdjustFactor=factor_val["v"])])
                 return Result([])
 
@@ -332,7 +359,7 @@ class HistoryTests(unittest.TestCase):
                 ).fetchall()
             ret_before = before_b[1][1] / before_b[0][1] - 1.0
 
-            # 供应商将远早于 lookback_days=2（窗口 12-19..12-20）的 12-10 复权因子上调 10%（1.2 -> 1.32）。
+            # 供应商补发远早于 lookback_days=2（窗口 12-19..12-20）的 12-10 复权因子 1.32（与当日除权参考价一致）。
             factor_val["v"] = "1.32"
             rec = h.reconcile_recent_factors(p, lookback_days=2)
             self.assertGreaterEqual(rec["updated"], 9)
@@ -1658,3 +1685,257 @@ class HistoryTests(unittest.TestCase):
                 "user_1", "v2_alert_logs",
                 before_count=0, source_count=2, after_count=1, allow_conflict_skip=True,
             )
+
+    def test_step_causal_factor_tightened_tolerance_jump_and_downward_drift(self):
+        """校验收紧后的 0.5% 容忍度与负向因子漂移拦截（覆盖 sz.302132 +462% 跳变与 sz.000002 -1.18% 漂移）。"""
+        # 1) 正常除权在 0.5% 容忍度内：直接沿用供应商因子
+        f_ok, sc_ok = h._step_causal_factor(1.0, 1.0, 1.050, 1.0, 10.0, 10.0 / 1.048)
+        self.assertAlmostEqual(f_ok, 1.050, places=6)
+        self.assertAlmostEqual(sc_ok, 1.0, places=6)
+
+        # 2) sz.302132 类 +462% 伪跳变（m_vendor=5.62 vs m_raw=1.01）：按因果原始比例修复并记录 scale
+        f_jump, sc_jump = h._step_causal_factor(1.0, 1.0, 5.62, 1.0, 10.1, 10.0)
+        self.assertAlmostEqual(f_jump, 1.01, places=6)
+        self.assertAlmostEqual(sc_jump, 1.01 / 5.62, places=6)
+
+        # 3) 超出 0.5% 的中等偏差（+1.0% 偏差，旧 0.50..2.00 规则会漏放）现在必须被因果修复
+        f_mid, _ = h._step_causal_factor(2.0, 2.0, 2.12, 1.0, 10.5, 10.0)  # m_vendor=1.06, m_raw=1.05
+        self.assertAlmostEqual(f_mid, 2.10, places=6)
+
+        # 4) sz.000002 类 -1.18% 负向漂移（m_vendor=0.9882 < 1 且 m_raw=1.0 >= 1）：拒绝负向步进
+        f_drift, sc_drift = h._step_causal_factor(2.0, 2.0, 2.0 * 0.9882, 1.0, 10.0, 10.0)
+        self.assertAlmostEqual(f_drift, 2.0, places=6)
+        self.assertAlmostEqual(sc_drift, 2.0 / (2.0 * 0.9882), places=6)
+
+        # 5) 微小 -0.2% 负向漂移（虽在 0.5% 幅度内，但 m_vendor < 0.999999 且 m_raw >= 0.999999）：同样必须拦截
+        f_tiny, _ = h._step_causal_factor(1.5, 1.5, 1.5 * 0.998, 1.0, 10.0, 10.0)
+        self.assertAlmostEqual(f_tiny, 1.5, places=6)
+
+        # 6) 真实缩股（m_raw=0.5 < 0.999999 且 m_vendor=0.5 与之匹配）：不得误伤
+        f_rev, sc_rev = h._step_causal_factor(1.0, 1.0, 0.5, 1.0, 5.0, 10.0)
+        self.assertAlmostEqual(f_rev, 0.5, places=6)
+        self.assertAlmostEqual(sc_rev, 1.0, places=6)
+
+        # 7) 端到端 _read_prices 验证：经历 +462% 跳变与 -1.18% 漂移后，后续正常除权仍按 scale 连续步进
+        days = ["2024-12-10", "2024-12-11", "2024-12-12", "2024-12-13"]
+
+        class DriftJumpApi:
+            def query_adjust_factor(self, code, start_date, end_date):
+                return Result([
+                    dict(code=code, dividOperateDate=days[1], backAdjustFactor="5.62"),
+                    dict(code=code, dividOperateDate=days[2], backAdjustFactor=str(round(5.62 * 0.9882, 6))),
+                    dict(code=code, dividOperateDate=days[3], backAdjustFactor=str(round(5.62 * 0.9882 * 1.05, 6))),
+                ])
+
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                return Result([
+                    quote(code, days[0], preclose="10"),
+                    quote(code, days[1], preclose="10"),  # m_raw=1.0, 拦截 5.62 跳变 -> 保持 1.0
+                    quote(code, days[2], preclose="10"),  # m_raw=1.0, 拦截 -1.18% 漂移 -> 保持 1.0
+                    quote(code, days[3], preclose=str(round(10.0 / 1.05, 6))),  # 正常 1.05 除权 -> 连续推至 1.05
+                ])
+
+        rows = list(h._read_prices(DriftJumpApi(), "sz.302132", days[0], days[-1], set(days)))
+        f_idx = h.COLUMNS.index("back_adjust_factor")
+        factors = [r[f_idx] for r in rows]
+        self.assertAlmostEqual(factors[0], 1.0, places=6)
+        self.assertAlmostEqual(factors[1], 1.0, places=6)
+        self.assertAlmostEqual(factors[2], 1.0, places=6)
+        self.assertAlmostEqual(factors[3], 1.05, places=5)
+
+    def test_etf_is_st_forced_zero_in_price_tuple_and_read_prices(self):
+        """场内 ETF 代码（CORE_ETF_CODES 及 sh.51/sh.56/sh.58/sz.15 前缀）强制 is_st=0，普通股票保留 is_st=1。"""
+        st_idx = h.COLUMNS.index("is_st")
+        etf_codes = (*h.CORE_ETF_CODES, "sh.512480", "sh.560050", "sh.588000", "sz.159949")
+        for code in etf_codes:
+            raw = dict(quote(code, THU), isST="1")
+            tup = h._price_tuple(raw, 1.0)
+            self.assertIs(type(tup[st_idx]), int)
+            self.assertEqual(tup[st_idx], 0, msg=f"{code} 的 is_st 必须强制为 0")
+
+        # 普通股票 ST 标志必须保留为 1
+        for stock_code in ("sh.600000", "sz.000001", "sz.300750", "sh.688981"):
+            raw = dict(quote(stock_code, THU), isST="1")
+            tup = h._price_tuple(raw, 1.0)
+            self.assertEqual(tup[st_idx], 1)
+
+        # 通过 _read_prices 端到端验证 ETF isST='1' 入库时也被强制清洗为 0
+        class DirtyEtfApi:
+            def query_adjust_factor(self, code, start_date, end_date):
+                return Result([])
+
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                return Result([dict(quote(code, THU), isST="1"), dict(quote(code, FRI), isST="1")])
+
+        rows = list(h._read_prices(DirtyEtfApi(), "sz.159915", THU, FRI, {THU, FRI}))
+        self.assertEqual([r[st_idx] for r in rows], [0, 0])
+
+    def test_enrich_research_upserts_core_etf_securities_when_absent(self):
+        """enrich_research(..., etfs=True) 须补齐缺失的 6 只 CORE_ETF_CODES 证券元信息，且不覆盖已有记录。"""
+        base = h.build_research(self.path, THU, FRI)
+        # 预置一只已有完整 ipo_date 的 ETF，验证 ON CONFLICT DO NOTHING 不会覆盖已有记录
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO securities(code,name,ipo_date,out_date,security_type,status) VALUES(?,?,?,?,?,?)",
+                ("sh.510300", "华泰柏瑞沪深300ETF", "2012-05-28", "", "5", "1"),
+            )
+            h._publish(db)
+
+        cov = h.enrich_research(self.path, etfs=True, industries=False, financials=False)
+        self.assertEqual(cov["core_etfs_ready"], 6)
+        with closing(h.open_research(self.path)) as db:
+            sec_map = {
+                r["code"]: (r["name"], r["ipo_date"], r["security_type"], r["status"])
+                for r in db.execute(
+                    f"SELECT code,name,ipo_date,security_type,status FROM securities WHERE code IN ({','.join('?' for _ in h.CORE_ETF_CODES)})",
+                    h.CORE_ETF_CODES,
+                )
+            }
+        self.assertEqual(set(sec_map.keys()), set(h.CORE_ETF_CODES))
+        # 已有记录保持原样
+        self.assertEqual(sec_map["sh.510300"], ("华泰柏瑞沪深300ETF", "2012-05-28", "5", "1"))
+        # 其余 5 只缺失 ETF 自动补齐 security_type='5', status='1' 与清晰简称
+        for code in h.CORE_ETF_CODES:
+            if code != "sh.510300":
+                self.assertEqual(sec_map[code], (h.CORE_ETF_NAMES[code], "", "5", "1"))
+
+        # 再次幂等运行不触发新请求且版本不变
+        self.vendor.calls.clear()
+        idem = h.enrich_research(self.path, etfs=True, industries=False, financials=False)
+        self.assertEqual(idem["revision"], cov["revision"])
+        self.assertEqual(self.vendor.calls, [])
+
+        # 若 bars 已齐但 securities 中核心 ETF 被清空，enrich_research(etfs=True) 仍能无网补齐 securities
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                f"DELETE FROM securities WHERE code IN ({','.join('?' for _ in h.CORE_ETF_CODES)})",
+                h.CORE_ETF_CODES,
+            )
+            h._publish(db)
+        with patch.object(source, "_session", side_effect=AssertionError("仅补 securities 不应登录 BaoStock")):
+            repaired = h.enrich_research(self.path, etfs=True, industries=False, financials=False)
+        self.assertEqual(repaired["core_etfs_ready"], 6)
+        with closing(h.open_research(self.path)) as db:
+            cnt = db.execute(
+                f"SELECT COUNT(*) FROM securities WHERE security_type='5' AND status='1' AND code IN ({','.join('?' for _ in h.CORE_ETF_CODES)})",
+                h.CORE_ETF_CODES,
+            ).fetchone()[0]
+        self.assertEqual(cnt, 6)
+
+class BaoStockGuardTests(unittest.TestCase):
+    def test_baostock_cooldown_10001011_fail_fast_and_persists_timestamp(self):
+        """BaoStock 返回 10001011 时须立即抛出 BaoStockCooldownError（非 DataUnavailable）、写入冷却文件并阻断后续会话。"""
+        import json
+        from unittest.mock import Mock
+
+        self.assertTrue(issubclass(source.BaoStockCooldownError, RuntimeError))
+        self.assertFalse(issubclass(source.BaoStockCooldownError, source.DataUnavailable))
+
+        def _err_10001011():
+            r = Result([])
+            r.error_code = "10001011"
+            r.error_msg = "IP blocked / rate limited"
+            return r
+
+        with tempfile.TemporaryDirectory() as tmp_home:
+            home_path = Path(tmp_home)
+            default_cd = home_path / ".guanshi" / "baostock-cooldown.json"
+            custom_cd = home_path / "custom-cooldown.json"
+
+            # 1) 查询命中 10001011：立即中止并持久化至默认 HOME 冷却文件
+            sdk = Mock()
+            sdk.login.return_value = Result([])
+            sdk.query_trade_dates.return_value = _err_10001011()
+            with (
+                patch.object(source.Path, "home", return_value=home_path),
+                patch.dict("sys.modules", baostock=sdk),
+            ):
+                with self.assertRaises(source.BaoStockCooldownError):
+                    with source._session() as api:
+                        api.query_trade_dates(start_date=THU, end_date=FRI)
+                self.assertTrue(default_cd.is_file())
+                saved = json.loads(default_cd.read_text(encoding="utf-8"))
+                self.assertEqual(saved["error_code"], "10001011")
+                self.assertGreater(saved["cooldown_until_epoch"], saved["triggered_at_epoch"])
+                sdk.login.assert_called_once_with()
+                sdk.logout.assert_called_once_with()
+
+                # 2) 冷却期内再次进入 _session() 必须直接 fail-fast，不再调用 bs.login()
+                sdk.login.reset_mock()
+                with self.assertRaises(source.BaoStockCooldownError):
+                    with source._session():
+                        self.fail("冷却期内不应进入会话体")
+                sdk.login.assert_not_called()
+
+                # 3) 冷却过期后或 clear_cooldown 后恢复正常
+                self.assertIsNone(source.get_cooldown_state(now=saved["cooldown_until_epoch"] + 1.0))
+                source.clear_cooldown()
+                self.assertFalse(default_cd.exists())
+
+                # 4) 支持自定义 cooldown_path，且 login 返回 10001011 同样触发 fail-fast
+                sdk.login.return_value = _err_10001011()
+                with self.assertRaises(source.BaoStockCooldownError):
+                    with source._session(cooldown_path=custom_cd, cooldown_seconds=60.0):
+                        pass
+                self.assertTrue(custom_cd.is_file())
+                self.assertFalse(default_cd.exists())
+
+    def test_baostock_serial_query_pacer_mock_zero_delay_and_real_module_default(self):
+        """Mock 环境下串行节流器默认 0.0 秒零延迟；真实 baostock 模块默认 0.42 秒，并支持显式间隔控制。"""
+        import types
+        from unittest.mock import Mock
+
+        # 1) Mock / 无 __file__ 桩模块 -> 默认 0.0 秒
+        sdk_mock = Mock()
+        sdk_mock.login.return_value = Result([])
+        sdk_mock.query_trade_dates.return_value = Result([])
+        self.assertEqual(source._resolve_min_interval(sdk_mock), 0.0)
+        fake_no_file = types.ModuleType("baostock")
+        self.assertEqual(source._resolve_min_interval(fake_no_file), 0.0)
+
+        # 2) 含 __file__ 的真实 baostock 模块 -> 默认 0.42 秒
+        real_like = types.ModuleType("baostock")
+        real_like.__file__ = "/opt/venv/lib/python3.12/site-packages/baostock/__init__.py"
+        self.assertAlmostEqual(source._resolve_min_interval(real_like), 0.42, places=6)
+
+        # 3) _session() 在 Mock 下保持零延迟且不调用 time.sleep
+        with (
+            tempfile.TemporaryDirectory() as tmp_home,
+            patch.object(source.Path, "home", return_value=Path(tmp_home)),
+            patch.dict("sys.modules", baostock=sdk_mock),
+            patch.object(source.time, "sleep") as sleep_mock,
+        ):
+            with source._session() as api:
+                self.assertEqual(api.min_interval_sec, 0.0)
+                api.query_trade_dates(start_date=THU, end_date=FRI)
+                api.query_trade_dates(start_date=THU, end_date=FRI)
+            sleep_mock.assert_not_called()
+
+        # 4) 显式 min_interval_sec=0.5 精确控制串行查询间隔
+        now_box = [100.0]
+        sleeps: list[float] = []
+
+        def fake_clock():
+            return now_box[0]
+
+        def fake_sleep(sec):
+            sleeps.append(round(sec, 6))
+            now_box[0] += sec
+
+        paced = source._PacedBaoStock(
+            sdk_mock,
+            min_interval_sec=0.5,
+            clock=fake_clock,
+            sleeper=fake_sleep,
+        )
+        paced.query_trade_dates(start_date=THU, end_date=FRI)  # 首次查询不等待
+        now_box[0] += 0.2  # 经过 0.2s -> 需补睡 0.3s
+        paced.query_trade_dates(start_date=THU, end_date=FRI)
+        now_box[0] += 0.8  # 经过 0.8s >= 0.5s -> 无需等待
+        paced.query_trade_dates(start_date=THU, end_date=FRI)
+        self.assertEqual(sleeps, [0.3])
+
+        # 5) 非法参数校验
+        for bad in (-0.1, True, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                source._resolve_min_interval(sdk_mock, bad)

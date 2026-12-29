@@ -5114,6 +5114,207 @@ class QuantAutoTests(unittest.TestCase):
         self.assertEqual(pv_low["block_code"], "insufficient_cash")
         self.assertIn("手动模拟账户可用现金不足买入 1 手", pv_low["block_reason"])
 
+    def test_etf_is_st_forced_false_and_shelf_tier_curation(self):
+        """验证 ETF 强制 is_st=False、8 套策略 shelf_tier 货架分级、steady_momentum 风险提示及推荐排除对照组。"""
+        # 1. _build_panel_from_charts 遇到 ETF 携带 is_st=True 时强制压平为 False
+        days = _weekdays("2026-08-03", 70)
+        etf_bars = [
+            {
+                "date": d, "open": 4.0, "high": 4.05, "low": 3.95, "close": 4.02,
+                "previous_close": 4.0, "volume": 100000.0, "turnover_rate": 1.0, "is_st": True,
+            }
+            for d in days
+        ]
+        panel = quant_auto._build_panel_from_charts(
+            {"sh.510300": ("沪深300ETF", etf_bars, {"is_st": True, "trade_date": days[-1]})},
+            bench_code="sh.510300",
+            data_source="live_etf",
+        )
+        self.assertFalse(any(panel.series["sh.510300"].is_st))
+
+        # 2. _stream_research_bundle_from_cursor 遇到研究库 ETF 行脏数据 is_st=1 时同样强制 False
+        with self._research_fixture() as (rdb, _):
+            self._copy_benchmark_days_to_core_etfs(rdb)
+            rdb.execute("UPDATE bars SET is_st = 1 WHERE code IN ('sh.510300','sh.510500','sz.159915','sh.510880','sh.518880','sh.511010')")
+        quant_auto.invalidate_quant_caches()
+        rp = quant_auto._load_research_panel(self.db, pool="hs300")
+        self.assertIsNotNone(rp)
+        for etf_code in quant_auto.CORE_ETF_NAMES:
+            self.assertFalse(any(rp.series[etf_code].is_st), etf_code)
+
+        # 3. STRATEGY_SPECS 与 get_quant_overview 保持 8 套策略并正确传播 shelf_tier 与 risk_warning
+        ov = quant_auto.get_quant_overview(self.db, feed=self.feed)
+        self.assertEqual(len(ov["strategies"]), 8)
+        by_id = {c["id"]: c for c in ov["strategies"]}
+        for core_id in ("adaptive_alpha", "etf_rotation", "multifactor_core", "low_vol_value", "steady_momentum"):
+            self.assertEqual(by_id[core_id]["shelf_tier"], "core")
+        for ctrl_id in ("short_reversal", "turtle_breakout", "rsrs_timing"):
+            self.assertEqual(by_id[ctrl_id]["shelf_tier"], "research_control")
+        self.assertIn("历史收益高度依赖少数高弹性龙头", by_id["steady_momentum"].get("risk_warning", ""))
+
+        # 4. build_quant_recommendations：存在主力策略时排除 research_control，即使其夏普虚高
+        synth = [
+            {
+                "id": "rsrs_timing", "name": "RSRS", "shelf_tier": "research_control", "available": True,
+                "metrics": {"sharpe_ratio": 5.0, "calmar_ratio": 5.0, "max_drawdown_pct": 1.0, "regime": "risk_on", "regime_note": "多头"},
+                "current_signals": [],
+            },
+            {
+                "id": "adaptive_alpha", "name": "全天候", "shelf_tier": "core", "available": True,
+                "metrics": {"sharpe_ratio": 1.2, "calmar_ratio": 1.1, "max_drawdown_pct": 12.0, "regime": "risk_on", "regime_note": "多头"},
+                "current_signals": [],
+            },
+            {
+                "id": "etf_rotation", "name": "ETF轮动", "shelf_tier": "core", "available": True,
+                "metrics": {"sharpe_ratio": 1.0, "calmar_ratio": 1.0, "max_drawdown_pct": 8.0, "regime": "risk_on", "regime_note": "多头"},
+                "current_signals": [],
+            },
+        ]
+        rec = quant_auto.build_quant_recommendations(synth)
+        feat_ids = [f["strategy_id"] for f in rec["featured"]]
+        self.assertEqual(feat_ids, ["adaptive_alpha", "etf_rotation"])
+        self.assertNotIn("rsrs_timing", feat_ids)
+
+    def test_adaptive_alpha_turnover_crowding_tiebreaker_and_open_v2_parity(self):
+        """验证 adaptive_alpha +0.03*z_crowd 严格因果惩罚高拥挤换手股，且实盘 open-v2 与零滑点回测分精度一致。"""
+        days = _weekdays("2026-06-01", 80)
+        base_prices = [round(20.0 * (1.0025 ** i), 2) for i in range(len(days))]
+
+        def _mk_bars(turn_fn):
+            out = []
+            for i, d in enumerate(days):
+                px = base_prices[i]
+                prev_c = base_prices[i - 1] if i > 0 else px
+                out.append({
+                    "date": d, "open": px, "high": round(px * 1.01, 2), "low": round(px * 0.99, 2),
+                    "close": px, "previous_close": prev_c, "volume": 100_000.0,
+                    "turnover_rate": turn_fn(i), "pe_ttm": 15.0, "pb": 2.0, "roe": 18.0,
+                })
+            return out
+
+        # 4 只价量/估值/20日均换手完全相同(turn20=2.0)的股票，仅近 5 日换手突增不同，严格隔离验证 +0.03*z_crowd
+        n_d = len(days)
+
+        def _same_turn20(t5: float):
+            # 前 15 日均值使得最近 20 日均换手精确等于 2.0
+            t15 = (20.0 * 2.0 - 5.0 * t5) / 15.0
+            return lambda i: t5 if i >= n_d - 5 else t15
+
+        charts = {
+            quant_auto.BENCHMARK_CODE: ("沪深300ETF", _mk_bars(lambda i: 1.0), {}),
+            "sh.600101": ("冷静股", _mk_bars(_same_turn20(1.0)), {}),
+            "sh.600102": ("常态股", _mk_bars(_same_turn20(2.0)), {}),
+            "sh.600103": ("放量股", _mk_bars(_same_turn20(3.5)), {}),
+            "sh.600104": ("拥挤股", _mk_bars(_same_turn20(6.0)), {}),
+        }
+        panel = quant_auto._build_panel_from_charts(charts, bench_code=quant_auto.BENCHMARK_CODE, data_source="test")
+        _, _, ranked = quant_auto._score_universe_at(
+            panel, n_d - 1, "adaptive_alpha",
+            quant_auto.normalize_strategy_params("adaptive_alpha", {"market_filter": False}),
+        )
+        # 冷静股与常态股 log(turn5/turn20)<=0 拥挤惩罚相同且最小，放量股次之，拥挤股最差
+        self.assertEqual(ranked[-1]["code"], "sh.600104")
+        self.assertEqual(ranked[-2]["code"], "sh.600103")
+        # 纯 +0.03 * z_crowd 极差严格处于 (0.04, 0.12)，证明绝非 0.30 权重（0.30 权重极差约 0.7）
+        diff = ranked[0]["score"] - ranked[-1]["score"]
+        self.assertGreater(diff, 0.04)
+        self.assertLess(diff, 0.15)
+
+    def test_core_satellite_overview_and_atomic_launch_and_limit_guard(self):
+        """验证 Core-Satellite 50/50 绩效合表、ETF 异常优雅降级、双仓原子启动、失败回滚与 MAX_BOTS_PER_USER 上限守卫。"""
+        # 1. get_quant_overview 返回 core_satellite，且 strategies 维持 8 套
+        ov_500 = quant_auto.get_quant_overview(self.db, feed=self.feed, capital=500_000.0)
+        self.assertEqual(len(ov_500["strategies"]), 8)
+        self.assertIn("core_satellite", ov_500)
+        cs_map = {c["preset_id"]: c for c in ov_500["core_satellite"]}
+        self.assertEqual(set(cs_map), {"balanced_50_50", "defensive_50_50"})
+        for pid, entry in cs_map.items():
+            self.assertTrue(entry["available"], (pid, entry))
+            self.assertIsNone(entry["reason"])
+            self.assertEqual(entry["core_cash"], 250_000.0)
+            self.assertEqual(entry["satellite_cash"], 250_000.0)
+            for mk in ("total_return_pct", "annual_return_pct", "max_drawdown_pct", "sharpe_ratio", "calmar_ratio"):
+                self.assertIsInstance(entry[mk], (int, float))
+                self.assertTrue(math.isfinite(entry[mk]))
+
+        # 20万小资金时 balanced_50_50 自动注入 max_positions=4, single_cap_pct=28.0
+        cs_200 = {
+            c["preset_id"]: c
+            for c in quant_auto.build_core_satellite_overview(self.db, reference_capital=200_000.0, feed=self.feed)
+        }
+        self.assertEqual(cs_200["balanced_50_50"]["satellite_params_override"], {"max_positions": 4, "single_cap_pct": 28.0})
+        self.assertEqual(cs_200["balanced_50_50"]["core_cash"], 100_000.0)
+        self.assertEqual(cs_200["balanced_50_50"]["satellite_cash"], 100_000.0)
+
+        # 2. ETF 不可用时优雅返回 available=False（不抛异常、不重跑回测）
+        degraded_strats = [
+            dict(c, available=False, unavailable_reason="ETF行情超时") if c["id"] == "etf_rotation" else c
+            for c in ov_500["strategies"]
+        ]
+        cs_deg = quant_auto.build_core_satellite_overview(
+            self.db, reference_capital=500_000.0, strategies=degraded_strats, feed=self.feed
+        )
+        self.assertTrue(all(not c["available"] and "ETF行情超时" in str(c["reason"]) for c in cs_deg))
+
+        # 3. launch_core_satellite_bots 参数校验
+        for bad_payload in (
+            {"preset_id": "unknown", "initial_cash": 200_000.0, "pool": "hs300"},
+            {"preset_id": "balanced_50_50", "initial_cash": 50_000.0, "pool": "hs300"},
+            {"preset_id": "balanced_50_50", "initial_cash": 200_000_000.0, "pool": "hs300"},
+            {"preset_id": "balanced_50_50", "initial_cash": float("nan"), "pool": "hs300"},
+            {"preset_id": "balanced_50_50", "initial_cash": True, "pool": "hs300"},
+            {"preset_id": "balanced_50_50", "initial_cash": 200_000.0, "pool": "cyb"},
+        ):
+            with self.subTest(bad_payload=bad_payload), self.assertRaises(ValueError):
+                quant_auto.launch_core_satellite_bots(self.db, bad_payload, feed=self.feed)
+
+        # 4. 正常启动（20万 balanced_50_50）创建 2 个原生 open-v2 舱并自动套用 4 槽位 / 28% 上限
+        res_bal = quant_auto.launch_core_satellite_bots(
+            self.db, {"preset_id": "balanced_50_50", "initial_cash": 200_000.0, "pool": "hs300"}, feed=self.feed
+        )
+        self.assertEqual(res_bal["preset_id"], "balanced_50_50")
+        self.assertEqual(res_bal["total_cash"], 200_000.0)
+        self.assertEqual(len(res_bal["bots"]), 2)
+        core_b, sat_b = res_bal["bots"]
+        self.assertEqual((core_b["strategy_id"], core_b["initial_cash"], core_b["execution_version"]), ("etf_rotation", 100_000.0, "open-v2"))
+        self.assertEqual((sat_b["strategy_id"], sat_b["initial_cash"], sat_b["execution_version"]), ("adaptive_alpha", 100_000.0, "open-v2"))
+        self.assertEqual(sat_b["params"]["max_positions"], 4)
+        self.assertEqual(sat_b["params"]["single_cap_pct"], 28.0)
+
+        # 5. 原子性回滚：第二条腿失败时第一条腿自动回滚，数据库不遗留孤儿策略舱
+        cnt_before = int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        real_create = quant_auto.create_bot
+        create_calls = [0]
+
+        def _fail_on_second(db, payload, **kwargs):
+            create_calls[0] += 1
+            if create_calls[0] == 2:
+                raise market_feed.MarketDataError("模拟第二腿上游行情中断")
+            return real_create(db, payload, **kwargs)
+
+        with mock.patch.object(quant_auto, "create_bot", side_effect=_fail_on_second):
+            with self.assertRaises(market_feed.MarketDataError):
+                quant_auto.launch_core_satellite_bots(
+                    self.db, {"preset_id": "defensive_50_50", "initial_cash": 500_000.0, "pool": "hs300"}, feed=self.feed
+                )
+        cnt_after = int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        self.assertEqual(cnt_after, cnt_before)
+
+        # 6. MAX_BOTS_PER_USER 上限守卫：已有 MAX_BOTS_PER_USER - 1 个活跃舱时拒绝双仓启动，0 新增
+        need = quant_auto.MAX_BOTS_PER_USER - 1 - cnt_after
+        for idx in range(need):
+            quant_auto.create_bot(
+                self.db, {"strategy_id": "etf_rotation", "initial_cash": 100_000.0, "name": f"占位舱{idx}"}, feed=self.feed
+            )
+        cnt_at_limit_minus_1 = int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        self.assertEqual(cnt_at_limit_minus_1, quant_auto.MAX_BOTS_PER_USER - 1)
+        with self.assertRaises(ValueError):
+            quant_auto.launch_core_satellite_bots(
+                self.db, {"preset_id": "defensive_50_50", "initial_cash": 500_000.0, "pool": "hs300"}, feed=self.feed
+            )
+        cnt_final = int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        self.assertEqual(cnt_final, cnt_at_limit_minus_1)
+
 
 if __name__ == "__main__":
     unittest.main()

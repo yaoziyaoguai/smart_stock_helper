@@ -65,6 +65,8 @@ COPY --chown=guanshi:guanshi \
     hithink_report.html \
     provider_baostock.py \
     research_history.py \
+    research_eval.py \
+    today_brief.py \
     auth.html \
     auth.css \
     auth.js \
@@ -72,6 +74,7 @@ COPY --chown=guanshi:guanshi \
     live.html \
     live.css \
     live.js \
+    today_brief.js \
     actions.js \
     personal.js \
     guide.js \

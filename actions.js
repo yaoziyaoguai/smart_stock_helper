@@ -126,12 +126,16 @@ const ActionCenter = (() => {
   function renderHomeHtml(data, session) {
     const items = data.items.filter(pending);
     const [phase, label, url, operation] = direction(session);
+    const hasHealthIssue = Object.values(data.health?.jobs || {}).some(job => job && ['failed', 'partial'].includes(job.status))
+      || (data.windows || []).some(w => ['retry', 'expired'].includes(w.status));
     return `<div class="daily-next"><strong>${escapeHtml(phase)}</strong>
         <span>${escapeHtml(label)}</span>
         <a href="${escapeHtml(url)}" class="v2-btn sm primary">${escapeHtml(operation)}</a></div>
         <div class="daily-links">
           ${url === '#actions' ? '' : `<a class="ac-home-title" href="#actions">待办 ${escapeHtml(items.length)}</a>`}
           ${url === '#periodic?source=simulation' ? '' : '<a class="pd-link" href="#periodic?source=simulation">周月总结</a>'}
+          <a class="brief-link" href="#brief">3 分钟简报</a>
+          ${!items.length && !hasHealthIssue ? '<span class="ac-calm-ok">✅ 持仓与计划暂无警报</span>' : ''}
           <details>${health(data, false)}</details>
         </div>
         ${items.length > 3 ? `<a href="#actions">另有 ${escapeHtml(items.length-3)} 条</a>` : ''}

@@ -155,7 +155,7 @@ const SelectionLab = (() => {
       <p>用同一笔钱比较四套规则。可以比较历史模拟和当晚留下的记录。结果不能预测未来收益，也不会创建委托。</p>
       <form class="v2-card sl-form">
         <label>模拟本金（元）<input name="cash" type="number" step="1" min="10000" max="100000000" value="100000" required></label>
-        <div class="sl-presets">${[3,5,10].map(n=>`<button class="v2-btn" type="button" data-cash="${n*10000}">${n} 万</button>`).join('')}</div>
+        <div class="sl-presets">${[3,5,10,20,50].map(n=>`<button class="v2-btn" type="button" data-cash="${n*10000}">${n} 万</button>`).join('')}</div>
         <label>截止日（留空取最新）<input type="date" name="as_of"></label>
         <button type="submit" class="v2-btn primary">比较收益</button>
       </form>

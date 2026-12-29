@@ -33,10 +33,11 @@ import market_feed
 import quant_auto
 import scheduler_health
 import screener
+import today_brief
 import workbench_v2
 
 _RE_LLM_PROVIDER_DEL = re.compile(r"/api/llm-config/providers/[a-z0-9][a-z0-9_-]{0,39}")
-ASSETS = frozenset("""app.css live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js hithink_view.js hithink_portfolio.js hithink_portfolio.css hithink_research.js hithink_research.css selection.js navigation.js workspace.css auth.html auth.css auth.js""".split())
+ASSETS = frozenset("""app.css live.html live.css live.js guide.js onboarding.js actions.js personal.js periodic.js hithink_view.js hithink_portfolio.js hithink_portfolio.css hithink_research.js hithink_research.css selection.js navigation.js today_brief.js workspace.css auth.html auth.css auth.js""".split())
 MIME = {"html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 GZIP_MIN_BYTES = 512
 MAX_BACKFILL_DATES = 30
@@ -370,6 +371,12 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         if path == '/api/v2/actions/settings':
             return action_center.configure(db, body, workbench_v2._now_iso(feed), owner)
         return action_center.decide(db, body, workbench_v2._now_iso(feed), owner)
+    if path == "/api/v2/brief" and method == "GET":
+        mode = str(query.get("mode", "swing") or "swing").strip().lower()
+        cap = _opt_float_q(query, "capital")
+        if cap is None:
+            cap = 500_000.0
+        return today_brief.build_today_brief(db, mode=mode, capital=cap, user=user, feed=feed)
     if path == "/api/v2/bootstrap" and method == "GET":
         mode = query.get("mode", "swing")
         include_stock = query.get("include_stock") == "1"
@@ -641,6 +648,13 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
     if path == "/api/v2/quant/selection" and method == "POST":
         import selection_lab
         return selection_lab.compare(db, body, feed)
+    if path == "/api/v2/quant/core-satellite/launch" and method == "POST":
+        if not isinstance(body, dict):
+            raise ValueError("请提供有效的 JSON 请求对象")
+        fn = getattr(quant_auto, "launch_core_satellite_bots", None)
+        if fn is None:
+            raise ValueError("双舱启动接口未就绪")
+        return fn(db, body, feed=feed)
     if path == "/api/v2/quant/overview" and method == "GET":
         raw_cap = _opt_float_q(query, "capital")
         if raw_cap is not None and not (1_000.0 <= raw_cap <= 100_000_000.0):

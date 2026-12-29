@@ -11,6 +11,19 @@ import weakref
 import db_backend
 import market_feed
 
+CORE_ETF_ROLES: dict[str, str] = {
+    "sh.510300": "大盘核心",
+    "sh.510500": "中盘成长",
+    "sz.159915": "科技弹性",
+    "sh.510880": "高息防守",
+    "sh.518880": "避险商品",
+    "sh.511010": "利率避风港",
+}
+
+
+def _etf_role_for(code: str) -> str | None:
+    return CORE_ETF_ROLES.get(str(code or "").strip().lower())
+
 
 def _classify_order_style(note: str, plan_dir: str | None) -> str:
     if plan_dir == "buy_dip" or "回踩低吸" in note:
@@ -566,11 +579,23 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
 
     for p in positions:
         ind = str(p.get("industry") or "—")
-        if market_feed.is_etf_code(p["code"]):
-            ind = "ETF（未穿透）"
+        is_etf = market_feed.is_etf_code(p["code"])
+        etf_role = _etf_role_for(p["code"]) if is_etf else None
+        if is_etf:
+            ind = f"ETF·{etf_role}" if etf_role else "ETF（未穿透）"
         elif ind.strip() in ("", "—", "-", "未知", "行业未知", "未分类", "未分类行业"):
             ind = "行业待确认"
-        node = ind_acc.setdefault(ind, {"industry": ind, "market_value": 0.0, "stock_count": 0, "codes": []})
+        node = ind_acc.setdefault(
+            ind,
+            {
+                "industry": ind,
+                "market_value": 0.0,
+                "stock_count": 0,
+                "codes": [],
+                "is_etf": is_etf,
+                "etf_role": etf_role,
+            },
+        )
         node["market_value"] = round(node["market_value"] + float(p["market_value"]), 2)
         node["stock_count"] += 1
         node["codes"].append(p["name"])
@@ -715,7 +740,7 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
 
     risk_warnings: list[str] = []
     for row in industry_exposure:
-        row["classified"] = row["industry"] not in ("行业待确认", "ETF（未穿透）")
+        row["classified"] = (not row.get("is_etf")) and row["industry"] not in ("行业待确认", "ETF（未穿透）")
     top_ind = next((row for row in industry_exposure if row["classified"]), None)
     if top_ind and top_ind["weight_pct"] >= 40.0:
         risk_warnings.append(

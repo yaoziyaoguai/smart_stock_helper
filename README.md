@@ -18,10 +18,11 @@
 
 | 想做的事 | 从这里开始 | 可以试的第一个动作 |
 | --- | --- | --- |
-| 看懂一只股票 | [盯盘 · 看股](https://stock.wangjinkun333.me/live.html#watch) | 搜代码或拼音，查看评分短板，设一个到价提醒。 |
-| 比较两只股票 | [选股雷达](https://stock.wangjinkun333.me/live.html#screener) | 在实时选股榜选一个预设，点两只股票的「对比」，再点「开始并排 PK」。 |
+| 3 分钟快速决策 | [3 分钟今日简报](https://stock.wangjinkun333.me/live.html#brief) | 先看盘面红绿灯与持仓报平安，再切 `20万/50万/100万` 直接看整手股数与止损最大亏损 `¥`。 |
+| 看懂一只股票 | [盯盘 · 看股](https://stock.wangjinkun333.me/live.html#watch) | 搜代码或拼音，查看评分短板与本金仓位试算条，设一个到价提醒。 |
+| 比较两只股票 | [选股雷达](https://stock.wangjinkun333.me/live.html#screener) | 在实时选股榜看行业中性 V3 评级（`A–D`）并选两只股票并排 PK。 |
 | 安排明天 | [复盘 · 计划](https://stock.wangjinkun333.me/live.html#review) | 检查持仓与自选，点「填入计划」后核对日期和条件。保存计划不会提交委托。 |
-| 试一套策略 | [模拟与账本 → 自动量化舱](https://stock.wangjinkun333.me/live.html#trade?tab=quant) | 点「按本金试跑」，先看成交笔数、回撤和费用。启动模拟舱需要单独确认。 |
+| 试一套策略 | [模拟与账本 → 自动量化舱](https://stock.wangjinkun333.me/live.html#trade?tab=quant) | 直接看「全天候核心-卫星 50/50 双舱」或主力策略回测（高回撤对照规则已收进折叠研究区）。 |
 
 桌面按 `/` 查股票，按 `⌘ K` 或 `Ctrl K` 搜功能，按 `?` 看快捷键；选股榜支持 `j`/`k`/`Enter`/`f`/`c`/`p` 快速切行、看图、自选、对比和建计划，看盘页支持 `[`/`]`/`f` 切换自选股。手机从底栏切换，点「更多」可搜教学、交割单和实验室。
 

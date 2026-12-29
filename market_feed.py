@@ -1707,6 +1707,7 @@ _SHARED_FUNDA_CACHE = _TTLCache()
 _SHARED_RET_CACHE = _TTLCache()
 
 _FUNDA_FIELDS = ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "fin_stat_date", "fin_pub_date")
+_FUNDA_EXTRA_FIELDS = ("gp_margin", "ocf_per_share", "cfo_to_or")
 
 
 def _invalidate_returns(ret_cache: _TTLCache, prefixes: tuple[str, ...]) -> None:
@@ -2465,7 +2466,7 @@ class MarketFeed:
         url = (
             "https://datacenter-web.eastmoney.com/api/data/v1/get?"
             "reportName=RPT_LICO_FN_CPD"
-            "&columns=SECUCODE,WEIGHTAVG_ROE,XSMLL,YSTZ,SJLTZ,BOARD_NAME,REPORTDATE,NOTICE_DATE,UPDATE_DATE"
+            "&columns=SECUCODE,WEIGHTAVG_ROE,XSMLL,MGJYXJJE,YSTZ,SJLTZ,BOARD_NAME,REPORTDATE,NOTICE_DATE,UPDATE_DATE"
             f"&filter={quote(filter_expr, safe='()=')}"
             f"&pageSize={max(80, len(chunk) + 10)}"
         )
@@ -2482,12 +2483,21 @@ class MarketFeed:
             if canon is None:
                 continue
             raw_b = r.get("BOARD_NAME")
+            roe_val = _num(r.get("WEIGHTAVG_ROE"))
+            gp_val = _num(r.get("XSMLL"))
+            ocf_ps = _num(r.get("MGJYXJJE"))
+            cfo_or = _num(r.get("CFO_TO_OR")) if "CFO_TO_OR" in r else None
+            stat_date = _first_iso_date(r, "REPORTDATE")
+            # 保留 REPORTDATE 元数据供上层披露日核对；当 WEIGHTAVG_ROE 缺失回退隐含/快照 ROE 时，合并层标记 roe_undated=True 防止误年化。
             rec = {
                 "industry": str(raw_b).strip() if raw_b not in (None, "", "-") else None,
-                "fin_stat_date": _first_iso_date(r, "REPORTDATE"),
+                "fin_stat_date": stat_date,
                 "fin_pub_date": _first_iso_date(r, "NOTICE_DATE", "UPDATE_DATE"),
-                "roe": _num(r.get("WEIGHTAVG_ROE")),
-                "gross_margin": _num(r.get("XSMLL")),
+                "roe": roe_val,
+                "gross_margin": gp_val,
+                "gp_margin": gp_val,
+                "ocf_per_share": ocf_ps,
+                "cfo_to_or": cfo_or,
                 "revenue_yoy": _num(r.get("YSTZ")),
                 "net_profit_yoy": _num(r.get("SJLTZ")),
             }
@@ -2576,7 +2586,7 @@ class MarketFeed:
                 item["industry"] = funda["industry"]
             if funda.get("fin_pub_date") is not None:
                 # 详情快照中的增速、毛利率没有披露日，不能填补这份财报的空项。
-                for key in _FUNDA_FIELDS:
+                for key in (*_FUNDA_FIELDS, *_FUNDA_EXTRA_FIELDS):
                     if key != "roe":
                         item[key] = funda.get(key)
                 if funda.get("roe") is not None:
@@ -2585,7 +2595,7 @@ class MarketFeed:
                 elif item.get("roe") is not None:
                     item["roe_undated"] = True
             elif item.get("fin_pub_date") is None:
-                for key in _FUNDA_FIELDS:
+                for key in (*_FUNDA_FIELDS, *_FUNDA_EXTRA_FIELDS):
                     if item.get(key) is None and funda.get(key) is not None:
                         item[key] = funda[key]
                 if item.get("roe") is not None:

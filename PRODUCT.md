@@ -2,6 +2,22 @@
 
 面向个人投资者的 A 股投研工作台。盘后先核对市场、持仓和自选，再记下一交易日的观察条件。手动模拟、自动策略与券商交割凭证分账保存。
 
+## 四路实证调研与代际升级：V3 行业中性选股、核心-卫星双舱、滚动样本外引擎与 3 分钟今日简报 · 2026-12-29
+
+- **量化底座与数据根基加固（`research_history.py` / `provider_baostock.py` / `research_eval.py`）**：
+  - 修复只读审计新发现的 2 项底层数据隐患：① 强制 ETF（`CORE_ETF_CODES` 及 `sh.51/sh.56/sh.58/sz.15`）入库与加载时 `is_st = 0`（拦截 2026 年 1,428 行 ETF 误标 ST）；② 将 `_step_causal_factor` 复权因子偏离容忍度由 `0.50..2.00` 收紧至 `±0.5%` 并阻断 `m_raw >= 1.0` 时的无拆股因子负向漂移（同步覆盖 `sz.302132` 伪暴涨与 `sz.000002` `2025-01-09` 负向微跌），并补齐 6 大核心 ETF `securities` 元数据。
+  - `provider_baostock.py` 新增 `BaoStockCooldownError`（命中 `10001011` 立即中止并按 `HOME` 持久化冷却时间，杜绝盲目重试加重限流）及真实接口串行节流器（`0.42s`，mock 测试保持 `0.0s`）。
+  - 新增纯标准库零依赖评估引擎 `research_eval.py`（直接复用 `quant_auto._MarketPanel`，热态 `< 3s`），内置带 20 日隔离带的 Anchored Purged Walk-Forward、5 相位起始日平移离散度与非重叠 `T+1` 开盘（剔停牌/涨停）Spearman Rank IC / ICIR / Newey-West `t` 检验。
+- **V3 行业中性多因子选股升级（`quant_v2.py` / `market_feed.py`）**：
+  - 扩容 `_ENRICH_PREFIX_MAX` 至 `2048` 消除中证 800 缓存抖动；`market_feed.batch_fundamentals` 零额外请求透传 `fin_stat_date`（仅当 `roe` 来自真实季报 `WEIGHTAVG_ROE` 时挂接，绝不挂到隐含 ROE）、`gp_margin`、`ocf_per_share` 与 `cfo_to_or`；`_score_fundamental` 对 `03/06/09` 季报累计 YTD ROE 自动按 `{3:4, 6:2, 9:4/3}` 年化，根治一季报/中报期季节性误判。
+  - 上线经 Discovery（`2023-12..2025-05`）与 Holdout OOS（`2025-06..2026-11`）独立复算验证的 `score_cross_section_alpha`（PIT 行业中性估值/盈利质量 + 营收净利一致性 + 反换手拥挤/反高波偏度 + 20 日隔夜/日内拆分，替换原负 IC 放量追高项），20 日样本外 Rank IC 由 `-0.001 / +0.008` 提升至 **`+0.085 ~ +0.087`**（OOS ICIR `+0.62`，`t_NW +3.14`，Top10 P90 回撤由 `15.5%` 压降至 `7.6%–8.4%`）；在 `score_pool_batch` 中对真实多行业股票池（`len >= 20` 且有效行业 `>= 3`）无破坏融合 `total_score` 并输出 `alpha_grade` / `sector_percentile`。
+- **策略货架排雷、拥挤度微调与核心-卫星双舱（`quant_auto.py` / `wb_analytics.py`）**：
+  - 将经 Discovery 与 Holdout 双期证伪的 3 套负期望策略（`short_reversal` / `turtle_breakout` / `rsrs_timing`）标记为 `shelf_tier="research_control"`，移出 `build_quant_recommendations` 默认首推并折叠收纳于 `#q-research-shelf`（保持 8 策略 DOM 契约），同时为 `steady_momentum` 增加高波动/龙头集中度风险提示。
+  - `adaptive_alpha` 接入严格因果的换手拥挤度微调（`+0.03 * z_crowd`，纯量价 100% 保持 `open-v2` 分精度一致，50 万 3 年 `weekly` `+90.35% → +97.77%`、最大回撤 `21.43% → 20.23%`、万 15 三倍滑点压力 `+77.59% → +86.85%`）。
+  - 新增配对 2 舱 `open-v2` 全天候方案 `CORE_SATELLITE_PRESETS`（`balanced_50_50` 跨资产 ETF + 自适应阿尔法：50 万 3 年 `+70.14%` / 回撤 `12.8%` / 夏普 `1.22` / 卡玛 `1.48`，20 万档自动切换卫星 4 席防整手截断；`defensive_50_50` 跨资产 ETF + 低波价值：50 万 `+48.43%` / 回撤 `7.8%` / 卡玛 `1.77`），支持 `POST /api/v2/quant/core-satellite/launch` 单事务原子启双舱且零改动冻结 `quant_open.py`；`wb_analytics.py` 补齐 6 大核心 ETF 角色穿透标识。
+- **3 分钟今日简报与全站本金风险预算试算器（`today_brief.py` / `today_brief.js` / `live_http.py` / `live.html` / `live.js` / `actions.js` / `guide.js` / `selection.js` / `workspace.css`）**：
+  - 新增纯只读 `GET /api/v2/brief` 与原生 JS `#brief` 决策页（一屏呈现盘面攻守红绿灯与建议总仓位、持仓风险报平安、按 `20万/50万/100万` 本金与 `1.5%` 单笔止损风险预算实时算好的 A 股整手股数与最大亏损金额 `¥`）；看盘页 `.levels-grid` 下方嵌入零额外请求本金试算条，`selection.js` 补齐 `20万/50万` 档位，严格维持 4 顶栏导航、零新增跨页请求及全量 Playwright 契约。
+
 ## 全仓 6 路实证深度审计与系统加固 · 2026-12-27
 
 - **全仓 6 大子系统闭环加固（0 改动 7 个冻结文件，三年只读基线零漂移）**：

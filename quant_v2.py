@@ -1,6 +1,7 @@
 """观市 2.0 多维量化评分、技术指标、买卖参考点位与轻量回测引擎。"""
 from __future__ import annotations
 
+from datetime import date
 from itertools import repeat
 import math
 import operator
@@ -249,7 +250,7 @@ def _enrich_bars_nonfinite(raw_bars, opens, closes, highs, lows):
 
 _ENRICH_PREFIX_LOCK = threading.Lock()
 _ENRICH_PREFIX_CACHE: dict[tuple, tuple[tuple[tuple, ...], tuple[float, ...]]] = {}
-_ENRICH_PREFIX_MAX = 512
+_ENRICH_PREFIX_MAX = 2048
 
 
 def _trim_cache_oldest(cache: dict, target_len: int) -> None:
@@ -788,6 +789,31 @@ def compute_price_levels(bars: list[dict], current_price: float, mode: str = "sw
     }
 
 
+_YTD_ROE_MULT = {3: 4.0, 6: 2.0, 9: 4.0 / 3.0}
+
+
+def _annualize_ytd_roe(roe: float | None, fin_stat_date: str | None) -> tuple[float | None, bool]:
+    """仅当 fin_stat_date 为有效 YYYY-MM-DD 且月份为 03/06/09 时将累计 ROE 年化并限幅至 [-200, 200]。"""
+    roe_f = _finite_or(roe)
+    if roe_f is None:
+        return None, False
+    if isinstance(fin_stat_date, str):
+        s = fin_stat_date.strip()[:10]
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            try:
+                parsed = date.fromisoformat(s)
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.month in _YTD_ROE_MULT:
+                ann = roe_f * _YTD_ROE_MULT[parsed.month]
+                if ann < -200.0:
+                    ann = -200.0
+                elif ann > 200.0:
+                    ann = 200.0
+                return ann, True
+    return roe_f, False
+
+
 def _score_fundamental(
     *,
     roe: float | None,
@@ -797,31 +823,41 @@ def _score_fundamental(
     profit_yoy: float | None,
     total_mv_yi: float | None,
     is_st: bool,
+    fin_stat_date: str | None = None,
+    gp_margin: float | None = None,
+    ocf_per_share: float | None = None,
+    cfo_to_or: float | None = None,
+    price: float | None = None,
 ) -> tuple[float, list[str], list[str]]:
     if is_st:
         return 18.0, [], ["标的带 ST 风险警示标识，基本面与退市风险较高"]
-    roe = _finite_or(roe)
+    roe, roe_annualized = _annualize_ytd_roe(roe, fin_stat_date)
     pe = _finite_or(pe)
     pb = _finite_or(pb)
     revenue_yoy = _finite_or(revenue_yoy)
     profit_yoy = _finite_or(profit_yoy)
     total_mv_yi = _finite_or(total_mv_yi)
+    gp_margin = _finite_or(gp_margin)
+    ocf_per_share = _finite_or(ocf_per_share)
+    cfo_to_or = _finite_or(cfo_to_or)
+    price_f = _finite_or(price)
     score = 52.0
     bulls: list[str] = []
     risks: list[str] = []
+    roe_tag = "年化ROE" if roe_annualized else "ROE"
 
     if roe is not None:
         if roe >= 20.0:
             score += 20.0
-            bulls.append(f"ROE 达 {roe:.1f}%，盈利质量优异")
+            bulls.append(f"{roe_tag} 达 {roe:.1f}%，盈利质量优异")
         elif roe >= 12.0:
             score += 13.0
-            bulls.append(f"ROE {roe:.1f}%，盈利回报稳健")
+            bulls.append(f"{roe_tag} {roe:.1f}%，盈利回报稳健")
         elif roe >= 6.0:
             score += 5.0
         elif roe < 0:
             score -= 18.0
-            risks.append(f"ROE 为负（{roe:.1f}%），当前处于亏损区间")
+            risks.append(f"{roe_tag} 为负（{roe:.1f}%），当前处于亏损区间")
         else:
             score -= 4.0
 
@@ -872,6 +908,22 @@ def _score_fundamental(
             score += 5.0
         elif pb > 12.0 and (roe is None or roe < 15.0):
             score -= 5.0
+
+    if cfo_to_or is not None:
+        if cfo_to_or >= 15.0:
+            score += 4.0
+            bulls.append(f"经营现金流/营收达 {cfo_to_or:.1f}%，盈利含金量扎实")
+        elif cfo_to_or < -10.0:
+            score -= 5.0
+            risks.append(f"经营现金流/营收为 {cfo_to_or:.1f}%，警惕利润缺乏现金流支撑")
+    elif ocf_per_share is not None and price_f is not None and price_f > 0.0:
+        ocf_yield_pct = ocf_per_share / price_f * 100.0
+        if ocf_yield_pct >= 5.0:
+            score += 3.0
+            bulls.append(f"每股经营现金流收益率 {ocf_yield_pct:.1f}%，现金回笼稳健")
+        elif ocf_per_share < 0.0 and roe is not None and roe > 0.0:
+            score -= 4.0
+            risks.append(f"每股经营现金流为负（{ocf_per_share:.2f} 元），警惕纸面盈利风险")
 
     if total_mv_yi is not None and total_mv_yi >= 500.0:
         score += 3.0
@@ -1069,6 +1121,10 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
     hl_win = enriched_bars[-60:] if n_bars > 60 else enriched_bars
     er_span = min(20, n_bars - 1)
     er_win = enriched_bars[-(er_span + 1) :] if er_span > 0 else enriched_bars[-1:]
+    stat_date = None if detail.get("roe_undated") else detail.get("fin_stat_date")
+    gp_val = detail.get("gp_margin") if detail.get("gp_margin") is not None else detail.get("gross_margin")
+    ocf_val = detail.get("ocf_per_share")
+    cfo_val = detail.get("cfo_to_or") if detail.get("cfo_to_or") is not None else detail.get("cfo_to_or_pct")
     cache_key = (
         mode,
         is_st,
@@ -1079,6 +1135,10 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
         detail.get("pct_change"),
         detail.get("turnover_rate"),
         detail.get("roe"),
+        stat_date,
+        gp_val,
+        ocf_val,
+        cfo_val,
         detail.get("pe_dynamic"),
         detail.get("pb"),
         detail.get("revenue_yoy"),
@@ -1354,6 +1414,7 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
     momentum_score = round(_clamp(mom))
 
     # 4. 基本面估值 (0-100)
+    roe_eff, _ = _annualize_ytd_roe(detail.get("roe"), stat_date)
     fund_raw, f_bulls, f_risks = _score_fundamental(
         roe=detail.get("roe"),
         pe=detail.get("pe_dynamic"),
@@ -1362,13 +1423,18 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
         profit_yoy=detail.get("net_profit_yoy"),
         total_mv_yi=detail.get("total_mv_yi"),
         is_st=is_st,
+        fin_stat_date=stat_date,
+        gp_margin=gp_val,
+        ocf_per_share=ocf_val,
+        cfo_to_or=cfo_val,
+        price=price,
     )
     if is_trend_mode:
         fund_raw = _refine_trend_fundamental(
             fund_raw,
             pe=detail.get("pe_dynamic"),
             pb=detail.get("pb"),
-            roe=detail.get("roe"),
+            roe=roe_eff,
             profit_yoy=detail.get("net_profit_yoy"),
             is_st=is_st,
         )
@@ -1495,6 +1561,13 @@ def _pool_item_slot_and_sig(item: dict, mode: str) -> tuple[tuple[str, str], tup
         ig("pe_dynamic"),
         ig("pb"),
         ig("roe"),
+        bool(ig("roe_undated", False)),
+        ig("fin_stat_date"),
+        ig("gp_margin"),
+        ig("gross_margin"),
+        ig("ocf_per_share"),
+        ig("cfo_to_or"),
+        ig("cfo_to_or_pct"),
         ig("revenue_yoy"),
         ig("net_profit_yoy"),
         ig("total_mv_yi"),
@@ -1643,6 +1716,11 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
     roe_f = _finite_or(item_get("roe"))
     mv_f = _finite_or(item_get("total_mv_yi"))
     profit_yoy_f = _finite_or(item_get("net_profit_yoy"))
+    stat_date = None if item_get("roe_undated") else item_get("fin_stat_date")
+    gp_val = item_get("gp_margin") if item_get("gp_margin") is not None else item_get("gross_margin")
+    ocf_val = item_get("ocf_per_share")
+    cfo_val = item_get("cfo_to_or") if item_get("cfo_to_or") is not None else item_get("cfo_to_or_pct")
+    roe_eff, _ = _annualize_ytd_roe(roe_f, stat_date)
     fund_raw, bulls, risks = _score_fundamental(
         roe=roe_f,
         pe=pe_f,
@@ -1651,13 +1729,18 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
         profit_yoy=profit_yoy_f,
         total_mv_yi=mv_f,
         is_st=is_st,
+        fin_stat_date=stat_date,
+        gp_margin=gp_val,
+        ocf_per_share=ocf_val,
+        cfo_to_or=cfo_val,
+        price=price if price > 0.0 else None,
     )
     if is_trend_mode:
         fund_raw = _refine_trend_fundamental(
             fund_raw,
             pe=pe_f,
             pb=pb_f,
-            roe=roe_f,
+            roe=roe_eff,
             profit_yoy=profit_yoy_f,
             is_st=is_st,
         )
@@ -1798,8 +1881,451 @@ def score_pool_item(item: dict, mode: str = "swing") -> dict:
     return res
 
 
+_INVALID_INDUSTRY_TOKENS = frozenset({"", "—", "-", "未知", "行业未知", "未分类", "未分类行业"})
+
+_SUPER_SECTOR_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("金融地产", ("银行", "证券", "保险", "信托", "多元金融", "房地产", "金融")),
+    ("科技信息", ("半导体", "芯片", "电子", "元件", "光学", "通信", "计算机", "软件", "互联网", "游戏", "传媒", "IT")),
+    ("医药生物", ("医药", "生物", "医疗", "中药", "化学制药", "器械")),
+    ("大消费", ("白酒", "食品", "饮料", "家电", "零售", "纺织", "服装", "商贸", "旅游", "酒店", "餐饮", "农业", "农林", "养殖", "美容", "轻工")),
+    ("先进制造", ("汽车", "电池", "光伏", "风电", "电网", "电力设备", "新能源", "机械", "军工", "国防", "航天", "航空", "仪器", "自动化", "机器人", "通用设备", "专用设备")),
+    ("周期资源", ("煤炭", "石油", "石化", "有色", "钢铁", "化工", "化学", "建材", "建筑", "贵金属", "小金属", "工业金属", "矿")),
+    ("公用交运", ("电力", "水务", "燃气", "公用", "环保", "交通", "航运", "港口", "机场", "公路", "铁路", "物流")),
+)
+
+
+def _valid_industry(raw: object) -> str | None:
+    if raw is None:
+        return None
+    txt = str(raw).strip()
+    if txt in _INVALID_INDUSTRY_TOKENS:
+        return None
+    return txt
+
+
+def _super_sector_for(industry: str | None) -> str | None:
+    if not industry:
+        return None
+    for sector_name, keywords in _SUPER_SECTOR_RULES:
+        for kw in keywords:
+            if kw in industry:
+                return sector_name
+    return None
+
+
+def _pct_rank_map(raw: dict[str, float | None]) -> dict[str, float]:
+    """将有限值映射为 0..100 百分位秩（并列取平均秩），自动忽略 None/NaN/Inf。"""
+    valid: list[tuple[float, str]] = []
+    for k, v in raw.items():
+        fv = _finite_or(v)
+        if fv is not None:
+            valid.append((fv, k))
+    n = len(valid)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {valid[0][1]: 50.0}
+    valid.sort(key=lambda pair: pair[0])
+    denom = float(n - 1)
+    out: dict[str, float] = {}
+    i = 0
+    while i < n:
+        j = i + 1
+        vi = valid[i][0]
+        while j < n and valid[j][0] == vi:
+            j += 1
+        avg_rank = (i + j - 1) * 0.5
+        pct = avg_rank / denom * 100.0
+        for idx in range(i, j):
+            out[valid[idx][1]] = pct
+        i = j
+    return out
+
+
+def _sector_neutral_rank(
+    raw: dict[str, float | None],
+    buckets: dict[str, list[str]],
+    pool_pct: dict[str, float],
+) -> dict[str, float]:
+    """行业中性百分位秩：行业桶内有效样本 >= 3 时桶内排序，否则回退全池截面百分位，缺失填 50.0。"""
+    out: dict[str, float] = {}
+    for _, codes in buckets.items():
+        sub = {c: raw.get(c) for c in codes if _finite_or(raw.get(c)) is not None}
+        if len(sub) >= 3:
+            sub_pct = _pct_rank_map(sub)
+            for c in codes:
+                out[c] = sub_pct.get(c, 50.0)
+        else:
+            for c in codes:
+                out[c] = pool_pct.get(c, 50.0)
+    return out
+
+
+def _bars_micro_and_on_in(bars: list[dict] | None) -> tuple[float | None, float | None, float | None, float | None, float | None, float | None, float | None]:
+    """从复权 K 线提取 (turn20, turn_cv20, vol60, skew60, on_20, in_20, trend_proxy)。"""
+    if not bars:
+        return None, None, None, None, None, None, None
+    n = len(bars)
+    # 1. 20日换手均值与变异系数
+    turns_20: list[float] = []
+    for b in bars[max(0, n - 20) :]:
+        tv = _finite_or(b.get("turnover_rate"))
+        if tv is not None and tv >= 0.0:
+            turns_20.append(tv)
+    turn20 = (math.fsum(turns_20) / len(turns_20)) if turns_20 else None
+    turn_cv20: float | None = None
+    if len(turns_20) >= 5 and turn20 is not None and turn20 > 1e-6:
+        var_t = math.fsum((x - turn20) ** 2 for x in turns_20) / (len(turns_20) - 1)
+        turn_cv20 = math.sqrt(max(var_t, 0.0)) / turn20
+
+    # 2. 60日收益波动率与偏度
+    rets_60: list[float] = []
+    start_60 = max(1, n - 60)
+    for idx in range(start_60, n):
+        c0 = _finite_or(bars[idx - 1].get("close"))
+        c1 = _finite_or(bars[idx].get("close"))
+        if c0 is not None and c1 is not None and c0 > 0.0 and c1 > 0.0:
+            r = c1 / c0 - 1.0
+            if math.isfinite(r):
+                rets_60.append(r)
+    vol60: float | None = None
+    skew60: float | None = None
+    if len(rets_60) >= 10:
+        m_r = math.fsum(rets_60) / len(rets_60)
+        var_r = math.fsum((r - m_r) ** 2 for r in rets_60) / (len(rets_60) - 1)
+        std_r = math.sqrt(max(var_r, 0.0))
+        vol60 = std_r
+        if len(rets_60) >= 15 and std_r > 1e-9:
+            m3 = math.fsum(((r - m_r) / std_r) ** 3 for r in rets_60) / len(rets_60)
+            if math.isfinite(m3):
+                skew60 = m3
+
+    # 3. 20日隔夜与日内累计收益拆分
+    on_prod = 1.0
+    in_prod = 1.0
+    on_cnt = 0
+    in_cnt = 0
+    start_20 = max(1, n - 20)
+    for idx in range(start_20, n):
+        prev_c = _finite_or(bars[idx - 1].get("close"))
+        op = _finite_or(bars[idx].get("open"))
+        cl = _finite_or(bars[idx].get("close"))
+        if prev_c is not None and op is not None and prev_c > 0.0 and op > 0.0:
+            ratio_on = op / prev_c
+            if math.isfinite(ratio_on) and ratio_on > 0.0:
+                on_prod *= ratio_on
+                on_cnt += 1
+        if op is not None and cl is not None and op > 0.0 and cl > 0.0:
+            ratio_in = cl / op
+            if math.isfinite(ratio_in) and ratio_in > 0.0:
+                in_prod *= ratio_in
+                in_cnt += 1
+    on_20 = (on_prod - 1.0) if (on_cnt >= 5 and math.isfinite(on_prod)) else None
+    in_20 = (in_prod - 1.0) if (in_cnt >= 5 and math.isfinite(in_prod)) else None
+
+    # 4. 轻量趋势强度代理（供无预计算 trend_score 时兜底）
+    trend_proxy: float | None = None
+    last_c = _finite_or(bars[-1].get("close"))
+    if last_c is not None and last_c > 0.0 and n >= 21:
+        c20 = _finite_or(bars[-21].get("close"))
+        if c20 is not None and c20 > 0.0:
+            r20 = (last_c / c20 - 1.0) * 100.0
+            if math.isfinite(r20):
+                trend_proxy = _clamp(50.0 + r20 * 1.4)
+
+    return turn20, turn_cv20, vol60, skew60, on_20, in_20, trend_proxy
+
+
+def score_cross_section_alpha(
+    items: list[dict],
+    bars_by_code: dict[str, list[dict]] | None = None,
+    *,
+    mode: str = "trend",
+    _trend_scores: dict[str, float] | None = None,
+) -> dict[str, dict]:
+    """V3 Hybrid 截面 + 行业中性百分位阿尔法评分引擎（零前视、NaN/Inf 免疫、ST 封顶 35/D）。"""
+    if mode not in MODES:
+        raise ValueError("评分周期须为 swing 或 trend")
+    if not items:
+        return {}
+
+    codes: list[str] = []
+    item_by_code: dict[str, dict] = {}
+    ind_by_code: dict[str, str | None] = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        code = _clean_label(it.get("code"))
+        if not code or code == "—" or code in item_by_code:
+            continue
+        codes.append(code)
+        item_by_code[code] = it
+        ind_by_code[code] = _valid_industry(it.get("industry"))
+    if not codes:
+        return {}
+
+    # 1. 构建行业中性分组：同名行业 >= 5 只独立成桶，否则按大类超行业 (>=5) 归并，最后回退全池
+    ind_counts: dict[str, int] = {}
+    for c in codes:
+        ind = ind_by_code[c]
+        if ind is not None:
+            ind_counts[ind] = ind_counts.get(ind, 0) + 1
+
+    small_codes = [c for c in codes if ind_by_code[c] is None or ind_counts.get(ind_by_code[c], 0) < 5]
+    super_counts: dict[str, int] = {}
+    super_by_code: dict[str, str | None] = {}
+    for c in small_codes:
+        ss = _super_sector_for(ind_by_code[c])
+        super_by_code[c] = ss
+        if ss is not None:
+            super_counts[ss] = super_counts.get(ss, 0) + 1
+
+    buckets: dict[str, list[str]] = {}
+    bucket_of: dict[str, str] = {}
+    for c in codes:
+        ind = ind_by_code[c]
+        if ind is not None and ind_counts.get(ind, 0) >= 5:
+            bkey = f"ind:{ind}"
+        else:
+            ss = super_by_code.get(c)
+            if ss is not None and super_counts.get(ss, 0) >= 5:
+                bkey = f"sup:{ss}"
+            else:
+                bkey = "ALL"
+        buckets.setdefault(bkey, []).append(c)
+        bucket_of[c] = bkey
+
+    # 2. 提取原始因子（全量有限数过滤，杜绝 NaN/Inf 污染）
+    raw_ep: dict[str, float | None] = {}
+    raw_roe: dict[str, float | None] = {}
+    raw_erc: dict[str, float | None] = {}
+    raw_gp: dict[str, float | None] = {}
+    raw_ocf_y: dict[str, float | None] = {}
+    raw_cfo_or: dict[str, float | None] = {}
+    raw_neg_turn20: dict[str, float | None] = {}
+    raw_neg_turn_cv20: dict[str, float | None] = {}
+    raw_neg_vol60: dict[str, float | None] = {}
+    raw_neg_skew60: dict[str, float | None] = {}
+    raw_on20: dict[str, float | None] = {}
+    raw_neg_in20: dict[str, float | None] = {}
+    raw_trend_fallback: dict[str, float | None] = {}
+    direct_trend: dict[str, float] = {}
+    has_cf_by_code: dict[str, bool] = {}
+
+    for c in codes:
+        it = item_by_code[c]
+        bars = bars_by_code.get(c) if bars_by_code is not None else None
+        # PE -> EP
+        pe_raw = it.get("pe_dynamic")
+        if pe_raw is None:
+            pe_raw = it.get("pe_ttm")
+        if pe_raw is None:
+            pe_raw = it.get("pe")
+        pe_f = _finite_or(pe_raw)
+        if pe_f is not None:
+            raw_ep[c] = (1.0 / pe_f) if pe_f > 0.0 else (-0.01 if pe_f < 0.0 else None)
+        else:
+            raw_ep[c] = None
+
+        stat_date = None if it.get("roe_undated") else it.get("fin_stat_date")
+        roe_ann, _ = _annualize_ytd_roe(it.get("roe"), stat_date)
+        raw_roe[c] = roe_ann
+
+        rev_yoy = _finite_or(it.get("revenue_yoy"))
+        prof_raw = it.get("net_profit_yoy") if it.get("net_profit_yoy") is not None else it.get("profit_yoy")
+        prof_yoy = _finite_or(prof_raw)
+        if rev_yoy is not None and prof_yoy is not None:
+            erc_v = min(rev_yoy, prof_yoy) - 0.3 * abs(prof_yoy - rev_yoy)
+            raw_erc[c] = erc_v if math.isfinite(erc_v) else None
+        else:
+            raw_erc[c] = None
+
+        gp_raw = it.get("gp_margin") if it.get("gp_margin") is not None else it.get("gross_margin")
+        raw_gp[c] = _finite_or(gp_raw)
+
+        price_f = _finite_or(it.get("price"))
+        if (price_f is None or price_f <= 0.0) and bars:
+            price_f = _finite_or(bars[-1].get("close"))
+        ocf_ps = _finite_or(it.get("ocf_per_share"))
+        ocf_y = (ocf_ps / price_f) if (ocf_ps is not None and price_f is not None and price_f > 0.0) else None
+        raw_ocf_y[c] = ocf_y if (ocf_y is not None and math.isfinite(ocf_y)) else None
+        cfo_raw = it.get("cfo_to_or") if it.get("cfo_to_or") is not None else it.get("cfo_to_or_pct")
+        cfo_f = _finite_or(cfo_raw)
+        raw_cfo_or[c] = cfo_f
+        has_cf_by_code[c] = (raw_ocf_y[c] is not None) or (cfo_f is not None)
+
+        turn20, turn_cv20, vol60, skew60, on_20, in_20, bar_trend = _bars_micro_and_on_in(bars)
+        if turn20 is None:
+            tr_snap = _finite_or(it.get("turnover_rate"))
+            if tr_snap is not None and tr_snap >= 0.0:
+                turn20 = tr_snap
+        if turn_cv20 is None:
+            vr_snap = _finite_or(it.get("volume_ratio"))
+            if vr_snap is not None and vr_snap > 0.0:
+                turn_cv20 = abs(vr_snap - 1.0)
+        if vol60 is None:
+            hi_f = _finite_or(it.get("high"))
+            lo_f = _finite_or(it.get("low"))
+            if hi_f is not None and lo_f is not None and price_f is not None and price_f > 0.0 and hi_f >= lo_f > 0.0:
+                vol60 = (hi_f - lo_f) / price_f
+            else:
+                pct_f = _finite_or(it.get("pct_change"))
+                if pct_f is not None:
+                    vol60 = abs(pct_f) / 100.0
+        if on_20 is None or in_20 is None:
+            op_f = _finite_or(it.get("open"))
+            pc_f = _finite_or(it.get("prev_close"))
+            if op_f is not None and pc_f is not None and price_f is not None and op_f > 0.0 and pc_f > 0.0 and price_f > 0.0:
+                if on_20 is None:
+                    on_20 = op_f / pc_f - 1.0
+                if in_20 is None:
+                    in_20 = price_f / op_f - 1.0
+
+        raw_neg_turn20[c] = (-turn20) if (turn20 is not None and math.isfinite(turn20)) else None
+        raw_neg_turn_cv20[c] = (-turn_cv20) if (turn_cv20 is not None and math.isfinite(turn_cv20)) else None
+        raw_neg_vol60[c] = (-vol60) if (vol60 is not None and math.isfinite(vol60)) else None
+        raw_neg_skew60[c] = (-skew60) if (skew60 is not None and math.isfinite(skew60)) else None
+        raw_on20[c] = on_20 if (on_20 is not None and math.isfinite(on_20)) else None
+        raw_neg_in20[c] = (-in_20) if (in_20 is not None and math.isfinite(in_20)) else None
+
+        # 趋势项优先取传入/已有趋势分，否则用 K 线或快照动量代理
+        tr_pre = _finite_or(_trend_scores.get(c)) if _trend_scores is not None else None
+        if tr_pre is None:
+            tr_pre = _finite_or(it.get("trend_score"))
+        if tr_pre is None and isinstance(it.get("dimensions"), dict):
+            tr_pre = _finite_or(it["dimensions"].get("trend"))
+        if tr_pre is not None:
+            direct_trend[c] = _clamp(tr_pre)
+        elif bar_trend is not None:
+            direct_trend[c] = bar_trend
+        else:
+            chg60_f = _finite_or(it.get("chg_60d"))
+            chg5_f = _finite_or(it.get("chg_5d"))
+            pct_f = _finite_or(it.get("pct_change"))
+            if chg60_f is not None:
+                raw_trend_fallback[c] = chg60_f + (0.3 * chg5_f if chg5_f is not None else 0.0)
+            elif chg5_f is not None:
+                raw_trend_fallback[c] = chg5_f
+            else:
+                raw_trend_fallback[c] = pct_f
+
+    # 3. 截面百分位 P(x) 与行业中性百分位 SN(x)
+    p_ep = _pct_rank_map(raw_ep)
+    sn_ep = _sector_neutral_rank(raw_ep, buckets, p_ep)
+    p_roe = _pct_rank_map(raw_roe)
+    sn_roe = _sector_neutral_rank(raw_roe, buckets, p_roe)
+    p_erc = _pct_rank_map(raw_erc)
+    p_gp = _pct_rank_map(raw_gp)
+    sn_gp = _sector_neutral_rank(raw_gp, buckets, p_gp)
+    p_ocf_y = _pct_rank_map(raw_ocf_y)
+    sn_ocf_y = _sector_neutral_rank(raw_ocf_y, buckets, p_ocf_y)
+    p_cfo_or = _pct_rank_map(raw_cfo_or)
+    sn_cfo_or = _sector_neutral_rank(raw_cfo_or, buckets, p_cfo_or)
+
+    p_nt20 = _pct_rank_map(raw_neg_turn20)
+    sn_nt20 = _sector_neutral_rank(raw_neg_turn20, buckets, p_nt20)
+    p_ntcv20 = _pct_rank_map(raw_neg_turn_cv20)
+    p_nvol60 = _pct_rank_map(raw_neg_vol60)
+    sn_nvol60 = _sector_neutral_rank(raw_neg_vol60, buckets, p_nvol60)
+    p_nskew60 = _pct_rank_map(raw_neg_skew60)
+
+    p_on20 = _pct_rank_map(raw_on20)
+    p_nin20 = _pct_rank_map(raw_neg_in20)
+    p_trend_fb = _pct_rank_map(raw_trend_fallback)
+
+    # 4. 合成 V3 Hybrid 分数
+    alpha_scores: dict[str, float] = {}
+    factors_by_code: dict[str, dict] = {}
+    st_by_code: dict[str, bool] = {}
+
+    for c in codes:
+        it = item_by_code[c]
+        is_st = bool(it.get("is_st", False))
+        st_by_code[c] = is_st
+        has_cf = has_cf_by_code[c]
+        if has_cf:
+            fund_comp = (
+                0.15 * p_ep.get(c, 50.0)
+                + 0.15 * sn_ep.get(c, 50.0)
+                + 0.20 * sn_roe.get(c, 50.0)
+                + 0.20 * p_erc.get(c, 50.0)
+                + 0.15 * sn_ocf_y.get(c, 50.0)
+                + 0.15 * sn_cfo_or.get(c, 50.0)
+            )
+        else:
+            fund_comp = (
+                0.18 * p_ep.get(c, 50.0)
+                + 0.17 * sn_ep.get(c, 50.0)
+                + 0.25 * sn_roe.get(c, 50.0)
+                + 0.25 * p_erc.get(c, 50.0)
+                + 0.15 * sn_gp.get(c, 50.0)
+            )
+        micro_crowd = (
+            0.30 * sn_nt20.get(c, 50.0)
+            + 0.25 * p_ntcv20.get(c, 50.0)
+            + 0.25 * sn_nvol60.get(c, 50.0)
+            + 0.20 * p_nskew60.get(c, 50.0)
+        )
+        on_in_mom = 0.65 * p_on20.get(c, 50.0) + 0.35 * p_nin20.get(c, 50.0)
+        trend_comp = direct_trend.get(c, p_trend_fb.get(c, 50.0))
+
+        if mode == "trend":
+            raw_a = 0.45 * fund_comp + 0.25 * micro_crowd + 0.15 * on_in_mom + 0.15 * trend_comp
+        else:
+            raw_a = 0.30 * fund_comp + 0.30 * micro_crowd + 0.20 * on_in_mom + 0.20 * trend_comp
+        a_val = _clamp(raw_a)
+        if is_st and a_val > 35.0:
+            a_val = 35.0
+        alpha_scores[c] = a_val
+        factors_by_code[c] = {
+            "fundamental": round(fund_comp, 1),
+            "micro_crowd": round(micro_crowd, 1),
+            "on_in_mom": round(on_in_mom, 1),
+            "trend": round(trend_comp, 1),
+            "has_cashflow": has_cf,
+        }
+
+    alpha_pct_map = _pct_rank_map(alpha_scores)
+    sec_pct_map = _sector_neutral_rank(alpha_scores, buckets, alpha_pct_map)
+    use_pct_grade = len(codes) >= 5
+
+    result: dict[str, dict] = {}
+    for c in codes:
+        a_val = alpha_scores[c]
+        a_pct = alpha_pct_map.get(c, 50.0)
+        s_pct = sec_pct_map.get(c, a_pct)
+        if st_by_code[c]:
+            grade = "D"
+        elif use_pct_grade:
+            if a_pct >= 80.0:
+                grade = "A"
+            elif a_pct >= 55.0:
+                grade = "B"
+            elif a_pct >= 25.0:
+                grade = "C"
+            else:
+                grade = "D"
+        else:
+            if a_val >= 65.0:
+                grade = "A"
+            elif a_val >= 52.0:
+                grade = "B"
+            elif a_val >= 38.0:
+                grade = "C"
+            else:
+                grade = "D"
+        result[c] = {
+            "alpha_score": round(a_val, 1),
+            "alpha_percentile": round(a_pct, 1),
+            "sector_percentile": round(s_pct, 1),
+            "alpha_grade": grade,
+            "alpha_factors": factors_by_code[c],
+        }
+    return result
+
+
 def score_pool_batch(items: list[dict], mode: str = "swing") -> list[dict]:
-    """批量对全市场 5000+ 股票快照计算四维评分：按 (mode, code) 槽位原地覆写，未变动个股 O(1) 命中且锁外完成拷贝。"""
+    """批量对全市场 5000+ 股票快照计算四维评分并叠加 V3 截面阿尔法：缓存只存单股基础分，绝不就地篡改缓存字典。"""
     if mode not in MODES:
         raise ValueError("评分周期须为 swing 或 trend")
     n = len(items)
@@ -1844,6 +2370,47 @@ def score_pool_batch(items: list[dict], mode: str = "swing") -> list[dict]:
                 _POOL_SCORE_CACHE[slot] = (sig, cloned)
             if len(_POOL_SCORE_CACHE) > _POOL_SCORE_CACHE_MAX:
                 _trim_cache_oldest(_POOL_SCORE_CACHE, (_POOL_SCORE_CACHE_MAX * 3) // 4)
+
+    # 截面 V3 Hybrid 阿尔法：始终附加指标，仅在真实多行业池（>=20 只且有效行业 >=3）融合更新 total_score/rating
+    trend_scores = {
+        row["code"]: float(row["dimensions"]["trend"])
+        for row in out
+        if row.get("code") and isinstance(row.get("dimensions"), dict)
+    }
+    alpha_map = score_cross_section_alpha(items, mode=mode, _trend_scores=trend_scores)
+    distinct_inds = {
+        ind
+        for it in items
+        if isinstance(it, dict)
+        and (ind := it.get("industry")) not in (None, "", "—")
+        and str(ind).strip() not in ("", "—")
+    }
+    should_blend = n >= 20 and len(distinct_inds) >= 3
+    w_base = 0.35 if mode == "trend" else 0.45
+    w_alpha = 0.65 if mode == "trend" else 0.55
+
+    for idx, row in enumerate(out):
+        alpha = alpha_map.get(row["code"])
+        if alpha is None:
+            continue
+        row["alpha_score"] = alpha["alpha_score"]
+        row["alpha_percentile"] = alpha["alpha_percentile"]
+        row["sector_percentile"] = alpha["sector_percentile"]
+        row["alpha_grade"] = alpha["alpha_grade"]
+        if should_blend:
+            it = items[idx] if isinstance(items[idx], dict) else {}
+            is_st = bool(it.get("is_st", False))
+            tradable = bool(it.get("tradable", True))
+            base_total = row["total_score"]
+            blended = int(round(_clamp(w_base * base_total + w_alpha * alpha["alpha_score"])))
+            if is_st and blended > 35:
+                blended = 35
+            row["total_score"] = blended
+            new_rating = _classify_rating(blended, row["dimensions"]["trend"], is_st, tradable)
+            meta = RATING_META[new_rating]
+            row["rating"] = new_rating
+            row["rating_label"] = meta["label"]
+            row["rating_tone"] = meta["tone"]
     return out
 
 

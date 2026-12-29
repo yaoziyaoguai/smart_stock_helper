@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from contextlib import contextmanager, redirect_stdout
-from datetime import date, datetime, timedelta
+import contextvars
+from datetime import date, datetime, timedelta, timezone
 import fcntl
+import json
 import logging
 from math import isfinite
 from pathlib import Path
 import re
 import socket
 import sys
+import time
+import types
+from unittest.mock import NonCallableMock
 from zoneinfo import ZoneInfo
 
 
@@ -19,14 +24,210 @@ PRICE_FIELDS = "date,code,open,high,low,close,preclose,volume,tradestatus,isST,a
 HISTORY_DAYS = 121
 UNIVERSE = "沪深300"
 TRACKING_ETF = "sh.510300"
+COOLDOWN_ERROR_CODE = "10001011"
+DEFAULT_COOLDOWN_SECONDS = 1800.0
+DEFAULT_QUERY_MIN_INTERVAL_SEC = 0.42
+
+_ACTIVE_COOLDOWN_PATH: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "baostock_cooldown_path", default=None
+)
+_ACTIVE_COOLDOWN_SECONDS: contextvars.ContextVar[float] = contextvars.ContextVar(
+    "baostock_cooldown_seconds", default=DEFAULT_COOLDOWN_SECONDS
+)
 
 
 class DataUnavailable(RuntimeError):
     """上游查询失败或当期数据不完整。"""
 
 
+class BaoStockCooldownError(RuntimeError):
+    """BaoStock 触发 10001011 IP 限流/黑名单冷却保护，须立即中止避免继续重试。"""
+
+
 class NotTradingDay(ValueError):
     """交易日历确认该日休市。"""
+
+
+def _default_cooldown_path() -> Path:
+    return Path.home() / ".guanshi" / "baostock-cooldown.json"
+
+
+def _resolve_cooldown_path(cooldown_path: Path | str | None = None) -> Path:
+    if cooldown_path is not None:
+        return Path(cooldown_path).expanduser()
+    active = _ACTIVE_COOLDOWN_PATH.get()
+    if active is not None:
+        return active
+    return _default_cooldown_path()
+
+
+def _record_cooldown(
+    reason: str = "",
+    *,
+    cooldown_path: Path | str | None = None,
+    cooldown_seconds: float | None = None,
+    error_code: str = COOLDOWN_ERROR_CODE,
+    now: float | None = None,
+) -> dict:
+    path = _resolve_cooldown_path(cooldown_path)
+    duration = float(
+        _ACTIVE_COOLDOWN_SECONDS.get() if cooldown_seconds is None else cooldown_seconds
+    )
+    if not isfinite(duration) or duration < 0.0:
+        duration = DEFAULT_COOLDOWN_SECONDS
+    ts = time.time() if now is None else float(now)
+    until = ts + duration
+    payload = {
+        "error_code": str(error_code),
+        "reason": str(reason),
+        "triggered_at_epoch": ts,
+        "triggered_at": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds"),
+        "cooldown_until_epoch": until,
+        "cooldown_until": datetime.fromtimestamp(until, tz=timezone.utc).isoformat(timespec="seconds"),
+        "cooldown_seconds": duration,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp_path = path.with_name(f"{path.name}.tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(path)
+    except OSError:
+        logging.getLogger("guanshi.provider_baostock").warning("写入 BaoStock 冷却状态失败：%s", path, exc_info=True)
+    return payload
+
+
+def get_cooldown_state(
+    *,
+    cooldown_path: Path | str | None = None,
+    now: float | None = None,
+) -> dict | None:
+    path = _resolve_cooldown_path(cooldown_path)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    until = data.get("cooldown_until_epoch")
+    if isinstance(until, bool) or not isinstance(until, (int, float)) or not isfinite(float(until)):
+        return None
+    ts = time.time() if now is None else float(now)
+    if ts >= float(until):
+        return None
+    return data
+
+
+def check_cooldown(
+    *,
+    cooldown_path: Path | str | None = None,
+    now: float | None = None,
+) -> None:
+    state = get_cooldown_state(cooldown_path=cooldown_path, now=now)
+    if state is not None:
+        raise BaoStockCooldownError(
+            f"BaoStock 处于冷却保护期（截至 {state.get('cooldown_until')}）：{state.get('reason') or state.get('error_code')}"
+        )
+
+
+def clear_cooldown(*, cooldown_path: Path | str | None = None) -> None:
+    path = _resolve_cooldown_path(cooldown_path)
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_real_baostock(bs) -> bool:
+    if isinstance(bs, NonCallableMock):
+        return False
+    if not isinstance(bs, types.ModuleType):
+        return False
+    if getattr(bs, "__name__", None) != "baostock":
+        return False
+    mod_file = getattr(bs, "__file__", None)
+    return isinstance(mod_file, str) and bool(mod_file)
+
+
+def _resolve_min_interval(bs, min_interval_sec: float | None = None) -> float:
+    if min_interval_sec is not None:
+        if (
+            isinstance(min_interval_sec, bool)
+            or not isinstance(min_interval_sec, (int, float))
+            or not isfinite(float(min_interval_sec))
+            or float(min_interval_sec) < 0.0
+        ):
+            raise ValueError("min_interval_sec 须为非负有限数值")
+        return float(min_interval_sec)
+    return DEFAULT_QUERY_MIN_INTERVAL_SEC if _is_real_baostock(bs) else 0.0
+
+
+class _PacedBaoStock:
+    """对串行 BaoStock 查询施加速率控制，并在捕获 10001011 时立即熔断写入冷却时间戳。"""
+
+    def __init__(
+        self,
+        bs,
+        *,
+        min_interval_sec: float = 0.0,
+        cooldown_path: Path | str | None = None,
+        cooldown_seconds: float | None = None,
+        clock=time.monotonic,
+        sleeper=time.sleep,
+    ) -> None:
+        self._bs = bs
+        self.min_interval_sec = float(min_interval_sec)
+        self._cooldown_path = cooldown_path
+        self._cooldown_seconds = cooldown_seconds
+        self._clock = clock
+        self._sleeper = sleeper
+        self._last_query_at: float | None = None
+
+    def _pace(self) -> None:
+        if self.min_interval_sec <= 0.0:
+            return
+        now = self._clock()
+        if self._last_query_at is not None:
+            remaining = self.min_interval_sec - (now - self._last_query_at)
+            if remaining > 0.0:
+                self._sleeper(remaining)
+                now = self._clock()
+        self._last_query_at = now
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._bs, name)
+        if name.startswith("query_") and callable(attr):
+            def _paced_query(*args, **kwargs):
+                self._pace()
+                res = attr(*args, **kwargs)
+                if str(getattr(res, "error_code", "0")) == COOLDOWN_ERROR_CODE:
+                    _raise_cooldown(
+                        res,
+                        name,
+                        cooldown_path=self._cooldown_path,
+                        cooldown_seconds=self._cooldown_seconds,
+                    )
+                return res
+            return _paced_query
+        return attr
+
+
+def _raise_cooldown(
+    result,
+    label: str,
+    *,
+    cooldown_path: Path | str | None = None,
+    cooldown_seconds: float | None = None,
+) -> None:
+    msg = f"{label}：BaoStock {result.error_code} {getattr(result, 'error_msg', '')}".strip()
+    _record_cooldown(
+        msg,
+        cooldown_path=cooldown_path,
+        cooldown_seconds=cooldown_seconds,
+        error_code=str(result.error_code),
+    )
+    raise BaoStockCooldownError(f"{msg}（触发 IP 限流冷却保护，已立即中止）")
 
 
 def _date(value: str) -> date:
@@ -36,8 +237,22 @@ def _date(value: str) -> date:
     return result
 
 
-def _check(result, label):
-    if result.error_code != "0":
+def _check(
+    result,
+    label,
+    *,
+    cooldown_path: Path | str | None = None,
+    cooldown_seconds: float | None = None,
+):
+    code = str(getattr(result, "error_code", ""))
+    if code == COOLDOWN_ERROR_CODE:
+        _raise_cooldown(
+            result,
+            label,
+            cooldown_path=cooldown_path,
+            cooldown_seconds=cooldown_seconds,
+        )
+    if code != "0":
         raise DataUnavailable(f"{label}：BaoStock {result.error_code} {result.error_msg}")
 
 
@@ -53,28 +268,53 @@ def _rows(result, label):
 
 
 @contextmanager
-def _session():
+def _session(
+    *,
+    min_interval_sec: float | None = None,
+    cooldown_path: Path | str | None = None,
+    cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+):
     import baostock as bs
+
+    cd_path = _resolve_cooldown_path(cooldown_path)
+    eff_interval = _resolve_min_interval(bs, min_interval_sec)
 
     # 另一进程从同一出口匿名登出会使已有连接报 10001001，按用户而非按业务库串行。
     directory = Path.home() / ".guanshi"
     directory.mkdir(mode=0o700, exist_ok=True)
     with (directory / "baostock-session.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with redirect_stdout(sys.stderr):
-            prev_timeout = socket.getdefaulttimeout()
-            socket.setdefaulttimeout(30.0)
-            try:
-                _check(bs.login(), "匿名登录")
+        check_cooldown(cooldown_path=cd_path)
+        tok_path = _ACTIVE_COOLDOWN_PATH.set(cd_path)
+        tok_sec = _ACTIVE_COOLDOWN_SECONDS.set(float(cooldown_seconds))
+        try:
+            with redirect_stdout(sys.stderr):
+                prev_timeout = socket.getdefaulttimeout()
+                socket.setdefaulttimeout(30.0)
                 try:
-                    yield bs
-                finally:
+                    _check(
+                        bs.login(),
+                        "匿名登录",
+                        cooldown_path=cd_path,
+                        cooldown_seconds=cooldown_seconds,
+                    )
                     try:
-                        bs.logout()
-                    except (OSError, RuntimeError, AttributeError):
-                        logging.getLogger("guanshi.provider_baostock").warning("BaoStock 登出清理失败", exc_info=True)
-            finally:
-                socket.setdefaulttimeout(prev_timeout)
+                        yield _PacedBaoStock(
+                            bs,
+                            min_interval_sec=eff_interval,
+                            cooldown_path=cd_path,
+                            cooldown_seconds=cooldown_seconds,
+                        )
+                    finally:
+                        try:
+                            bs.logout()
+                        except (OSError, RuntimeError, AttributeError):
+                            logging.getLogger("guanshi.provider_baostock").warning("BaoStock 登出清理失败", exc_info=True)
+                finally:
+                    socket.setdefaulttimeout(prev_timeout)
+        finally:
+            _ACTIVE_COOLDOWN_PATH.reset(tok_path)
+            _ACTIVE_COOLDOWN_SECONDS.reset(tok_sec)
 
 
 def _calendar_map(bs, start, end) -> dict[str, bool]:

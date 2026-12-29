@@ -43,6 +43,7 @@ const ROUTES = {
   actions: '今日待办',
   personal: '实盘交割记账',
   periodic: '周月总结',
+  brief: '3 分钟今日简报',
 };
 
 let currentUser = null;
@@ -378,7 +379,7 @@ function normalizeDeepLinkRoute(rawHashStr, rawSearchStr, validRoutes = null) {
     : rawName === 'account' ? 'trade'
     : (rawName === 'report' || rawName === 'backtest') ? 'watch'
     : rawName;
-  const routeOk = validRoutes ? Object.hasOwn(validRoutes, alias) : ['watch', 'screener', 'review', 'trade', 'settings', 'actions', 'personal', 'periodic'].includes(alias);
+  const routeOk = validRoutes ? Object.hasOwn(validRoutes, alias) : ['watch', 'screener', 'review', 'trade', 'settings', 'actions', 'personal', 'periodic', 'brief'].includes(alias);
   const route = routeOk ? alias : 'watch';
   const autoOpenBacktest = rawName === 'backtest' || params.get('open_bt') === '1' || params.get('view') === 'backtest';
   return {
@@ -2564,6 +2565,10 @@ function renderMarketStripHtml(overview) {
   const flatW = breadthAvail ? ((b.flat_count || 0) / total * 100).toFixed(1) : '100.0';
   const downW = breadthAvail ? ((b.down_count || 0) / total * 100).toFixed(1) : '0.0';
   const tempTone = !breadthAvail ? 'neutral' : (b.temperature >= 58 ? 'bull' : b.temperature >= 38 ? 'watch' : 'bear');
+  const trafficCode = !breadthAvail ? '' : (b.temperature >= 58 ? 'green' : (b.temperature >= 38 ? 'yellow' : 'red'));
+  const trafficBadgeHtml = trafficCode
+    ? `<span class="traffic-pill ${trafficCode}">${trafficCode === 'green' ? '🟢 偏暖可攻' : (trafficCode === 'yellow' ? '🟡 震荡均衡' : '🔴 偏冷防守')}</span>`
+    : '';
 
   const idxHtml = indices.map(idx => {
     const isMissing = Boolean(idx.missing) || idx.price == null;
@@ -2640,7 +2645,7 @@ function renderMarketStripHtml(overview) {
       : `<span><b>${escapeHtml(shIdx.name)}</b> <span class="flat">缺 ${escapeHtml(overview.trade_date || '')} 行情</span></span>`)
     : '';
   const mobileTempSpan = breadthAvail
-    ? `<span>温度 <b>${b.temperature}°</b> <span class="pill ${tempTone}">${escapeHtml(b.temperature_label)}</span></span>`
+    ? `<span>${trafficCode === 'green' ? '🟢' : (trafficCode === 'yellow' ? '🟡' : '🔴')} 温度 <b>${b.temperature}°</b> <span class="pill ${tempTone}">${escapeHtml(b.temperature_label)}</span></span>`
     : `<span>温度 <span class="pill neutral">${escapeHtml(b.temperature_label || '历史未存档')}</span></span>`;
   const mobileCapSpan = breadthAvail
     ? `<span>仓位≤<b>${posCap}%</b> · 两市<b>${hasTurnover ? `${fmtNum(b.total_turnover_yi / 10000, 2)}万亿` : '—'}</b></span>`
@@ -2648,7 +2653,7 @@ function renderMarketStripHtml(overview) {
   const tempCardBody = breadthAvail
     ? `
         <div class="temp-top">
-          <span>市场温度 <strong>${b.temperature}°</strong> <span class="pill ${tempTone}">${escapeHtml(b.temperature_label)}</span></span>
+          <span>市场温度 <strong>${b.temperature}°</strong> <span class="pill ${tempTone}">${escapeHtml(b.temperature_label)}</span> ${trafficBadgeHtml}</span>
           <span>两市 <strong>${hasTurnover ? `${fmtNum(b.total_turnover_yi / 10000, 2)}万亿` : '—'}</strong></span>
         </div>
         <div class="temp-bar" aria-hidden="true">
@@ -4389,7 +4394,8 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
             <div class="level-box"><span>关注支撑带</span><strong>${fmtNum(lv.entry_low)}–${fmtNum(lv.entry_high)}</strong>${supportPct ? `<small class="level-dist" data-level-dist="support">距下沿 ${supportPct}</small>` : ''}</div>
             <div class="level-box"><span>目标压力位</span><strong class="up">${fmtNum(lv.resistance_price)}${resistPct ? ` <small class="level-dist" data-level-dist="resistance">(${resistPct})</small>` : ''}</strong></div>
             <div class="level-box"><span>破位止损线</span><strong class="down">${fmtNum(lv.stop_loss_price)}${stopPct ? ` <small class="level-dist" data-level-dist="stop">(${stopPct})</small>` : ''}</strong></div>
-          </div></div>
+          </div>
+          ${typeof TodayBrief !== 'undefined' ? TodayBrief.renderWatchSizingBar(detail, lv, boot.overview?.breadth?.suggested_pos_cap_pct) : ''}</div>
 
           <ul class="bullet-list">
             ${score.highlights.map(h => `<li>${escapeHtml(h)}</li>`).join('')}
@@ -4531,6 +4537,9 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
     bindSectorJumps(screen);
   }
   screen._watchShell = snapshot;
+  if (typeof TodayBrief !== 'undefined') {
+    TodayBrief.bindWatchSizingBar(screen, detail, lv, boot.overview?.breadth?.suggested_pos_cap_pct);
+  }
 
   const modeKey = `guanshi_watch_full:${currentUser?.id ?? 'local'}`;
   const switcher = byId('watch-layout');
@@ -5618,6 +5627,9 @@ function mountScreenerDom(screen, seq, data) {
             ? '<span class="board-tag" title="已结合复权均线、MACD 与 RSI 重算">K线深评</span>'
             : '<span class="board-tag subtle" title="盘口快评仅按实时盘口与财报初筛；点进个股页将结合 160 日 K 线精算深评，分数可能变化">盘口快评</span>'}
           ${r.setup_tag ? `<span class="gs-setup-tag" data-setup-tag="${escapeHtml(r.setup_tag)}">${escapeHtml(r.setup_tag)}</span>` : ''}
+          ${(r.alpha_grade || r.sector_percentile != null)
+            ? `<span class="alpha-pill alpha-${escapeHtml(String(r.alpha_grade || 'b').toLowerCase())}">${r.alpha_grade ? `Alpha ${escapeHtml(r.alpha_grade)}` : ''}${r.alpha_grade && r.sector_percentile != null ? ' · ' : ''}${r.sector_percentile != null ? `同业前 ${Math.max(1, Math.round(100 - Number(r.sector_percentile)))}%` : ''}</span>`
+            : ''}
           <div style="font-size:11.5px;color:var(--text-sub)" title="${escapeHtml(r.industry)}">${escapeHtml(r.code)} · ${escapeHtml(formatIndustryDisplay(r.industry))}</div>
           ${riskBadges}
         </td>
@@ -8713,7 +8725,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
     }).join('')
     : '<div class="q-card" style="grid-column:1 / -1;text-align:center;padding:24px;color:var(--text-sub)">还没有策略舱。先看下方的策略规则和历史回撤，启动后才会建立独立模拟账户。<button type="button" class="v2-btn sm" data-start="timing">查看成交示例</button></div>';
 
-  const stratCardsHtml = strategies.map(st => {
+  const renderStrategyCardHtml = st => {
     const isUnavailable = st.status === 'unavailable' || st.available === false || !st.metrics;
     const incompleteOpen = incompleteIds.has(String(st.id));
     const cardStatus = incompleteOpen ? 'incomplete' : (isUnavailable ? 'unavailable' : 'ready');
@@ -8722,6 +8734,8 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         <span class="pill watch" style="white-space:normal">历史开盘证据待补齐</span>
         部分交易日无法确认开盘时能否成交，收益与回撤仅供参考。此策略不参与默认推荐。
       </div>` : '';
+    const riskWarningHtml = st.risk_warning ? `
+      <div class="q-risk-warning">⚠ ${escapeHtml(st.risk_warning)}</div>` : '';
     if (isUnavailable) {
       return `
         <div class="q-card" data-qstrat-id="${escapeHtml(st.id)}" data-qstrat-status="${escapeHtml(cardStatus)}">
@@ -8734,6 +8748,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
             </div>
           </div>
           <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
+          ${riskWarningHtml}
           ${openWarning}
           <div class="q-kpi-4">
             <div class="q-kpi-cell"><span>历史年化</span><strong class="flat">—</strong></div>
@@ -8785,6 +8800,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           </div>
         </div>
         <p class="q-card-tagline">${escapeHtml(st.tagline)}</p>
+        ${riskWarningHtml}
         ${openWarning}
         ${recIdSet.has(st.id) && st.plain_guide?.suitable_for ? `<p class="q-card-suitable">适合：${escapeHtml(st.plain_guide.suitable_for)}</p>` : ''}
         <div class="q-kpi-4">
@@ -8807,7 +8823,57 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         </div>
       </div>
     `;
-  }).join('');
+  };
+
+  const coreStrategies = strategies.filter(st => st.shelf_tier !== 'research_control');
+  const controlStrategies = strategies.filter(st => st.shelf_tier === 'research_control');
+  const stratCardsHtml = coreStrategies.map(renderStrategyCardHtml).join('');
+  const researchShelfHtml = controlStrategies.length
+    ? `<details id="q-research-shelf" class="q-research-shelf">
+        <summary>研究对照区 · ${controlStrategies.length} 套高回撤/负期望对照规则（仅供历史对照，不建议跟跑）</summary>
+        <div class="quant-strategy-grid">${controlStrategies.map(renderStrategyCardHtml).join('')}</div>
+      </details>`
+    : '';
+
+  const readyCsPresets = (Array.isArray(quantData.core_satellite) ? quantData.core_satellite : [])
+    .filter(cs => cs && cs.available !== false);
+  const csDefaultCap = (typeof TodayBrief !== 'undefined' && TodayBrief.RefCapital)
+    ? TodayBrief.RefCapital.get().capital
+    : 500000;
+  const csBannerHtml = readyCsPresets.length ? `
+    <section class="v2-card cs-banner" id="q-cs-banner" aria-label="核心-卫星全天候双舱组合">
+      <div class="cs-banner-head">
+        <div>
+          <span class="pill bull">核心-卫星全天候双舱</span>
+          <h2>ETF 资产轮动（50%）+ 股票主力策略（50%）</h2>
+          <p>一键创建 2 个独立开盘模拟舱，兼顾跨资产回撤控制与沪深 300 弹性收益。</p>
+        </div>
+        <div class="cs-cap-select" role="group" aria-label="选择双舱总本金">
+          <span>总本金</span>
+          ${[200000, 500000, 1000000].map(c => `<button type="button" class="v2-btn sm${Math.abs(csDefaultCap - c) < 1 ? ' primary' : ''}" data-cs-cap="${c}" aria-pressed="${Math.abs(csDefaultCap - c) < 1}">${Math.round(c / 10000)}万</button>`).join('')}
+        </div>
+      </div>
+      <div class="cs-preset-grid">
+        ${readyCsPresets.map(cs => {
+          const pid = String(cs.preset_id || cs.id || '');
+          return `<div class="cs-preset-card" data-cs-preset="${escapeHtml(pid)}">
+            <div class="cs-preset-title">
+              <b>${escapeHtml(cs.name || pid)}</b>
+              ${cs.tagline ? `<small>${escapeHtml(cs.tagline)}</small>` : ''}
+            </div>
+            <div class="cs-preset-metrics">
+              <span>年化 <strong class="${signClass(cs.annual_return_pct)}">${fmtQuantPct(cs.annual_return_pct)}</strong></span>
+              <span>最大回撤 <strong class="down">${isFiniteQuantNum(cs.max_drawdown_pct) ? '-' + fmtNum(cs.max_drawdown_pct) + '%' : '—'}</strong></span>
+              <span>夏普 <strong>${fmtNum(cs.sharpe_ratio, 2)}</strong></span>
+            </div>
+            <div class="cs-preset-foot">
+              <button type="button" class="v2-btn sm primary" data-cs-launch="${escapeHtml(pid)}" data-cs-confirm="0">一键启动双舱</button>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    </section>
+  ` : '';
 
   screen.innerHTML = `
     ${renderTradeModeBarHtml(
@@ -8819,6 +8885,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
 
     <div class="quant-stack">
       ${recBarHtml}
+      ${csBannerHtml}
       <section class="quant-arena-grid">
         <div class="v2-card side-card">
           <h2><span>同场竞技 · 手动 vs 量化收益曲线</span>${commonRangeShort ? `<span class="board-tag">共同区间 ${escapeHtml(commonRangeShort)}</span>` : ''}</h2>
@@ -8852,6 +8919,7 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
           <span style="font-size:12px;color:var(--text-sub);font-weight:500">下方按 100 万元回测，已计税费和滑点。按自己的本金试算后，可另行确认启动模拟。</span>
         </h2>
         <div class="quant-strategy-grid">${stratCardsHtml}</div>
+        ${researchShelfHtml}
       </section>
     </div>
   `;
@@ -9031,6 +9099,64 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
       b.focus({preventScroll:true});
       openQuantBacktestModal(st, quantData.pools || [], refreshQuantInPlace, false, 500000);
     };
+  }
+
+  const csBanner = typeof screen.querySelector === 'function' ? screen.querySelector('#q-cs-banner') : byId('q-cs-banner');
+  if (csBanner) {
+    let csCapital = csDefaultCap;
+    for (const cb of csBanner.querySelectorAll('[data-cs-cap]')) {
+      cb.onclick = () => {
+        csCapital = Number(cb.dataset.csCap) || 500000;
+        if (typeof TodayBrief !== 'undefined' && TodayBrief.RefCapital) {
+          TodayBrief.RefCapital.set({capital: csCapital});
+        }
+        for (const other of csBanner.querySelectorAll('[data-cs-cap]')) {
+          const act = Number(other.dataset.csCap) === csCapital;
+          other.classList.toggle('primary', act);
+          other.setAttribute('aria-pressed', String(act));
+        }
+        for (const lb of csBanner.querySelectorAll('[data-cs-launch]')) {
+          lb.dataset.csConfirm = '0';
+          lb.textContent = '一键启动双舱';
+        }
+      };
+    }
+    for (const lb of csBanner.querySelectorAll('[data-cs-launch]')) {
+      lb.onclick = async () => {
+        if (lb.disabled) return;
+        const pid = lb.dataset.csLaunch;
+        if (lb.dataset.csConfirm !== '1') {
+          for (const other of csBanner.querySelectorAll('[data-cs-launch]')) {
+            other.dataset.csConfirm = '0';
+            other.textContent = '一键启动双舱';
+          }
+          lb.dataset.csConfirm = '1';
+          lb.textContent = `确认建 2 舱（共 ${Math.round(csCapital / 10000)}万）`;
+          return;
+        }
+        lb.disabled = true;
+        lb.textContent = '正在创建双舱…';
+        try {
+          const res = await api('/api/v2/quant/core-satellite/launch', 'POST', {
+            preset_id: pid,
+            initial_cash: csCapital,
+            pool: 'hs300',
+          });
+          invalidateDataCache();
+          if (seq !== navGeneration || redirectingToAuth || tradeTab !== 'quant') return;
+          showToast(`已启动「${res.name || pid}」全天候双舱（共 ${fmtMoney(res.total_cash || csCapital)}）`);
+          refreshQuantInPlace();
+        } catch (err) {
+          if (seq !== navGeneration || redirectingToAuth || tradeTab !== 'quant') return;
+          showToast(displayError(err));
+          if (lb.isConnected) {
+            lb.disabled = false;
+            lb.dataset.csConfirm = '0';
+            lb.textContent = '一键启动双舱';
+          }
+        }
+      };
+    }
   }
 }
 
@@ -11644,9 +11770,11 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
     screen.classList.remove('watch-switching');
     const loadingText = route === 'actions'
       ? '正在读取行动记录…'
-      : (route === 'watch' && paramCode
-        ? `正在切换并加载 ${escapeHtml(paramCode)} 行情与 K 线…`
-        : '正在同步实时行情与个人数据…');
+      : (route === 'brief'
+        ? '正在生成 3 分钟今日简报…'
+        : (route === 'watch' && paramCode
+          ? `正在切换并加载 ${escapeHtml(paramCode)} 行情与 K 线…`
+          : '正在同步实时行情与个人数据…'));
     screen.innerHTML = `<div class="v2-loading" role="status">${loadingText}</div>`;
     if (route === 'watch' && pendingWatchFocus && pendingWatchFocus.seq === seq && isCompactWatchViewport() && typeof window.scrollTo === 'function') {
       window.scrollTo(0, 0);
@@ -11672,6 +11800,9 @@ async function renderRoute(showSkeleton = true, navOpts = null) {
     if (selection) {
       if (!await sessionTask || seq !== navGeneration) return;
       await SelectionLab.open(screen, seq);
+    } else if (route === 'brief') {
+      if (!await sessionTask || seq !== navGeneration) return;
+      await TodayBrief.open(screen, seq, params);
     } else if (route === 'actions') {
       if (!await sessionTask || seq !== navGeneration) return;
       await ActionCenter.open(screen, seq, params);

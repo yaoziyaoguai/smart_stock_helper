@@ -32,6 +32,19 @@ CORE_ETF_CODES: tuple[str, ...] = (
     "sh.518880",
     "sh.511010",
 )
+CORE_ETF_NAMES: dict[str, str] = {
+    "sh.510300": "沪深300ETF",
+    "sh.510500": "中证500ETF",
+    "sz.159915": "创业板ETF",
+    "sh.510880": "红利ETF",
+    "sh.518880": "黄金ETF",
+    "sh.511010": "国债ETF",
+}
+_ETF_CODE_PREFIXES: tuple[str, ...] = ("sh.51", "sh.56", "sh.58", "sz.15")
+
+
+def _is_etf_code(code: str) -> bool:
+    return code in CORE_ETF_CODES or code.startswith(_ETF_CODE_PREFIXES)
 DEFAULT_PATH = Path.home() / ".guanshi" / "research.sqlite3"
 EXTRA = ("amount", "turn", "peTTM", "pbMRQ")
 FIELDS = bs_source.PRICE_FIELDS + "," + ",".join(EXTRA)
@@ -223,15 +236,17 @@ def _store_zz500_members(db, api, week, day):
 
 def _price_tuple(row, factor):
     bar = bs_source._bar(row, factor)
-    bar["code"] = row["code"]
+    code = row["code"]
+    bar["code"] = code
     # PostgreSQL 严格拒绝向 INTEGER 列写入 Python bool，统一转为 0/1 保持双引擎一致。
     bar["tradable"] = int(bar["tradable"])
-    bar["is_st"] = int(bar["is_st"])
+    # 场内 ETF 不存在 ST 风险警示，强制归零以防供应商脏标污染风控过滤。
+    bar["is_st"] = 0 if _is_etf_code(code) else int(bar["is_st"])
     for field, col in zip(EXTRA, ("amount", "turnover", "pe_ttm", "pb"), strict=True):
         bar[col] = None if row[field] == "" else bs_source._number(row, field)
     for field in ("amount", "turnover"):
         if bar[field] is not None and bar[field] < 0:
-            raise bs_source.DataUnavailable(f"{row['code']} {row['date']} {field} 为负数")
+            raise bs_source.DataUnavailable(f"{code} {row['date']} {field} 为负数")
     return tuple(bar[k] for k in COLUMNS)
 
 
@@ -243,11 +258,21 @@ def _step_causal_factor(
     prev_raw_close: float | None,
     raw_preclose: float | None,
 ) -> tuple[float, float]:
-    """用仅依赖昨收与今日除权参考价的因果比例拦截供应商缺失早期基准导致的复权跳变（如 sh.510500 2024-05-17）。"""
-    if prev_vendor_factor > 0.0 and prev_raw_close is not None and prev_raw_close > 0.0 and raw_preclose is not None and raw_preclose > 0.0:
+    """用仅依赖昨收与今日除权参考价的因果比例拦截供应商复权异常跳变与负向漂移。"""
+    if (
+        prev_vendor_factor > 0.0
+        and new_vendor_factor > 0.0
+        and prev_raw_close is not None
+        and prev_raw_close > 0.0
+        and raw_preclose is not None
+        and raw_preclose > 0.0
+    ):
         m_vendor = new_vendor_factor / prev_vendor_factor
         m_raw = prev_raw_close / raw_preclose
-        if m_raw > 0.0 and not (0.50 <= (m_vendor / m_raw) <= 2.00):
+        if m_raw > 0.0 and (
+            abs(m_vendor / m_raw - 1.0) > 0.005
+            or (m_vendor < 0.999999 and m_raw >= 0.999999)
+        ):
             repaired = round(prev_factor * m_raw, 6)
             return repaired, (repaired / new_vendor_factor)
     if scale == 1.0:
@@ -1794,6 +1819,7 @@ def enrich_research(
         now_iso = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
 
         pending_etfs: list[str] = []
+        missing_etf_sec: list[str] = []
         if etfs:
             for c in CORE_ETF_CODES:
                 row = db.execute("SELECT done FROM symbols WHERE code=?", (c,)).fetchone()
@@ -1802,6 +1828,14 @@ def enrich_research(
                 ).fetchone()
                 if row is None or int(row[0]) == 0 or has_start is None:
                     pending_etfs.append(c)
+            existing_etf_sec = {
+                str(r[0])
+                for r in db.execute(
+                    f"SELECT code FROM securities WHERE code IN ({','.join('?' for _ in CORE_ETF_CODES)})",
+                    CORE_ETF_CODES,
+                ).fetchall()
+            }
+            missing_etf_sec = [c for c in CORE_ETF_CODES if c not in existing_etf_sec]
 
         etf_set = set(CORE_ETF_CODES)
         code_set = {
@@ -1851,7 +1885,7 @@ def enrich_research(
         else:
             pending_fin = [c for c in stock_codes if c not in fin_done]
 
-        if not pending_etfs and not pending_ind and not pending_fin:
+        if not pending_etfs and not missing_etf_sec and not pending_ind and not pending_fin:
             return coverage(db)
 
         tasks = 0
@@ -1883,6 +1917,16 @@ def enrich_research(
 
         # 补齐数据、完成标记和版本同批提交，任一步异常都保留上一次发布。
         with db_backend.transaction(db):
+            if missing_etf_sec:
+                db.executemany(
+                    """
+                    INSERT INTO securities(code,name,ipo_date,out_date,security_type,status)
+                    VALUES(?,?,'','','5','1')
+                    ON CONFLICT(code) DO NOTHING
+                    """,
+                    ((c, CORE_ETF_NAMES[c]) for c in missing_etf_sec),
+                )
+                dirty = True
             if pending_etfs:
                 db.executemany(
                     "INSERT INTO symbols(code, done) VALUES(?, 0) ON CONFLICT(code) DO NOTHING",

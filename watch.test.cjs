@@ -2619,3 +2619,159 @@ test('novice trial UX polish: CSRC industry display, lot formatting, inline odd-
   assert.equal(routeCtx.normalizeDeepLinkRoute('#trade?tab=personal', '').route, 'personal');
   assert.equal(routeCtx.normalizeDeepLinkRoute('#trade?tab=quant', '').route, 'trade');
 });
+
+test('3 分钟今日简报、50 万风险预算仓位试算、双舱横幅、研究对照区折叠与违禁词守护', async () => {
+  const BANNED_RE = /未启用排雷|覆盖不全无法冻结|前瞻冻结|历史回填|批次 [0-9a-f]{10}|缺少稳定编号|本组分摊净收益|金额尾差|下次窗口：未排定|初筛|精算/;
+  const briefSrc = readFileSync(join(__dirname, 'today_brief.js'), 'utf8');
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const htmlSrc = readFileSync(join(__dirname, 'live.html'), 'utf8');
+  const actionsSrc = readFileSync(join(__dirname, 'actions.js'), 'utf8');
+  const guideSrc = readFileSync(join(__dirname, 'guide.js'), 'utf8');
+  const selSrc = readFileSync(join(__dirname, 'selection.js'), 'utf8');
+
+  // 1. 静态守卫：.v2-nav [data-route] 严格保持 4 个；#brief 在 #quick-dialog 首位；selection.js 保留 3/5/10 万并新增 20/50 万
+  const navBlock = htmlSrc.slice(htmlSrc.indexOf('<nav class="v2-nav"'), htmlSrc.indexOf('</nav>', htmlSrc.indexOf('<nav class="v2-nav"')));
+  assert.equal((navBlock.match(/data-route="/g) || []).length, 4);
+  assert.match(htmlSrc, /<script src="today_brief\.js" defer><\/script>\s*<script src="live\.js" defer><\/script>/);
+  const qNavStart = htmlSrc.indexOf('<nav aria-label="所有功能">');
+  const qNavBlock = htmlSrc.slice(qNavStart, htmlSrc.indexOf('</nav>', qNavStart));
+  assert.match(qNavBlock, /^<nav aria-label="所有功能">\s*<a href="#brief"/);
+  assert.match(selSrc, /\[3,5,10,20,50\]/);
+  assert.doesNotMatch(briefSrc, BANNED_RE);
+
+  // 2. TodayBrief.sizePosition：主板整百手、科创 200+1 股、含费止损预算、买不起 1 手警示
+  const livePureStart = liveSrc.indexOf('function normalizeCodeClient');
+  const livePureEnd = liveSrc.indexOf('// 客户端内存 SWR 缓存');
+  const memStore = new Map();
+  const briefCtx = {
+    URLSearchParams,
+    Intl,
+    localStorage: {
+      getItem: k => memStore.get(k) ?? null,
+      setItem: (k, v) => memStore.set(k, String(v)),
+    },
+    currentUser: {id: 7},
+    escapeHtml: s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c])),
+  };
+  runInNewContext(
+    liveSrc.slice(livePureStart, livePureEnd) + '\n' + briefSrc + '\n;this.__tb = TodayBrief; this.__norm = normalizeDeepLinkRoute; this.__fee = calcTradeFeeClient;',
+    briefCtx,
+  );
+  const {__tb: tb, __norm: normRoute, __fee: feeClient} = briefCtx;
+
+  // 主板 50万本金、1.5% 风险预算（7500 元），现价 72、止损 67 -> 风险股数 1500，20% 单票上限 10万 -> 1300 股（9.36万）
+  const mainSz = tb.sizePosition({capital: 500000, riskPct: 0.015, posCapPct: 75, code: 'sz.000333', price: 72, stopLoss: 67});
+  assert.equal(mainSz.affordable, true);
+  assert.equal(mainSz.qty % 100, 0);
+  assert.equal(mainSz.qty, 1300);
+  const expMainBuyFee = feeClient('sz.000333', 'buy', 1300 * 72);
+  const expMainSellFee = feeClient('sz.000333', 'sell', 1300 * 67);
+  assert.equal(mainSz.maxLossYuan, Number(((72 - 67) * 1300 + expMainBuyFee + expMainSellFee).toFixed(2)));
+  assert.ok(mainSz.maxLossYuan <= 500000 * 0.015);
+  assert.ok(mainSz.amount <= 500000 * 0.20);
+
+  // 科创板 200 股起 + 1 股递增：50万本金 1.5% 风险（7500 元），现价 200、止损 180 -> 372 股（含费 <= 7500）
+  const starSz = tb.sizePosition({capital: 500000, riskPct: 0.015, posCapPct: 75, code: 'sh.688256', price: 200, stopLoss: 180});
+  assert.equal(starSz.affordable, true);
+  assert.ok(starSz.qty >= 200 && starSz.qty % 100 !== 0, `科创板应支持 1 股步长，实际 ${starSz.qty}`);
+  assert.ok(starSz.maxLossYuan <= 500000 * 0.015);
+
+  // 买不起 1 手 / 超出单票或止损限额：茅台 1500 元在 20 万本金下最低 100 股 = 15 万 > 4 万预算
+  const unaff = tb.sizePosition({capital: 200000, riskPct: 0.015, posCapPct: 75, code: 'sh.600519', price: 1500, stopLoss: 1400});
+  assert.equal(unaff.affordable, false);
+  assert.equal(unaff.qty, 0);
+  assert.ok(unaff.minLotCost > 150000);
+  assert.match(unaff.summaryText, /超出/);
+
+  // 3. 路由与导航归属：#brief -> route 'brief'，Guide.parent('brief') === 'watch'
+  assert.equal(normRoute('#brief', '').route, 'brief');
+  const guideApi = runInNewContext(guideSrc + '\nGuide', {resolveTradeTab: p => p.get('tab') || 'manual'});
+  assert.equal(guideApi.parent('brief'), 'watch');
+
+  // 看盘 1 行仓位试算条（零网络请求、无违禁词）
+  const watchBarHtml = tb.renderWatchSizingBar({code: 'sz.000333', price: 72}, {stop_loss_price: 67}, 75);
+  assert.match(watchBarHtml, /watch-sizing-bar/);
+  assert.match(watchBarHtml, /1300 股/);
+  assert.doesNotMatch(watchBarHtml, BANNED_RE);
+
+  // 4. mountQuantAutoDom：5 套核心 + 3 套 research_control 折叠进 #q-research-shelf，总 [data-qstrat-id] 仍 === 8，且含双舱横幅
+  const sim = simulationView();
+  const mkStrat = (id, tier) => ({
+    id,
+    name: '策略-' + id,
+    category: '量化',
+    category_tone: 'bull',
+    default_pool_label: '沪深300',
+    tagline: '说明',
+    shelf_tier: tier,
+    status: 'ready',
+    available: true,
+    metrics: {
+      annual_return_pct: 12.5,
+      excess_return_pct: 4.2,
+      total_return_pct: 25.0,
+      benchmark_return_pct: 20.8,
+      max_drawdown_pct: 11.3,
+      sharpe_ratio: 1.15,
+      period_start: '2024-01-02',
+      period_end: '2026-12-01',
+      trade_count: 42,
+      universe_mode: 'pit_weekly',
+    },
+    current_signals: [],
+  });
+  const strategies8 = [
+    mkStrat('adaptive_alpha', 'core'),
+    mkStrat('etf_rotation', 'core'),
+    mkStrat('multifactor_core', 'core'),
+    mkStrat('low_vol_value', 'core'),
+    mkStrat('steady_momentum', 'core'),
+    mkStrat('short_reversal', 'research_control'),
+    mkStrat('turtle_breakout', 'research_control'),
+    mkStrat('rsrs_timing', 'research_control'),
+  ];
+  const fakeScreen = {
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  sim.renderTradeModeBarHtml = () => '<div class="trade-bar"></div>';
+  sim.bindTradeModeBar = () => {};
+  sim.bindTradeDisclosures = () => {};
+  sim.byId = () => null;
+  sim.quantValuationView = () => ({arenaEquityHtml: '—', arenaRatioHtml: '—', badgeHtml: '', equityHtml: '—', returnLabel: '收益', returnTone: 'flat', returnHtml: '—', ratioHtml: '—'});
+  sim.mountQuantAutoDom(fakeScreen, 1, {
+    session: {is_trading_hours: false},
+    bots: [],
+    strategies: strategies8,
+    recommendations: {market_weather: {code: 'bull_attack', label: '偏暖可攻', summary: '测试'}, featured: []},
+    core_satellite: [{preset_id: 'balanced_50_50', name: '平衡 50/50 全天候双舱', annual_return_pct: 18.2, max_drawdown_pct: 9.4, sharpe_ratio: 1.55, available: true}],
+    arena: {dates: [], series: [], leaderboard: []},
+    pools: [],
+  }, new URLSearchParams('tab=quant'));
+  const qHtml = fakeScreen.innerHTML;
+  assert.equal((qHtml.match(/data-qstrat-id="/g) || []).length, 8);
+  assert.match(qHtml, /<details id="q-research-shelf" class="q-research-shelf">/);
+  assert.doesNotMatch(qHtml, /<details id="q-research-shelf"[^>]*\bopen\b/);
+  const shelfIdx = qHtml.indexOf('<details id="q-research-shelf"');
+  assert.equal((qHtml.slice(0, shelfIdx).match(/data-qstrat-id="/g) || []).length, 5);
+  assert.equal((qHtml.slice(shelfIdx).match(/data-qstrat-id="/g) || []).length, 3);
+  assert.match(qHtml, /id="q-cs-banner"/);
+  assert.match(qHtml, /data-cs-launch="balanced_50_50"/);
+  assert.doesNotMatch(qHtml, BANNED_RE);
+
+  // 5. actions.js 空警报一键报平安 + #brief 入口，且可见文案零违禁词
+  const acCenter = runInNewContext(actionsSrc + '\nActionCenter', {
+    api: async p => (p === '/api/auth/session' ? {user: {id: 1}} : {items: [], health: {jobs: {}}, windows: [], last_success_at: null, next_window: null}),
+    cacheEpoch: 0, inflightGets: new Map(), readCache: () => null, writeCache: () => {},
+    navGeneration: 1, redirectingToAuth: false, currentUser: {id: 1},
+    escapeHtml: v => String(v), logBackgroundWarning: e => { throw e; },
+  });
+  const acRoot = {isConnected: true, innerHTML: '', querySelectorAll: () => []};
+  await acCenter.home(acRoot, 1, {state: 'closed', now: '2026-12-09 20:00:00'});
+  const acVisible = acRoot.innerHTML.replace(/<details>[\s\S]*?<\/details>/g, '');
+  assert.match(acVisible, /持仓与计划暂无警报/);
+  assert.match(acVisible, /href="#brief"/);
+  assert.match(acVisible, /class="daily-next"/);
+  assert.doesNotMatch(acVisible, BANNED_RE);
+});

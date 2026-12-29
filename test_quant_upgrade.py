@@ -1627,6 +1627,258 @@ class Fix2HonestScoringAndAnalyticsTests(unittest.TestCase):
                 self.assertIn("前 10 大持仓", vx_12["coverage_note"])
                 self.assertIn("2", vx_12["coverage_note"])
 
+    def test_ytd_roe_annualization_cashflow_guard_and_funda_extraction(self):
+        """验证 _ENRICH_PREFIX_MAX=2048、YTD ROE 年化与未标注日期保护、现金流加减分及 batch_fundamentals 零额外请求提取。"""
+        self.assertEqual(quant_v2._ENRICH_PREFIX_MAX, 2048)
+
+        # 1. YTD ROE 年化：Q1(*4)/Q2(*2)/Q3(*4/3) 年化且限幅 [-200, 200]；None / 12月 / 非法日期保持原值不破坏旧单测
+        base_kw = dict(pe=18.0, pb=2.0, revenue_yoy=12.0, profit_yoy=15.0, total_mv_yi=600.0, is_st=False)
+        s_none, _, _ = quant_v2._score_fundamental(roe=5.5, fin_stat_date=None, **base_kw)
+        s_dec, _, _ = quant_v2._score_fundamental(roe=5.5, fin_stat_date="2026-12-31", **base_kw)
+        s_bad, _, _ = quant_v2._score_fundamental(roe=5.5, fin_stat_date="not-a-date", **base_kw)
+        self.assertEqual(s_none, s_dec)
+        self.assertEqual(s_none, s_bad)
+
+        # Q1 累计 ROE 5.5% -> 年化 22.0%（>=20% 档），应显著高于未年化 5.5%（<6% 档）
+        s_q1, b_q1, _ = quant_v2._score_fundamental(roe=5.5, fin_stat_date="2026-03-31", **base_kw)
+        s_q2, _, _ = quant_v2._score_fundamental(roe=10.5, fin_stat_date="2026-06-30", **base_kw)
+        s_q3, _, _ = quant_v2._score_fundamental(roe=15.5, fin_stat_date="2026-09-30", **base_kw)
+        self.assertGreater(s_q1, s_none + 20.0)
+        self.assertEqual(s_q1, s_q2)
+        self.assertEqual(s_q1, s_q3)
+        self.assertTrue(any("22.0%" in msg for msg in b_q1))
+
+        # 极端 Q1 ROE 限幅至 [-200, 200]
+        ann_hi, flag_hi = quant_v2._annualize_ytd_roe(80.0, "2026-03-31")
+        ann_lo, flag_lo = quant_v2._annualize_ytd_roe(-75.0, "2026-03-31")
+        self.assertTrue(flag_hi and flag_lo)
+        self.assertEqual(ann_hi, 200.0)
+        self.assertEqual(ann_lo, -200.0)
+
+        # 2. 现金流支撑加分与负现金流风险提示
+        s_cf_pos, b_cf_pos, _ = quant_v2._score_fundamental(roe=15.0, cfo_to_or=22.0, **base_kw)
+        s_cf_mid, _, _ = quant_v2._score_fundamental(roe=15.0, **base_kw)
+        s_cf_neg, _, r_cf_neg = quant_v2._score_fundamental(roe=15.0, cfo_to_or=-18.0, **base_kw)
+        self.assertGreater(s_cf_pos, s_cf_mid)
+        self.assertLess(s_cf_neg, s_cf_mid)
+        self.assertTrue(any("现金流" in x for x in b_cf_pos))
+        self.assertTrue(any("现金流" in x for x in r_cf_neg))
+
+        # 3. roe_undated=True 禁止按 fin_stat_date 年化（防止隐含/快照 ROE 被误乘）
+        item_dated = {
+            "code": "sh.600111", "name": "样本A", "industry": "有色",
+            "price": 20.0, "open": 19.8, "high": 20.4, "low": 19.6, "prev_close": 19.8,
+            "pct_change": 1.0, "chg_5d": 2.0, "chg_60d": 8.0, "turnover_rate": 1.8, "volume_ratio": 1.1,
+            "pe_dynamic": 18.0, "pb": 2.0, "roe": 5.5, "fin_stat_date": "2026-03-31",
+            "revenue_yoy": 12.0, "net_profit_yoy": 15.0, "total_mv_yi": 600.0,
+            "is_st": False, "tradable": True,
+        }
+        item_undated = dict(item_dated, roe_undated=True)
+        sc_dated = quant_v2.score_pool_item(item_dated, mode="trend")
+        sc_undated = quant_v2.score_pool_item(item_undated, mode="trend")
+        self.assertGreater(sc_dated["dimensions"]["fundamental"], sc_undated["dimensions"]["fundamental"])
+
+        # 4. market_feed.batch_fundamentals：仅 WEIGHTAVG_ROE 存在时写入 fin_stat_date，并解析 gp_margin/ocf_per_share/cfo_to_or 且保持缓存不可变
+        calls = []
+
+        def fake_http(url: str, timeout: float = 5.5) -> bytes:
+            calls.append(url)
+            self.assertIn("MGJYXJJE", url)
+            return json.dumps({
+                "result": {
+                    "data": [
+                        {
+                            "SECUCODE": "600036.SH", "BOARD_NAME": "银行",
+                            "WEIGHTAVG_ROE": 4.2, "XSMLL": 55.5, "MGJYXJJE": 1.85,
+                            "YSTZ": 5.2, "SJLTZ": 6.8,
+                            "REPORTDATE": "2026-03-31 00:00:00", "NOTICE_DATE": "2026-04-28 00:00:00",
+                        },
+                        {
+                            "SECUCODE": "601318.SH", "BOARD_NAME": "保险",
+                            "WEIGHTAVG_ROE": None, "XSMLL": 40.0, "MGJYXJJE": 2.1,
+                            "YSTZ": 8.0, "SJLTZ": 9.0,
+                            "REPORTDATE": "2026-03-31 00:00:00", "NOTICE_DATE": "2026-04-29 00:00:00",
+                        },
+                    ]
+                }
+            }).encode("utf-8")
+
+        mf = market_feed.MarketFeed(http_get=fake_http, enable_datacenter_funda=True)
+        res1 = mf.batch_fundamentals(["sh.600036", "sh.601318"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(res1["sh.600036"]["fin_stat_date"], "2026-03-31")
+        self.assertEqual(res1["sh.600036"]["gp_margin"], 55.5)
+        self.assertEqual(res1["sh.600036"]["ocf_per_share"], 1.85)
+        self.assertIsNone(res1["sh.600036"]["cfo_to_or"])
+        # WEIGHTAVG_ROE 为空时仍保留 REPORTDATE 元数据，由合并层 roe_undated=True 防止 quant_v2 误年化隐含 ROE
+        self.assertIsNone(res1["sh.601318"]["roe"])
+        self.assertEqual(res1["sh.601318"]["fin_stat_date"], "2026-03-31")
+        undated_scored = quant_v2.score_pool_item(
+            {
+                "code": "sh.601318", "name": "平安测试", "price": 40.0,
+                "pe_dynamic": 10.0, "pb": 1.2, "roe": 12.0,
+                "fin_stat_date": "2026-03-31", "roe_undated": True,
+            },
+            mode="trend",
+        )
+        base_annual = quant_v2.score_pool_item(
+            {
+                "code": "sh.601318", "name": "平安测试", "price": 40.0,
+                "pe_dynamic": 10.0, "pb": 1.2, "roe": 12.0,
+            },
+            mode="trend",
+        )
+        self.assertEqual(undated_scored["dimensions"]["fundamental"], base_annual["dimensions"]["fundamental"])
+        # 外部篡改返回字典不得污染内部缓存
+        res1["sh.600036"]["ocf_per_share"] = -999.0
+        res2 = mf.batch_fundamentals(["sh.600036"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(res2["sh.600036"]["ocf_per_share"], 1.85)
+
+    def test_v3_cross_section_alpha_nan_immunity_st_cap_and_multi_industry_gating(self):
+        """验证 V3 Hybrid 截面阿尔法引擎的 NaN/Inf 免疫、ST 封顶 35/D、行业中性以及 score_pool_batch 多行业融合门槛。"""
+        industries = ("半导体", "白酒", "银行", "医药生物", "汽车")
+        items: list[dict] = []
+        bars_by_code: dict[str, list[dict]] = {}
+        for idx in range(30):
+            ind = industries[idx % len(industries)]
+            rank_in_ind = idx // len(industries)  # 0..5, 0 最强 5 最弱
+            code = f"sh.60{1000 + idx}"
+            is_st = idx == 29
+            pe = 10.0 + rank_in_ind * 12.0 if not is_st else 8.0
+            roe = 26.0 - rank_in_ind * 4.0 if not is_st else 30.0
+            turn = 0.8 + rank_in_ind * 1.4
+            item = {
+                "code": code,
+                "name": f"ST样本{idx}" if is_st else f"样本{idx}",
+                "industry": ind,
+                "price": 30.0,
+                "open": 30.3 if rank_in_ind == 0 else 29.7,
+                "prev_close": 29.8,
+                "high": 30.6,
+                "low": 29.5,
+                "pct_change": 1.0,
+                "chg_5d": 3.0 - rank_in_ind * 1.2,
+                "chg_60d": 18.0 - rank_in_ind * 5.0,
+                "turnover_rate": turn,
+                "volume_ratio": 1.0 + rank_in_ind * 0.25,
+                "pe_dynamic": pe,
+                "pb": 1.8 + rank_in_ind * 0.6,
+                "roe": roe,
+                "gp_margin": 55.0 - rank_in_ind * 6.0,
+                "ocf_per_share": 3.2 - rank_in_ind * 0.5,
+                "cfo_to_or": 25.0 - rank_in_ind * 5.0,
+                "revenue_yoy": 24.0 - rank_in_ind * 5.0,
+                "net_profit_yoy": 26.0 - rank_in_ind * 5.5,
+                "total_mv_yi": 400.0,
+                "is_st": is_st,
+                "tradable": True,
+            }
+            items.append(item)
+            # 构造 65 根日K，强股隔夜涨/低波低换手，弱股日内拉高回落/高波高换手
+            c_list = [25.0 + k * (0.08 if rank_in_ind == 0 else -0.02) for k in range(65)]
+            bars = []
+            for k, cv in enumerate(c_list):
+                prev_c = c_list[k - 1] if k > 0 else cv
+                op = round(prev_c * (1.004 if rank_in_ind == 0 else 0.996), 2)
+                cl = round(cv, 2)
+                bars.append({
+                    "date": f"2026-09-{(k % 28) + 1:02d}",
+                    "open": op,
+                    "close": cl,
+                    "high": round(max(op, cl) * (1.005 + rank_in_ind * 0.004), 2),
+                    "low": round(min(op, cl) * (0.995 - rank_in_ind * 0.004), 2),
+                    "volume": 100_000.0,
+                    "turnover_rate": turn * (1.0 + (0.05 if k % 2 == 0 else -0.05) * (rank_in_ind + 1)),
+                })
+            bars_by_code[code] = bars
+
+        # 注入 NaN/Inf 毒数据到一只股票，验证绝对不污染其余股票
+        poisoned = [dict(it) for it in items]
+        poisoned[12]["pe_dynamic"] = float("nan")
+        poisoned[12]["roe"] = float("inf")
+        poisoned[12]["turnover_rate"] = float("-inf")
+        poisoned[12]["ocf_per_share"] = float("nan")
+
+        alpha = quant_v2.score_cross_section_alpha(poisoned, bars_by_code=bars_by_code, mode="trend")
+        self.assertEqual(len(alpha), 30)
+        for code, res in alpha.items():
+            for k in ("alpha_score", "alpha_percentile", "sector_percentile"):
+                self.assertTrue(math.isfinite(res[k]), (code, k, res[k]))
+            self.assertIn(res["alpha_grade"], ("A", "B", "C", "D"))
+            self.assertIn("alpha_factors", res)
+        # ST 标的强制封顶 <= 35.0 且评级 D
+        st_res = alpha["sh.601029"]
+        self.assertLessEqual(st_res["alpha_score"], 35.0)
+        self.assertEqual(st_res["alpha_grade"], "D")
+        # 优质低拥挤龙头（rank_in_ind=0）明显击败同业劣质高拥挤股（rank_in_ind=4）
+        self.assertGreater(alpha["sh.601000"]["alpha_score"], alpha["sh.601020"]["alpha_score"] + 15.0)
+        self.assertEqual(alpha["sh.601000"]["alpha_grade"], "A")
+
+        # score_pool_batch 多行业门槛验证：
+        # (a) 6只小池 (<20)：附加 alpha 字段但不改变 total_score
+        small_pool = [dict(it) for it in items[:6]]
+        small_single = [quant_v2.score_pool_item(it, mode="trend")["total_score"] for it in small_pool]
+        small_batch = quant_v2.score_pool_batch(small_pool, mode="trend")
+        self.assertEqual([r["total_score"] for r in small_batch], small_single)
+        self.assertTrue(all("alpha_score" in r and "alpha_grade" in r for r in small_batch))
+
+        # (b) 25只单一行业池 (distinct_industries=1 < 3)：不混合 total_score
+        one_ind_pool = [dict(it, industry="半导体") for it in items[:25]]
+        one_single = [quant_v2.score_pool_item(it, mode="trend")["total_score"] for it in one_ind_pool]
+        one_batch = quant_v2.score_pool_batch(one_ind_pool, mode="trend")
+        self.assertEqual([r["total_score"] for r in one_batch], one_single)
+
+        # (c) 30只 5行业池 (>=20 且 >=3 行业)：按 0.35/0.65 (trend) 融合更新 total_score，且不篡改 _POOL_SCORE_CACHE 缓存基础分
+        multi_single = [quant_v2.score_pool_item(it, mode="trend")["total_score"] for it in items]
+        multi_batch = quant_v2.score_pool_batch(items, mode="trend")
+        self.assertNotEqual([r["total_score"] for r in multi_batch], multi_single)
+        self.assertLessEqual(multi_batch[29]["total_score"], 35)
+        self.assertEqual(multi_batch[29]["rating"], "avoid")
+        # 再次调用 score_pool_item 仍拿到未融合的基础分，确认缓存未被污染
+        multi_single_after = [quant_v2.score_pool_item(it, mode="trend")["total_score"] for it in items]
+        self.assertEqual(multi_single_after, multi_single)
+
+    def test_wb_analytics_etf_roles_enrichment_and_non_concentration(self):
+        """验证 wb_analytics 为核心 ETF 展示角色标签且不误触单一股票行业集中告警。"""
+        from test_workbench_v2 import FakeMarketFeed
+        import wb_analytics
+        import workbench_v2 as wb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "etf_roles.sqlite3"
+            guanshi.initialize(db_path)
+            feed = FakeMarketFeed(datetime(2026, 12, 10, 15, 30, tzinfo=SHANGHAI), "2026-12-10")
+            base_q = dict(feed.quotes["sh.600036"])
+            feed.quotes["sh.510300"] = dict(base_q, code="sh.510300", name="沪深300ETF", board="ETF", industry="—", price=4.0)
+            feed.quotes["sh.511010"] = dict(base_q, code="sh.511010", name="国债ETF", board="ETF", industry="—", price=100.0)
+            feed.quotes["sh.512000"] = dict(base_q, code="sh.512000", name="券商ETF", board="ETF", industry="—", price=1.0)
+            with guanshi.connect(db_path) as db:
+                wb.ensure_v2_schema(db, feed=feed)
+                with db:
+                    # 持有 >50% 沪深300ETF + 10% 国债ETF + 5% 非核心券商ETF
+                    db.execute(
+                        """INSERT INTO v2_positions(code, name, quantity, locked_today_qty, locked_date,
+                               corp_baseline_date, avg_cost, cost_basis_cents, last_price, last_price_date, updated_at)
+                           VALUES
+                           ('sh.510300', '沪深300ETF', 150000, 0, '2026-12-09', '2026-12-09', 4.0, 60000000, 4.0, '2026-12-10', '2026-12-10 15:00:00'),
+                           ('sh.511010', '国债ETF', 1000, 0, '2026-12-09', '2026-12-09', 100.0, 10000000, 100.0, '2026-12-10', '2026-12-10 15:00:00'),
+                           ('sh.512000', '券商ETF', 50000, 0, '2026-12-09', '2026-12-09', 1.0, 5000000, 1.0, '2026-12-10', '2026-12-10 15:00:00')"""
+                    )
+                ana = wb_analytics.get_trading_analytics(db, feed=feed)
+                risk = ana["portfolio_risk"]
+                by_ind = {row["industry"]: row for row in risk["industry_exposure"]}
+                self.assertIn("ETF·大盘核心", by_ind)
+                self.assertEqual(by_ind["ETF·大盘核心"]["etf_role"], "大盘核心")
+                self.assertFalse(by_ind["ETF·大盘核心"]["classified"])
+                self.assertIn("ETF·利率避风港", by_ind)
+                self.assertEqual(by_ind["ETF·利率避风港"]["etf_role"], "利率避风港")
+                self.assertIn("ETF（未穿透）", by_ind)
+                self.assertIsNone(by_ind["ETF（未穿透）"]["etf_role"])
+                self.assertFalse(by_ind["ETF（未穿透）"]["classified"])
+                self.assertIsNone(risk["top_industry_weight_pct"])
+                self.assertFalse(any("单一行业集中度较高" in w for w in risk["risk_warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()
