@@ -135,8 +135,16 @@ const PeriodicReview = (() => {
   }
 
   function fills(r) {
+    const verified = Array.isArray(r.attributions) ? r.attributions.filter(a => a && a.status === 'verified') : [];
+    const plannedWin = verified.filter(a => Number(a.actual_pnl_fen) > 0).length;
+    const plannedPnlFen = verified.reduce((s, a) => s + Number(a.actual_pnl_fen || 0), 0);
+    const unpairedTrades = Array.isArray(r.unpaired) ? r.unpaired : [];
+    const disciplineHtml = (verified.length || unpairedTrades.length)
+      ? `<div class="pd-note" data-discipline-summary><b>交易纪律对照：</b>计划内闭环 ${verified.length} 组（盈利 ${plannedWin} 组 · 合计净盈亏 ${fen(plannedPnlFen)} 元） · 未关联计划的临时成交 ${unpairedTrades.length} 笔（共 ${r.unmatched_qty} 股${unpairedTrades.length ? '，建议核对是否属于盘中冲动追高或漏记计划' : ''}）。</div>`
+      : '';
     return `<h2>实际与参考 <small>金额单位：元</small></h2>
       <p>按计划触发价作假设对照，不是成交。${r.reference === 'gross' ? '参考为毛收益，未扣费。' : '参考按模拟费率扣费，仅比较费用差。'}实际只扣交割凭证费用。</p>
+      ${disciplineHtml}
       ${r.attributions.length ? `<div class="pd-breakdown">${r.attributions.map(attribution).join('')}</div>` : '<p class="pd-note">本期没有可比较的完整交易。</p>'}
       <h3>不并入价差</h3>
       ${facts([['外部资金',fen(r.external_flow_fen)],['分红与税款',fen(r.income_fen)],['未匹配',`${r.unmatched_qty} 股`],['期末现金记录',fen(r.idle_cash_fen)]])}

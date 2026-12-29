@@ -2,10 +2,14 @@
 
 import csv
 from datetime import date, datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
 import hashlib
+from html.parser import HTMLParser
+import io
 import json
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 
 import market_feed
 
@@ -16,61 +20,112 @@ _COLUMNS = {
     "成交日期": "date",
     "交易日期": "date",
     "发生日期": "date",
+    "交收日期": "date",
     "时间": "time",
     "成交时间": "time",
+    "委托时间": "time",
     "方向": "direction",
     "买卖方向": "direction",
     "业务名称": "direction",
     "市场": "market",
     "交易市场": "market",
+    "股东市场": "market",
+    "板块": "market",
     "证券代码": "code",
     "股票代码": "code",
     "代码": "code",
+    "商品代码": "code",
     "委托编号": "order_ref",
     "委托号": "order_ref",
     "合同编号": "order_ref",
+    "报单编号": "order_ref",
     "成交编号": "trade_ref",
     "成交号": "trade_ref",
     "流水号": "trade_ref",
+    "交割编号": "trade_ref",
     "股数": "quantity",
     "成交数量": "quantity",
     "数量": "quantity",
+    "发生数量": "quantity",
+    "成交股数": "quantity",
+    "变动数量": "quantity",
     "成交价": "price",
     "成交价格": "price",
     "价格": "price",
+    "成交均价": "price",
+    "均价": "price",
     "成交额": "amount",
     "成交金额": "amount",
     "金额": "amount",
     "佣金": "commission",
+    "手续费": "commission",
+    "净佣金": "commission",
+    "佣金净额": "commission",
     "过户费": "transfer",
     "印花税": "stamp",
     "其他费用": "other",
+    "规费": "other",
+    "其他杂费": "other",
     "费用合计": "fee",
     "总费用": "fee",
+    "税费合计": "fee",
     "净发生额": "net",
     "发生金额": "net",
+    "清算金额": "net",
+    "交收金额": "net",
+    "实收付": "net",
+    "资金发生数": "net",
+}
+# 次级别名列：仅当主表头未命中对应目标字段时补充映射，避免真实券商同时导出「业务名称+摘要」或「其他费用+经手费」时误报冲突。
+_SECONDARY_COLUMNS = {
+    "摘要": "direction",
+    "业务摘要": "direction",
+    "操作": "direction",
+    "买卖标志": "direction",
+    "委托类别": "direction",
+    "业务类型": "direction",
+    "经手费": "other",
+    "证管费": "other",
 }
 _MARKETS = {
     "沪": "sh",
     "沪A": "sh",
     "沪市": "sh",
+    "沪市A股": "sh",
     "上海": "sh",
+    "上海A股": "sh",
     "上交所": "sh",
+    "科创板": "sh",
+    "沪市科创板": "sh",
+    "上海科创板": "sh",
     "SH": "sh",
+    "SSE": "sh",
     "深": "sz",
     "深A": "sz",
     "深市": "sz",
+    "深市A股": "sz",
     "深圳": "sz",
+    "深圳A股": "sz",
     "深交所": "sz",
+    "创业板": "sz",
+    "深市创业板": "sz",
+    "深圳创业板": "sz",
     "SZ": "sz",
+    "SZSE": "sz",
     "京": "bj",
     "京A": "bj",
     "京市": "bj",
     "北市": "bj",
     "北A": "bj",
     "北京": "bj",
+    "北京A股": "bj",
     "北交所": "bj",
+    "北证": "bj",
+    "北证A股": "bj",
+    "股转": "bj",
+    "股转A": "bj",
     "BJ": "bj",
+    "BSE": "bj",
 }
 _FEES = ("commission", "transfer", "stamp", "other")
 _DIRECTIONS = {
@@ -78,17 +133,76 @@ _DIRECTIONS = {
     "卖出": "sell",
     "证券买入": "buy",
     "证券卖出": "sell",
+    "普通买入": "buy",
+    "普通卖出": "sell",
+    "限价买入": "buy",
+    "限价卖出": "sell",
+    "市价买入": "buy",
+    "市价卖出": "sell",
     "合计": "total",
     "送转": "bonus",
+    "红股入账": "bonus",
+    "股份转增": "bonus",
+    "送股入账": "bonus",
+    "转增股入账": "bonus",
+    "红股派发": "bonus",
     "分红": "dividend",
+    "红利入账": "dividend",
+    "股息入账": "dividend",
+    "现金红利": "dividend",
+    "红利发放": "dividend",
+    "派息": "dividend",
     "补税": "tax",
+    "股息红利税补缴": "tax",
+    "差异化红利税": "tax",
+    "红利税补缴": "tax",
+    "股息红利税": "tax",
     "入金": "deposit",
     "出金": "withdrawal",
-    "红利入账": "dividend",
-    "股息红利税补缴": "tax",
     "银证转入": "deposit",
     "银证转出": "withdrawal",
+    "银行转证券": "deposit",
+    "证券转银行": "withdrawal",
+    "银证入金": "deposit",
+    "银证出金": "withdrawal",
 }
+# 上班族券商月度账单常见非股票现金管理/逆回购/打新配号流水：自动跳过并透明留痕，不阻断整月股票与分红入账。
+_IGNORED_DIRECTIONS = frozenset({
+    "质押回购拆出",
+    "质押回购到期",
+    "拆出质押购回",
+    "质押购回",
+    "国债逆回购",
+    "逆回购",
+    "逆回购拆出",
+    "逆回购到期",
+    "报价回购",
+    "报价回购到期",
+    "基金申购",
+    "基金赎回",
+    "货币基金申购",
+    "货币基金赎回",
+    "天添利申购",
+    "天添利赎回",
+    "天天发",
+    "金自来",
+    "现金宝",
+    "现金宝申购",
+    "现金宝赎回",
+    "保证金理财",
+    "理财申购",
+    "理财赎回",
+    "利息归本",
+    "批量利息归本",
+    "结息",
+    "活期结息",
+    "新股申购",
+    "市值申购",
+    "申购配号",
+    "配号",
+    "放弃认购",
+    "撤单",
+})
 
 
 def _hash(value) -> str:
@@ -118,11 +232,29 @@ def _fen(text: str, *, signed=False) -> int | None:
     return int(fen)
 
 
+def _unwrap_excel_text(text: str) -> str:
+    """仅剥离券商导出防丢前导零的严格引号字面量 ="000001"，绝不放行裸公式 =000001 或 =SUM(...)。"""
+    s = text.strip()
+    m = re.fullmatch(r'="([^"=\r\n]{1,32})"', s)
+    if m:
+        return m.group(1).strip()
+    return s
+
+
+def _norm_market_name(market: str) -> str:
+    s = _unwrap_excel_text(market).translate(str.maketrans("ＡＢａｂ", "ABab"))
+    return re.sub(r"[\s\u3000]+", "", s).upper()
+
+
 def _business_at(day: str, time: str) -> str:
+    day = _unwrap_excel_text(day).replace(".", "-").replace("/", "-")
+    time = _unwrap_excel_text(time)
     try:
-        day = date.fromisoformat(day.replace("/", "-")).isoformat()
+        day = date.fromisoformat(day).isoformat()
         if not time:
             return day
+        if ":" not in time and time.isdigit() and len(time) == 5:
+            time = "0" + time
         clock = datetime.strptime(time, "%H:%M:%S" if ":" in time else "%H%M%S")
     except ValueError:
         raise ValueError("日期或时间无效，日期用 YYYY-MM-DD，时间用 HH:MM:SS") from None
@@ -130,18 +262,20 @@ def _business_at(day: str, time: str) -> str:
 
 
 def _symbol(text, market):
+    text = _unwrap_excel_text(text)
     if re.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", text, re.I):
         text = text[7:] + "." + text[:6]
     try:
         code = market_feed.normalize_symbol(text)
     except ValueError:
         raise ValueError("请核对六位证券代码，保留前导零") from None
-    if market and _MARKETS.get(market.upper()) != code[:2]:
+    if market and _MARKETS.get(_norm_market_name(market)) != code[:2]:
         raise ValueError("市场无法识别或与证券代码不符")
     return code
 
 
 def _reference(text):
+    text = _unwrap_excel_text(text)
     return None if text in ("", "-", "--", "无", "无编号") else _hash(text)
 
 
@@ -172,7 +306,7 @@ def check_cash(row):
     return implied if fee is None and implied else None
 
 
-def _parse_row(fields: dict, line: int) -> dict:
+def _parse_row(fields: dict, line: int, *, allow_rounded_avg: bool = False) -> dict:
     direction = _DIRECTIONS.get(fields["direction"])
     if direction is None:
         raise ValueError("方向无效，请对照交割单示例核对买卖、分红、补税或资金方向")
@@ -233,13 +367,25 @@ def _parse_row(fields: dict, line: int) -> dict:
         return row
     if qty is None or not fields.get("price") or row["amount_fen"] is None:
         raise ValueError("成交缺少股数、成交价或成交额")
-    price = _number(fields["price"])
-    if (
-        price <= 0
-        or row["amount_fen"] <= 0
-        or (price * qty * 100).to_integral_value(rounding=ROUND_HALF_UP) != row["amount_fen"]
-    ):
+    raw_px_str = _unwrap_excel_text(fields["price"])
+    price = _number(raw_px_str)
+    if price <= 0 or row["amount_fen"] <= 0:
         raise ValueError("成交价、股数与成交额不符。若为舍入后的汇总均价，请改用券商分笔明细，保留原始成交额")
+    exact_fen = (price * qty * 100).to_integral_value(rounding=ROUND_HALF_UP)
+    if exact_fen != row["amount_fen"]:
+        if not allow_rounded_avg:
+            raise ValueError("成交价、股数与成交额不符。若为舍入后的汇总均价，请改用券商分笔明细，保留原始成交额")
+        # 用户显式启用券商合并均价兼容时：仅当成交额/股数按该价格小数位（2~4位）舍入后严格等于成交价时放行，保持成交额整分不变；任意 0.01 元错价仍严格拦截。
+        dot_idx = raw_px_str.find(".")
+        dec_places = min(4, max(2, len(raw_px_str) - dot_idx - 1)) if dot_idx >= 0 else 2
+        q_unit = Decimal(10) ** (-dec_places)
+        implied_px = Decimal(row["amount_fen"]) / (Decimal(qty) * Decimal(100))
+        matches_rounded_avg = (
+            implied_px.quantize(q_unit, rounding=ROUND_HALF_UP) == price
+            or implied_px.quantize(q_unit, rounding=ROUND_HALF_EVEN) == price
+        )
+        if not matches_rounded_avg:
+            raise ValueError("成交价、股数与成交额不符。若为舍入后的汇总均价，请改用券商分笔明细，保留原始成交额")
     row.update(kind="trade", side=direction, price=format(price, "f"))
     _cash(row, direction)
     return row
@@ -289,48 +435,292 @@ def _share_fees(total: dict, details: list[dict]) -> None:
         duplicate.update(fee_fen=original["fee_fen"], net_cash_fen=original["net_cash_fen"])
 
 
+class _HtmlTableExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self._cur_row: list[str] | None = None
+        self._cur_cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        t = tag.lower()
+        if t == "tr":
+            self._cur_row = []
+        elif t in ("td", "th") and self._cur_row is not None:
+            self._cur_cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cur_cell is not None:
+            self._cur_cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("td", "th") and self._cur_row is not None and self._cur_cell is not None:
+            cell = re.sub(r"[\r\n\t]+", " ", "".join(self._cur_cell)).strip()
+            self._cur_row.append(cell)
+            self._cur_cell = None
+        elif t == "tr" and self._cur_row is not None:
+            if any(c for c in self._cur_row):
+                self.rows.append(self._cur_row)
+            self._cur_row = None
+
+
+def _col_ref_to_idx(cell_ref: str) -> int:
+    idx = 0
+    for ch in cell_ref:
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+        elif "a" <= ch <= "z":
+            idx = idx * 26 + (ord(ch) - ord("a") + 1)
+        else:
+            break
+    return max(0, idx - 1)
+
+
+def _safe_xml_root(xml_bytes: bytes) -> ET.Element:
+    upper_head = xml_bytes[:4096].upper()
+    if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
+        raise ValueError("拒绝包含外部实体的表格文件")
+    return ET.fromstring(xml_bytes)
+
+
+def _decode_xlsx_bytes(raw: bytes) -> str:
+    if len(raw) > 262_144:
+        raise ValueError("表格文件超过 256 KB 上限，请按月拆分后导入")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            infos = zf.infolist()
+            if len(infos) > 64 or sum(i.file_size for i in infos) > 4 * 1024 * 1024:
+                raise ValueError("xlsx 文件结构超出安全限制")
+            names = set(zf.namelist())
+            shared: list[str] = []
+            if "xl/sharedStrings.xml" in names:
+                sroot = _safe_xml_root(zf.read("xl/sharedStrings.xml"))
+                for si in sroot.iter():
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        parts = [
+                            (node.text or "")
+                            for node in si.iter()
+                            if node.tag.endswith("}t") or node.tag == "t"
+                        ]
+                        shared.append("".join(parts))
+            sheets = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+            if not sheets:
+                raise ValueError("xlsx 文件未找到工作表")
+            wroot = _safe_xml_root(zf.read("xl/worksheets/sheet1.xml" if "xl/worksheets/sheet1.xml" in names else sheets[0]))
+            out_lines: list[str] = []
+            for r_el in wroot.iter():
+                if not (r_el.tag.endswith("}row") or r_el.tag == "row"):
+                    continue
+                cells: dict[int, str] = {}
+                next_col = 0
+                for c_el in r_el:
+                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                        continue
+                    ref = c_el.attrib.get("r", "")
+                    col_idx = _col_ref_to_idx(ref) if ref else next_col
+                    next_col = col_idx + 1
+                    ctype = c_el.attrib.get("t", "")
+                    val_str = ""
+                    if ctype == "inlineStr":
+                        parts = [
+                            (n.text or "")
+                            for n in c_el.iter()
+                            if n.tag.endswith("}t") or n.tag == "t"
+                        ]
+                        val_str = "".join(parts)
+                    else:
+                        v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                        raw_v = (v_el.text or "") if v_el is not None else ""
+                        if ctype == "s" and raw_v.isdigit():
+                            s_idx = int(raw_v)
+                            val_str = shared[s_idx] if 0 <= s_idx < len(shared) else ""
+                        else:
+                            val_str = raw_v
+                    cells[col_idx] = re.sub(r"[\r\n\t]+", " ", val_str).strip()
+                if cells:
+                    max_c = max(cells)
+                    row_vals = [cells.get(i, "") for i in range(max_c + 1)]
+                    if any(row_vals):
+                        out_lines.append("\t".join(row_vals))
+            return "\n".join(out_lines)
+    except (zipfile.BadZipFile, ET.ParseError) as exc:
+        raise ValueError("xlsx 表格文件损坏或格式无效") from exc
+
+
+def _decode_xls_bytes(raw: bytes) -> str:
+    if len(raw) > 262_144:
+        raise ValueError("表格文件超过 256 KB 上限，请按月拆分后导入")
+    import xlrd
+
+    try:
+        book = xlrd.open_workbook(file_contents=raw)
+        if book.nsheets < 1:
+            raise ValueError("xls 文件未找到工作表")
+        sheet = book.sheet_by_index(0)
+        out_lines: list[str] = []
+        for r_idx in range(sheet.nrows):
+            row_vals: list[str] = []
+            for c_idx in range(sheet.ncols):
+                cell = sheet.cell(r_idx, c_idx)
+                val = cell.value
+                if cell.ctype == xlrd.XL_CELL_EMPTY or val is None:
+                    row_vals.append("")
+                elif cell.ctype == xlrd.XL_CELL_DATE:
+                    y, m, d, hh, mm, ss = xlrd.xldate_as_tuple(float(val), book.datemode)
+                    if y == 0:
+                        row_vals.append(f"{hh:02d}:{mm:02d}:{ss:02d}")
+                    elif hh == 0 and mm == 0 and ss == 0:
+                        row_vals.append(f"{y:04d}-{m:02d}-{d:02d}")
+                    else:
+                        row_vals.append(f"{y:04d}-{m:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}")
+                elif cell.ctype == xlrd.XL_CELL_NUMBER:
+                    fval = float(val)
+                    if fval.is_integer():
+                        row_vals.append(str(int(fval)))
+                    else:
+                        row_vals.append(format(Decimal(str(val)), "f"))
+                else:
+                    row_vals.append(re.sub(r"[\r\n\t]+", " ", str(val)).strip())
+            if any(row_vals):
+                out_lines.append("\t".join(row_vals))
+        return "\n".join(out_lines)
+    except xlrd.biffh.XLRDError as exc:
+        raise ValueError("xls 表格文件解析失败，请另存为 CSV 或 TSV") from exc
+
+
+def _maybe_extract_html_table(text: str) -> str:
+    head = text[:2048].lower()
+    if "<table" in head and "<tr" in head and ("<td" in head or "<th" in head):
+        parser = _HtmlTableExtractor()
+        parser.feed(text)
+        if parser.rows:
+            return "\n".join("\t".join(r) for r in parser.rows)
+    return text
+
+
 def _decode(raw_text: str | bytes) -> str:
     if isinstance(raw_text, str):
-        return raw_text.removeprefix("﻿")
+        return _maybe_extract_html_table(raw_text.removeprefix("﻿"))
     if not isinstance(raw_text, bytes):
-        raise ValueError("请提供 CSV 或 TSV 文本")
+        raise ValueError("请提供 CSV、TSV 或 Excel 交割单文件")
+    if raw_text[:4] == b"PK\x03\x04":
+        return _decode_xlsx_bytes(raw_text)
+    if raw_text[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return _decode_xls_bytes(raw_text)
     try:
-        return raw_text.decode("utf-8-sig")
+        decoded = raw_text.decode("utf-8-sig")
     except UnicodeDecodeError:
         try:
-            return raw_text.decode("gb18030")
+            decoded = raw_text.decode("gb18030")
         except UnicodeDecodeError:
-            raise ValueError("仅支持 UTF-8 或 GB18030 编码") from None
+            raise ValueError("仅支持 UTF-8、GB18030 或标准 .xls/.xlsx 表格") from None
+    return _maybe_extract_html_table(decoded)
 
 
-def _read_rows(text: str, mapping: dict, errors: list) -> list[dict]:
+def _norm_header_col(col: str) -> str:
+    return re.sub(r"[\s\u3000]+", "", _unwrap_excel_text(col.removeprefix("﻿")))
+
+
+def _map_header_columns(header: list[str], mapping: dict) -> bool:
+    """将表头映射为标准字段；若该行同时具备日期与方向列则锁定为表头（遇到重复主列立即报错）。"""
+    temp_map: dict[str, str] = {}
+    used_fields: set[str] = set()
+    duplicate_err = False
+    for raw_col in header:
+        norm_col = _norm_header_col(raw_col)
+        if norm_col in _COLUMNS:
+            field = _COLUMNS[norm_col]
+            if field in used_fields:
+                duplicate_err = True
+            used_fields.add(field)
+            temp_map[raw_col.strip()] = field
+    for raw_col in header:
+        norm_col = _norm_header_col(raw_col)
+        if raw_col.strip() in temp_map:
+            continue
+        if norm_col in _SECONDARY_COLUMNS:
+            field = _SECONDARY_COLUMNS[norm_col]
+            if field not in used_fields:
+                used_fields.add(field)
+                temp_map[raw_col.strip()] = field
+    if not {"date", "direction"}.issubset(used_fields):
+        return False
+    if duplicate_err:
+        raise ValueError("表头存在重复或冲突列")
+    mapping.update(temp_map)
+    return True
+
+
+def _read_rows(text: str, mapping: dict, errors: list, ignored: list | None = None, *, allow_rounded_avg: bool = False) -> list[dict]:
     lines = text.splitlines()
     if not lines:
         raise ValueError("请提供交割单表头和明细")
-    reader = csv.reader(lines, delimiter="\t" if "\t" in lines[0] else ",", strict=True)
-    header = [s.strip() for s in next(reader)]
-    for column in header:
-        if column not in _COLUMNS:
+
+    # 自动在前 15 个非空行内扫描定位真实表头（跳过券商导出的账号/查询区间前言行），保留原始文件真实行号。
+    header_line_idx = 0
+    chosen_delim = "\t" if "\t" in lines[0] else ","
+    header: list[str] | None = None
+    non_empty_seen = 0
+    for idx, line_text in enumerate(lines):
+        if not line_text.strip():
             continue
-        field = _COLUMNS[column]
-        if field in mapping.values():
-            raise ValueError("表头存在重复或冲突列")
-        mapping[column] = field
-    if not {"date", "direction"}.issubset(mapping.values()):
+        non_empty_seen += 1
+        if non_empty_seen > 15:
+            break
+        cand_delims = ["\t", ",", ";"] if "\t" in line_text else ([",", "\t", ";"] if "," in line_text else [";", ",", "\t"])
+        for delim in cand_delims:
+            try:
+                parsed_hdr = [s.strip() for s in next(csv.reader([line_text], delimiter=delim, strict=True))]
+            except csv.Error:
+                continue
+            if _map_header_columns(parsed_hdr, mapping):
+                header_line_idx = idx
+                chosen_delim = delim
+                header = parsed_hdr
+                break
+        if header is not None:
+            break
+
+    if header is None:
+        # 保留首行严格语法检查契约，以便未闭合引号等格式错误按表头错误报告。
+        first_reader = csv.reader([lines[0]], delimiter="\t" if "\t" in lines[0] else ",", strict=True)
+        _ = next(first_reader)
         raise ValueError("必须有日期、方向列")
+
+    # 跳过前置元数据行并保持 reader.line_num 与原始文件行号严格一致
+    tail_lines = lines[header_line_idx + 1 :]
+    reader = csv.reader(tail_lines, delimiter=chosen_delim, strict=True)
+    line_offset = header_line_idx + 1
 
     rows, groups, totals = [], {}, {}
     try:
         for values in reader:
             if not any(v.strip() for v in values):
                 continue
-            line = reader.line_num
+            line = line_offset + reader.line_num
+            # 跳过券商表尾「合计/总计/制表时间」说明行（仅当无方向或日期列本身为汇总词且非分摊合计行时跳过）
+            first_cell = _unwrap_excel_text(values[0]) if values else ""
             if len(values) != len(header):
+                if (rows or errors or ignored) and any(first_cell.startswith(p) for p in ("合计", "总计", "小计", "制表", "打印", "说明", "注：")):
+                    if ignored is not None:
+                        ignored.append(dict(line=line, reason="已跳过表尾汇总或备注行"))
+                    continue
                 errors.append(dict(line=line, reason="列数与表头不一致"))
                 continue
-            fields = {mapping[k]: v.strip() for k, v in zip(header, values, strict=True) if k in mapping}
+            fields = {mapping[k]: _unwrap_excel_text(v) for k, v in zip(header, values, strict=True) if k in mapping}
+            raw_dir = fields.get("direction", "")
+            raw_date = fields.get("date", "")
+            if raw_date in ("合计", "总计", "小计") and not fields.get("code") and raw_dir in ("", "-", "--"):
+                if ignored is not None:
+                    ignored.append(dict(line=line, reason="已跳过表尾汇总行"))
+                continue
+            if raw_dir in _IGNORED_DIRECTIONS:
+                if ignored is not None:
+                    ignored.append(dict(line=line, reason=f"已自动跳过非股票流水（{raw_dir}）"))
+                continue
             try:
-                row = _parse_row(fields, line)
+                row = _parse_row(fields, line, allow_rounded_avg=allow_rounded_avg)
                 key = (row["business_at"][:10], row["code"], row["order_ref"])
                 if row["kind"] == "total":
                     if key in totals:
@@ -343,7 +733,7 @@ def _read_rows(text: str, mapping: dict, errors: list) -> list[dict]:
             except ValueError as exc:
                 errors.append(dict(line=line, reason=str(exc)))
     except csv.Error:
-        errors.append(dict(line=reader.line_num, reason="请检查分隔符、引号和列长度"))
+        errors.append(dict(line=line_offset + reader.line_num, reason="请检查分隔符、引号和列长度"))
     for key, total in totals.items():
         try:
             if key not in groups:
@@ -356,11 +746,11 @@ def _read_rows(text: str, mapping: dict, errors: list) -> list[dict]:
     return rows
 
 
-def parse(raw_text: str | bytes) -> dict:
+def parse(raw_text: str | bytes, *, allow_rounded_avg: bool = False) -> dict:
     """输出可预览的合法行；errors 非空时调用方必须拒绝整批记账。"""
-    rows, errors, mapping = [], [], {}
+    rows, errors, mapping, ignored = [], [], {}, []
     try:
-        rows = _read_rows(_decode(raw_text), mapping, errors)
+        rows = _read_rows(_decode(raw_text), mapping, errors, ignored, allow_rounded_avg=allow_rounded_avg)
     except csv.Error:
         errors.append(dict(line=1, reason="请检查表头格式"))
     except ValueError as exc:
@@ -369,4 +759,7 @@ def parse(raw_text: str | bytes) -> dict:
         row["fingerprint"] = _fingerprint(row)
     # 保留无编号同秒成交的重数。文件顺序、编码和额外身份列不属于交易事实。
     digest = _hash([VERSION, sorted(r["fingerprint"] for r in rows), sorted(e["reason"] for e in errors)])
-    return dict(rows=rows, errors=errors, mapping=mapping, version=VERSION, digest=digest)
+    out = dict(rows=rows, errors=errors, mapping=mapping, version=VERSION, digest=digest)
+    if ignored:
+        out["ignored"] = ignored
+    return out

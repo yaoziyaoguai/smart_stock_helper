@@ -121,18 +121,161 @@ def _is_pending_action(item: dict) -> bool:
     return True
 
 
-def _build_risk_alerts(db, *, now_iso: str, user=None) -> dict:
+def _inspect_personal_holdings_readonly(
+    db,
+    *,
+    owner: str,
+    now_iso: str,
+    feed: market_feed.MarketFeed | None,
+) -> tuple[int, list[dict]]:
+    """严格只读扫描个人实盘账本（#personal）当前持仓的破止损、深回撤、当日急跌与已缓存事件风险，无需每日手工补 checkpoint，不写数据库、不触发外发。"""
+    import db_backend
+    import personal_records
+
+    if not db_backend.has_table(db, "personal_accounts"):
+        return 0, []
+    try:
+        accounts, _ = personal_records._books(db, owner, now_iso)
+    except (*db_backend.OperationalError, ValueError, KeyError):
+        return 0, []
+    if not accounts:
+        return 0, []
+
+    agg_qty: dict[str, int] = {}
+    agg_cost_fen: dict[str, int] = {}
+    has_full_cost: dict[str, bool] = {}
+    for acc in accounts:
+        summ = acc.get("summary") if isinstance(acc, dict) else None
+        for pos in (summ.get("positions") or ()) if isinstance(summ, dict) else ():
+            code = str(pos.get("code") or "").strip()
+            qty = int(pos.get("quantity") or 0)
+            if not code or qty <= 0:
+                continue
+            agg_qty[code] = agg_qty.get(code, 0) + qty
+            c_fen = pos.get("cost_fen")
+            if c_fen is not None and has_full_cost.get(code, True):
+                agg_cost_fen[code] = agg_cost_fen.get(code, 0) + int(c_fen)
+                has_full_cost[code] = True
+            else:
+                has_full_cost[code] = False
+
+    if not agg_qty:
+        return 0, []
+
+    codes = sorted(agg_qty)
+    plan_stops: dict[str, float] = {}
+    if db_backend.has_table(db, "v2_trade_plans"):
+        placeholders = ",".join("?" for _ in codes)
+        for prow in db.execute(
+            f"""SELECT code, COALESCE(stop_price, CASE WHEN direction = 'stop_loss' THEN trigger_price END) AS eff_stop
+                FROM v2_trade_plans
+                WHERE outcome_status = 'pending' AND code IN ({placeholders})
+                ORDER BY id DESC""",
+            tuple(codes),
+        ).fetchall():
+            c_p = str(prow["code"])
+            sl_p = prow["eff_stop"]
+            if c_p not in plan_stops and sl_p is not None and float(sl_p) > 0:
+                plan_stops[c_p] = float(sl_p)
+
+    quotes: dict[str, dict] = {}
+    if feed is not None:
+        try:
+            quotes = feed.batch_quotes(codes)
+        except (market_feed.MarketDataError, ValueError):
+            quotes = {}
+
+    funda_cache = getattr(feed, "_funda_cache", None) if feed is not None else None
+    personal_alerts: list[dict] = []
+    for code in codes:
+        q = quotes.get(code) if isinstance(quotes, dict) else None
+        px = quant_v2._finite_or(q.get("price")) if isinstance(q, dict) else None
+        pct = quant_v2._finite_or(q.get("pct_change")) if isinstance(q, dict) else None
+        q_at = str(q.get("quote_at") or now_iso[:16]) if isinstance(q, dict) else now_iso[:16]
+        name = str(q.get("name") or "").strip() if isinstance(q, dict) else ""
+        disp = f"{name}({code})" if name and name != code else code
+
+        if px is not None and px > 0:
+            stop_px = plan_stops.get(code)
+            qty = agg_qty[code]
+            avg_cost = (
+                (agg_cost_fen[code] / 100.0 / qty)
+                if (has_full_cost.get(code) and agg_cost_fen.get(code, 0) > 0 and qty > 0)
+                else None
+            )
+            if stop_px is not None and px <= stop_px:
+                personal_alerts.append({
+                    "id": "",
+                    "target_href": "#personal",
+                    "kind": "personal_holding_risk",
+                    "code": disp,
+                    "reason": f"实盘持仓现价 {px:.2f} 元已触及/跌破计划止损位 {stop_px:.2f} 元，请核对止损纪律",
+                    "observed_at": q_at,
+                    "priority": 0,
+                    "quality": "verified",
+                })
+            elif avg_cost is not None and avg_cost > 0 and px <= avg_cost * 0.92:
+                dd_pct = (1.0 - px / avg_cost) * 100.0
+                personal_alerts.append({
+                    "id": "",
+                    "target_href": "#personal",
+                    "kind": "personal_holding_risk",
+                    "code": disp,
+                    "reason": f"实盘持仓较记账成本（{avg_cost:.2f} 元）回撤 {dd_pct:.1f}%，请核对仓位与防守位",
+                    "observed_at": q_at,
+                    "priority": 0,
+                    "quality": "verified",
+                })
+            elif pct is not None and pct <= -5.0:
+                personal_alerts.append({
+                    "id": "",
+                    "target_href": f"#watch?code={code}",
+                    "kind": "personal_holding_risk",
+                    "code": disp,
+                    "reason": f"实盘持仓当日下跌 {pct:.2f}%，建议查看支撑位与公告异动",
+                    "observed_at": q_at,
+                    "priority": 1,
+                    "quality": "verified",
+                })
+
+        if funda_cache is not None and hasattr(funda_cache, "inspect"):
+            st_ev, ev_obj = funda_cache.inspect(f"events:{code}")
+            if st_ev in ("fresh", "stale") and isinstance(ev_obj, dict) and ev_obj.get("risk_flags"):
+                flags_txt = "、".join(str(x) for x in ev_obj["risk_flags"][:2])
+                personal_alerts.append({
+                    "id": "",
+                    "target_href": f"#watch?code={code}",
+                    "kind": "personal_holding_risk",
+                    "code": disp,
+                    "reason": f"实盘持仓事件排雷提醒：{flags_txt}",
+                    "observed_at": now_iso[:16],
+                    "priority": 0,
+                    "quality": "verified",
+                })
+
+    return len(codes), personal_alerts
+
+
+def _build_risk_alerts(db, *, now_iso: str, user=None, feed: market_feed.MarketFeed | None = None) -> dict:
     owner = action_center.workspace(db, user)
     ac = action_center.read(db, {}, now_iso, owner)
     items = ac.get("items") or []
     pending_items = [it for it in items if _is_pending_action(it)]
-    holding_risk_count = sum(1 for it in pending_items if it.get("kind") in ("holding_risk", "risk"))
+    personal_count, personal_alerts = _inspect_personal_holdings_readonly(
+        db, owner=owner, now_iso=now_iso, feed=feed
+    )
+    holding_risk_count = (
+        sum(1 for it in pending_items if it.get("kind") in ("holding_risk", "risk"))
+        + len(personal_alerts)
+    )
     jobs = (ac.get("health") or {}).get("jobs") or {}
     has_job_issue = any(isinstance(j, dict) and j.get("status") in ("failed", "partial") for j in jobs.values())
-    status = "warn" if (pending_items or has_job_issue) else "clear"
-    top_items = [
+    total_pending = len(pending_items) + len(personal_alerts)
+    status = "warn" if (total_pending or has_job_issue) else "clear"
+    merged_top = list(personal_alerts) + [
         {
             "id": it.get("id"),
+            "target_href": f"#actions?id={it.get('id')}" if it.get("id") else "#actions",
             "kind": it.get("kind"),
             "code": it.get("code"),
             "reason": it.get("reason"),
@@ -140,15 +283,24 @@ def _build_risk_alerts(db, *, now_iso: str, user=None) -> dict:
             "priority": it.get("priority"),
             "quality": it.get("quality"),
         }
-        for it in pending_items[:3]
+        for it in pending_items
     ]
+    if personal_count > 0:
+        coverage_scope = "all_books"
+        coverage_note = f"已同步体检 {personal_count} 只实盘记账持仓、模拟盘持仓与待执行计划。"
+    else:
+        coverage_scope = "sim_and_watch_only"
+        coverage_note = "当前体检范围：模拟盘持仓、自选与计划（尚未登记实盘持仓，导入交割单或快照后自动纳入）。"
     return {
         "status": status,
-        "pending_count": len(pending_items),
+        "pending_count": total_pending,
         "holding_risk_count": holding_risk_count,
+        "personal_holdings_checked": personal_count,
+        "coverage_scope": coverage_scope,
+        "coverage_note": coverage_note,
         "has_health_issue": has_job_issue,
         "last_success_at": ac.get("last_success_at"),
-        "top_items": top_items,
+        "top_items": merged_top[:4],
     }
 
 
@@ -159,6 +311,7 @@ def _enrich_opportunity_with_bars(
     *,
     price: float,
     mode: str,
+    alpha_row: dict | None = None,
 ) -> dict:
     fallback_mult = 0.94 if mode == "swing" else 0.92
     fallback_stop = round(price * fallback_mult, 2)
@@ -167,17 +320,19 @@ def _enrich_opportunity_with_bars(
     code = str(row.get("code") or "")
     row_levels = row.get("levels")
     quote_detail = detail if isinstance(detail, dict) else row
+    eff_alpha_row = alpha_row if isinstance(alpha_row, dict) else row
 
     scored: dict | None = None
     if bars:
         bar_sc = quant_v2.score_stock_with_bars(quote_detail, bars, mode=mode)
-        if row.get("alpha_blended"):
+        if eff_alpha_row.get("alpha_blended"):
             bar_sc = quant_v2.blend_bar_score_with_alpha(
                 bar_sc,
-                row,
+                eff_alpha_row,
                 mode=mode,
                 is_st=bool(quote_detail.get("is_st")),
                 tradable=bool(quote_detail.get("tradable", True)),
+                bars=bars,
             )
         scored = bar_sc
         lv = bar_sc.get("levels") if isinstance(bar_sc.get("levels"), dict) else {}
@@ -319,7 +474,14 @@ def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list
     bars_by_code = workbench_v2._collect_day_charts(chart_bars, chart_futs)
 
     opps = [
-        _enrich_opportunity_with_bars(row, raw_quotes.get(code), bars_by_code.get(code), price=price, mode=mode)
+        _enrich_opportunity_with_bars(
+            row,
+            raw_quotes.get(code),
+            bars_by_code.get(code),
+            price=price,
+            mode=mode,
+            alpha_row=workbench_v2._lookup_cached_pool_alpha(feed, code, mode, db=db),
+        )
         for row, price, code in valid_candidates
     ]
     opps.sort(
@@ -378,7 +540,7 @@ def build_today_brief(
     now_iso = workbench_v2._now_iso(feed)
 
     traffic_light = _build_traffic_light(feed)
-    risk_alerts = _build_risk_alerts(db, now_iso=now_iso, user=user)
+    risk_alerts = _build_risk_alerts(db, now_iso=now_iso, user=user, feed=feed)
     opportunities = _build_opportunities(db, mode=norm_mode, feed=feed)
     featured_strategies, core_satellite = _build_quant_highlights(db, capital=cap, feed=feed)
 

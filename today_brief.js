@@ -365,21 +365,25 @@ const TodayBrief = (() => {
       ? `<div class="brief-alert-clear">
           <strong>✅ 持仓与计划暂无警报</strong>
           <p>当前没有待处理的持仓风险、到价或计划异常。${alerts.last_success_at ? `最近巡检：${esc(alerts.last_success_at)}。` : ''}</p>
+          ${alerts.coverage_note ? `<p style="font-size:12px;color:var(--text-sub);margin-top:2px">${esc(alerts.coverage_note)}</p>` : ''}
           <div class="brief-inline-links">
             <a class="v2-btn sm" href="#actions">打开今日待办</a>
             <a class="v2-btn sm" href="#review">查看盘后复盘</a>
+            ${alerts.coverage_scope === 'sim_and_watch_only' ? '<a class="v2-btn sm" href="#personal">导入实盘持仓</a>' : ''}
           </div>
         </div>`
       : `<div class="brief-alert-warn">
           <div class="brief-alert-summary">
             <span class="pill bear">待处理 ${esc(alerts.pending_count)} 项${alerts.holding_risk_count ? ` · 含持仓风险 ${esc(alerts.holding_risk_count)} 项` : ''}</span>
-            <a class="v2-btn sm primary" href="#actions">前往处理 →</a>
+            <a class="v2-btn sm primary" href="${alerts.top_items && alerts.top_items[0] && alerts.top_items[0].target_href ? esc(alerts.top_items[0].target_href) : '#actions'}">前往处理 →</a>
           </div>
           ${(alerts.top_items || []).length
-            ? `<ul class="brief-alert-list">${alerts.top_items.map(it => (
-                `<li><a href="#actions?id=${encodeURIComponent(it.id || '')}"><b>${esc(it.code || '提醒')}</b> <span>${esc(it.reason || '')}</span> <small>${esc(it.observed_at || '')}</small></a></li>`
-              )).join('')}</ul>`
+            ? `<ul class="brief-alert-list">${alerts.top_items.map(it => {
+                const href = it.target_href || ('#actions?id=' + encodeURIComponent(it.id || ''));
+                return `<li><a href="${esc(href)}"><b>${esc(it.code || '提醒')}</b> <span>${esc(it.reason || '')}</span> <small>${esc(it.observed_at || '')}</small></a></li>`;
+              }).join('')}</ul>`
             : '<p>部分巡检任务存在异常，请进入今日待办核对检查状态。</p>'}
+          ${alerts.coverage_note ? `<p style="font-size:12px;color:var(--text-sub);margin-top:4px">${esc(alerts.coverage_note)}</p>` : ''}
         </div>`;
 
     const capBtns = CAPITAL_PRESETS.map(c => {

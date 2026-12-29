@@ -192,3 +192,77 @@ class StatementParsing(unittest.TestCase):
         self.assertEqual(
             [r["fingerprint"] for r in replay["rows"]], [r["fingerprint"] for r in reversed(result["rows"])]
         )
+
+    def test_broker_zero_edit_preamble_excel_wrapper_ignored_repo_xlsx_and_html_xls(self):
+        import io
+        import zipfile
+
+        # 1) 真实券商多行抬头前言 + Excel 防吞零 ="000001" + 全角市场名 + 非股逆回购/结息自动跳过 + 合并均价显式开启兼容
+        broker_raw = (
+            "华泰证券客户对账交割单\n"
+            "资金账号: 99887766  币种: 人民币\n"
+            "查询日期: 2026-12-01 至 2026-12-29\n\n"
+            "成交日期,成交时间,业务名称,摘要,交易市场,证券代码,委托号,成交号,发生数量,成交均价,成交金额,手续费,规费,印花税,过户费,清算金额\n"
+            '2026-12-09,10:01:02,证券买入,普通买入,深圳Ａ股,="000001",="A01",="F01",300,10.07,3020.00,5.00,0.00,0.00,0.01,-3025.01\n'
+            '2026-12-09,14:55:00,质押回购拆出,国债逆回购,上海Ａ股,="204001",="R01",="RF01",1000,2.15,100000.00,1.00,0,0,0,-100001.00\n'
+            "2026-12-21,00:00:00,利息归本,活期结息,,,,I01,0,0,12.34,0,0,0,0,12.34\n"
+            "合计,,,,,,,,1300,,103032.34\n"
+        ).encode("gb18030")
+        strict_res = statements.parse(broker_raw)
+        self.assertEqual(len(strict_res["errors"]), 1)
+        self.assertIn("汇总均价", strict_res["errors"][0]["reason"])
+        rounded_res = statements.parse(broker_raw, allow_rounded_avg=True)
+        self.assertEqual(rounded_res["errors"], [])
+        self.assertEqual(len(rounded_res["rows"]), 1)
+        self.assertEqual(rounded_res["rows"][0]["code"], "sz.000001")
+        self.assertEqual(rounded_res["rows"][0]["amount_fen"], 302000)
+        self.assertEqual(rounded_res["rows"][0]["net_cash_fen"], -302501)
+        self.assertEqual(len(rounded_res["ignored"]), 3)
+        self.assertNotIn("99887766", json.dumps(rounded_res, ensure_ascii=False))
+
+        # 即使开启 allow_rounded_avg=True，偏离真实均价 0.01 元的错账仍严格拦截
+        typo_raw = broker_raw.decode("gb18030").replace("10.07", "10.08").encode("gb18030")
+        self.assertTrue(statements.parse(typo_raw, allow_rounded_avg=True)["errors"])
+
+        # 裸公式 =000001 仍被严格拦截（防止 CSV 公式注入绕过）
+        bare_formula = HEADER + "\n" + SALE.replace("000001", "=000001")
+        self.assertTrue(statements.parse(bare_formula, allow_rounded_avg=True)["errors"])
+
+        # 2) 二进制 .xlsx 工作簿零编辑直导与外部实体拦截
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                "<sst><si><t>成交日期</t></si><si><t>操作</t></si><si><t>证券代码</t></si>"
+                "<si><t>成交股数</t></si><si><t>成交价格</t></si><si><t>成交金额</t></si>"
+                "<si><t>总费用</t></si><si><t>实收付</t></si><si><t>普通卖出</t></si><si><t>600519.SH</t></si></sst>",
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                "<worksheet><sheetData>"
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>券商导出</t></is></c></row>'
+                '<row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2" t="s"><v>1</v></c><c r="C2" t="s"><v>2</v></c>'
+                '<c r="D2" t="s"><v>3</v></c><c r="E2" t="s"><v>4</v></c><c r="F2" t="s"><v>5</v></c>'
+                '<c r="G2" t="s"><v>6</v></c><c r="H2" t="s"><v>7</v></c></row>'
+                '<row r="3"><c r="A3" t="inlineStr"><is><t>2026-12-15</t></is></c>'
+                '<c r="B3" t="s"><v>8</v></c><c r="C3" t="s"><v>9</v></c>'
+                '<c r="D3"><v>100</v></c><c r="E3"><v>1500.00</v></c><c r="F3"><v>150000.00</v></c>'
+                '<c r="G3"><v>80.00</v></c><c r="H3"><v>149920.00</v></c></row>'
+                "</sheetData></worksheet>",
+            )
+        xlsx_res = statements.parse(buf.getvalue())
+        self.assertEqual(xlsx_res["errors"], [])
+        self.assertEqual(len(xlsx_res["rows"]), 1)
+        self.assertEqual((xlsx_res["rows"][0]["code"], xlsx_res["rows"][0]["net_cash_fen"]), ("sh.600519", 14992000))
+
+        # 3) 伪 .xls（GB18030 HTML 表格）零编辑直导
+        html_xls = (
+            "<html><body><table><tr><td colspan='6'>历史交割单</td></tr>"
+            "<tr><th>发生日期</th><th>买卖标志</th><th>股票代码</th><th>成交数量</th><th>成交价格</th><th>成交金额</th></tr>"
+            "<tr><td>2026/12/18</td><td>证券买入</td><td>002594</td><td>200</td><td>260.50</td><td>52100.00</td></tr>"
+            "</table></body></html>"
+        ).encode("gb18030")
+        html_res = statements.parse(html_xls)
+        self.assertEqual(html_res["errors"], [])
+        self.assertEqual((html_res["rows"][0]["code"], html_res["rows"][0]["amount_fen"]), ("sz.002594", 5210000))

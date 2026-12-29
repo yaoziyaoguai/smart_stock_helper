@@ -5429,7 +5429,7 @@ def get_watchlist(
             bars = bars_by_code.get(code)
             if bars:
                 scored = quant_v2.score_stock_with_bars(q, bars, mode=mode)
-                alpha_row = _lookup_cached_pool_alpha(feed, code, mode)
+                alpha_row = _lookup_cached_pool_alpha(feed, code, mode, db=db)
                 if alpha_row is not None:
                     scored = quant_v2.blend_bar_score_with_alpha(
                         scored,
@@ -5437,6 +5437,7 @@ def get_watchlist(
                         mode=mode,
                         is_st=bool(q.get("is_st")),
                         tradable=bool(q.get("tradable", True)),
+                        bars=bars,
                     )
                 bar_scored = True
             else:
@@ -6841,7 +6842,126 @@ def _pool_snapshot_token(
         )
 
 
-def _lookup_cached_pool_alpha(feed, code: str, mode: str) -> dict | None:
+_RESEARCH_ALPHA_TAIL_LOCK = threading.Lock()
+_RESEARCH_ALPHA_TAIL_CACHE: dict[tuple[str, str], tuple[str, dict[str, list[tuple[str, float, float, float | None, float]]]]] = {}
+
+
+def _load_raw_research_tail(res_target) -> tuple[str | None, dict[str, list[tuple[str, float, float, float | None, float]]]]:
+    """只读预热研究库最近 65 个交易日的原始行情尾部，按 (target, revision) 内存缓存，单日仅查库一次。"""
+    import research_history
+    try:
+        info = live_research.status(res_target)
+    except (*db_backend.OperationalError, OSError, ValueError):
+        return None, {}
+    if info.get("status") != "ready" or not info.get("end") or not info.get("revision"):
+        return None, {}
+    ckey = (str(res_target), str(info["revision"]))
+    with _RESEARCH_ALPHA_TAIL_LOCK:
+        hit = _RESEARCH_ALPHA_TAIL_CACHE.get(ckey)
+        if hit is not None:
+            return hit
+    try:
+        with closing(research_history.open_research(res_target)) as rdb:
+            cal_rows = rdb.execute("SELECT date FROM calendar ORDER BY date DESC LIMIT 65").fetchall()
+            if not cal_rows:
+                return None, {}
+            min_day = str(cal_rows[-1][0])
+            end_day = str(cal_rows[0][0])
+            rows = rdb.execute(
+                "SELECT code, date, open, close, turnover, back_adjust_factor FROM bars WHERE date >= ? ORDER BY code, date",
+                (min_day,),
+            ).fetchall()
+    except (*db_backend.OperationalError, OSError, ValueError):
+        return None, {}
+    grouped: dict[str, list[tuple[str, float, float, float | None, float]]] = {}
+    for code, d_str, op, cl, tv, fac in rows:
+        if op is None or cl is None or fac is None:
+            continue
+        f_op, f_cl, f_fac = float(op), float(cl), float(fac)
+        if f_op <= 0.0 or f_cl <= 0.0 or f_fac <= 0.0:
+            continue
+        f_tv = float(tv) if (tv is not None and math.isfinite(float(tv))) else None
+        grouped.setdefault(str(code), []).append((str(d_str), f_op, f_cl, f_tv, f_fac))
+    entry = (end_day, grouped)
+    with _RESEARCH_ALPHA_TAIL_LOCK:
+        if len(_RESEARCH_ALPHA_TAIL_CACHE) >= 4 and ckey not in _RESEARCH_ALPHA_TAIL_CACHE:
+            _RESEARCH_ALPHA_TAIL_CACHE.clear()
+        _RESEARCH_ALPHA_TAIL_CACHE[ckey] = entry
+    return entry
+
+
+def _load_pool_alpha_bars_tail(
+    db,
+    feed: object,
+    raw_by_code: dict[str, dict],
+    latest_td: str | None,
+) -> dict[str, list[dict]]:
+    """零网络请求拼装 60 日复权 K 线尾部（feed 已缓存日线 + 本地/PG research.bars 因果拼接当日快照），消除线上 V3 单日退化。"""
+    if not raw_by_code:
+        return {}
+    out: dict[str, list[dict]] = {}
+    feed_cache = getattr(feed, "_cache", None)
+    if feed_cache is not None and hasattr(feed_cache, "inspect"):
+        for code in raw_by_code:
+            for lim in (160, 180, 250):
+                st, ch = feed_cache.inspect(f"chart:{code}:day:{lim}")
+                if st in ("fresh", "stale") and isinstance(ch, dict):
+                    cbars = ch.get("bars")
+                    if isinstance(cbars, list) and len(cbars) >= 21:
+                        if not latest_td or str(cbars[-1].get("date") or "") <= latest_td:
+                            out[code] = cbars
+                            break
+    if db is None:
+        return out
+    try:
+        res_target = live_research.research_path(db)
+    except (*db_backend.OperationalError, OSError, ValueError, AttributeError):
+        res_target = None
+    if res_target is None or not live_research.has_research_store(res_target):
+        return out
+    res_end, grouped = _load_raw_research_tail(res_target)
+    if not res_end or not grouped:
+        return out
+    if latest_td and _ISO_DAY_RE.fullmatch(latest_td):
+        gap_days = (date.fromisoformat(latest_td) - date.fromisoformat(res_end)).days
+        if gap_days > 15:
+            return out
+    for code, it in raw_by_code.items():
+        if code in out:
+            continue
+        seq = grouped.get(code)
+        if not seq:
+            continue
+        sub = [t for t in seq if t[0] <= latest_td] if (latest_td and latest_td < seq[-1][0]) else seq
+        if len(sub) < 20:
+            continue
+        last_d, _, last_cl, _, last_fac = sub[-1]
+        if last_cl <= 0.0 or last_fac <= 0.0:
+            continue
+        qfq_scale = 1.0
+        append_today: dict | None = None
+        if latest_td and latest_td > last_d:
+            pc = quant_v2._finite_or(it.get("prev_close"))
+            op = quant_v2._finite_or(it.get("open"))
+            pr = quant_v2._finite_or(it.get("price"))
+            tv = quant_v2._finite_or(it.get("turnover_rate"))
+            if pc is not None and pc > 0.0:
+                qfq_scale = pc / last_cl
+            if op is not None and pr is not None and op > 0.0 and pr > 0.0 and bool(it.get("tradable", True)):
+                append_today = {"date": latest_td, "open": op, "close": pr, "turnover_rate": tv}
+        inv_last = qfq_scale / last_fac
+        bars_list = [
+            {"date": d_i, "open": op_i * fac_i * inv_last, "close": cl_i * fac_i * inv_last, "turnover_rate": tv_i}
+            for d_i, op_i, cl_i, tv_i, fac_i in sub
+        ]
+        if append_today is not None:
+            bars_list.append(append_today)
+        if len(bars_list) >= 21:
+            out[code] = bars_list
+    return out
+
+
+def _lookup_cached_pool_alpha(feed, code: str, mode: str, *, db=None) -> dict | None:
     """从同 feed 已缓存的多行业股票池评分中提取该股的 V3 截面阿尔法行，供个股与复盘复用统一口径。"""
     try:
         feed_ref = weakref.ref(feed)
@@ -6891,12 +7011,17 @@ def _lookup_cached_pool_alpha(feed, code: str, mode: str) -> dict | None:
     if not raw_by_code:
         return None
     industries_in_pool = sorted({it["industry"] for it in raw_items if it.get("industry") not in (None, "", "—")})[:48]
-    scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode)
+    latest_td_warm = max(
+        (str(it.get("trade_date") or "").strip() for it in raw_items if _ISO_DAY_RE.fullmatch(str(it.get("trade_date") or "").strip())),
+        default=None,
+    )
+    alpha_bars = _load_pool_alpha_bars_tail(db, feed, raw_by_code, latest_td_warm)
+    scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode, bars_by_code=alpha_bars or None)
     scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] or 0.0), x["code"]))
     for row in scored:
         row.update(bar_scored=False, above_ma20=None, event_risks=())
     search_pairs = [(r, f"{r['code']} {r['name']} {r['industry']}".lower()) for r in scored]
-    token = _pool_snapshot_token(feed, raw_items, snapshot=snapshot)
+    token = (_pool_snapshot_token(feed, raw_items, snapshot=snapshot), bool(alpha_bars))
     key = (feed_ref, "hs300", mode)
     with _SCORED_POOL_LOCK:
         if len(_SCORED_POOL_CACHE) >= 64 and key not in _SCORED_POOL_CACHE:
@@ -7012,17 +7137,24 @@ def screen_pool(
     can_cache = norm_pool != "watchlist" and len(raw_items) > 0
     risk = dict(status='disabled', checked=[], unknown={}, excluded=[], flags={}, cached_announcements=[],
                 sources={}, rule='未启用排雷', version=None, fetched_at=None)
+    has_res_alpha = False
+    try:
+        rt_chk = live_research.research_path(db)
+        has_res_alpha = bool(rt_chk is not None and live_research.has_research_store(rt_chk))
+    except (*db_backend.OperationalError, OSError, ValueError, AttributeError):
+        has_res_alpha = False
     key = (weakref.ref(feed), norm_pool, mode)
-    token = _pool_snapshot_token(feed, raw_items, snapshot=snapshot) if can_cache else None
+    base_tok = _pool_snapshot_token(feed, raw_items, snapshot=snapshot) if can_cache else None
     with _SCORED_POOL_LOCK:
         hit = _SCORED_POOL_CACHE.get(key) if can_cache else None
-    if hit is not None and hit[0] == token:
+    if hit is not None and (hit[0] == (base_tok, has_res_alpha) or (not has_res_alpha and hit[0] == (base_tok, False))):
         _, search_pairs, raw_by_code, industries_in_pool = hit
     else:
         # 同一批的分数、财务和代码必须来自同一份行情；缓存不包含自选状态、风险结论和筛选偏好。
         raw_by_code = {it["code"]: dict(it) for it in raw_items if it.get("code")}
         industries_in_pool = sorted({it["industry"] for it in raw_items if it.get("industry") not in (None, "", "—")})[:48]
-        scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode)
+        alpha_bars = _load_pool_alpha_bars_tail(db, feed, raw_by_code, latest_td)
+        scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode, bars_by_code=alpha_bars or None)
         scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] or 0.0), x["code"]))
         # 无风险标记的行可以直接分页，Scan.page 会复制输出的可变字段。
         for row in scored:
@@ -7032,7 +7164,7 @@ def screen_pool(
             with _SCORED_POOL_LOCK:
                 if len(_SCORED_POOL_CACHE) >= 64 and key not in _SCORED_POOL_CACHE:
                     _SCORED_POOL_CACHE.clear()
-                _SCORED_POOL_CACHE[key] = (token, search_pairs, raw_by_code, industries_in_pool)
+                _SCORED_POOL_CACHE[key] = ((base_tok, bool(alpha_bars)), search_pairs, raw_by_code, industries_in_pool)
 
     bounds = [('roe', min_roe, None), ('pe_dynamic', None, max_pe), ('total_mv_yi', min_mv, max_mv),
               ('turnover_rate', min_turnover, max_turnover), ('volume_ratio', min_vol_ratio, None)]
@@ -7246,7 +7378,7 @@ def inspect_stock_workspace(
     ).fetchall()
 
     score = quant_v2.score_stock_with_bars(detail, day_chart["bars"], mode=mode)
-    alpha_row = _lookup_cached_pool_alpha(feed, canon, mode)
+    alpha_row = _lookup_cached_pool_alpha(feed, canon, mode, db=db)
     if alpha_row is not None:
         score = quant_v2.blend_bar_score_with_alpha(
             score,
@@ -7254,6 +7386,7 @@ def inspect_stock_workspace(
             mode=mode,
             is_st=bool(detail.get("is_st")),
             tradable=bool(detail.get("tradable", True)),
+            bars=day_chart["bars"],
         )
     if events_data.get("risk_flags"):
         score = dict(score, risks=[*(f"事件排雷提醒：{fl}" for fl in events_data["risk_flags"]), *score["risks"]])
@@ -8327,7 +8460,7 @@ def get_daily_review(
         if bars:
             scored = quant_v2.score_stock_with_bars(q, bars, mode=mode)
             if not is_historical_view:
-                alpha_row = _lookup_cached_pool_alpha(feed, code, mode)
+                alpha_row = _lookup_cached_pool_alpha(feed, code, mode, db=db)
                 if alpha_row is not None:
                     scored = quant_v2.blend_bar_score_with_alpha(
                         scored,
@@ -8335,6 +8468,7 @@ def get_daily_review(
                         mode=mode,
                         is_st=bool(q.get("is_st")),
                         tradable=bool(q.get("tradable", True)),
+                        bars=bars,
                     )
         else:
             scored = quant_v2.score_pool_item(q, mode=mode)
@@ -8956,6 +9090,7 @@ def freeze_closing_candidates(
     snapshot_date: str | None = None,
     provenance: str = "live_frozen",
     feed: market_feed.MarketFeed | None = None,
+    _precomputed_eod: tuple[dict, object, dict, dict[str, dict]] | None = None,
 ) -> list[dict]:
     """冻结当日收盘前排量化候选快照（统一强校验交易所开市日、上海 15:00 收盘时间与全部目标候选报价完整性；历史回填只允许 backfill；仅完整结果封存且保留同日已有用户备注与订单关联）。"""
     feed = market_feed.default_feed() if feed is None else feed
@@ -9009,67 +9144,76 @@ def freeze_closing_candidates(
         ).fetchall()
         return [_fmt_candidate_snapshot_row(r) for r in existing_live]
 
-    ov = feed.market_overview()
-    ov_td = str(ov.get("trade_date") or "")
-    if ov_td != eff_date:
-        raise market_feed.MarketDataError(
-            f"大盘行情所属交易日（{ov_td or '未知'}）与收盘快照日（{eff_date}）不一致，拒绝冻结失真候选"
-        )
-
     norm_pool, _ = market_feed.normalize_pool_key(pool)
-    watch_codes_for_pool = (
-        [str(r["code"]) for r in db.execute("SELECT code FROM v2_watchlist ORDER BY sort_order ASC").fetchall()]
-        if norm_pool == "watchlist"
-        else None
-    )
-    raw_pool_items = feed.pool_snapshot(norm_pool, watch_codes=watch_codes_for_pool)
     stamp = _now_iso(feed)
-    if norm_pool != "watchlist" and not raw_pool_items:
-        raise market_feed.MarketDataError(f"{pool} 股票池截面行情为空，采集未就绪")
-    pool_missing_quotes = [
-        str(it.get("code") or "?") if isinstance(it, dict) else "?"
-        for it in raw_pool_items
-        if not isinstance(it, dict) or (not it.get("is_st") and (
-            not _usable_quote(it) or (it.get("trade_date") and str(it["trade_date"]) != eff_date)
-        ))
-    ]
-    expected_size = getattr(raw_pool_items, 'expected', None)
-    cov_err = None
-    if expected_size is not None and len(raw_pool_items) != expected_size:
-        cov_err = f"股票池仅取得 {len(raw_pool_items)}/{expected_size} 只，不能保存完整收盘名单"
-    elif pool_missing_quotes:
-        valid_pool_cnt = max(0, len(raw_pool_items) - len(pool_missing_quotes))
-        cov_err = (
-            f"{eff_date} {norm_pool} 股票池报价不完整：共 {len(raw_pool_items)} 只，"
-            f"仅 {valid_pool_cnt} 只取得当日有效报价（缺失/滞后 {len(pool_missing_quotes)} 只：{', '.join(pool_missing_quotes[:5])}），拒绝部分封存。"
-        )
-    if cov_err:
-        _record_candidate_run_state(
-            db,
-            snapshot_date=eff_date,
-            mode=mode,
-            pool=norm_pool,
-            provenance="live_frozen",
-            status="failed",
-            item_count=0,
-            universe_source="live_pool",
-            coverage_note=cov_err,
-            error_message=cov_err,
-            stamp=stamp,
-        )
-        raise market_feed.MarketDataError(cov_err)
+    pre_q_verify: dict[str, dict] | None = None
+    if _precomputed_eod is not None and norm_pool != "watchlist":
+        ov, raw_pool_items, screened, pre_q_verify = _precomputed_eod
+        ov_td = str(ov.get("trade_date") or "")
+        if ov_td != eff_date:
+            raise market_feed.MarketDataError(
+                f"大盘行情所属交易日（{ov_td or '未知'}）与收盘快照日（{eff_date}）不一致，拒绝冻结失真候选"
+            )
+    else:
+        ov = feed.market_overview()
+        ov_td = str(ov.get("trade_date") or "")
+        if ov_td != eff_date:
+            raise market_feed.MarketDataError(
+                f"大盘行情所属交易日（{ov_td or '未知'}）与收盘快照日（{eff_date}）不一致，拒绝冻结失真候选"
+            )
 
-    screened = screen_pool(
-        db,
-        pool=pool,
-        mode=mode,
-        limit=max(safe_top * 3, 24),
-        _closing_snapshot=raw_pool_items,
-        exclude_st=True,
-        exclude_event_risk=True,
-        enrich_bars=True,
-        feed=feed,
-    )
+        watch_codes_for_pool = (
+            [str(r["code"]) for r in db.execute("SELECT code FROM v2_watchlist ORDER BY sort_order ASC").fetchall()]
+            if norm_pool == "watchlist"
+            else None
+        )
+        raw_pool_items = feed.pool_snapshot(norm_pool, watch_codes=watch_codes_for_pool)
+        if norm_pool != "watchlist" and not raw_pool_items:
+            raise market_feed.MarketDataError(f"{pool} 股票池截面行情为空，采集未就绪")
+        pool_missing_quotes = [
+            str(it.get("code") or "?") if isinstance(it, dict) else "?"
+            for it in raw_pool_items
+            if not isinstance(it, dict) or (not it.get("is_st") and (
+                not _usable_quote(it) or (it.get("trade_date") and str(it["trade_date"]) != eff_date)
+            ))
+        ]
+        expected_size = getattr(raw_pool_items, 'expected', None)
+        cov_err = None
+        if expected_size is not None and len(raw_pool_items) != expected_size:
+            cov_err = f"股票池仅取得 {len(raw_pool_items)}/{expected_size} 只，不能保存完整收盘名单"
+        elif pool_missing_quotes:
+            valid_pool_cnt = max(0, len(raw_pool_items) - len(pool_missing_quotes))
+            cov_err = (
+                f"{eff_date} {norm_pool} 股票池报价不完整：共 {len(raw_pool_items)} 只，"
+                f"仅 {valid_pool_cnt} 只取得当日有效报价（缺失/滞后 {len(pool_missing_quotes)} 只：{', '.join(pool_missing_quotes[:5])}），拒绝部分封存。"
+            )
+        if cov_err:
+            _record_candidate_run_state(
+                db,
+                snapshot_date=eff_date,
+                mode=mode,
+                pool=norm_pool,
+                provenance="live_frozen",
+                status="failed",
+                item_count=0,
+                universe_source="live_pool",
+                coverage_note=cov_err,
+                error_message=cov_err,
+                stamp=stamp,
+            )
+            raise market_feed.MarketDataError(cov_err)
+
+        screened = screen_pool(
+            db,
+            pool=pool,
+            mode=mode,
+            limit=max(safe_top * 3, 24),
+            _closing_snapshot=raw_pool_items,
+            exclude_st=True,
+            exclude_event_risk=True,
+            enrich_bars=True,
+            feed=feed,
+        )
     risk = screened['risk_coverage']
     if risk['status'] != 'verified':
         reason = '；'.join(sorted(set(risk['unknown'].values())))
@@ -9127,7 +9271,7 @@ def freeze_closing_candidates(
         )
         return []
 
-    q_verify = feed.batch_quotes([str(r["code"]) for r in expected_candidates])
+    q_verify = pre_q_verify if pre_q_verify is not None else feed.batch_quotes([str(r["code"]) for r in expected_candidates])
     date_verified: list[dict] = []
     missing_quote_codes: list[str] = []
     observed_q_dates: set[str] = set()
@@ -13097,6 +13241,7 @@ def _patrol_single_schema(
     snapshot_eod: bool = False,
     requested_codes: set[str],
     corp_actions_map: dict[str, list[dict]],
+    precomputed_eod_by_mode: dict[str, tuple[dict, object, dict, dict[str, dict]]] | None = None,
 ) -> dict[str, int]:
     import scheduler_health
     stamp = _now_iso(feed)
@@ -13181,6 +13326,7 @@ def _patrol_single_schema(
                         snapshot_date=clock_day,
                         provenance="live_frozen",
                         feed=feed,
+                        _precomputed_eod=(precomputed_eod_by_mode or {}).get(m_freeze),
                     )
                     cand_succeeded += 1
                 except (market_feed.MarketDataError, ValueError) as exc:
@@ -13290,6 +13436,60 @@ def run_scheduled_patrol_all_users(
             quotes = {}
         corp_actions_map = prefetch_corporate_actions(sorted(held_pos_codes), feed=feed) if held_pos_codes else {}
 
+        precomputed_eod_by_mode: dict[str, tuple[dict, object, dict, dict[str, dict]]] | None = None
+        if snapshot_eod and len(by_schema) > 1 and overview_meta is not None:
+            now_cn_eod = _to_shanghai(feed._now())
+            clock_day_eod = now_cn_eod.date().isoformat()
+            if (now_cn_eod.hour, now_cn_eod.minute) >= (15, 0) and str(overview_meta.get("trade_date") or "") == clock_day_eod:
+                try:
+                    if is_pg:
+                        db.set_search_path("public")
+                    is_td_eod, cal_ok_eod = _is_exchange_trading_day(db, clock_day_eod, feed=feed)
+                    if is_td_eod and cal_ok_eod:
+                        raw_eod_pool = feed.pool_snapshot("hs300")
+                        exp_sz = getattr(raw_eod_pool, "expected", None)
+                        bad_q = [
+                            it for it in (raw_eod_pool or ())
+                            if not isinstance(it, dict) or (not it.get("is_st") and (
+                                not _usable_quote(it) or (it.get("trade_date") and str(it["trade_date"]) != clock_day_eod)
+                            ))
+                        ]
+                        if raw_eod_pool and (exp_sz is None or len(raw_eod_pool) == exp_sz) and not bad_q:
+                            shared_modes: dict[str, tuple[dict, object, dict, dict[str, dict]]] = {}
+                            verify_codes: set[str] = set()
+                            mode_screens: dict[str, dict] = {}
+                            for m_pre in quant_v2.MODES:
+                                sc_pre = screen_pool(
+                                    db,
+                                    pool="hs300",
+                                    mode=m_pre,
+                                    limit=24,
+                                    _closing_snapshot=raw_eod_pool,
+                                    exclude_st=True,
+                                    exclude_event_risk=True,
+                                    enrich_bars=True,
+                                    feed=feed,
+                                )
+                                if sc_pre["risk_coverage"]["status"] != "verified" or sc_pre["total_count"] == 0:
+                                    mode_screens.clear()
+                                    break
+                                scan_pre = sc_pre.get("scan") or {}
+                                all_r = sc_pre.get("rows") or []
+                                bull_r = [r for r in all_r if r.get("rating") in ("strong_bull", "pullback_watch")]
+                                exp_cands = (bull_r if len(bull_r) >= 3 else all_r)[:8]
+                                if int(scan_pre.get("unavailable") or 0) > 0 or any(not r.get("bar_scored") for r in exp_cands):
+                                    mode_screens.clear()
+                                    break
+                                mode_screens[m_pre] = sc_pre
+                                verify_codes.update(str(r["code"]) for r in exp_cands)
+                            if len(mode_screens) == len(quant_v2.MODES):
+                                q_ver = feed.batch_quotes(sorted(verify_codes)) if verify_codes else {}
+                                for m_pre, sc_pre in mode_screens.items():
+                                    shared_modes[m_pre] = (overview_meta, raw_eod_pool, sc_pre, q_ver)
+                                precomputed_eod_by_mode = shared_modes
+                except (market_feed.MarketDataError, *db_backend.OperationalError, ValueError):
+                    precomputed_eod_by_mode = None
+
         for sch, requested in by_schema.items():
             try:
                 if is_pg:
@@ -13302,6 +13502,7 @@ def run_scheduled_patrol_all_users(
                     feed=feed,
                     snapshot_eod=snapshot_eod,
                     corp_actions_map=corp_actions_map,
+                    precomputed_eod_by_mode=precomputed_eod_by_mode,
                 )
                 stats["schemas"] += 1
                 stats["missing_quotes"] += res["missing_quotes"]
@@ -13949,9 +14150,12 @@ def _format_tool_budget_fallback(traces: list[str], payload_notes: list[str]) ->
 
 
 _PRIVATE_CHAT = re.compile(
-    r'账号|账户|股东号|客户号|个人|身份|证件|姓名|名字|我叫|我是|手机|电话|邮箱|地址|私密|备注|持仓|仓位|资产|'
-    r'现金|交割|成交单|对账|委托|交易流水|成本|本金|余额|凭证|密钥|密碼|密码|口令|令牌|银行卡|券商|自选|'
-    r'\d+\s*(股|手|元)|\d{7,}|[\t\n@=]|://|bearer|token|secret|api.?key|password|cookie|sk-|[a-z0-9_-]{12,}', re.I)
+    r'账号|股东号|客户号|资金号|身份证|证件|姓名|名字|我叫|我是|手机|电话|邮箱|地址|私密|备注|个人记录|个人登记|'
+    r'交割|成交单|对账单|交易流水|凭证|密钥|密碼|密码|口令|令牌|银行卡|'
+    r'(?:我的|个人|账户|模拟|实盘|当前|现有)[^。！？\n]{0,8}(?:持仓|仓位|资产|现金|成本|本金|余额|自选|委托|账户)|'
+    r'(?:持仓|买入|卖出|成交|委托|均价|成本|余额|现金|总资产)\s*[:：]?\s*\d+(?:\.\d+)?\s*(?:股|手|元)|'
+    r'\d{7,}|[\t\n@=]|://|\bbearer\b|\btoken\b|secret|api.?key|password|cookie|\bsk-|'
+    r'(?=[a-z0-9_-]{12,})(?:[a-z_-]*\d[a-z0-9_-]*|[a-z0-9]*[_-][a-z0-9_-]*)', re.I)
 
 
 def _public_turn(text: str, user: dict | None) -> str:
@@ -14129,7 +14333,13 @@ def chat_stock_ai(
     plan_request = re.search(r'(?:生成|制定|创建|添加|新建|写|保存|落库)[^。！？\n]{0,20}计划', question)
     allow_plan = plan_request is not None and not re.search(
         r'不要|不许|不必|别|不用|无需|不能|禁止|取消|如何|怎么|备注|交割单|公告原文', question[:plan_request.end()])
-    adapter = None if bool(payload.get("local_fallback")) else _active_llm_adapter(db)
+    pure_personal_portfolio = (
+        portfolio_requested
+        and not allow_plan
+        and bool(re.search(r'我的|当前|现有|诊断|体检|账户|组合风险|行为归因', question))
+        and not any(w in question for w in ('公告', '对比', '筛选', '板块', '财报', '为什么', '走势', '估值'))
+    )
+    adapter = None if (bool(payload.get("local_fallback")) or pure_personal_portfolio) else _active_llm_adapter(db)
     tool_traces: list[str] = []
     tool_payload_notes: list[str] = []
     created_plans: list[dict] = []

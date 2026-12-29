@@ -7472,6 +7472,112 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 self.assertTrue(any(b["id"] == bot_id for b in ov_after_restore["bots"]))
                 self.assertFalse(any(ab["id"] == bot_id for ab in ov_after_restore["archived_bots"]))
 
+    def test_tier0_tier1_copilot_public_questions_brief_personal_alerts_and_ops_health(self):
+        """回归验证：
+        1. _PRIVATE_CHAT 放行含「券商板块 / 25 元 / 200 股 / 50万本金仓位 / 12+字母英文词」的公开投研提问，且纯持仓诊断直走零外部调用；
+        2. today_brief 实盘持仓未导入时显式标明 sim_and_watch_only，导入实盘持仓且跌破计划止损/成本深回撤时无需打卡即自动触发站内警报；
+        3. /api/auth/admin/ops-health 仅管理员可读并返回数据新鲜度与上游状态。
+        """
+        from contextlib import closing
+        import auth_service
+        import personal_records
+        import today_brief
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dbp = Path(tmp) / "tier01.sqlite3"
+            guanshi.initialize(dbp)
+            feed = FakeMarketFeed(datetime(2026, 12, 10, 14, 30, tzinfo=SHANGHAI), "2026-12-10")
+            with closing(guanshi.connect(dbp)) as db:
+                invs, _ = auth_service.create_invite_codes(db, count=1)
+                member = auth_service.register_user(
+                    db,
+                    email="ops_member@example.com",
+                    display_name="普通成员",
+                    password="Password123!",
+                    invite_code=invs[0]["code"],
+                )
+
+                # 1) _public_turn 精确边界：公开投研提问保持原文，真实账号/密钥/多列账单仍整句隔离
+                for pub_q in (
+                    "今天券商板块为什么大涨？",
+                    "跌到 25 元能低吸吗？",
+                    "科创板买 200 股手续费怎么算？",
+                    "大盘震荡时 50 万本金适合几成仓位？",
+                    "semiconductor fundamentals 怎么看？",
+                ):
+                    self.assertEqual(workbench_v2._public_turn(pub_q, member), pub_q)
+                for priv_q in (
+                    "我的券商账号 987654321",
+                    "API_KEY=sk-secret123456",
+                    "我的模拟持仓 300 股成本多少",
+                ):
+                    self.assertEqual(workbench_v2._public_turn(priv_q, member), "请只解读当前证券的公开行情与事件。")
+
+                # 纯个人持仓提问直走本地零外部调用（即使挂载了外部 adapter 亦不发起外部请求）
+                called_ext = []
+
+                class _FailIfCalledAdapter:
+                    config = unittest.mock.MagicMock(type="openai_compat", model="mock-gpt")
+
+                    def start_session(self, *args, **kwargs):
+                        called_ext.append(1)
+                        raise AssertionError("纯个人持仓诊断不应触发外部付费模型请求")
+
+                with unittest.mock.patch.object(workbench_v2, "_active_llm_adapter", return_value=_FailIfCalledAdapter()):
+                    ans_port = workbench_v2.chat_stock_ai(
+                        db, {"code": "sh.600519", "question": "诊断我的持仓风险"}, feed=feed, user=member
+                    )
+                self.assertEqual(called_ext, [])
+                self.assertEqual(ans_port["source"], "quant_rule")
+                self.assertIn("本地模拟组合分析", ans_port["tool_traces"])
+
+                # 2) today_brief 实盘盲区消除：未登记实盘时显式标注 sim_and_watch_only；登记实盘后自动识别跌破成本/止损风险
+                b_before = today_brief.build_today_brief(db, mode="swing", capital=500_000, user=member, feed=feed)
+                self.assertEqual(b_before["risk_alerts"]["coverage_scope"], "sim_and_watch_only")
+                self.assertEqual(b_before["risk_alerts"]["personal_holdings_checked"], 0)
+
+                acc_res = live_http.dispatch(
+                    db, "POST", "/api/v2/personal/accounts", {}, {"alias": "华泰主账户"}, user=member, feed=feed
+                )
+                aid = acc_res["account"]["id"]
+                stmt = (
+                    "日期,时间,方向,证券代码,委托编号,成交编号,股数,成交价,成交额,费用合计,净发生额\n"
+                    "2026-12-08,10:00:00,买入,600519,O1,T1,100,1800.00,180000.00,45.00,-180045.00\n"
+                )
+                prev_res = live_http.dispatch(
+                    db,
+                    "POST",
+                    "/api/v2/personal/preview",
+                    {},
+                    {"account_id": aid, "kind": "statement", "raw_text": stmt},
+                    user=member,
+                    feed=feed,
+                )
+                live_http.dispatch(
+                    db,
+                    "POST",
+                    "/api/v2/personal/confirm",
+                    {},
+                    {"account_id": aid, "kind": "statement", "raw_text": stmt, "preview_token": prev_res["preview_token"]},
+                    user=member,
+                    feed=feed,
+                )
+                # 600519 在 FakeMarketFeed 现价 1520 较实盘记账成本 1800 回撤 > 15%
+                b_after = today_brief.build_today_brief(db, mode="swing", capital=500_000, user=member, feed=feed)
+                self.assertEqual(b_after["risk_alerts"]["coverage_scope"], "all_books")
+                self.assertEqual(b_after["risk_alerts"]["personal_holdings_checked"], 1)
+                self.assertEqual(b_after["risk_alerts"]["status"], "warn")
+                self.assertGreaterEqual(b_after["risk_alerts"]["holding_risk_count"], 1)
+                self.assertTrue(
+                    any(it["kind"] == "personal_holding_risk" and "600519" in it["code"] for it in b_after["risk_alerts"]["top_items"])
+                )
+
+                # 3) 管理员运维健康探针函数校验
+                ops = live_http._collect_admin_ops_health(db, dbp)
+                self.assertTrue(ops["ok"])
+                self.assertIn("research", ops)
+                self.assertIn("upstreams", ops)
+
 
 if __name__ == "__main__":
     unittest.main()

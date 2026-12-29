@@ -236,14 +236,15 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
           <label class="v2-field">快照时间（上海）<input id="pr-as-at" type="datetime-local" step="1"></label>
           <label class="v2-field">成本口径<select id="pr-basis"><option value="">请选择</option><option value="inclusive">含费成本</option><option value="unknown">成本未知</option></select></label>
         </div><p>按「代码 数量 成本」粘贴。快照仅证明当时持仓，不推断成交或费用。</p></div>
-        <details><summary>交割单字段和均价怎么填</summary>
-          <p>按券商分笔明细填写日期、方向、证券代码、股数、成交价、成交额和费用。汇总均价可能已舍入，请用原始分笔，不要调整成交额凑数。</p>
+        <details><summary>支持主流券商原文件直导与字段说明</summary>
+          <p>支持直接选择东方财富、同花顺、华泰、招商、中信、国君、银河等导出的交割单（<code>.csv / .tsv / .xls / .xlsx</code>），自动跳过顶部说明行及逆回购/理财结息流水，并兼容券商合并均价。</p>
           <p>红利入账按分红，股息红利税补缴按补税，银证转入和转出按证券账户的入金和出金。预览时核对净发生额的正负与费用。</p>
         </details>
-        <p>仅导入脱敏内容，不要包含姓名、账号或联系方式。文件在本机解码，文本提交至当前工作台。</p>
-        <label class="v2-field">CSV / TSV（UTF-8 或 GB18030）<input id="pr-file" type="file" accept=".csv,.tsv,.txt"></label>
+        <p>仅导入脱敏内容，不要包含姓名、账号或联系方式。文件在本机读取，脱敏解析后仅保存交易事实。</p>
+        <label class="v2-field">交割单文件（CSV / TSV / XLS / XLSX）<input id="pr-file" type="file" accept=".csv,.tsv,.txt,.xls,.xlsx"></label>
         <span role="status" id="pr-file-status"></span>
         <label class="v2-field">粘贴或检查原文<textarea id="pr-text" required rows="5" maxlength="204800"></textarea></label>
+        <label class="ac-check" id="pr-rounded-wrap"><input id="pr-allow-rounded" type="checkbox">兼容券商合并成交四舍五入均价（保留真实整分成交额）</label>
         <div class="pr-row"><button type="button" id="pr-example" class="v2-btn">填入脱敏示例</button>
           <button id="pr-preview" class="v2-btn primary">预览差异</button></div>
       </form><div id="pr-result" aria-live="polite"></div></details>`;
@@ -259,9 +260,11 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
     return `<section id="pr-review" tabindex="-1">
       <h2>核对账户：${escapeHtml(result.account.alias)}</h2>
       ${result.balance_fen === null ? '' : `<p>本次核对余额 ${fen(result.balance_fen)} 元 · 未生成调整单</p>`}
-      <p>${Object.keys(classifications).map(k => `${classifications[k]} ${count(k)}`).join(' · ')} · <span title="尚未与盘后计划卡关联核对的成交笔数，不影响本次正常入账">待关联计划 ${result.unmatched}</span> · 错误 ${result.errors.length}</p>
+      <p>${Object.keys(classifications).map(k => `${classifications[k]} ${count(k)}`).join(' · ')} · <span title="尚未与盘后计划卡关联核对的成交笔数，不影响本次正常入账">待关联计划 ${result.unmatched}</span>${Array.isArray(result.ignored) && result.ignored.length ? ` · 已跳过非股流水 ${result.ignored.length}` : ''} · 错误 ${result.errors.length}</p>
       <details><summary>列映射 · ${escapeHtml(result.parser_version)}</summary>${mapping}</details>
+      ${Array.isArray(result.ignored) && result.ignored.length ? `<details><summary>已自动跳过 ${result.ignored.length} 条非股票/汇总流水（不影响股票与分红入账）</summary>${result.ignored.map(ig => `<p style="font-size:12px;color:var(--text-sub);margin:4px 0">${ig.line ? '第 '+ig.line+' 行：' : ''}${escapeHtml(ig.reason)}</p>`).join('')}</details>` : ''}
       ${result.errors.map(e => `<p class="pr-warning">${e.line === null ? '' : '第 '+e.line+' 行：'}${escapeHtml(e.reason)}</p>`).join('')}
+      ${result.errors.some(e => String(e.reason || '').includes('汇总均价')) ? '<p><button type="button" id="pr-retry-rounded" class="v2-btn sm">按券商合并均价一键兼容重算</button></p>' : ''}
       ${result.items.map(row => {
         const prior = row.classification === 'conflict' ? data.entries.find(e => e.entry_key === row.entry_key) : null;
         return `<article class="pr-item" data-classification="${row.classification}">
@@ -282,12 +285,31 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
     const raw = byId('pr-text'), input = byId('pr-input'), result = byId('pr-result');
     const kind = byId('pr-kind'), file = byId('pr-file'), status = byId('pr-file-status');
     let revision = 0;
+    let binaryBase64 = '';
+    function toBase64(buf) {
+      const bytes = new Uint8Array(buf);
+      const chunks = [];
+      for (let i = 0; i < bytes.length; i += 8192) {
+        chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+      }
+      return btoa(chunks.join(''));
+    }
+    function isBinarySpreadsheet(buf, name) {
+      const bytes = new Uint8Array(buf);
+      const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+      const isOle = bytes.length >= 8 && bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0;
+      return isZip || isOle || /\.xlsx$/i.test(name || '');
+    }
     function invalidate() {
       revision++;
       result.replaceChildren();
     }
-    input.oninput = invalidate;
+    input.oninput = ev => {
+      if (ev && ev.target === raw) binaryBase64 = '';
+      invalidate();
+    };
     kind.onchange = () => {
+      binaryBase64 = '';
       invalidate();
       const snapshot = kind.value === 'snapshot';
       byId('pr-snapshot').hidden = !snapshot;
@@ -295,6 +317,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       byId('pr-basis').required = snapshot;
     };
     byId('pr-example').onclick = () => {
+      binaryBase64 = '';
       invalidate();
       raw.value = kind.value === 'snapshot' ? '000001 300 10.03' : buildSample(data.as_of);
       status.textContent = '合成示例（非真实凭证）';
@@ -302,15 +325,23 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
     file.onchange = () => {
       const selected = file.files[0];
       if (!selected) return;
+      binaryBase64 = '';
       invalidate();
       raw.value = '';
       file.value = '';
-      if (selected.size > 204800) { status.textContent = '文件超过 200 KB，请拆分后导入'; return; }
+      const maxSize = /\.(xls|xlsx)$/i.test(selected.name || '') ? 262144 : 204800;
+      if (selected.size > maxSize) { status.textContent = `文件超过 ${Math.round(maxSize / 1024)} KB，请拆分后导入`; return; }
       const at = revision;
       const reader = new FileReader();
       reader.onerror = () => { status.textContent = '读取失败，请重新选择或粘贴文本'; };
       reader.onload = () => {
         if (at !== revision) return;
+        if (kind.value === 'statement' && isBinarySpreadsheet(reader.result, selected.name)) {
+          binaryBase64 = toBase64(reader.result);
+          raw.value = `[已载入 Excel 交割单：${selected.name}（${(selected.size / 1024).toFixed(1)} KB），点击「预览差异」自动解析并剥离敏感列]`;
+          status.textContent = `已载入 ${selected.name}，请点击「预览差异」核对`;
+          return;
+        }
         for (const encoding of ['UTF-8','GB18030']) {
           try {
             raw.value = new TextDecoder(encoding, {fatal:true}).decode(reader.result);
@@ -318,7 +349,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
             return;
           } catch (error) { if (!(error instanceof TypeError)) throw error; }
         }
-        status.textContent = '无法识别编码，请改用 UTF-8 或 GB18030';
+        status.textContent = '无法识别编码，请改用 UTF-8、GB18030 或标准 .xls/.xlsx';
       };
       reader.readAsArrayBuffer(selected);
     };
@@ -326,13 +357,24 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       event.preventDefault();
       invalidate();
       const at = revision;
-      const payload = {kind:kind.value, raw_text:raw.value, balance:byId('pr-balance').value.trim()};
+      const allowRounded = byId('pr-allow-rounded')?.checked === true;
+      const payload = binaryBase64 && kind.value === 'statement'
+        ? {kind:kind.value, raw_base64:binaryBase64, balance:byId('pr-balance').value.trim(), ...(allowRounded ? {allow_rounded_avg:true} : {})}
+        : {kind:kind.value, raw_text:raw.value, balance:byId('pr-balance').value.trim(), ...(allowRounded ? {allow_rounded_avg:true} : {})};
       if (kind.value === 'snapshot') Object.assign(payload, {as_of:timestamp(byId('pr-as-at').value), cost_basis:byId('pr-basis').value});
       perform('preview', payload, preview => {
         if (at !== revision) return;
         result.innerHTML = previewHtml(preview, data);
         byId('pr-review').focus();
         byId('pr-cancel').onclick = () => { invalidate(); raw.focus(); };
+        const retryRounded = byId('pr-retry-rounded');
+        if (retryRounded) {
+          retryRounded.onclick = () => {
+            const box = byId('pr-allow-rounded');
+            if (box) box.checked = true;
+            input.requestSubmit();
+          };
+        }
         const confirm = byId('pr-confirm');
         if (!confirm) return;
         const approvals = Array.from(result.querySelectorAll('input[type=checkbox]'));

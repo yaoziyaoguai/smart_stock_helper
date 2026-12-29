@@ -120,6 +120,69 @@ def _invalidate_llm_summary_cache() -> None:
         _LLM_PG_SUMMARY_CACHE.clear()
 
 
+_OPS_HEARTBEAT: dict[str, str | None] = {"quant_bg_last_tick_at": None}
+
+
+def _collect_admin_ops_health(db, target_path) -> dict:
+    """管理员只读运行与数据新鲜度探针：汇总归档、研究库日线与季报新鲜度、上游熔断及发件箱异常计数。"""
+    import provider_baostock
+    import research_history
+
+    archives_latest = None
+    try:
+        row = db.execute("SELECT MAX(day) FROM archives").fetchone()
+        archives_latest = str(row[0]) if row and row[0] else None
+    except (*db_backend.OperationalError, ValueError):
+        archives_latest = None
+
+    res_target = target_path if db_backend.is_postgres_target(target_path) else Path(str(target_path)).with_name("research.sqlite3")
+    res_status = live_research.status(res_target)
+    fin_latest_pub = None
+    fin_row_count = 0
+    if res_status.get("status") == "ready":
+        try:
+            with closing(research_history.open_research(res_target)) as rdb:
+                if db_backend.has_table(rdb, "financials"):
+                    frow = rdb.execute("SELECT MAX(pub_date), COUNT(*) FROM financials").fetchone()
+                    if frow:
+                        fin_latest_pub = str(frow[0]) if frow[0] else None
+                        fin_row_count = int(frow[1] or 0)
+        except (*db_backend.OperationalError, OSError, ValueError):
+            pass
+
+    outbox_failed = 0
+    try:
+        if db_backend.has_table(db, "v2_alert_outbox"):
+            orow = db.execute(
+                "SELECT COUNT(*) FROM v2_alert_outbox WHERE status IN ('failed', 'unknown')"
+            ).fetchone()
+            outbox_failed = int(orow[0] or 0) if orow else 0
+    except (*db_backend.OperationalError, ValueError):
+        outbox_failed = 0
+
+    bs_cd = provider_baostock.get_cooldown_state()
+    mf = market_feed.default_feed()
+    return {
+        "ok": True,
+        "checked_at": app.now().isoformat(timespec="seconds"),
+        "archives_latest_day": archives_latest,
+        "research": {
+            "status": res_status.get("status"),
+            "start": res_status.get("start"),
+            "end": res_status.get("end"),
+            "revision": res_status.get("revision"),
+            "financials_latest_pub_date": fin_latest_pub,
+            "financials_rows": fin_row_count,
+        },
+        "upstreams": {
+            "eastmoney_in_cooldown": bool(mf._is_em_in_cooldown()),
+            "baostock_cooldown": bs_cd,
+        },
+        "outbox_failed_or_unknown": outbox_failed,
+        "quant_bg_last_tick_at": _OPS_HEARTBEAT.get("quant_bg_last_tick_at"),
+    }
+
+
 def _fast_llm_active_summary(db, *, cli_model: str | None = None) -> tuple[str, str | None]:
     """快速读取当前激活模型摘要，避免每次 bootstrap 重复解析配置文件或重复打开 PG 连接。"""
     cfg_target = llm_provider.db_config_path(db)
@@ -1223,6 +1286,15 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                     return
                 raise ValueError("action 仅支持 create 或 revoke")
 
+            if url_path in {"/api/auth/admin/ops-health", "/api/admin/ops-health"} and self.command == "GET":
+                session_user = auth_service.authenticate_cookie(db, cookie)
+                if session_user is None:
+                    raise auth_service.AuthenticationError("请先登录观市账户")
+                if session_user["role"] != "admin":
+                    raise PermissionError("仅管理员可查看系统运行与数据新鲜度探针")
+                self.as_json(200, _collect_admin_ops_health(db, path))
+                return
+
             raise app.NotFound("没有这个接口")
 
         def handle_request(self):
@@ -1315,7 +1387,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 db_started = time.perf_counter() if timed else None
                 with closing(app.connect(path)) as db:
                     auth_started = time.perf_counter() if timed else None
-                    if url.path.startswith("/api/auth/"):
+                    if url.path.startswith("/api/auth/") or url.path == "/api/admin/ops-health":
                         self._handle_auth_api(db, url.path, body)
                         return
                     cookie_hdr = self.headers.get("Cookie")
@@ -1475,12 +1547,15 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 threading.Thread(target=server.shutdown, daemon=True).start()
             signal.signal(signal.SIGTERM, _graceful_stop)
             signal.signal(signal.SIGINT, _graceful_stop)
+        if str(path) != ":memory:":
+            market_feed.set_research_fallback_target(path)
         if main_thread and schedule_enabled:
             if parsed_origin is not None:
                 market_feed.default_feed().warm_background()
 
             def _quant_bg_worker() -> None:
                 import briefings
+                import research_history
                 # 公开部署启动后预热 7 套策略体检卡缓存；交易日盘中每 3 分钟自动巡检挂单/条件单/OCO 并推送提醒，收盘后自动记录日终净值与推进量化策略舱。
                 if parsed_origin is not None:
                     try:
@@ -1489,12 +1564,17 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                     except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError) as exc:
                         log.warning("启动预热量化策略体检缓存失败：%s", exc)
                 last_patrol_m = 0.0
+                last_open_auto_day = ""
+                last_open_auto_try_m = -9999.0
                 last_eod_day = ""
                 last_auto_day = last_selection_day = ""
+                last_enrich_day = ""
+                last_enrich_try_m = -9999.0
                 last_selection_try = -9999.0
                 last_eod_try_m = -9999.0
                 last_auto_try_m = -9999.0
                 while not bg_stop.wait(60.0):
+                    _OPS_HEARTBEAT["quant_bg_last_tick_at"] = app.now().isoformat(timespec="seconds")
                     now_cn = app.now()
                     if now_cn.weekday() >= 5:
                         continue
@@ -1508,7 +1588,15 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                             last_patrol_m = now_m
                         except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
                             log.exception("盘中模拟挂单与条件单巡检异常，将在下个周期重试")
-                    if (15, 5) <= hm < (17, 0) and last_eod_day != day_str and (now_m - last_eod_try_m) >= 600.0:
+                    if (9, 32) <= hm < (11, 30) and last_open_auto_day != day_str and (now_m - last_open_auto_try_m) >= 300.0:
+                        last_open_auto_try_m = now_m
+                        try:
+                            o_stats = quant_auto.run_scheduled_sync_all_users(path)
+                            if o_stats["failed"] == 0:
+                                last_open_auto_day = day_str
+                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                            log.exception("09:32 自动量化模拟盘开盘撮合同步异常，将在早盘窗口内重试")
+                    if (15, 5) <= hm < (23, 30) and last_eod_day != day_str and (now_m - last_eod_try_m) >= 600.0:
                         last_eod_try_m = now_m
                         try:
                             p_stats = workbench_v2.run_scheduled_patrol_all_users(path, snapshot_eod=True)
@@ -1516,7 +1604,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                                 last_eod_day = day_str
                         except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
                             log.exception("15:05 模拟账户收盘巡检与日终净值固化异常，将在下个周期重试")
-                    if (15, 10) <= hm < (17, 0) and last_auto_day != day_str and (now_m - last_auto_try_m) >= 600.0:
+                    if (15, 10) <= hm < (23, 30) and last_auto_day != day_str and (now_m - last_auto_try_m) >= 600.0:
                         last_auto_try_m = now_m
                         try:
                             stats = quant_auto.run_scheduled_sync_all_users(path)
@@ -1533,6 +1621,25 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                                     last_selection_day = day_str
                         except (*db_backend.OperationalError, ValueError, RuntimeError):
                             log.exception("当晚选股观察未保存，将在当天重试")
+                    if hm >= (20, 45) and last_enrich_day != day_str and (now_m - last_enrich_try_m) >= 1800.0:
+                        last_enrich_try_m = now_m
+                        try:
+                            res_t = path if db_backend.is_postgres_target(path) else Path(str(path)).with_name("research.sqlite3")
+                            r_info = live_research.status(res_t)
+                            if r_info.get("status") == "ready":
+                                research_history.enrich_research(
+                                    res_t,
+                                    etfs=False,
+                                    industries=False,
+                                    financials=True,
+                                    financial_source="eastmoney",
+                                    max_items=40,
+                                )
+                                last_enrich_day = day_str
+                            elif r_info.get("status") in {"missing", "empty"}:
+                                last_enrich_day = day_str
+                        except (*db_backend.OperationalError, market_feed.MarketDataError, OSError, ValueError, RuntimeError):
+                            log.warning("20:45 研究库财报增量轮转未完成，稍后自动重试", exc_info=True)
                     try:
                         briefings.run_scheduled(path)
                     except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):

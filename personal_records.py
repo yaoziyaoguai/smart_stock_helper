@@ -683,15 +683,30 @@ def _snapshot(text, body, now):
 
 
 def _preview(db, account, body, now):
-    kind, text = body.get("kind"), body.get("raw_text")
-    if (
-        kind not in ("statement", "snapshot")
-        or not isinstance(text, str)
-        or not text.strip()
-        or len(text) > 204800
-    ):
-        raise ValueError("请提供有效的持仓或交割文本，最长 204800 字符")
-    parsed = personal_statements.parse(text) if kind == "statement" else _snapshot(text, body, now)
+    import base64
+    import binascii
+
+    kind, text, raw_b64 = body.get("kind"), body.get("raw_text"), body.get("raw_base64")
+    allow_rounded = body.get("allow_rounded_avg") is True
+    if kind == "statement" and isinstance(raw_b64, str) and raw_b64.strip():
+        if len(raw_b64) > 360_000:
+            raise ValueError("表格文件超过 256 KB 上限，请拆分后导入")
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("二进制交割单文件编码无效") from exc
+        if not raw_bytes or len(raw_bytes) > 262_144:
+            raise ValueError("请提供有效的交割单表格文件，最大 256 KB")
+        parsed = personal_statements.parse(raw_bytes, allow_rounded_avg=allow_rounded)
+    else:
+        if (
+            kind not in ("statement", "snapshot")
+            or not isinstance(text, str)
+            or not text.strip()
+            or len(text) > 204800
+        ):
+            raise ValueError("请提供有效的持仓或交割文本，最长 204800 字符")
+        parsed = personal_statements.parse(text, allow_rounded_avg=allow_rounded) if kind == "statement" else _snapshot(text, body, now)
     aid = account["id"]
     balance = body.get("balance")
     fen = None if balance in (None, "") else int(_number(balance, 2, True) * 100)
@@ -785,7 +800,7 @@ def _preview(db, account, body, now):
                 matched=False,
             )
         )
-    return dict(
+    out_preview = dict(
         account=account,
         items=items,
         errors=errors,
@@ -798,6 +813,9 @@ def _preview(db, account, body, now):
         unmatched=sum(r["kind"] == "trade" and r["classification"] != "duplicate" for r in items),
         preview_token=None if errors or not items else _token(account, kind, digest),
     )
+    if parsed.get("ignored"):
+        out_preview["ignored"] = list(parsed["ignored"])
+    return out_preview
 
 
 def _append(db, aid, row, digest, stamp, status, reason):
