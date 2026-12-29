@@ -2373,6 +2373,76 @@ def _load_stitched_research_live_stock_panel(
 
         _, bench_bars = _fetch_chart(BENCHMARK_CODE)
         if not bench_bars:
+            s_bench = res_panel.series.get(BENCHMARK_CODE)
+            if s_bench is not None:
+                bench_meta = selected.get(BENCHMARK_CODE)
+                if bench_meta is None:
+                    try:
+                        bench_meta = feed.batch_quotes([BENCHMARK_CODE]).get(BENCHMARK_CODE)
+                    except market_feed.MarketDataError:
+                        bench_meta = None
+                b_w_start = max(0, len(res_panel.dates) - limit)
+                b_last_i = t_res_end
+                while b_last_i >= b_w_start and (
+                    not s_bench.close[b_last_i]
+                    or not s_bench.adj_close[b_last_i]
+                    or s_bench.close[b_last_i] <= 0
+                    or s_bench.adj_close[b_last_i] <= 0
+                ):
+                    b_last_i -= 1
+                if b_last_i >= b_w_start and (b_last_i - b_w_start) >= 30:
+                    b_raw_end = float(s_bench.close[b_last_i])
+                    b_adj_end = float(s_bench.adj_close[b_last_i])
+                    b_q_day = (
+                        str(bench_meta.get("trade_date") or "")
+                        if (isinstance(bench_meta, dict) and workbench_v2._usable_quote(bench_meta, allow_stale=True))
+                        else ""
+                    )
+                    b_append = bool(b_q_day and b_q_day > res_panel.dates[b_last_i])
+                    b_pc = _clean_finite(bench_meta.get("prev_close")) if (b_append and isinstance(bench_meta, dict)) else None
+                    b_k = (b_pc / b_adj_end) if (b_append and b_pc is not None and b_pc > 0.0) else (b_raw_end / b_adj_end)
+                    stitched_bench: list[dict] = []
+                    for idx_b in range(b_w_start, b_last_i + 1):
+                        ac_b = s_bench.adj_close[idx_b]
+                        ao_b = s_bench.adj_open[idx_b]
+                        ah_b = s_bench.adj_high[idx_b]
+                        al_b = s_bench.adj_low[idx_b]
+                        if ac_b is None or ao_b is None or ah_b is None or al_b is None or ac_b <= 0:
+                            continue
+                        stitched_bench.append(
+                            {
+                                "date": res_panel.dates[idx_b],
+                                "open": float(ao_b) * b_k,
+                                "high": float(ah_b) * b_k,
+                                "low": float(al_b) * b_k,
+                                "close": float(ac_b) * b_k,
+                                "volume": float(s_bench.volume[idx_b] or 0.0) / 100.0,
+                                "tradable": bool(s_bench.tradable[idx_b]),
+                                "adjusted": True,
+                            }
+                        )
+                    if b_append and isinstance(bench_meta, dict):
+                        px_b = float(bench_meta["price"])
+                        op_b = _clean_finite(bench_meta.get("open")) or px_b
+                        hi_b = _clean_finite(bench_meta.get("high")) or max(op_b, px_b)
+                        lo_b = _clean_finite(bench_meta.get("low")) or min(op_b, px_b)
+                        vol_b = _clean_finite(bench_meta.get("volume_lots")) or 0.0
+                        stitched_bench.append(
+                            {
+                                "date": b_q_day,
+                                "open": op_b,
+                                "high": max(hi_b, op_b, px_b),
+                                "low": min(lo_b, op_b, px_b),
+                                "close": px_b,
+                                "previous_close": b_pc,
+                                "volume": vol_b,
+                                "tradable": vol_b > 0.0,
+                                "price_basis": "raw",
+                            }
+                        )
+                        selected.setdefault(BENCHMARK_CODE, bench_meta)
+                    bench_bars = stitched_bench or None
+        if not bench_bars:
             raise market_feed.MarketDataError(f"基准 {BENCHMARK_CODE} 历史日K未齐备，暂停排名和回测")
         live_end_day = str(bench_bars[-1]["date"])
         fetched_day = _now_iso(feed)[:10]

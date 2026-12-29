@@ -1,12 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="810" viewBox="0 0 1120 810" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="820" viewBox="0 0 1120 820" role="img" aria-labelledby="title desc">
   <title id="title">观市 · 系统架构</title>
-  <desc id="desc">桌面和手机通过 HTTP API 访问同一个 Python 服务。行情、历史数据与定时任务支持收盘选股、历史回测、模拟交易和个人交割核对。个人版用 SQLite 分库，多人版用 PostgreSQL 隔离用户。</desc>
+  <desc id="desc">桌面和手机共用零构建原生网页访问 Python 3.12 单体服务。准实时双源行情与静默影子历史研究库驱动 3 分钟今日简报与 V3 选股、全天候核心-卫星自动舱、A 股微观三本账、双模投研副驾；统一通过 db_backend.py 支持个人 SQLite WAL 分库与多人 PostgreSQL 15 租户隔离。</desc>
   <defs>
     <linearGradient id="night" x2="1" y2="1">
       <stop stop-color="#091733"/><stop offset=".52" stop-color="#0b1429"/><stop offset="1" stop-color="#071222"/>
     </linearGradient>
     <radialGradient id="halo">
-      <stop stop-color="#2658d5" stop-opacity=".36"/><stop offset="1" stop-color="#2658d5" stop-opacity="0"/>
+      <stop stop-color="#2658d5" stop-opacity=".34"/><stop offset="1" stop-color="#2658d5" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="panel" x2="1" y2=".7">
       <stop stop-color="#192c4a"/><stop offset="1" stop-color="#101e37"/>
@@ -27,55 +27,53 @@
       <stop stop-color="#118686"/><stop offset=".55" stop-color="#65f8da"/><stop offset="1" stop-color="#13989d"/>
     </linearGradient>
     <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M0 32V0H32" fill="none" stroke="#7dacf4" stroke-opacity=".11"/>
+      <path d="M0 32V0H32" fill="none" stroke="#7dacf4" stroke-opacity=".10"/>
     </pattern>
-    <clipPath id="frame"><rect width="1120" height="810" rx="24"/></clipPath>
+    <clipPath id="frame"><rect width="1120" height="820" rx="24"/></clipPath>
     <style>
       text { font-family: -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif; fill: #f4f9ff; font-weight: 600; }
-      .heading { font-size: 26px; }
-      .label { font-size: 24px; }
-      .sub { font-size: 19px; font-weight: 400; fill: #c4d6ed; }
-      .code { font: 18px "SFMono-Regular",Consolas,"Liberation Mono",monospace; fill: #bad7ff; }
-      .line { fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2.6; }
+      .heading { font-size: 25px; }
+      .label { font-size: 22px; }
+      .sub { font-size: 17px; font-weight: 400; fill: #c4d6ed; }
+      .code { font: 17px "SFMono-Regular",Consolas,"Liberation Mono",monospace; fill: #bad7ff; }
+      .line { fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2.5; }
       .surface { fill: url(#panel); stroke: #34506e; stroke-width: 1.4; }
       .module { fill: #0d2042; stroke: #3c5d90; stroke-width: 1.3; }
     </style>
   </defs>
   <g clip-path="url(#frame)">
-    <rect width="1120" height="810" fill="url(#night)"/>
-    <ellipse cx="540" cy="396" rx="776" ry="445" fill="url(#halo)"/>
-    <rect width="1120" height="810" fill="url(#grid)"/>
-    <g transform="translate(40 30)">
+    <rect width="1120" height="820" fill="url(#night)"/>
+    <ellipse cx="540" cy="400" rx="776" ry="450" fill="url(#halo)"/>
+    <rect width="1120" height="820" fill="url(#grid)"/>
+    <g transform="translate(40 28)">
       <rect width="50" height="50" rx="14" fill="url(#logo)"/>
       <path d="M9 28 20 17 27 23 40 10M9 40 20 29 27 35 40 22" class="line" stroke="white" style="stroke-width:3.5"/>
-      <text x="68" y="37" font-size="35">观市</text>
-      <path d="M166 10V42" stroke="#547294" stroke-width="2"/>
-      <text x="191" y="36" font-size="30" style="fill:#d5e6ff">系统架构</text>
+      <text x="68" y="37" font-size="34">观市</text>
+      <path d="M162 10V42" stroke="#547294" stroke-width="2"/>
+      <text x="186" y="36" font-size="28" style="fill:#d5e6ff">系统架构 · V3 全天候投研工作台</text>
     </g>
-    <g transform="translate(704 18)" fill="none">
-      <path d="M0 63 40 48 67 51 102 33 141 42 182 28 207 39 234 25 265 33 308 14 346 20 375 9"
-            stroke="url(#rim)" stroke-width="2.5"/>
-      <path d="M0 65Q84 59 121 49T211 44 296 33 375 25" stroke="#728ebf" stroke-dasharray="4 6" stroke-width="1.6"/>
-      <g stroke="url(#rim)" stroke-width="8" opacity=".27">
-        <path d="M40 72V61M62 72V58M84 72V53M106 72V43M128 72V47M150 72V53M172 72V42M194 72V47M216 72V50M238 72V36M260 72V45M282 72V41M304 72V31M326 72V34M348 72V37M370 72V28"/>
-      </g>
-      <circle cx="375" cy="9" r="9" fill="#4ee7cf" opacity=".16"/><circle cx="375" cy="9" r="4" fill="#81fae5"/>
+    <g transform="translate(730 18)" fill="none">
+      <path d="M0 63 40 48 67 51 102 33 141 42 182 28 207 39 234 25 265 33 308 14 345 9" stroke="url(#rim)" stroke-width="2.5"/>
+      <path d="M0 65Q84 59 121 49T211 44 296 33 345 25" stroke="#728ebf" stroke-dasharray="4 6" stroke-width="1.6"/>
+      <circle cx="345" cy="9" r="9" fill="#4ee7cf" opacity=".18"/><circle cx="345" cy="9" r="4" fill="#81fae5"/>
     </g>
 
-    <!-- 用户入口与数据来源 -->
-    <rect class="surface" x="40" y="108" width="496" height="126" rx="19"/>
-    <g transform="translate(70 133)" class="line">
-      <rect x="0" y="0" width="98" height="63" rx="7" fill="#0c1e3d" stroke="url(#ice)"/>
-      <path d="M48 64V75M30 76H66" stroke="#7faff6" style="stroke-width:4"/>
-      <path d="M12 47 29 29 41 34 57 17 75 21 88 10" stroke="#60adff"/>
-      <path d="M12 53 36 43 51 45 66 32" stroke="#60ebda" style="stroke-width:2"/>
-      <rect x="71" y="25" width="34" height="54" rx="6" fill="#16325c" stroke="#b3d8ff"/>
-      <path d="M79 58 85 48 90 52 97 40M85 72H91" stroke="#78d4ff"/>
+    <!-- 双端入口与免费数据底座 -->
+    <rect class="surface" x="40" y="106" width="496" height="126" rx="19"/>
+    <g transform="translate(68 131)" class="line">
+      <rect x="0" y="0" width="96" height="62" rx="7" fill="#0c1e3d" stroke="url(#ice)"/>
+      <path d="M47 63V74M29 75H65" stroke="#7faff6" style="stroke-width:4"/>
+      <path d="M12 46 28 28 40 33 56 17 74 21 86 10" stroke="#60adff"/>
+      <path d="M12 52 35 42 50 44 65 31" stroke="#60ebda" style="stroke-width:2"/>
+      <rect x="70" y="25" width="33" height="53" rx="6" fill="#16325c" stroke="#b3d8ff"/>
+      <path d="M78 57 84 47 89 51 96 39M84 71H90" stroke="#78d4ff"/>
     </g>
-    <text x="204" y="161" class="heading">桌面与手机</text>
-    <text x="204" y="198" class="sub">同一套原生 HTML / CSS / JS</text>
-    <rect class="surface" x="584" y="108" width="496" height="126" rx="19"/>
-    <g transform="translate(620 132)">
+    <text x="198" y="157" class="heading">桌面宽屏与手机触屏</text>
+    <text x="198" y="191" class="sub">零构建原生 HTML / CSS / JS · SWR 秒开</text>
+    <text x="198" y="216" class="code">1440×900 键盘流 · 390×844 移动流</text>
+
+    <rect class="surface" x="584" y="106" width="496" height="126" rx="19"/>
+    <g transform="translate(616 130)">
       <path d="M0 72H85M0 48H85M0 24H85" stroke="#3d5f77" stroke-dasharray="3 5"/>
       <g fill="#5be5d8" stroke="#5be5d8" stroke-width="2">
         <path d="M8 39V76M46 17V61M65 1V42"/><path d="M3 47H13V64H3ZM41 25H51V49H41ZM60 10H70V30H60Z"/>
@@ -84,89 +82,109 @@
         <path d="M27 28V68M84 12V53"/><path d="M22 39H32V56H22ZM79 21H89V39H79Z"/>
       </g>
     </g>
-    <text x="738" y="161" class="heading">行情与历史数据</text>
-    <text x="738" y="198" class="sub">腾讯 · 东方财富 · BaoStock · 中证</text>
-    <g class="line">
-      <path d="M288 243V297M281 250L288 243 295 250M281 290L288 297 295 290" stroke="#85b6ff"/>
-      <path d="M832 239V297M825 290L832 297 839 290" stroke="#5ddacc"/>
-    </g>
-    <text x="308" y="277" class="sub" style="fill:#9bc5ff">HTTP API</text>
-    <text x="852" y="277" class="sub" style="fill:#76e2d6">行情查询与历史采集</text>
+    <text x="728" y="157" class="heading">免费自愈数据底座</text>
+    <text x="728" y="191" class="sub">东财 / 腾讯准实时双源 · 中证指数</text>
+    <text x="728" y="216" class="code">BaoStock 静默影子回填 · PIT 16列财报</text>
 
-    <!-- 四块功能运行在同一服务内 -->
-    <rect x="40" y="306" width="1040" height="268" rx="22" fill="url(#core)" stroke="url(#rim)" stroke-width="2"/>
-    <g transform="translate(70 330)" class="line" stroke="#c1e5ff">
+    <g class="line">
+      <path d="M288 240V294M281 247L288 240 295 247M281 287L288 294 295 287" stroke="#85b6ff"/>
+      <path d="M832 238V294M825 287L832 294 839 287" stroke="#5ddacc"/>
+    </g>
+    <text x="308" y="274" class="sub" style="fill:#9bc5ff">HTTP API + Server-Timing</text>
+    <text x="852" y="274" class="sub" style="fill:#76e2d6">双源容灾 · 夜间低频影子续采</text>
+
+    <!-- 五大核心引擎运行在同一 Python 单体服务内 -->
+    <rect x="40" y="302" width="1040" height="278" rx="22" fill="url(#core)" stroke="url(#rim)" stroke-width="2"/>
+    <g transform="translate(68 326)" class="line" stroke="#c1e5ff">
       <path d="M0 10 20 0 40 10 20 20ZM0 18 20 28 40 18M0 26 20 36 40 26"/>
     </g>
-    <text x="127" y="358" font-size="28">Python 单体服务</text>
-    <text x="367" y="357" class="code">guanshi.py serve</text>
-    <g class="line" transform="translate(811 348)" stroke="#9ae3f9">
+    <text x="124" y="354" font-size="27">Python 3.12 单体服务</text>
+    <text x="410" y="353" class="code">guanshi.py serve</text>
+    <g class="line" transform="translate(768 345)" stroke="#9ae3f9">
       <circle r="13"/><path d="M0 -7V0L6 3"/>
     </g>
-    <text x="838" y="356" font-size="20" style="fill:#d3edff">内置调度 · 上海时间</text>
+    <text x="794" y="353" font-size="18" style="fill:#d3edff">内置上海时间调度 · 零外部队列依赖</text>
+
     <g text-anchor="middle">
-      <g transform="translate(64 389)">
-        <rect class="module" width="236" height="161" rx="15"/>
-        <g class="line" stroke="#7ab5ff" transform="translate(118 42)">
-          <circle r="22" fill="#153365"/><circle r="12"/><path d="M0 0 18 -18"/>
-          <circle r="3" fill="#7ab5ff"/><circle cx="-10" cy="10" r="2" fill="#7ab5ff"/>
+      <g transform="translate(60 386)">
+        <rect class="module" width="190" height="170" rx="14"/>
+        <g class="line" stroke="#7ab5ff" transform="translate(95 40)">
+          <circle r="20" fill="#153365"/><circle r="11"/><path d="M0 0 16 -16"/>
+          <circle r="3" fill="#7ab5ff"/>
         </g>
-        <text class="label" x="118" y="103">收盘选股</text>
-        <text class="sub" x="118" y="136">四维评分 · 今晚先看</text>
+        <text class="label" x="95" y="99">3分钟今日简报</text>
+        <text class="sub" x="95" y="128">盘面攻守红绿灯</text>
+        <text class="sub" x="95" y="151">本金风险预算手数</text>
       </g>
-      <g transform="translate(316 389)">
-        <rect class="module" width="236" height="161" rx="15"/>
-        <g class="line" stroke="#63e0cc" transform="translate(118 42)">
-          <path d="M-21 -19V20H23M-13 4 -4 -6 5 1 21 -16M11 -16H21V-6"/>
-          <path d="M-12 13V11M-2 13V4M8 13V8M18 13V0" opacity=".55" style="stroke-width:4"/>
+      <g transform="translate(262 386)">
+        <rect class="module" width="190" height="170" rx="14"/>
+        <g class="line" stroke="#5be5d8" transform="translate(95 40)">
+          <path d="M-18 14 -6 -2 4 5 18 -14M8 -14H18V-4"/>
+          <path d="M-18 -16V18H20"/>
         </g>
-        <text class="label" x="118" y="103">策略回测</text>
-        <text class="sub" x="118" y="136">按本金试跑 · 范围对照</text>
+        <text class="label" x="95" y="99">V3 行业中性选股</text>
+        <text class="sub" x="95" y="128">同业分位 Alpha A-D</text>
+        <text class="sub" x="95" y="151">双股并排 PK · 实验室</text>
       </g>
-      <g transform="translate(568 389)">
-        <rect class="module" width="236" height="161" rx="15"/>
-        <g class="line" stroke="#bda4ff" transform="translate(118 42)">
-          <path d="M-21 -9H21L10 -20M21 9H-21L-10 20" style="stroke-width:3.5"/>
-          <path d="M-21 0H21" opacity=".5" stroke-dasharray="2 8"/>
+      <g transform="translate(465 386)">
+        <rect class="module" width="190" height="170" rx="14"/>
+        <g class="line" stroke="#63e0cc" transform="translate(95 40)">
+          <circle cx="-8" cy="2" r="13"/><circle cx="10" cy="-4" r="10"/>
+          <path d="M-8 -4V8M-14 2H-2"/>
         </g>
-        <text class="label" x="118" y="103">模拟交易</text>
-        <text class="sub" x="118" y="136">手动模拟盘 · 自动量化舱</text>
+        <text class="label" x="95" y="99">全天候自动舱</text>
+        <text class="sub" x="95" y="128">核心-卫星 50/50 双舱</text>
+        <text class="sub" x="95" y="151">open-v2 次日开盘撮合</text>
       </g>
-      <g transform="translate(820 389)">
-        <rect class="module" width="236" height="161" rx="15"/>
-        <g class="line" stroke="#ffca83" transform="translate(118 42)">
-          <path d="M-17 21V-22H17V21L9 16 0 21 -9 16ZM-8 -12H8M-8 -4H0M-6 5 -1 10 9 0"/>
+      <g transform="translate(668 386)">
+        <rect class="module" width="190" height="170" rx="14"/>
+        <g class="line" stroke="#bda4ff" transform="translate(95 40)">
+          <path d="M-19 -8H19L9 -18M19 8H-19L-9 18" style="stroke-width:3.2"/>
+          <path d="M-19 0H19" opacity=".5" stroke-dasharray="2 7"/>
         </g>
-        <text class="label" x="118" y="103">交割对账</text>
-        <text class="sub" x="118" y="136">个人凭证 · 周月复盘</text>
+        <text class="label" x="95" y="99">A股微观三本账</text>
+        <text class="sub" x="95" y="128">手动OCO · 自动策略舱</text>
+        <text class="sub" x="95" y="151">券商 Excel 原表直导</text>
+      </g>
+      <g transform="translate(870 386)">
+        <rect class="module" width="190" height="170" rx="14"/>
+        <g class="line" stroke="#ffca83" transform="translate(95 40)">
+          <path d="M-15 19V-19H15V19L8 14 0 19 -8 14ZM-7 -10H7M-5 4 -1 8 8 -1"/>
+        </g>
+        <text class="label" x="95" y="99">纪律复盘与副驾</text>
+        <text class="sub" x="95" y="128">计划内 vs 无计划归因</text>
+        <text class="sub" x="95" y="151">本地规则零感无损降级</text>
       </g>
     </g>
 
     <!-- 两种部署共用存储适配层 -->
     <g class="line" stroke="#73a7db">
-      <path d="M560 574V617M445 617H302Q288 617 288 631V660M675 617H818Q832 617 832 631V660"/>
-      <circle cx="560" cy="574" r="5" fill="#9fdcff"/>
-      <circle cx="288" cy="659" r="5" fill="#9fdcff"/><circle cx="832" cy="659" r="5" fill="#9fdcff"/>
+      <path d="M560 580V623M445 623H302Q288 623 288 637V666M675 623H818Q832 623 832 637V666"/>
+      <circle cx="560" cy="580" r="5" fill="#9fdcff"/>
+      <circle cx="288" cy="665" r="5" fill="#9fdcff"/><circle cx="832" cy="665" r="5" fill="#9fdcff"/>
     </g>
-    <rect x="445" y="596" width="230" height="42" rx="21" fill="#122b4a" stroke="#4672a9"/>
-    <text x="560" y="623" text-anchor="middle" class="code">db_backend.py</text>
-    <rect class="surface" x="40" y="665" width="496" height="111" rx="18"/>
-    <rect class="surface" x="584" y="665" width="496" height="111" rx="18"/>
-    <text x="560" y="729" class="sub" text-anchor="middle">或</text>
-    <g transform="translate(77 687)" stroke="#8dbfff" stroke-width="2">
+    <rect x="440" y="602" width="240" height="42" rx="21" fill="#122b4a" stroke="#4672a9"/>
+    <text x="560" y="629" text-anchor="middle" class="code">db_backend.py</text>
+
+    <rect class="surface" x="40" y="672" width="496" height="114" rx="18"/>
+    <rect class="surface" x="584" y="672" width="496" height="114" rx="18"/>
+    <text x="560" y="736" class="sub" text-anchor="middle">或</text>
+
+    <g transform="translate(77 695)" stroke="#8dbfff" stroke-width="2">
       <path d="M0 10V55C0 71 66 71 66 55V10" fill="url(#ice)" fill-opacity=".3"/>
       <ellipse cx="33" cy="10" rx="33" ry="10" fill="#315f9f"/>
       <path d="M0 24C0 40 66 40 66 24M0 39C0 55 66 55 66 39" fill="none"/>
     </g>
-    <text x="177" y="710" class="label">个人版 · SQLite</text>
-    <text x="177" y="746" class="sub">个人账本与历史研究分库存放</text>
-    <g transform="translate(619 691)" stroke="#70e4db" stroke-width="2">
+    <text x="174" y="718" class="label">个人单机 · SQLite WAL</text>
+    <text x="174" y="752" class="sub">个人账本与只读历史研究库物理分库</text>
+
+    <g transform="translate(619 699)" stroke="#70e4db" stroke-width="2">
       <rect width="67" height="25" rx="6" fill="url(#jade)" fill-opacity=".25"/>
       <rect y="34" width="67" height="25" rx="6" fill="url(#jade)" fill-opacity=".25"/>
       <path d="M12 13H31M12 47H31" stroke-width="3"/>
       <circle cx="54" cy="13" r="2" fill="#70e4db"/><circle cx="54" cy="47" r="2" fill="#70e4db"/>
     </g>
-    <text x="720" y="710" class="label">多人版 · PostgreSQL</text>
-    <text x="720" y="746" class="sub">共享研究数据，用户按 schema 隔离</text>
+    <text x="718" y="718" class="label">多人云端 · PostgreSQL 15</text>
+    <text x="718" y="752" class="sub">共享 research.* 库 · 用户按 user_&lt;id&gt; 隔离</text>
   </g>
 </svg>

@@ -1008,6 +1008,15 @@ def _refine_trend_fundamental(
     return _clamp(fund_raw + adj)
 
 
+def effective_tradable(item: dict) -> bool:
+    """提取标的真实交易所非停牌状态：SWR 窗口快照将 tradable 置 False 仅阻断盘中撮合，评分读取 raw_tradable（损坏或倒序报价仍为 False）。"""
+    if item.get("corrupt_quote") or item.get("out_of_order"):
+        return False
+    if item.get("stale_quote") and "raw_tradable" in item:
+        return bool(item.get("raw_tradable"))
+    return bool(item.get("tradable", True))
+
+
 def _classify_rating(total: int, trend: int, is_st: bool, tradable: bool) -> str:
     if is_st or not tradable:
         return "avoid"
@@ -1144,7 +1153,7 @@ def score_stock_with_bars(detail: dict, enriched_bars: list[dict], mode: str = "
     b21 = enriched_bars[-21] if n_bars >= 21 else None
     b61 = enriched_bars[-61] if n_bars >= 61 else None
     is_st = bool(detail.get("is_st", False))
-    tradable = bool(detail.get("tradable", True))
+    tradable = effective_tradable(detail)
     price_raw = detail.get("price")
 
     # 依次从实时价、末根收盘价、历史最近有效收盘价与昨收价解析正有限价格；全缺失时走同构快照回退
@@ -1596,7 +1605,7 @@ def _pool_item_slot_and_sig(item: dict, mode: str) -> tuple[tuple[str, str], tup
         _clean_label(ig("name")),
         _clean_industry(ig("industry")),
         bool(ig("is_st", False)),
-        bool(ig("tradable", True)),
+        effective_tradable(item),
         ig("price"),
         ig("pct_change"),
         ig("chg_5d"),
@@ -1628,7 +1637,7 @@ def _score_pool_item_uncached(item: dict, mode: str) -> dict:
     item_get = item.get
 
     is_st = bool(item_get("is_st", False))
-    tradable = bool(item_get("tradable", True))
+    tradable = effective_tradable(item)
     price_clean = _finite_or(item_get("price"))
     price = price_clean if (price_clean is not None and price_clean > 0.0) else 0.0
     pct_clean = _finite_or(item_get("pct_change"))
@@ -2509,7 +2518,7 @@ def score_pool_batch(
             row["alpha_factors"] = dict(alpha["alpha_factors"])
             it = items[idx] if isinstance(items[idx], dict) else {}
             is_st = bool(it.get("is_st", False))
-            tradable = bool(it.get("tradable", True))
+            tradable = effective_tradable(it)
             base_total = row["total_score"]
             blended = int(round(_clamp(w_base * base_total + w_alpha * alpha["alpha_score"])))
             if is_st and blended > 35:

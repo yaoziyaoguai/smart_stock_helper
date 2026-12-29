@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import threading
 
 import action_center
 import market_feed
@@ -12,6 +13,8 @@ import workbench_v2
 _VALID_MODES = ("swing", "trend")
 _MIN_CAPITAL = 10_000.0
 _MAX_CAPITAL = 100_000_000.0
+_BREADTH_LOCK = threading.Lock()
+_LAST_DEFAULT_SETTLED_BREADTH: tuple[str, dict] | None = None
 
 
 def _validate_inputs(mode: str, capital: float) -> tuple[str, float]:
@@ -54,24 +57,41 @@ def _build_traffic_light(feed: market_feed.MarketFeed) -> dict:
             "total_turnover_yi": None,
         }
 
+    global _LAST_DEFAULT_SETTLED_BREADTH
     breadth = ov.get("breadth") if isinstance(ov.get("breadth"), dict) else {}
     raw_temp = breadth.get("temperature")
     breadth_ok = breadth.get("available") is not False and raw_temp is not None and math.isfinite(float(raw_temp))
+    ov_day = str(ov.get("trade_date") or "")
+    is_trading = bool((ov.get("session") or {}).get("is_trading_hours"))
+    if breadth_ok and getattr(feed, "_uses_default_http", False) and ov_day and not is_trading:
+        with _BREADTH_LOCK:
+            _LAST_DEFAULT_SETTLED_BREADTH = (ov_day, dict(breadth))
+    elif not breadth_ok and getattr(feed, "_uses_default_http", False) and ov_day and not is_trading:
+        with _BREADTH_LOCK:
+            cached_b = _LAST_DEFAULT_SETTLED_BREADTH
+        if cached_b is not None and cached_b[0] == ov_day:
+            breadth = dict(cached_b[1])
+            raw_temp = breadth.get("temperature")
+            breadth_ok = raw_temp is not None and math.isfinite(float(raw_temp))
+
     if not breadth_ok:
         code, label, pos_cap = "yellow", "数据待补齐 · 均衡观察", 50
         temp_val = None
         summary = str(breadth.get("action_hint") or "盘面温度数据暂缺，建议以均衡仓位观察主线强弱。")
     else:
         temp_val = round(float(raw_temp), 1)
+        raw_cap = breadth.get("suggested_pos_cap_pct")
+        cap_override = int(round(float(raw_cap))) if (raw_cap is not None and math.isfinite(float(raw_cap))) else None
         if temp_val >= 58.0:
-            code, label, pos_cap = "green", "偏暖可攻", 75
-            fallback_hint = "涨多跌少情绪偏暖，可围绕高分主线回踩低吸，总仓位上限 75%。"
+            code, label, default_cap = "green", "偏暖可攻", 70
+            fallback_hint = "涨多跌少情绪偏暖，可围绕高分主线回踩低吸，总仓位上限 70%。"
         elif temp_val >= 38.0:
-            code, label, pos_cap = "yellow", "震荡均衡", 50
+            code, label, default_cap = "yellow", "震荡均衡", 50
             fallback_hint = "盘面强弱分化，建议去弱留强并严守破位止损，总仓位上限 50%。"
         else:
-            code, label, pos_cap = "red", "偏冷防守", 25
+            code, label, default_cap = "red", "偏冷防守", 25
             fallback_hint = "市场亏钱效应偏重，以控仓防守和回避破位为主，总仓位上限 25%。"
+        pos_cap = cap_override if cap_override is not None else default_cap
         summary = str(breadth.get("action_hint") or fallback_hint)
 
     indices = [
@@ -331,7 +351,7 @@ def _enrich_opportunity_with_bars(
                 eff_alpha_row,
                 mode=mode,
                 is_st=bool(quote_detail.get("is_st")),
-                tradable=bool(quote_detail.get("tradable", True)),
+                tradable=quant_v2.effective_tradable(quote_detail),
                 bars=bars,
             )
         scored = bar_sc

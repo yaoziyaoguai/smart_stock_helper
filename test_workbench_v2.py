@@ -7647,6 +7647,165 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 )
                 self.assertEqual(prev_nm["code_names"].get("sz.000001"), "平安银行")
 
+    def test_round11_cross_source_settled_quote_swr_tradable_and_kline_fallback(self) -> None:
+        """第十一轮跨零点走测回归：收盘跨源时间戳兼容、SWR 快照评分非假停牌、休市预埋限价单与日K本地研究库容灾。"""
+        from contextlib import closing
+        import live_research
+        import research_history
+        import today_brief
+
+        # 1) 同日 15:05 后腾讯(16:14)切回东财(15:34)不误判倒序；同源倒序、盘中倒序、跨日倒贴仍严格拦截
+        mf = market_feed.MarketFeed()
+        q_qq_close = {
+            "code": "sz.002648",
+            "price": 25.95,
+            "tradable": True,
+            "quote_at": "2026-12-29 16:14:30",
+            "fetched_at": "2026-12-29 23:52:00",
+            "source": "tencent",
+        }
+        q_em_close = {
+            "code": "sz.002648",
+            "price": 25.95,
+            "tradable": True,
+            "quote_at": "2026-12-29 15:34:21",
+            "fetched_at": "2026-12-29 23:53:00",
+            "source": "eastmoney",
+        }
+        v1 = mf._quote_view(q_qq_close)
+        v2 = mf._quote_view(q_em_close)
+        self.assertFalse(bool(v1.get("out_of_order")))
+        self.assertFalse(bool(v2.get("out_of_order")))
+        self.assertTrue(workbench_v2._usable_quote(v2))
+
+        # 同源倒序仍标 out_of_order
+        v_same_src_back = mf._quote_view({**q_qq_close, "quote_at": "2026-12-29 16:10:00"})
+        self.assertTrue(bool(v_same_src_back.get("out_of_order")))
+        # 盘中跨源倒序仍标 out_of_order
+        mf_intra = market_feed.MarketFeed()
+        mf_intra._quote_view({**q_qq_close, "code": "sh.600519", "quote_at": "2026-12-29 10:05:10"})
+        v_intra_back = mf_intra._quote_view({**q_em_close, "code": "sh.600519", "quote_at": "2026-12-29 10:05:02"})
+        self.assertTrue(bool(v_intra_back.get("out_of_order")))
+        # 跨日回退仍标 out_of_order
+        v_prev_day = mf._quote_view({**q_em_close, "quote_at": "2026-12-28 16:15:00"})
+        self.assertTrue(bool(v_prev_day.get("out_of_order")))
+
+        # 2) SWR stale_quote=True (raw_tradable=True, tradable=False) 在快评、批量截面评分与个股深评均不误判「破位回避」
+        stale_active = mf._quote_view(
+            {
+                "code": "sh.600919",
+                "name": "江苏银行",
+                "industry": "银行",
+                "price": 13.73,
+                "pct_change": 2.46,
+                "chg_5d": 2.5,
+                "chg_60d": 12.9,
+                "volume_ratio": 1.35,
+                "turnover_rate": 1.8,
+                "pe_dynamic": 5.7,
+                "pb": 0.68,
+                "roe": 13.5,
+                "tradable": True,
+                "is_st": False,
+                "quote_at": "2026-12-29 16:11:00",
+                "fetched_at": "2026-12-29 23:55:00",
+                "source": "eastmoney",
+            },
+            stale=True,
+        )
+        self.assertTrue(stale_active["stale_quote"])
+        self.assertFalse(stale_active["tradable"])
+        self.assertTrue(stale_active["raw_tradable"])
+        self.assertTrue(quant_v2.effective_tradable(stale_active))
+        fast_sc = quant_v2.score_pool_item(stale_active, mode="swing")
+        self.assertNotEqual(fast_sc["rating"], "avoid")
+
+        stale_halted = mf._quote_view({**stale_active, "code": "sh.600999", "tradable": False, "raw_tradable": False}, stale=True)
+        self.assertFalse(quant_v2.effective_tradable(stale_halted))
+        self.assertEqual(quant_v2.score_pool_item(stale_halted, mode="swing")["rating"], "avoid")
+
+        # 3) 休市 SWR 快照下个股页保留报价与非停牌评级、允许 7×24 预埋限价单，盘中 stale 仍拒绝成交；AI 问答返回 ai_digest
+        with tempfile.TemporaryDirectory() as tmp:
+            dbp = Path(tmp) / "r11.sqlite3"
+            off_feed = FakeMarketFeed(datetime(2026, 12, 4, 23, 55, tzinfo=SHANGHAI), "2026-12-04")
+            off_feed.quotes["sh.688256"]["stale_quote"] = True
+            off_feed.quotes["sh.688256"]["raw_tradable"] = True
+            off_feed.quotes["sh.688256"]["tradable"] = False
+            with guanshi.connect(dbp) as db:
+                ws = workbench_v2.inspect_stock_workspace(db, "sh.688256", mode="swing", feed=off_feed)
+                self.assertIsNotNone(ws["detail"]["price"])
+                self.assertNotIn("停牌状态", ws["score"]["action_guide"])
+                ord_res = workbench_v2.submit_order(
+                    db,
+                    {"code": "sh.688256", "side": "buy", "order_type": "limit", "limit_price": 580.0, "quantity": 200},
+                    feed=off_feed,
+                )
+                self.assertEqual(ord_res["order"]["status"], "pending")
+                chat_res = workbench_v2.chat_stock_ai(
+                    db,
+                    {"code": "sh.688256", "mode": "swing", "question": "什么是止损？", "local_fallback": True},
+                    feed=off_feed,
+                )
+                self.assertEqual(chat_res["ai_digest"], ws["ai_digest"])
+
+                # 盘中交易时段若报价为 stale_quote，必须严格拒绝委托
+                intra_feed = FakeMarketFeed(datetime(2026, 12, 4, 10, 15, tzinfo=SHANGHAI), "2026-12-04")
+                intra_feed.quotes["sh.688256"]["stale_quote"] = True
+                intra_feed.quotes["sh.688256"]["raw_tradable"] = True
+                intra_feed.quotes["sh.688256"]["tradable"] = False
+                with self.assertRaisesRegex(ValueError, "有效参考报价"):
+                    workbench_v2.submit_order(
+                        db,
+                        {"code": "sh.688256", "side": "buy", "order_type": "limit", "limit_price": 580.0, "quantity": 200},
+                        feed=intra_feed,
+                    )
+
+                # 4) today_brief 盘面红绿灯优先对齐 breadth.suggested_pos_cap_pct
+                tb = today_brief.build_today_brief(db, mode="swing", capital=500_000.0, feed=off_feed)
+                ov_cap = off_feed.market_overview()["breadth"].get("suggested_pos_cap_pct")
+                if ov_cap is not None:
+                    self.assertEqual(tb["traffic_light"]["pos_cap_pct"], int(ov_cap))
+
+            # 5) 东财 push2his 与腾讯 ifzq 夜间同时 501 时，_fetch_raw_kline 无缝从就绪 research.bars 回退前复权日K
+            res_p = Path(tmp) / "research.sqlite3"
+            with closing(sqlite3.connect(res_p)) as rdb:
+                research_history._setup(rdb)
+                rdb.execute("INSERT INTO span VALUES('2026-11-01', '2026-11-24', '2026-11-01')")
+                rdb.execute("INSERT INTO build_state(id, status, revision) VALUES(1, 'ready', 'r11-test-rev')")
+                rdb.execute("INSERT INTO quality VALUES(1, 'r11-test-rev', 24, 24, 24, 24, 24, 24, 0)")
+                for i in range(1, 25):
+                    d_iso = f"2026-11-{i:02d}"
+                    px = 20.0 + i * 0.2
+                    rdb.execute(
+                        """INSERT INTO bars(date, code, open, high, low, close, previous_close, adjusted_close,
+                                            back_adjust_factor, amount, volume, turnover, pe_ttm, pb, tradable, is_st)
+                           VALUES(?, 'sz.002648', ?, ?, ?, ?, ?, ?, 1.0, 50000000.0, 250000.0, 1.5, 12.0, 1.8, 1, 0)""",
+                        (d_iso, px - 0.1, px + 0.2, px - 0.2, px, px - 0.2, px),
+                    )
+                rdb.commit()
+            self.assertEqual(live_research.status(res_p)["status"], "ready")
+
+            def fail_kline_http(url: str, timeout: float = 6.5) -> bytes:
+                if "qt.gtimg.cn" in url:
+                    return (
+                        'v_sz002648="51~卫星化学~002648~25.20~24.80~24.90~3000~1500~1500~25.20~10~25.19~10~0~0~0~0~0~0~25.21~10~0~0~0~0~0~0~0~0~0~20261125153000~0.40~1.61~25.30~24.85~25.20/3000/7560000~3000~756~1.8~12.5~~25.30~24.85~1.81~800~850~1.85~27.28~22.32~1.1~0~25.05~12.5";'
+                    ).encode("gb18030")
+                raise market_feed.MarketDataError("行情接口请求失败：HTTP 501 Not Implemented")
+
+            fb_feed = market_feed.MarketFeed(
+                http_get=fail_kline_http,
+                clock=lambda: datetime(2026, 11, 25, 23, 58, tzinfo=SHANGHAI),
+                research_fallback_target=res_p,
+            )
+            fb_chart = fb_feed.stock_chart("sz.002648", "day", 30)
+            self.assertEqual(len(fb_chart["bars"]), 25)
+            self.assertEqual(fb_chart["bars"][-2]["date"], "2026-11-24")
+            # 250,000 股 -> 2,500 手
+            self.assertAlmostEqual(fb_chart["bars"][-2]["volume"], 2500.0, places=2)
+            # 拼接最新报价日 2026-11-25
+            self.assertEqual(fb_chart["bars"][-1]["date"], "2026-11-25")
+            self.assertAlmostEqual(fb_chart["bars"][-1]["close"], 25.20, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

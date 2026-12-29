@@ -19,9 +19,10 @@
 - **Tier-1B · 实盘策略舱全成分股零风暴拼接面板与组合回撤断路器（`quant_auto.py` / `live.js`）**：
   - `_load_stitched_research_live_stock_panel` 拼接 `research.bars (<=T-1)`（因果 QFQ 折算 + 股→手成交量量纲统一）与单次 `pool_snapshot (T)`（含停牌股无损保留），仅对基准与 `<24` 只新进缺档股按需拉图，彻底消除实盘自动舱 `max_stocks=36` 流动性截断。
   - `run_portfolio_backtest` 与 `open-v2` 实盘信号引擎同步支持可选 `max_drawdown_stop_pct`（组合回撤触线自动减半目标仓位，零改动 7 个冻结文件），回测弹窗提供单行业上限 `35%` 与组合回撤保护 `15%` 显式风控控件。
-- **第九/十轮双端小白真机走测收口（`live.css` / `live.js` / `workbench_v2.py` / `personal_statements.py` / `personal_records.py` / `periodic_review.py` / `personal.js` / `periodic.js` / `auth_service.py` / `live_http.py`）**：
-  - 修复 `1440×900` 桌面复盘 STEP 3 计划表第 7 列横向裁切（`<=1520px` 自动上下排布）；`_answer_beginner_concept_question` 补齐本金×单价×股数实时算账与分仓指南；`_is_ignored_direction` 覆盖带后缀逆回购/理财流水；`resolve_local_stock_names` 零外联透传实盘账本与周期复盘股票中文简称；手机端预览自动收起底部 Toast、选股栏显式标注快评/深评口径，并按本机非标端口隔离 `guanshi_session_<port>` 消除同机多端口 `401` 互踢（第十轮桌面+手机双端走测均达 `9.5/10`、`0` 次 `401`、`0px` 溢出）。
-- **验证范围**：隔离 SQLite 全量 `916` 项、临时 PostgreSQL 15.17 全量 `916/916` 项（含收口增量双库 `255/255` 项）、`node --test` `56/56` 项、10 组双视口 Playwright 回归与第十轮双端零剧透走测全部通过。
+- **第九/十/十一轮双端小白真机走测收口与跨零点容灾加固（`market_feed.py` / `quant_v2.py` / `quant_auto.py` / `workbench_v2.py` / `today_brief.py` / `screener.py` / `live.css` / `live.js` / `README.md`）**：
+  - 修复 `1440×900` 桌面复盘 STEP 3 计划表第 7 列横向裁切（`<=1520px` 自动上下排布）；`_answer_beginner_concept_question` 补齐本金×单价×股数实时算账与分仓指南；`_is_ignored_direction` 覆盖带后缀逆回购/理财流水；`resolve_local_stock_names` 零外联透传实盘账本与周期复盘股票中文简称；手机端预览自动收起底部 Toast、选股栏显式标注快评/深评口径，并按本机非标端口隔离 `guanshi_session_<port>` 消除同机多端口 `401` 互踢。
+  - 根因修复第十一轮跨零点走测新暴露的 4 项夜间/SWR 隐蔽问题：① 同交易日 `15:05` 收盘后腾讯批量快照时钟（`16:14`）切回东财交易所结算时钟（深市 `15:34` / 沪市 `16:11`）不再误标 `out_of_order`（同源、盘中及跨日倒序仍严格拦截）；② 新增 `quant_v2.effective_tradable` 贯穿快评、截面批量评分、选股核验与个股深评，消除 SWR 窗口期（`stale_quote=True, raw_tradable=True`）把正常交易标的误标「破位回避」及休市 `7×24` 预埋挂单误报 `400`（盘中撮合与持仓落库盯市仍严格要求非 stale 新鲜报价）；③ 东财 `push2his` 与腾讯 `ifzq` 夜间同时触发 WAF `501` 时自动微退避重试并支持从就绪 `research.bars` 无前视回退前复权日 K（含 `quant_auto._load_stitched_research_live_stock_panel` 基准 `sh.510300` 本地拼接），保障核心-卫星双舱与策略建舱夜间 `200 OK`；④ AI 副驾支持行内 `` `code` `` 标签渲染并在 `ai_facts` 刷新重绘时无缝保留最新回答气泡，`#brief` 仓位上限对齐 `suggested_pos_cap_pct` 且盘后同日温度不因短时熔断闪烁黄灯，`#import-choice` 支持单次 `Esc` 关闭，手机 `#watch` 首屏直达 `#brief`；同步升级图文并茂的 `README.md` 与 Nano Banana 3 V3 架构图及 10 分钟闭环信息图。
+- **验证范围**：隔离 SQLite 全量 `921` 项、临时 PostgreSQL 15.17 全量 `921/921` 项、`node --test` `56/56` 项、双视口 Playwright 回归与第十一轮跨零点双端真机复测（桌面 `1440×900` + 手机 `390×844`）`0 errors / 0px overflow` 全部通过。
 
 ## 全链路小白真机体验打磨与 AI 无感本地降级闭环 · 2026-12-29
 

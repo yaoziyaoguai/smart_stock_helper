@@ -18,6 +18,7 @@ function renderRichText(raw) {
       const trimmed = line.trim();
       if (!trimmed) return '<div style="height:6px"></div>';
       const bolded = trimmed
+        .replace(/`([^`]+)`/g, '<code class="ai-inline-code">$1</code>')
         .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
         .replace(/\*\*/g, '');
       if (bolded.startsWith('### ')) {
@@ -4332,6 +4333,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
           <div class="mobile-stock-focus-bar">
             <div>${mobileStatusLine}</div>
             <div class="mobile-focus-actions">
+              <a class="v2-btn sm" href="#brief">⚡ 3分钟简报</a>
               <button type="button" class="v2-btn sm" id="mob-focus-order-btn">试算模拟买入</button>
               <button type="button" class="v2-btn sm" id="mob-focus-plan-btn">记明日计划</button>
               <button type="button" class="v2-btn sm" id="mob-focus-rail-btn">自选 ${boot.watchlist.length} · 持仓 ${boot.account.positions.length}</button>
@@ -5248,7 +5250,16 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
   };
 
   const threadKey = stockWs.ai_digest;
-  const threadHistory = chatThreads.has(threadKey) ? chatThreads.get(threadKey).slice() : [];
+  const pendingThreadKey = `pending:${detail.code}:${currentMode}`;
+  let threadHistory = [];
+  if (chatThreads.has(threadKey)) {
+    threadHistory = chatThreads.get(threadKey).slice();
+    chatThreads.delete(pendingThreadKey);
+  } else if (chatThreads.has(pendingThreadKey)) {
+    threadHistory = chatThreads.get(pendingThreadKey).slice();
+    chatThreads.delete(pendingThreadKey);
+    chatThreads.set(threadKey, threadHistory.slice());
+  }
   const threadEl = byId('ai-chat-thread');
 
   function paintChat() {
@@ -5322,21 +5333,25 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
         res = await api('/api/v2/ai/chat', 'POST', {...chatPayload, local_fallback: true});
       }
       if (!await currentAnalysisView(seq, owner, threadEl)) return;
-      if (JSON.stringify(res.facts) !== JSON.stringify(stockWs.ai_facts)) {
-        showToast('本次核验依据已变化，正在刷新最新数据。');
-        renderRoute(true);
-        return;
-      }
-      threadHistory.push({
+      const assistantMsg = {
         role: 'assistant',
         content: res.answer,
         tool_traces: Array.isArray(res.tool_traces) ? res.tool_traces : [],
         created_plans: Array.isArray(res.created_plans) ? res.created_plans : [],
-      });
+      };
       if (Array.isArray(res.created_plans) && res.created_plans.length) {
         Onboarding.done('plan');
       }
       if (res.ai_quota) syncAiQuota(res.ai_quota);
+      if (JSON.stringify(res.facts) !== JSON.stringify(stockWs.ai_facts)) {
+        threadHistory.push(assistantMsg);
+        if (res.ai_digest) chatThreads.set(res.ai_digest, threadHistory.slice());
+        chatThreads.set(`pending:${detail.code}:${modeSnap}`, threadHistory.slice());
+        showToast('核验依据已同步最新行情。');
+        renderRoute(true);
+        return;
+      }
+      threadHistory.push(assistantMsg);
       chatThreads.set(threadKey, threadHistory.slice());
       paintChat();
     } catch (err) {
@@ -9517,6 +9532,13 @@ function chooseImport() {
   const cancel = () => closeModalEl(dialog);
   byId('choice-cancel').onclick = cancel;
   dialog.onclick = e => { if (e.target === dialog) cancel(); };
+  dialog.onkeydown = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    }
+  };
   byId('choice-sim').onclick = () => {
     cancel();
     openImportPositionsModal(() => {

@@ -116,7 +116,7 @@ class Scan:
                     row,
                     mode=self.info['mode'],
                     is_st=bool(self.raw[code].get('is_st')),
-                    tradable=bool(self.raw[code].get('tradable', True)),
+                    tradable=quant_v2.effective_tradable(self.raw[code]),
                     bars=bars,
                 )
             verified.append({

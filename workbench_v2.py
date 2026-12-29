@@ -6233,6 +6233,8 @@ def preview_order_impact(db, payload: dict, *, feed: market_feed.MarketFeed | No
         quantity = raw_qty
 
     detail = feed.stock_detail(canon)
+    trade_date = str(detail.get("trade_date") or market_feed.session_info(feed._now())["today"])
+    sess = market_feed.session_info(feed._now(), latest_trade_date=trade_date)
     px_dec = _price_decimals(canon)
     raw_lp = payload.get("limit_price", payload.get("price"))
     ref_price: float | None = None
@@ -6246,13 +6248,10 @@ def preview_order_impact(db, payload: dict, *, feed: market_feed.MarketFeed | No
         if not math.isfinite(lp_f) or lp_f <= 0.0 or lp_f > 1_000_000.0:
             raise ValueError("委托价格须在 0 至 1,000,000 元之间")
         ref_price = round(lp_f, px_dec)
-    elif _usable_quote(detail):
+    elif _usable_quote(detail, allow_stale=not sess["is_trading_hours"]):
         ref_price = round(float(detail["price"]), px_dec)
     if ref_price is None or ref_price <= 0.0:
         raise ValueError(f"{detail.get('name') or canon} 当前暂无有效参考报价，无法预演组合影响")
-
-    trade_date = str(detail.get("trade_date") or market_feed.session_info(feed._now())["today"])
-    sess = market_feed.session_info(feed._now(), latest_trade_date=trade_date)
     acc = get_account_overview(
         db,
         feed=feed,
@@ -6405,11 +6404,14 @@ def submit_order(db, payload: dict, *, feed: market_feed.MarketFeed | None = Non
         linked_plan_id = raw_lpid
 
     detail = feed.stock_detail(canon)
-    if not _usable_quote(detail):
+    trade_date_probe = str(detail.get("trade_date") or market_feed.session_info(feed._now())["today"])
+    sess = market_feed.session_info(feed._now(), latest_trade_date=trade_date_probe)
+    # 盘中即时撮合与跟单二次确认严格要求新鲜报价；休市期间 7×24 预埋挂单仅进入 pending 队列，允许复用 SWR 缓存收盘价（仍拦截损坏/倒序脏价）。
+    allow_stale_ref = (not sess["is_trading_hours"]) and (confirmed_copy is None)
+    if not _usable_quote(detail, allow_stale=allow_stale_ref):
         raise ValueError(f"{canon} 当前暂无有效参考报价，无法计算委托金额")
     live_price = float(detail["price"])
     trade_date = detail["trade_date"]
-    sess = market_feed.session_info(feed._now(), latest_trade_date=trade_date)
     source_snapshot_id = _parse_and_verify_snapshot_link(
         db, payload.get("source_snapshot_id"), canon_code=canon, side=side, trade_date=str(trade_date)
     )
@@ -7341,8 +7343,10 @@ def inspect_stock_workspace(
 
     if not isinstance(detail, dict):
         raise market_feed.MarketDataError(f"{canon} 行情格式无效")
-    usable = _usable_quote(detail)
-    if not usable:
+    # 盘中持仓落库盯市与价格提醒严格要求非 stale 新鲜报价；页面展示、四维评分与本地核验快照允许 SWR 窗口内的有效快照（仍严格排除损坏/倒序脏价）。
+    fresh_usable = _usable_quote(detail)
+    display_usable = _usable_quote(detail, allow_stale=True)
+    if not display_usable:
         detail = {**detail, "price": None, "tradable": False}
     if prefetched_events is not None:
         events_data = prefetched_events
@@ -7393,7 +7397,7 @@ def inspect_stock_workspace(
             alpha_row,
             mode=mode,
             is_st=bool(detail.get("is_st")),
-            tradable=bool(detail.get("tradable", True)),
+            tradable=quant_v2.effective_tradable(detail),
             bars=day_chart["bars"],
         )
     if events_data.get("risk_flags"):
@@ -7417,7 +7421,7 @@ def inspect_stock_workspace(
             price = avg_c
             val_status = "pending_verification"
             val_date = None
-        elif usable and detail.get("trade_date") and str(detail["trade_date"]) >= stored_lpd:
+        elif fresh_usable and detail.get("trade_date") and str(detail["trade_date"]) >= stored_lpd:
             price = float(detail["price"])
             val_status = "live"
             val_date: str | None = str(detail.get("trade_date") or "")
@@ -7466,7 +7470,7 @@ def inspect_stock_workspace(
                 bench = None
         bt = quant_v2.backtest_stock_signal(day_chart["bars"], bench, mode=mode)
 
-    if not _skip_alert_eval and detail.get("price") is not None:
+    if not _skip_alert_eval and fresh_usable and detail.get("price") is not None:
         evaluate_price_alerts(db, {canon: detail}, feed=feed, corp_reconciled=_corp_reconciled)
     stock_price_alerts = list_price_alerts(db, code=canon, limit=20, feed=feed)
 
@@ -14558,6 +14562,7 @@ def chat_stock_ai(
             tool_traces.append('本地模拟组合分析')
         result = {
             'facts': facts,
+            'ai_digest': ws['ai_digest'],
             'answer': f'{evidence}\n\n**模型解读（以本地核验为准）**\n{answer}',
             "model": adapter.config.model,
             "source": "ai",
@@ -14656,6 +14661,7 @@ def chat_stock_ai(
     final_text = answer if tool_traces == ['本地小白投研百科'] else f'{evidence}\n\n{answer}'
     result = {
         'facts': facts,
+        'ai_digest': ws['ai_digest'],
         'answer': final_text,
         "model": "quant-v2-local",
         "source": "quant_rule",

@@ -1871,6 +1871,7 @@ class MarketFeed:
         self._ifzq_cooldown_until: float = 0.0
         self._cache = _TTLCache(time_fn=time_fn)
         self._quote_times: dict[str, str] = {}
+        self._quote_sources: dict[str, str] = {}
         self._quote_lock = threading.Lock()
         self._enable_datacenter_funda = self._uses_default_http if enable_datacenter_funda is None else bool(enable_datacenter_funda)
         self._funda_cache = _SHARED_FUNDA_CACHE if self._uses_default_http else _TTLCache(time_fn=time_fn)
@@ -1928,12 +1929,24 @@ class MarketFeed:
 
     def _get_qq_ifzq_json(self, path_and_query: str, timeout: float = 6.5) -> dict:
         """优先读取腾讯 web.ifzq.gtimg.cn；若触发 WAF/501 或断流则自动熔断并切至 proxy.finance.qq.com。"""
-        if not self._is_ifzq_in_cooldown():
+        was_cooled = self._is_ifzq_in_cooldown()
+        if not was_cooled:
             try:
                 return self._get_json(f"https://web.ifzq.gtimg.cn/{path_and_query}", timeout=timeout)
             except MarketDataError:
                 self._trip_ifzq_cooldown()
-        return self._get_json(f"https://proxy.finance.qq.com/ifzqgtimg/{path_and_query}", timeout=timeout)
+        try:
+            return self._get_json(f"https://proxy.finance.qq.com/ifzqgtimg/{path_and_query}", timeout=timeout)
+        except MarketDataError:
+            if not self._uses_default_http:
+                raise
+            time.sleep(0.18)
+            if was_cooled:
+                try:
+                    return self._get_json(f"https://web.ifzq.gtimg.cn/{path_and_query}", timeout=timeout)
+                except MarketDataError:
+                    pass
+            return self._get_json(f"https://proxy.finance.qq.com/ifzqgtimg/{path_and_query}", timeout=timeout)
 
     def _get_json(self, url: str, timeout: float = 6.5) -> dict:
         raw = self._http_get(url, timeout=timeout)
@@ -2066,12 +2079,29 @@ class MarketFeed:
             view["open_tradable"] = None
             return view
         with self._quote_lock:
-            if code in self._quote_times and stamp < self._quote_times[code]:
+            prev_stamp = self._quote_times.get(code)
+            prev_src = self._quote_sources.get(code)
+            cur_src = str(quote.get("source") or "")
+            # 收盘后腾讯批量快照使用网关批次时钟（约 16:14），东财使用交易所结算时钟（深市 15:34 / 沪市 16:11）；
+            # 同交易日 15:05 收盘后跨源恢复不得误判为盘口时间倒序，同源、跨日或盘中倒序仍严格拦截。
+            same_settled_close = (
+                prev_stamp is not None
+                and bool(cur_src)
+                and bool(prev_src)
+                and cur_src != prev_src
+                and len(stamp) >= 19
+                and len(prev_stamp) >= 19
+                and stamp[:10] == prev_stamp[:10]
+                and stamp[11:] >= "15:05:00"
+                and prev_stamp[11:] >= "15:05:00"
+            )
+            if prev_stamp is not None and stamp < prev_stamp and not same_settled_close:
                 view["tradable"] = False
                 view["open_tradable"] = None
                 view["out_of_order"] = True
-            else:
+            elif prev_stamp is None or stamp >= prev_stamp:
                 self._quote_times[code] = stamp
+                self._quote_sources[code] = cur_src
         return view
 
     def _fetch_quote_chunk(self, chunk: list[str]) -> dict[str, dict]:
@@ -2895,46 +2925,58 @@ class MarketFeed:
                         }
                     )
             except MarketDataError:
-                qq_sym = _to_qq_symbol(canon)
-                adj = "qfq" if basis == "qfq" else ""
-                d = _dict_node(
-                    self._get_qq_ifzq_json(f"appstock/app/fqkline/get?param={qq_sym},{period},,,{limit},{adj}", timeout=6.5),
-                    "data",
-                )
-                node = _dict_node(d, qq_sym)
-                rows = _list_node(node, f"qfq{period}") if adj else []
-                returned_basis = basis
-                if not rows:
-                    rows = _list_node(node, period)
-                    returned_basis = "index_close" if is_index else "raw"
-                prev_c: float | None = None
-                for r in rows:
-                    if len(r) < 6:
-                        continue
-                    open_p, close_p, high_p, low_p, vol = _num(r[1]), _num(r[2]), _num(r[3]), _num(r[4]), _num(r[5])
-                    if None in (open_p, close_p, high_p, low_p):
-                        continue
-                    assert open_p is not None and close_p is not None and high_p is not None and low_p is not None
-                    pct = ((close_p / prev_c - 1.0) * 100.0) if (prev_c is not None and prev_c > 0) else 0.0
-                    chg = (close_p - prev_c) if prev_c is not None else 0.0
-                    prev_c = close_p
-                    bars.append(
-                        {
-                            "date": str(r[0]),
-                            "open": open_p,
-                            "close": close_p,
-                            "high": high_p,
-                            "low": low_p,
-                            "volume": 0.0 if vol is None else vol,
-                            "amount": 0.0,
-                            "amplitude": round((high_p - low_p) / max(prev_c, 0.01) * 100.0, 2),
-                            "pct_change": round(pct, 2),
-                            "change": round(chg, 2),
-                            "turnover_rate": None,
-                            "price_basis": returned_basis,
-                            "price_source": "tencent",
-                        }
+                qq_err: MarketDataError | None = None
+                try:
+                    qq_sym = _to_qq_symbol(canon)
+                    adj = "qfq" if basis == "qfq" else ""
+                    d = _dict_node(
+                        self._get_qq_ifzq_json(f"appstock/app/fqkline/get?param={qq_sym},{period},,,{limit},{adj}", timeout=6.5),
+                        "data",
                     )
+                    node = _dict_node(d, qq_sym)
+                    rows = _list_node(node, f"qfq{period}") if adj else []
+                    returned_basis = basis
+                    if not rows:
+                        rows = _list_node(node, period)
+                        returned_basis = "index_close" if is_index else "raw"
+                    prev_c: float | None = None
+                    for r in rows:
+                        if len(r) < 6:
+                            continue
+                        open_p, close_p, high_p, low_p, vol = _num(r[1]), _num(r[2]), _num(r[3]), _num(r[4]), _num(r[5])
+                        if None in (open_p, close_p, high_p, low_p):
+                            continue
+                        assert open_p is not None and close_p is not None and high_p is not None and low_p is not None
+                        pct = ((close_p / prev_c - 1.0) * 100.0) if (prev_c is not None and prev_c > 0) else 0.0
+                        chg = (close_p - prev_c) if prev_c is not None else 0.0
+                        prev_c = close_p
+                        bars.append(
+                            {
+                                "date": str(r[0]),
+                                "open": open_p,
+                                "close": close_p,
+                                "high": high_p,
+                                "low": low_p,
+                                "volume": 0.0 if vol is None else vol,
+                                "amount": 0.0,
+                                "amplitude": round((high_p - low_p) / max(prev_c, 0.01) * 100.0, 2),
+                                "pct_change": round(pct, 2),
+                                "change": round(chg, 2),
+                                "turnover_rate": None,
+                                "price_basis": returned_basis,
+                                "price_source": "tencent",
+                            }
+                        )
+                except MarketDataError as exc_qq:
+                    qq_err = exc_qq
+                if not bars and period == "day" and not is_index and (
+                    self._uses_default_http or self._research_fallback_target is not None
+                ):
+                    bars = self._load_research_day_kline_fallback(canon, limit, basis=basis)
+                if not bars and qq_err is not None:
+                    if self._uses_default_http and "HTTP 5" in str(qq_err):
+                        raise MarketDataError(f"上游历史日K接口暂忙（{canon}），请稍后重试") from qq_err
+                    raise qq_err
             if not bars:
                 raise MarketDataError(f"未查到 {canon} 的历史 K 线")
             return bars
@@ -2965,6 +3007,144 @@ class MarketFeed:
 
         res = self._cache.get_or_load(cache_key, _load, fresh_ttl=15.0, stale_ttl=120.0)
         return [dict(b) for b in res]
+
+    def _load_research_day_kline_fallback(self, canon: str, limit: int, *, basis: str) -> list[dict]:
+        """当东财 push2his 与腾讯 ifzq 均限流或夜间 WAF 501 时，从就绪的 research.bars 无前视回退日 K。"""
+        import db_backend
+        import live_research
+        import research_history
+
+        with _RESEARCH_FALLBACK_LOCK:
+            raw_target = self._research_fallback_target if self._research_fallback_target is not None else _RESEARCH_FALLBACK_TARGET
+        if raw_target is None:
+            return []
+        res_target = (
+            raw_target
+            if db_backend.is_postgres_target(raw_target)
+            else (Path(raw_target) if str(raw_target).endswith("research.sqlite3") else Path(str(raw_target)).with_name("research.sqlite3"))
+        )
+        try:
+            if not live_research.has_research_store(res_target):
+                return []
+            info = live_research.status(res_target)
+            if info.get("status") != "ready" or not info.get("revision"):
+                return []
+            with closing(research_history.open_research(res_target)) as rdb:
+                rows_desc = rdb.execute(
+                    """SELECT date, open, high, low, close, previous_close, adjusted_close,
+                              amount, volume, turnover, tradable
+                       FROM bars
+                       WHERE code = ?
+                       ORDER BY date DESC
+                       LIMIT ?""",
+                    (canon, max(int(limit), 1)),
+                ).fetchall()
+        except (*db_backend.OperationalError, OSError, ValueError):
+            return []
+        if not rows_desc:
+            return []
+        rows_asc = list(reversed(rows_desc))
+        last_d = str(rows_asc[-1][0])
+        try:
+            if (self._now().date() - date.fromisoformat(last_d)).days > 14:
+                return []
+        except ValueError:
+            return []
+
+        last_cl = _num(rows_asc[-1][4])
+        last_ac = _num(rows_asc[-1][6])
+        if last_cl is None or last_cl <= 0.0:
+            return []
+
+        quote: dict | None = None
+        if basis == "qfq":
+            try:
+                quote = self.batch_quotes([canon]).get(canon)
+            except MarketDataError:
+                quote = None
+
+        q_day = str(quote.get("trade_date") or "") if isinstance(quote, dict) else ""
+        q_usable = (
+            isinstance(quote, dict)
+            and not quote.get("corrupt_quote")
+            and not quote.get("out_of_order")
+            and _num(quote.get("price")) is not None
+            and float(quote["price"]) > 0.0
+        )
+        append_live = basis == "qfq" and q_usable and q_day > last_d
+        if basis == "qfq" and last_ac is not None and last_ac > 0.0:
+            pc_live = _num(quote.get("prev_close")) if (append_live and isinstance(quote, dict)) else None
+            k_qfq = (pc_live / last_ac) if (pc_live is not None and pc_live > 0.0) else (last_cl / last_ac)
+        else:
+            k_qfq = 1.0
+
+        px_dec = 3 if is_etf_code(canon) else 2
+        out: list[dict] = []
+        prev_c: float | None = None
+        for r in rows_asc:
+            d_str = str(r[0])
+            op, hi, lo, cl, pc_raw, ac = _num(r[1]), _num(r[2]), _num(r[3]), _num(r[4]), _num(r[5]), _num(r[6])
+            if None in (op, hi, lo, cl) or cl <= 0.0:
+                continue
+            assert op is not None and hi is not None and lo is not None and cl is not None
+            if basis == "qfq" and ac is not None and ac > 0.0 and last_ac is not None and last_ac > 0.0:
+                scale = (ac / cl) * k_qfq
+            else:
+                scale = 1.0
+            op_s = round(op * scale, px_dec)
+            hi_s = round(hi * scale, px_dec)
+            lo_s = round(lo * scale, px_dec)
+            cl_s = round(cl * scale, px_dec)
+            ref_prev = prev_c if prev_c is not None else (round(pc_raw * scale, px_dec) if (pc_raw and pc_raw > 0) else None)
+            pct = ((cl_s / ref_prev - 1.0) * 100.0) if (ref_prev is not None and ref_prev > 0) else 0.0
+            chg = (cl_s - ref_prev) if ref_prev is not None else 0.0
+            prev_c = cl_s
+            vol_shares = _num_or(r[8], 0.0)
+            out.append(
+                {
+                    "date": d_str,
+                    "open": op_s,
+                    "close": cl_s,
+                    "high": hi_s,
+                    "low": lo_s,
+                    "volume": round(vol_shares / 100.0, 2),
+                    "amount": _num_or(r[7], 0.0),
+                    "amplitude": round((hi_s - lo_s) / max(ref_prev or cl_s, 0.01) * 100.0, 2),
+                    "pct_change": round(pct, 2),
+                    "change": round(chg, px_dec),
+                    "turnover_rate": _num(r[9]),
+                    "tradable": bool(r[10]),
+                    "price_basis": basis,
+                    "price_source": "research_fallback",
+                }
+            )
+        if append_live and isinstance(quote, dict):
+            px_l = float(quote["price"])
+            op_l = _num(quote.get("open")) or px_l
+            hi_l = _num(quote.get("high")) or max(op_l, px_l)
+            lo_l = _num(quote.get("low")) or min(op_l, px_l)
+            vol_l = _num_or(quote.get("volume_lots"), 0.0)
+            ref_prev = prev_c or _num(quote.get("prev_close")) or px_l
+            pct_l = ((px_l / ref_prev - 1.0) * 100.0) if ref_prev > 0 else 0.0
+            out.append(
+                {
+                    "date": q_day,
+                    "open": round(op_l, px_dec),
+                    "close": round(px_l, px_dec),
+                    "high": round(max(hi_l, op_l, px_l), px_dec),
+                    "low": round(min(lo_l, op_l, px_l), px_dec),
+                    "volume": vol_l,
+                    "amount": _num_or(quote.get("amount_yuan"), 0.0),
+                    "amplitude": round((max(hi_l, op_l, px_l) - min(lo_l, op_l, px_l)) / max(ref_prev, 0.01) * 100.0, 2),
+                    "pct_change": round(pct_l, 2),
+                    "change": round(px_l - ref_prev, px_dec),
+                    "turnover_rate": _num(quote.get("turnover_rate")),
+                    "tradable": bool(quote.get("raw_tradable", quote.get("tradable", True))),
+                    "price_basis": "qfq",
+                    "price_source": "research_fallback",
+                }
+            )
+        return out[-limit:] if limit > 0 else out
 
     def stock_raw_day_bars(self, code: str, limit: int = 160) -> list[dict]:
         """历史持仓按当日股数计价，直接读取未复权日线。"""

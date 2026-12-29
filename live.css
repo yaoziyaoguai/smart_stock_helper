@@ -1021,6 +1021,19 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
   max-height: 220px;
   overflow-y: auto;
 }
+@media (min-width: 901px) {
+  .ai-chat-thread {
+    max-height: 340px;
+  }
+}
+.ai-inline-code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.92em;
+}
 .chat-msg {
   padding: 8px 10px;
   border-radius: 8px;
@@ -2677,6 +2690,7 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
   top: 6px;
   left: 60px;
   right: 90px;
+  max-width: calc(100% - 16px);
   z-index: 4;
   margin: 0;
   padding: 5px 10px;
@@ -2689,6 +2703,18 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.chart-event-pin > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .chart-event-pin {
+    left: 8px;
+    right: 8px;
+  }
 }
 .chart-event-pin[hidden] {
   display: none;
