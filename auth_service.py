@@ -673,6 +673,14 @@ def _extract_named_cookie(cookie_header: str | None, cookie_name: str) -> str | 
     return morsel.value
 
 
+def scope_cookie_for_host(cookie_header: str | None, host_header: str | None) -> str | None:
+    """将本机非标端口专属 Cookie 归一为标准会话头，线上域名零分配原样直通，保持下游单参契约不变。"""
+    if not cookie_header or session_cookie_name_for_host(host_header) == SESSION_COOKIE:
+        return cookie_header
+    tok = extract_session_token(cookie_header, host_header=host_header)
+    return f"{SESSION_COOKIE}={tok}" if tok is not None else None
+
+
 def extract_session_token(cookie_header: str | None, *, host_header: str | None = None) -> str | None:
     """优先提取当前本机端口专属会话 Token，不存在时无缝兼容通用 guanshi_session（无 host_header 直调时亦兼容单一端口专属键）。"""
     target_name = session_cookie_name_for_host(host_header)
