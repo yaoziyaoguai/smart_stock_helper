@@ -1556,6 +1556,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 market_feed.default_feed().warm_background()
 
             def _quant_bg_worker() -> None:
+                from concurrent.futures import Future, ThreadPoolExecutor
                 import briefings
                 import research_history
                 # 公开部署启动后预热 7 套策略体检卡缓存；交易日盘中每 3 分钟自动巡检挂单/条件单/OCO 并推送提醒，收盘后自动记录日终净值与推进量化策略舱。
@@ -1575,114 +1576,24 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 last_selection_try = -9999.0
                 last_eod_try_m = -9999.0
                 last_auto_try_m = -9999.0
-                while not bg_stop.wait(60.0):
-                    _OPS_HEARTBEAT["quant_bg_last_tick_at"] = app.now().isoformat(timespec="seconds")
-                    now_cn = app.now()
-                    if now_cn.weekday() >= 5:
-                        continue
-                    day_str = now_cn.strftime("%Y-%m-%d")
-                    hm = (now_cn.hour, now_cn.minute)
-                    now_m = time.monotonic()
-                    in_session = ((9, 28) <= hm <= (11, 32)) or ((12, 58) <= hm <= (15, 6))
-                    if in_session and (now_m - last_patrol_m) >= 180.0:
-                        try:
-                            workbench_v2.run_scheduled_patrol_all_users(path)
-                            last_patrol_m = now_m
-                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
-                            log.exception("盘中模拟挂单与条件单巡检异常，将在下个周期重试")
-                    if (9, 32) <= hm < (11, 30) and last_open_auto_day != day_str and (now_m - last_open_auto_try_m) >= 300.0:
-                        last_open_auto_try_m = now_m
-                        try:
-                            o_stats = quant_auto.run_scheduled_sync_all_users(path)
-                            if o_stats["failed"] == 0:
-                                last_open_auto_day = day_str
-                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
-                            log.exception("09:32 自动量化模拟盘开盘撮合同步异常，将在早盘窗口内重试")
-                    if (15, 5) <= hm < (23, 30) and last_eod_day != day_str and (now_m - last_eod_try_m) >= 600.0:
-                        last_eod_try_m = now_m
-                        try:
-                            p_stats = workbench_v2.run_scheduled_patrol_all_users(path, snapshot_eod=True)
-                            if p_stats["failed"] == 0:
-                                last_eod_day = day_str
-                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
-                            log.exception("15:05 模拟账户收盘巡检与日终净值固化异常，将在下个周期重试")
-                    if (15, 10) <= hm < (23, 30) and last_auto_day != day_str and (now_m - last_auto_try_m) >= 600.0:
-                        last_auto_try_m = now_m
-                        try:
-                            stats = quant_auto.run_scheduled_sync_all_users(path)
-                            if stats["failed"] == 0:
-                                last_auto_day = day_str
-                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
-                            log.exception("15:10 自动量化模拟盘同步异常，将在下个周期重试")
-                    if hm >= (20, 30) and last_selection_day != day_str and now_m - last_selection_try >= 600:
-                        last_selection_try = now_m
-                        try:
-                            import selection_lab
-                            with closing(app.connect(path)) as study_db:
-                                if selection_lab.freeze(study_db, app.now):
-                                    last_selection_day = day_str
-                        except (*db_backend.OperationalError, ValueError, RuntimeError):
-                            log.exception("当晚选股观察未保存，将在当天重试")
-                    if hm >= (20, 45) and last_enrich_day != day_str and (now_m - last_enrich_try_m) >= 1800.0:
-                        last_enrich_try_m = now_m
-                        try:
-                            res_t = path if db_backend.is_postgres_target(path) else Path(str(path)).with_name("research.sqlite3")
-                            r_info = live_research.status(res_t)
-                            if r_info.get("status") == "ready":
-                                research_history.enrich_research(
-                                    res_t,
-                                    etfs=False,
-                                    industries=False,
-                                    financials=True,
-                                    financial_source="eastmoney",
-                                    max_items=40,
-                                    baostock_max_items=0,
-                                )
-                                last_enrich_day = day_str
-                            elif r_info.get("status") in {"missing", "empty"}:
-                                last_enrich_day = day_str
-                        except (*db_backend.OperationalError, market_feed.MarketDataError, OSError, ValueError, RuntimeError):
-                            log.warning("20:45 研究库财报增量轮转未完成，稍后自动重试", exc_info=True)
-                    try:
-                        briefings.run_scheduled(path)
-                    except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
-                        log.warning('行动摘要调度不可用，下轮按窗口恢复')
-
-            qt = threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True)
-            qt.start()
-            bg_threads.append(qt)
-
-            def _auto_backfill_bg_worker() -> None:
-                import research_history
 
                 # 跨重启继承上次落盘的步进时间，避免连续发版在 25 分钟内重复敲击上游；首次启动延迟 2 分钟开始。
-                last_try_m = time.monotonic() - 1380.0
+                last_backfill_try_m = time.monotonic() - 1380.0
                 try:
                     st_init = research_history.get_auto_backfill_status()
                     raw_last = st_init.get("last_step_at")
                     if isinstance(raw_last, str) and raw_last:
                         elapsed = (app.now() - datetime.fromisoformat(raw_last)).total_seconds()
                         if 0.0 <= elapsed < 1500.0:
-                            last_try_m = time.monotonic() - elapsed
+                            last_backfill_try_m = time.monotonic() - elapsed
                 except (ValueError, TypeError, OSError):
                     pass
 
-                while not bg_stop.wait(60.0):
+                backfill_pool: ThreadPoolExecutor | None = None
+                backfill_fut: Future | None = None
+
+                def _run_one_backfill_step() -> None:
                     try:
-                        if not research_history.is_auto_backfill_enabled():
-                            continue
-                        now_cn = app.now()
-                        hm = (now_cn.hour, now_cn.minute)
-                        now_m = time.monotonic()
-                        is_weekday = now_cn.weekday() < 5
-                        # 提前 15 分钟停止发起新批次，确保 09:32 开盘同步与 20:30 前瞻归档零等待锁竞争。
-                        in_busy_window = is_weekday and (
-                            ((8, 55) <= hm <= (15, 35))
-                            or ((20, 0) <= hm <= (21, 15))
-                        )
-                        if in_busy_window or (now_m - last_try_m) < 1500.0:
-                            continue
-                        last_try_m = now_m
                         res_t = path if db_backend.is_postgres_target(path) else Path(str(path)).with_name("research.sqlite3")
                         latest_arch_day = None
                         try:
@@ -1697,11 +1608,104 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                             market_feed.default_feed().invalidate_research_caches()
                             workbench_v2.invalidate_scored_pool_cache()
                     except Exception:
-                        log.warning("独立后台历史研究库低频回填单步异常，已隔离不影响主调度并将自动重试", exc_info=True)
+                        log.warning("异步历史研究库低频回填单步异常，已隔离不影响主调度并将自动重试", exc_info=True)
 
-            bft = threading.Thread(target=_auto_backfill_bg_worker, name="guanshi-auto-backfill", daemon=True)
-            bft.start()
-            bg_threads.append(bft)
+                try:
+                    while not bg_stop.wait(60.0):
+                        _OPS_HEARTBEAT["quant_bg_last_tick_at"] = app.now().isoformat(timespec="seconds")
+                        now_cn = app.now()
+                        hm = (now_cn.hour, now_cn.minute)
+                        now_m = time.monotonic()
+                        is_weekday = now_cn.weekday() < 5
+                        # 提前 15 分钟停止发起新批次，确保 09:32 开盘同步与 20:30 前瞻归档零等待锁竞争。
+                        in_backfill_busy_window = is_weekday and (
+                            ((8, 55) <= hm <= (15, 35))
+                            or ((20, 0) <= hm <= (21, 15))
+                        )
+                        if (
+                            (backfill_fut is None or backfill_fut.done())
+                            and research_history.is_auto_backfill_enabled()
+                            and not in_backfill_busy_window
+                            and (now_m - last_backfill_try_m) >= 1500.0
+                        ):
+                            last_backfill_try_m = now_m
+                            if backfill_pool is None:
+                                backfill_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guanshi-auto-backfill")
+                            backfill_fut = backfill_pool.submit(_run_one_backfill_step)
+                        if not is_weekday:
+                            continue
+                        day_str = now_cn.strftime("%Y-%m-%d")
+                        in_session = ((9, 28) <= hm <= (11, 32)) or ((12, 58) <= hm <= (15, 6))
+                        if in_session and (now_m - last_patrol_m) >= 180.0:
+                            try:
+                                workbench_v2.run_scheduled_patrol_all_users(path)
+                                last_patrol_m = now_m
+                            except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                                log.exception("盘中模拟挂单与条件单巡检异常，将在下个周期重试")
+                        if (9, 32) <= hm < (11, 30) and last_open_auto_day != day_str and (now_m - last_open_auto_try_m) >= 300.0:
+                            last_open_auto_try_m = now_m
+                            try:
+                                o_stats = quant_auto.run_scheduled_sync_all_users(path)
+                                if o_stats["failed"] == 0:
+                                    last_open_auto_day = day_str
+                            except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                                log.exception("09:32 自动量化模拟盘开盘撮合同步异常，将在早盘窗口内重试")
+                        if (15, 5) <= hm < (23, 30) and last_eod_day != day_str and (now_m - last_eod_try_m) >= 600.0:
+                            last_eod_try_m = now_m
+                            try:
+                                p_stats = workbench_v2.run_scheduled_patrol_all_users(path, snapshot_eod=True)
+                                if p_stats["failed"] == 0:
+                                    last_eod_day = day_str
+                            except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                                log.exception("15:05 模拟账户收盘巡检与日终净值固化异常，将在下个周期重试")
+                        if (15, 10) <= hm < (23, 30) and last_auto_day != day_str and (now_m - last_auto_try_m) >= 600.0:
+                            last_auto_try_m = now_m
+                            try:
+                                stats = quant_auto.run_scheduled_sync_all_users(path)
+                                if stats["failed"] == 0:
+                                    last_auto_day = day_str
+                            except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                                log.exception("15:10 自动量化模拟盘同步异常，将在下个周期重试")
+                        if hm >= (20, 30) and last_selection_day != day_str and now_m - last_selection_try >= 600:
+                            last_selection_try = now_m
+                            try:
+                                import selection_lab
+                                with closing(app.connect(path)) as study_db:
+                                    if selection_lab.freeze(study_db, app.now):
+                                        last_selection_day = day_str
+                            except (*db_backend.OperationalError, ValueError, RuntimeError):
+                                log.exception("当晚选股观察未保存，将在当天重试")
+                        if hm >= (20, 45) and last_enrich_day != day_str and (now_m - last_enrich_try_m) >= 1800.0:
+                            last_enrich_try_m = now_m
+                            try:
+                                res_t = path if db_backend.is_postgres_target(path) else Path(str(path)).with_name("research.sqlite3")
+                                r_info = live_research.status(res_t)
+                                if r_info.get("status") == "ready":
+                                    research_history.enrich_research(
+                                        res_t,
+                                        etfs=False,
+                                        industries=False,
+                                        financials=True,
+                                        financial_source="eastmoney",
+                                        max_items=40,
+                                        baostock_max_items=0,
+                                    )
+                                    last_enrich_day = day_str
+                                elif r_info.get("status") in {"missing", "empty"}:
+                                    last_enrich_day = day_str
+                            except (*db_backend.OperationalError, market_feed.MarketDataError, OSError, ValueError, RuntimeError):
+                                log.warning("20:45 研究库财报增量轮转未完成，稍后自动重试", exc_info=True)
+                        try:
+                            briefings.run_scheduled(path)
+                        except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
+                            log.warning('行动摘要调度不可用，下轮按窗口恢复')
+                finally:
+                    if backfill_pool is not None:
+                        backfill_pool.shutdown(wait=False, cancel_futures=True)
+
+            qt = threading.Thread(target=_quant_bg_worker, name="guanshi-quant-sched", daemon=True)
+            qt.start()
+            bg_threads.append(qt)
             if hithink and hithink.request:
                 worker = threading.Thread(target=hithink.scheduled, args=(path, bg_stop),
                                           name="guanshi-hithink", daemon=True)
