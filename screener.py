@@ -117,6 +117,7 @@ class Scan:
                     mode=self.info['mode'],
                     is_st=bool(self.raw[code].get('is_st')),
                     tradable=bool(self.raw[code].get('tradable', True)),
+                    bars=bars,
                 )
             verified.append({
                 **row, **score, 'bar_scored': True, 'above_ma20': above,
@@ -169,6 +170,7 @@ class Scan:
                 'event_risks': list(r['event_risks']),
                 'in_watchlist': r['code'] in watch,
             }
+            item.pop('_alpha_ctx_id', None)
             if isinstance(r.get('metrics_ext'), dict):
                 item['metrics_ext'] = dict(r['metrics_ext'])
             if isinstance(r.get('alpha_factors'), dict):

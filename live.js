@@ -7582,6 +7582,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
       </label>
     `;
 
+  const isResearchControl = strategyCard.shelf_tier === 'research_control';
   bodyEl.innerHTML = `
     <div class="bt-rule-note">${escapeHtml(strategyCard.rules_summary)}</div>
     <form id="qbt-form" class="q-param-grid" autocomplete="off">
@@ -7640,7 +7641,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         <span>赛道集中度保护</span>
         <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
           <input type="checkbox" id="qbt-indcap" ${Number(dp.industry_cap_pct) > 0 && Number(dp.industry_cap_pct) < 100 ? 'checked' : ''} style="width:auto;min-height:auto">
-          <span>单行业上限 45%</span>
+          <span>单行业上限 35%</span>
         </label>
       </div>
       <div class="v2-field" style="align-content:end">
@@ -7648,6 +7649,13 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
         <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
           <input type="checkbox" id="qbt-finguard" ${dp.financial_filter ? 'checked' : ''} style="width:auto;min-height:auto">
           <span>剔除业绩双杀与高债失血</span>
+        </label>
+      </div>
+      <div class="v2-field" style="align-content:end">
+        <span>组合回撤熔断</span>
+        <label style="display:flex;align-items:center;gap:6px;min-height:32px;font-size:12.5px;cursor:pointer">
+          <input type="checkbox" id="qbt-ddstop" ${Number(dp.max_drawdown_stop_pct) > 0 ? 'checked' : ''} style="width:auto;min-height:auto">
+          <span>账户回撤超 15% 自动半仓刹车</span>
         </label>
       </div>
       ` : ''}
@@ -7671,6 +7679,14 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
   `;
 
   openModalEl(modal, byId('quant-bt-close'));
+  if (isResearchControl) {
+    const lb0 = byId('qbt-launch-btn');
+    if (lb0) {
+      lb0.disabled = true;
+      lb0.textContent = '仅供研究对照（已禁建舱）';
+      lb0.title = '历史实证为高磨损负期望研究对照策略，已禁止创建模拟舱';
+    }
+  }
   const qbtForm = byId('qbt-form');
   const cashField = byId('qbt-cash');
   const scope = byId('qbt-scope');
@@ -7797,9 +7813,11 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
     const sthEl = byId('qbt-sth');
     if (sthEl) params.sell_threshold = parseFloat(sthEl.value);
     const indCapEl = byId('qbt-indcap');
-    if (indCapEl && indCapEl.checked) params.industry_cap_pct = 45;
+    if (indCapEl && indCapEl.checked) params.industry_cap_pct = 35;
     const finGuardEl = byId('qbt-finguard');
     if (finGuardEl && finGuardEl.checked) params.financial_filter = true;
+    const ddStopEl = byId('qbt-ddstop');
+    if (ddStopEl && ddStopEl.checked) params.max_drawdown_stop_pct = 15;
     return {
       strategy_id: strategyCard.id,
       pool: isEtf ? 'etf_core' : byId('qbt-pool').value,
@@ -8004,7 +8022,7 @@ function openQuantBacktestModal(strategyCard, pools, onBotCreated, useBudget = f
           runBtn.disabled = false;
           runBtn.textContent = '运行历史回测';
         }
-        if (launchBtn?.isConnected) launchBtn.disabled = resBox.dataset.outcome !== 'ready';
+        if (launchBtn?.isConnected) launchBtn.disabled = isResearchControl || resBox.dataset.outcome !== 'ready';
         syncStaggerBtn();
       }
     }
@@ -9051,9 +9069,11 @@ function mountQuantAutoDom(screen, seq, quantData, params) {
         </div>
         <div class="q-card-foot">
           <span style="font-size:11px;color:var(--text-sub)">回测 ${escapeHtml(m.period_start)}~${escapeHtml(m.period_end)}（${escapeHtml(m.trade_count)}笔） · <span class="pill ${m.universe_mode === 'pit_weekly' ? 'bull' : (m.has_survivorship_bias ? 'watch' : 'neutral')}">${escapeHtml(m.universe_mode === 'pit_weekly' ? '历史周名单' : (m.universe_mode === 'etf_fixed' ? '固定核心ETF池' : '当前活跃股回看'))}</span></span>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="v2-btn sm" data-qstrat-bt="${escapeHtml(st.id)}">回测调参</button>
-            <button type="button" class="v2-btn sm primary" data-qstrat-start="${escapeHtml(st.id)}">按本金试跑</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <button type="button" class="v2-btn sm" data-qstrat-bt="${escapeHtml(st.id)}">${st.shelf_tier === 'research_control' ? '查看对照回测' : '回测调参'}</button>
+            ${st.shelf_tier === 'research_control'
+              ? '<span class="pill neutral" title="历史实证为高磨损负期望研究对照策略，仅供对照回测，已禁止创建模拟舱">仅供对照 · 禁建舱</span>'
+              : `<button type="button" class="v2-btn sm primary" data-qstrat-start="${escapeHtml(st.id)}">按本金试跑</button>`}
           </div>
         </div>
       </div>

@@ -3167,4 +3167,16 @@ test('Round-5 UX 终审回归：零配额暴露、AI 静默降级、条件单空
   assert.doesNotMatch(liveSrc, /欧拉风险贡献/);
   assert.match(cssSrc, /\.pk-table\[data-pk-cols="2"\]\s+td,[\s\S]*?white-space:\s*normal\s*!important;/);
   assert.doesNotMatch(liveSrc, /<label class="v2-field" style="justify-content:flex-end">/);
+
+  // 6. Tier-0/Tier-1 补短板前端契约：研究对照区禁建舱、单行业上限 35% + 组合回撤熔断器、券商 .xls/.xlsx 直导与合并均价兼容、周月复盘纪律对照
+  const periodicSrc = require('node:fs').readFileSync(require('node:path').join(__dirname, 'periodic.js'), 'utf8');
+  assert.match(liveSrc, /仅供对照 · 禁建舱/);
+  assert.match(liveSrc, /仅供研究对照（已禁建舱）/);
+  assert.match(liveSrc, /单行业上限 35%/);
+  assert.match(liveSrc, /id="qbt-ddstop"/);
+  assert.match(personalSrc, /accept="\.csv,\.tsv,\.txt,\.xls,\.xlsx"/);
+  assert.match(personalSrc, /id="pr-allow-rounded"/);
+  assert.match(personalSrc, /id="pr-retry-rounded"/);
+  assert.match(briefSrc, /alerts\.coverage_note/);
+  assert.match(periodicSrc, /data-discipline-summary/);
 });

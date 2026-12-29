@@ -1,11 +1,58 @@
 """观市 2.0 多维量化评分、技术指标、买卖参考点位与轻量回测引擎。"""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from datetime import date
 from itertools import repeat
 import math
 import operator
 import threading
+
+_ALPHA_CS_LOCK = threading.Lock()
+_ALPHA_CS_RING: OrderedDict[int, dict] = OrderedDict()
+_ALPHA_CS_SEQ = 0
+_ALPHA_CS_MAX = 32
+
+
+def _register_alpha_cs_ctx(ctx: dict) -> int:
+    global _ALPHA_CS_SEQ
+    with _ALPHA_CS_LOCK:
+        _ALPHA_CS_SEQ += 1
+        cid = _ALPHA_CS_SEQ
+        _ALPHA_CS_RING[cid] = ctx
+        while len(_ALPHA_CS_RING) > _ALPHA_CS_MAX:
+            _ALPHA_CS_RING.popitem(last=False)
+        return cid
+
+
+def _lookup_alpha_cs_ctx(cid: object) -> dict | None:
+    if type(cid) is not int:
+        return None
+    with _ALPHA_CS_LOCK:
+        hit = _ALPHA_CS_RING.get(cid)
+        if hit is not None:
+            _ALPHA_CS_RING.move_to_end(cid)
+        return hit
+
+
+def _empirical_pct_rank(sorted_vals: tuple[float, ...], val: float | None, default: float = 50.0) -> float:
+    if val is None or not math.isfinite(val):
+        return default
+    m = len(sorted_vals)
+    if m == 0:
+        return default
+    if m == 1:
+        return 50.0
+    lo = bisect_left(sorted_vals, val)
+    hi = bisect_right(sorted_vals, val)
+    if hi > lo:
+        return ((lo + hi - 1) * 0.5) / (m - 1) * 100.0
+    if lo <= 0:
+        return 0.0
+    if lo >= m:
+        return 100.0
+    return _clamp(((lo - 0.5) / (m - 1)) * 100.0)
 
 MODES = ("swing", "trend")
 RULE_VERSION = "v2.2"
@@ -2242,14 +2289,35 @@ def score_cross_section_alpha(
         it = item_by_code[c]
         is_st = bool(it.get("is_st", False))
         st_by_code[c] = is_st
-        has_cf = has_cf_by_code[c]
-        if has_cf:
+        has_ocf = raw_ocf_y[c] is not None
+        has_cfo = raw_cfo_or[c] is not None
+        has_cf = has_ocf or has_cfo
+        if has_ocf and has_cfo:
             fund_comp = (
                 0.15 * p_ep.get(c, 50.0)
                 + 0.15 * sn_ep.get(c, 50.0)
                 + 0.20 * sn_roe.get(c, 50.0)
                 + 0.20 * p_erc.get(c, 50.0)
                 + 0.15 * sn_ocf_y.get(c, 50.0)
+                + 0.15 * sn_cfo_or.get(c, 50.0)
+            )
+        elif has_ocf:
+            # 线上东财快照提供每股经营现金流但无现金流营收比时，保留真实毛利率权重，杜绝被 50.0 死常数稀释。
+            fund_comp = (
+                0.15 * p_ep.get(c, 50.0)
+                + 0.15 * sn_ep.get(c, 50.0)
+                + 0.20 * sn_roe.get(c, 50.0)
+                + 0.20 * p_erc.get(c, 50.0)
+                + 0.15 * sn_ocf_y.get(c, 50.0)
+                + 0.15 * sn_gp.get(c, 50.0)
+            )
+        elif has_cfo:
+            fund_comp = (
+                0.15 * p_ep.get(c, 50.0)
+                + 0.15 * sn_ep.get(c, 50.0)
+                + 0.20 * sn_roe.get(c, 50.0)
+                + 0.20 * p_erc.get(c, 50.0)
+                + 0.15 * sn_gp.get(c, 50.0)
                 + 0.15 * sn_cfo_or.get(c, 50.0)
             )
         else:
@@ -2289,11 +2357,35 @@ def score_cross_section_alpha(
     sec_pct_map = _sector_neutral_rank(alpha_scores, buckets, alpha_pct_map)
     use_pct_grade = len(codes) >= 5
 
+    def _sorted_tuple(raw_map: dict[str, float | None], subset: list[str] | None = None) -> tuple[float, ...]:
+        keys = subset if subset is not None else codes
+        vals = [float(v) for k in keys if (v := _finite_or(raw_map.get(k))) is not None]
+        vals.sort()
+        return tuple(vals)
+
+    ctx_id = _register_alpha_cs_ctx({
+        "bucket_of": dict(bucket_of),
+        "pool": {
+            "nt20": _sorted_tuple(raw_neg_turn20),
+            "ntcv20": _sorted_tuple(raw_neg_turn_cv20),
+            "nvol60": _sorted_tuple(raw_neg_vol60),
+            "nskew60": _sorted_tuple(raw_neg_skew60),
+            "on20": _sorted_tuple(raw_on20),
+            "nin20": _sorted_tuple(raw_neg_in20),
+            "alpha": _sorted_tuple(alpha_scores),
+        },
+        "sec_nt20": {bk: _sorted_tuple(raw_neg_turn20, bcodes) for bk, bcodes in buckets.items()},
+        "sec_nvol60": {bk: _sorted_tuple(raw_neg_vol60, bcodes) for bk, bcodes in buckets.items()},
+        "sec_alpha": {bk: _sorted_tuple(alpha_scores, bcodes) for bk, bcodes in buckets.items()},
+    })
+
     result: dict[str, dict] = {}
     for c in codes:
         a_val = alpha_scores[c]
         a_pct = alpha_pct_map.get(c, 50.0)
         s_pct = sec_pct_map.get(c, a_pct)
+        c_bars = bars_by_code.get(c) if bars_by_code is not None else None
+        bars_used = bool(c_bars and len(c_bars) >= 21)
         if st_by_code[c]:
             grade = "D"
         elif use_pct_grade:
@@ -2320,11 +2412,18 @@ def score_cross_section_alpha(
             "sector_percentile": round(s_pct, 1),
             "alpha_grade": grade,
             "alpha_factors": factors_by_code[c],
+            "alpha_bars_used": bars_used,
+            "_alpha_ctx_id": ctx_id,
         }
     return result
 
 
-def score_pool_batch(items: list[dict], mode: str = "swing") -> list[dict]:
+def score_pool_batch(
+    items: list[dict],
+    mode: str = "swing",
+    *,
+    bars_by_code: dict[str, list[dict]] | None = None,
+) -> list[dict]:
     """批量对全市场 5000+ 股票快照计算四维评分并叠加 V3 截面阿尔法：缓存只存单股基础分，绝不就地篡改缓存字典。"""
     if mode not in MODES:
         raise ValueError("评分周期须为 swing 或 trend")
@@ -2377,7 +2476,12 @@ def score_pool_batch(items: list[dict], mode: str = "swing") -> list[dict]:
         for row in out
         if row.get("code") and isinstance(row.get("dimensions"), dict)
     }
-    alpha_map = score_cross_section_alpha(items, mode=mode, _trend_scores=trend_scores)
+    alpha_map = score_cross_section_alpha(
+        items,
+        bars_by_code=bars_by_code,
+        mode=mode,
+        _trend_scores=trend_scores,
+    )
     distinct_inds = {
         ind
         for it in items
@@ -2398,6 +2502,8 @@ def score_pool_batch(items: list[dict], mode: str = "swing") -> list[dict]:
         row["alpha_percentile"] = alpha["alpha_percentile"]
         row["sector_percentile"] = alpha["sector_percentile"]
         row["alpha_grade"] = alpha["alpha_grade"]
+        row["alpha_bars_used"] = bool(alpha.get("alpha_bars_used", False))
+        row["_alpha_ctx_id"] = alpha.get("_alpha_ctx_id")
         row["alpha_blended"] = bool(should_blend)
         if should_blend:
             row["alpha_factors"] = dict(alpha["alpha_factors"])
@@ -2424,6 +2530,7 @@ def blend_bar_score_with_alpha(
     mode: str = "swing",
     is_st: bool = False,
     tradable: bool = True,
+    bars: list[dict] | None = None,
 ) -> dict:
     """将 160 日 K 线深度评分与多行业截面 V3 阿尔法统一口径融合；小池/单行业或无截面融合标记时原样返回。"""
     if mode not in MODES:
@@ -2442,12 +2549,42 @@ def blend_bar_score_with_alpha(
     if isinstance(bar_score.get("metrics_ext"), dict):
         out["metrics_ext"] = dict(bar_score["metrics_ext"])
 
-    af = pool_alpha_row.get("alpha_factors") or {}
+    af = dict(pool_alpha_row.get("alpha_factors") or {})
     dims = out.get("dimensions") or {}
     deep_trend = float(dims["trend"])
     fund_comp = _finite_default(af.get("fundamental"), 50.0)
     micro_comp = _finite_default(af.get("micro_crowd"), 50.0)
     on_in_comp = _finite_default(af.get("on_in_mom"), 50.0)
+    ctx = _lookup_alpha_cs_ctx(pool_alpha_row.get("_alpha_ctx_id"))
+    code_k = _clean_label(pool_alpha_row.get("code") or out.get("code"))
+    if bars and len(bars) >= 21 and not pool_alpha_row.get("alpha_bars_used") and ctx is not None:
+        turn20, turn_cv20, vol60, skew60, on_20, in_20, _ = _bars_micro_and_on_in(bars)
+        pool_d = ctx["pool"]
+        bkey = ctx["bucket_of"].get(code_k, "ALL")
+        neg_t20 = (-turn20) if (turn20 is not None and math.isfinite(turn20)) else None
+        neg_tcv = (-turn_cv20) if (turn_cv20 is not None and math.isfinite(turn_cv20)) else None
+        neg_v60 = (-vol60) if (vol60 is not None and math.isfinite(vol60)) else None
+        neg_sk = (-skew60) if (skew60 is not None and math.isfinite(skew60)) else None
+        neg_in = (-in_20) if (in_20 is not None and math.isfinite(in_20)) else None
+
+        p_nt20_v = _empirical_pct_rank(pool_d["nt20"], neg_t20)
+        sec_t20_arr = ctx["sec_nt20"].get(bkey, ())
+        sn_nt20_v = _empirical_pct_rank(sec_t20_arr, neg_t20, p_nt20_v) if len(sec_t20_arr) >= 3 else p_nt20_v
+        p_ntcv_v = _empirical_pct_rank(pool_d["ntcv20"], neg_tcv)
+        p_nv60_v = _empirical_pct_rank(pool_d["nvol60"], neg_v60)
+        sec_v60_arr = ctx["sec_nvol60"].get(bkey, ())
+        sn_nv60_v = _empirical_pct_rank(sec_v60_arr, neg_v60, p_nv60_v) if len(sec_v60_arr) >= 3 else p_nv60_v
+        p_nsk_v = _empirical_pct_rank(pool_d["nskew60"], neg_sk)
+        p_on_v = _empirical_pct_rank(pool_d["on20"], on_20 if (on_20 is not None and math.isfinite(on_20)) else None)
+        p_nin_v = _empirical_pct_rank(pool_d["nin20"], neg_in)
+
+        micro_comp = 0.30 * sn_nt20_v + 0.25 * p_ntcv_v + 0.25 * sn_nv60_v + 0.20 * p_nsk_v
+        on_in_comp = 0.65 * p_on_v + 0.35 * p_nin_v
+        af["micro_crowd"] = round(micro_comp, 1)
+        af["on_in_mom"] = round(on_in_comp, 1)
+    af["trend"] = round(deep_trend, 1)
+    out["alpha_factors"] = af
+    out["alpha_bars_used"] = bool(pool_alpha_row.get("alpha_bars_used") or (bars and len(bars) >= 21))
     if mode == "trend":
         raw_alpha = 0.45 * fund_comp + 0.25 * micro_comp + 0.15 * on_in_comp + 0.15 * deep_trend
         w_base, w_alpha = 0.35, 0.65
@@ -2467,9 +2604,29 @@ def blend_bar_score_with_alpha(
     out["rating_label"] = meta["label"]
     out["rating_tone"] = meta["tone"]
     out["alpha_score"] = round(eff_alpha, 1)
-    out["alpha_percentile"] = pool_alpha_row.get("alpha_percentile")
-    out["sector_percentile"] = pool_alpha_row.get("sector_percentile")
-    out["alpha_grade"] = pool_alpha_row.get("alpha_grade")
+    a_pct_out = pool_alpha_row.get("alpha_percentile")
+    s_pct_out = pool_alpha_row.get("sector_percentile")
+    a_grade_out = pool_alpha_row.get("alpha_grade")
+    if ctx is not None and len(ctx["pool"]["alpha"]) >= 5:
+        bkey = ctx["bucket_of"].get(code_k, "ALL")
+        a_pct_val = _empirical_pct_rank(ctx["pool"]["alpha"], eff_alpha)
+        sec_a_arr = ctx["sec_alpha"].get(bkey, ())
+        s_pct_val = _empirical_pct_rank(sec_a_arr, eff_alpha, a_pct_val) if len(sec_a_arr) >= 3 else a_pct_val
+        a_pct_out = round(a_pct_val, 1)
+        s_pct_out = round(s_pct_val, 1)
+        if is_st:
+            a_grade_out = "D"
+        elif a_pct_val >= 80.0:
+            a_grade_out = "A"
+        elif a_pct_val >= 55.0:
+            a_grade_out = "B"
+        elif a_pct_val >= 25.0:
+            a_grade_out = "C"
+        else:
+            a_grade_out = "D"
+    out["alpha_percentile"] = a_pct_out
+    out["sector_percentile"] = s_pct_out
+    out["alpha_grade"] = a_grade_out
     out["alpha_blended"] = True
     # 同步刷新 verdict 文本，确保本地诊断正文与评分卡分数/评级完全一致（避免残留融合前旧分）。
     lv = out.get("levels") if isinstance(out.get("levels"), dict) else {}

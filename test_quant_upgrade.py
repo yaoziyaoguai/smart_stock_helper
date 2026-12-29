@@ -1996,6 +1996,217 @@ class Fix2HonestScoringAndAnalyticsTests(unittest.TestCase):
                 self.assertEqual(watch_small["score"]["total_score"], raw_bar["total_score"])
                 self.assertNotIn("alpha_blended", watch_small["score"])
 
+    def test_v3_alpha_online_gp_preservation_bar_recompute_control_gating_and_dd_stop(self):
+        """回归验证 Tier-0/Tier-1 量化核心修复：
+        1. 线上 cfo_to_or=None 但 ocf_per_share 非空时保留毛利率 sn_gp 权重（不退化为 50.0 死常数）；
+        2. blend_bar_score_with_alpha 传入 160d K 线时实时升级 micro_crowd 与 on_in_mom；
+        3. create_bot 默认拦截 3 套 research_control 负期望策略；
+        4. max_drawdown_stop_pct 组合回撤熔断器在回测与 open-v2 自动模拟舱间保持分精度一致。
+        """
+        import quant_auto
+
+        # 1) cfo_to_or=None 且 ocf_per_share 非空时，高毛利标的 fundamental 分显著高于低毛利同业
+        pool_items = []
+        for i in range(21):
+            ind = ("半导体", "医药制造", "电力设备")[i // 7]
+            pool_items.append({
+                "code": f"sh.601{i:03d}",
+                "name": f"样本{i}",
+                "industry": ind,
+                "price": 30.0,
+                "open": 29.8,
+                "prev_close": 29.7,
+                "high": 30.4,
+                "low": 29.5,
+                "pct_change": 1.0,
+                "turnover_rate": 2.0,
+                "volume_ratio": 1.0,
+                "pe_dynamic": 20.0,
+                "pb": 2.5,
+                "roe": 15.0,
+                "ocf_per_share": 1.5,
+                "cfo_to_or": None,
+                "gp_margin": 65.0 if i == 0 else (12.0 if i == 1 else 30.0 + (i % 5)),
+                "revenue_yoy": 10.0,
+                "net_profit_yoy": 10.0,
+                "is_st": False,
+                "tradable": True,
+                "trade_date": "2026-12-10",
+            })
+        scored_rows = quant_v2.score_pool_batch(pool_items, mode="trend")
+        by_code = {r["code"]: r for r in scored_rows}
+        self.assertGreater(
+            by_code["sh.601000"]["alpha_factors"]["fundamental"],
+            by_code["sh.601001"]["alpha_factors"]["fundamental"] + 8.0,
+        )
+
+        # 2) 初次快照未带 60d K 线（alpha_bars_used=False），随后 blend_bar_score_with_alpha 传入真实低换手低波 60d K 线，micro_crowd 实时重算升级
+        low_crowd_bars = [
+            {"date": f"2026-10-{(k % 28) + 1:02d}", "open": 28.0 + k * 0.03, "high": 28.1 + k * 0.03,
+             "low": 27.95 + k * 0.03, "close": 28.02 + k * 0.03, "turnover_rate": 0.35}
+            for k in range(65)
+        ]
+        high_crowd_bars = [
+            {"date": f"2026-10-{(k % 28) + 1:02d}", "open": 28.0 * (1.0 + ((-1) ** k) * 0.04),
+             "high": 29.5, "low": 26.5, "close": 28.0 * (1.0 + ((-1) ** (k + 1)) * 0.045), "turnover_rate": 12.0 + (k % 7) * 4.0}
+            for k in range(65)
+        ]
+        base_bar_sc = quant_v2.score_stock_with_bars(pool_items[2], low_crowd_bars, mode="trend")
+        b_low = quant_v2.blend_bar_score_with_alpha(base_bar_sc, by_code["sh.601002"], mode="trend", bars=low_crowd_bars)
+        b_high = quant_v2.blend_bar_score_with_alpha(base_bar_sc, by_code["sh.601002"], mode="trend", bars=high_crowd_bars)
+        self.assertTrue(b_low["alpha_bars_used"])
+        self.assertGreater(b_low["alpha_factors"]["micro_crowd"], b_high["alpha_factors"]["micro_crowd"] + 20.0)
+
+        # 3) create_bot 默认拒绝 3 套负期望研究对照策略
+        import test_quant_auto as _tqa
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dbp = Path(tmp) / "ctrl.sqlite3"
+            guanshi.initialize(dbp)
+            qfeed = _tqa.QuantFakeFeed()
+            with guanshi.connect(dbp) as db:
+                for ctrl_sid in ("short_reversal", "turtle_breakout", "rsrs_timing"):
+                    with self.assertRaisesRegex(ValueError, "研究对照策略"):
+                        quant_auto.create_bot(db, {"strategy_id": ctrl_sid, "initial_cash": 500_000.0}, feed=qfeed)
+
+                # 4) max_drawdown_stop_pct 参数归一化与回测可执行验证
+                p_clean = quant_auto.normalize_strategy_params("multifactor_core", {"max_drawdown_stop_pct": 15.0, "industry_cap_pct": 35.0})
+                self.assertEqual(p_clean["max_drawdown_stop_pct"], 15.0)
+                self.assertEqual(p_clean["industry_cap_pct"], 35.0)
+                p_default = quant_auto.normalize_strategy_params("multifactor_core", {})
+                self.assertNotIn("max_drawdown_stop_pct", p_default)
+                bt_dd = quant_auto.run_portfolio_backtest(
+                    db, "multifactor_core", params={"max_drawdown_stop_pct": 15.0, "industry_cap_pct": 35.0},
+                    initial_cash=500_000.0, feed=qfeed,
+                )
+                self.assertEqual(bt_dd["params"]["max_drawdown_stop_pct"], 15.0)
+
+    def test_stitched_research_live_stock_panel_full_universe_volume_lots_and_suspension(self):
+        """验证实盘策略舱全景拼接面板：>100 股零单股 HTTP 拉图风暴、股->手(100股)成交量单位一致、除权因果 QFQ 与停牌股无损保留。"""
+        import os
+        import sqlite3
+        import unittest.mock
+        import quant_auto
+        import market_feed
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acc_p = Path(tmp) / "account.sqlite3"
+            res_p = Path(tmp) / "research.sqlite3"
+            guanshi.initialize(acc_p)
+
+            # 构建 105 只成分股 + 基准 ETF 的迷你就绪研究库（volume 单位为「股」= 250,000 股 = 2,500 手）
+            rconn = sqlite3.connect(res_p)
+            rconn.executescript(
+                """
+                CREATE TABLE build_state(id INTEGER PRIMARY KEY, status TEXT, revision TEXT);
+                INSERT INTO build_state VALUES(1, 'ready', 'test-rev-105');
+                CREATE TABLE securities(code TEXT PRIMARY KEY, name TEXT);
+                CREATE TABLE bars(
+                    code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL,
+                    previous_close REAL, adjusted_close REAL, volume REAL, turnover REAL,
+                    pe_ttm REAL, pb REAL, tradable INTEGER, is_st INTEGER, back_adjust_factor REAL,
+                    PRIMARY KEY(code, date)
+                );
+                CREATE TABLE industries(code TEXT, effective_date TEXT, industry TEXT, PRIMARY KEY(code, effective_date));
+                """
+            )
+            days = [f"2026-11-{(i // 20) + 1:02d}" for i in range(45)]
+            from datetime import date, timedelta
+            d0 = date(2026, 9, 15)
+            days = [(d0 + timedelta(days=k)).isoformat() for k in range(65)]
+            codes = [f"sh.60{1000 + i:04d}" for i in range(105)]
+            rconn.execute("INSERT INTO securities VALUES(?, ?)", (quant_auto.BENCHMARK_CODE, "沪深300ETF"))
+            for d in days:
+                rconn.execute(
+                    "INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (quant_auto.BENCHMARK_CODE, d, 4.0, 4.05, 3.98, 4.02, 4.0, 4.02, 5_000_000.0, 1.2, None, None, 1, 0, 1.0),
+                )
+            for idx_c, c in enumerate(codes):
+                rconn.execute("INSERT INTO securities VALUES(?, ?)", (c, f"全池股{idx_c}"))
+                rconn.execute(
+                    "INSERT INTO industries VALUES(?, ?, ?)",
+                    (c, days[0], ("半导体", "银行", "电力设备")[idx_c % 3]),
+                )
+                for j, d in enumerate(days):
+                    px = 20.0 + (idx_c % 10) * 0.5 + j * 0.05
+                    rconn.execute(
+                        "INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (c, d, px - 0.1, px + 0.2, px - 0.2, px, px - 0.05, px * 2.0, 250_000.0, 1.5, 15.0, 2.0, 1, 0, 2.0),
+                    )
+            rconn.commit()
+            rconn.close()
+
+            live_day = (d0 + timedelta(days=66)).isoformat()
+
+            class _CountingStitchFeed:
+                def __init__(self):
+                    self.chart_calls = []
+
+                def _now(self):
+                    from datetime import datetime
+                    return datetime.fromisoformat(f"{live_day}T15:05:00+08:00")
+
+                def pool_snapshot(self, pool):
+                    rows = []
+                    for idx_c, c in enumerate(codes):
+                        last_cl = 20.0 + (idx_c % 10) * 0.5 + 64 * 0.05
+                        if idx_c == 0:
+                            # 第 0 只今日 10 送 10 除权（prev_close 减半）
+                            pc = round(last_cl / 2.0, 2)
+                            px = round(pc * 1.02, 2)
+                            rows.append({
+                                "code": c, "name": f"全池股{idx_c}", "trade_date": live_day,
+                                "prev_close": pc, "open": pc, "high": px, "low": pc, "price": px,
+                                "volume_lots": 2600.0, "turnover_rate": 1.6, "pe_dynamic": 15.0, "pb": 2.0,
+                                "tradable": True, "is_st": False,
+                            })
+                        elif idx_c == 1:
+                            # 第 1 只今日停牌，且快照 trade_date 停留在昨日
+                            rows.append({
+                                "code": c, "name": f"全池股{idx_c}", "trade_date": days[-1],
+                                "prev_close": last_cl, "open": None, "high": None, "low": None, "price": last_cl,
+                                "volume_lots": 0.0, "turnover_rate": 0.0, "pe_dynamic": 15.0, "pb": 2.0,
+                                "tradable": False, "is_st": False,
+                            })
+                        else:
+                            px = round(last_cl * 1.01, 2)
+                            rows.append({
+                                "code": c, "name": f"全池股{idx_c}", "trade_date": live_day,
+                                "prev_close": last_cl, "open": last_cl, "high": px, "low": last_cl, "price": px,
+                                "volume_lots": 2500.0, "turnover_rate": 1.5, "pe_dynamic": 15.0, "pb": 2.0,
+                                "tradable": True, "is_st": False,
+                            })
+                    return market_feed.PoolSnapshot(rows, expected=105, sample=False)
+
+                def stock_chart(self, code, period="day", limit=180):
+                    self.chart_calls.append(code)
+                    if code != quant_auto.BENCHMARK_CODE:
+                        raise AssertionError(f"已覆盖成分股 {code} 不应触发单股 HTTP stock_chart")
+                    bars = [
+                        {"date": d, "open": 4.0, "high": 4.05, "low": 3.98, "close": 4.02, "volume": 50_000.0, "tradable": True}
+                        for d in (*days, live_day)
+                    ]
+                    return {"code": code, "bars": bars, "adjusted": True}
+
+            cfeed = _CountingStitchFeed()
+            with unittest.mock.patch.dict(os.environ, {"GUANSHI_RESEARCH_DB": str(res_p)}):
+                with guanshi.connect(acc_p) as db:
+                    panel = quant_auto._load_stitched_research_live_stock_panel(db, cfeed, "hs300")
+                    self.assertIsNotNone(panel)
+                    # 105 只成分股全部在面板内（彻底告别 max_stocks=36 截断），且 HTTP 图表仅拉取基准 1 次！
+                    self.assertEqual(cfeed.chart_calls, [quant_auto.BENCHMARK_CODE])
+                    self.assertEqual(len([s for s in panel.series.values() if not s.is_etf]), 105)
+                    # 除权股因果 QFQ 连续：T-1 adj_close 折算等于今日 prev_close，无 -50% 伪暴跌
+                    s0 = panel.series[codes[0]]
+                    self.assertAlmostEqual(s0.adj_close[-2], s0.prev_close[-1], places=4)
+                    # 成交量单位统一为「手」（250,000 股 -> 2,500 手），与今日 2,600 手同量纲
+                    self.assertAlmostEqual(s0.volume[-2], 2500.0, places=3)
+                    self.assertAlmostEqual(s0.volume[-1], 2600.0, places=3)
+                    # 停牌股（trade_date=T-1, tradable=False）未触发 HTTP 拉图且今日 tradable=False
+                    s1 = panel.series[codes[1]]
+                    self.assertFalse(s1.tradable[-1])
+                    self.assertEqual(s1.industry[-1], "银行")
+
 
 if __name__ == "__main__":
     unittest.main()

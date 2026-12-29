@@ -2308,6 +2308,257 @@ def _load_live_stock_panel(
     return _live_panel(cache_key, build)
 
 
+def _load_stitched_research_live_stock_panel(
+    db,
+    feed: market_feed.MarketFeed,
+    pool: str,
+    *,
+    extra_codes: list[str] | None = None,
+    limit: int = LIVE_STOCK_CHART_LIMIT,
+) -> _MarketPanel | None:
+    """优先使用本地/PG research.bars (<=T-1) + 单次实时 pool_snapshot (T) 零风暴拼接全成分股面板，消除实盘舱 max_stocks=36 截断；
+    若无就绪研究库、为合成小样本夹具或研究库滞后超过 12 自然日，返回 None 回退原有实时图表路径。"""
+    if pool not in ("hs300", "zz500", "csi800"):
+        return None
+    res_panel = _load_research_panel(db, pool)
+    if res_panel is None or not res_panel.dates:
+        return None
+    t_res_end = len(res_panel.dates) - 1
+    res_end_day = res_panel.dates[t_res_end]
+    active_res_cnt = sum(
+        1 for s in res_panel.series.values() if not s.is_etf and s.in_universe[t_res_end]
+    )
+    if active_res_cnt < 100:
+        return None
+    today_str = _now_iso(feed)[:10]
+    gap_days = (date.fromisoformat(today_str) - date.fromisoformat(res_end_day)).days
+    if not (-1 <= gap_days <= 12):
+        return None
+
+    extra_sorted = tuple(sorted(set(extra_codes or ())))
+    cache_key = f"live_pool:{_feed_cache_token(feed)}:{pool}:res_full:{res_panel.revision}:{limit}:{extra_sorted}"
+
+    def build(futs):
+        pool_items = feed.pool_snapshot(pool)
+        expected = getattr(pool_items, "expected", None)
+        is_sample = bool(getattr(pool_items, "sample", False))
+        if expected is not None and not is_sample and len(pool_items) != expected:
+            raise market_feed.MarketDataError(f"股票池 {pool} 报价仅有 {len(pool_items)}/{expected} 只，暂停排名")
+        if is_sample and expected is not None and len(pool_items) < max(1, int(expected * 0.8)):
+            raise market_feed.MarketDataError(f"股票池 {pool} 抽样报价仅有 {len(pool_items)}/{expected} 只，暂停排名")
+
+        selected: dict[str, dict] = {}
+        for it in pool_items:
+            if it.get("code") and not it.get("is_st") and workbench_v2._usable_quote(it, allow_stale=True):
+                selected[str(it["code"])] = it
+        for code in extra_sorted:
+            if code not in selected:
+                found = next((x for x in pool_items if x.get("code") == code), None)
+                raw_meta = found if found is not None else feed.batch_quotes([code]).get(code)
+                if raw_meta is not None:
+                    if workbench_v2._usable_quote(raw_meta, allow_stale=True):
+                        selected[code] = raw_meta
+                    else:
+                        selected[code] = {"code": code, "name": raw_meta.get("name") or code, "corrupt_quote": True}
+
+        def _fetch_chart(code: str) -> tuple[str, list[dict] | None]:
+            try:
+                ch = feed.stock_chart(code, period="day", limit=limit)
+                bars = ch.get("bars") if isinstance(ch, dict) else None
+                if isinstance(bars, list) and ch.get("adjusted") is True:
+                    bars = [dict(bar, adjusted=True) for bar in bars]
+                return code, bars if isinstance(bars, list) and bars else None
+            except market_feed.MarketDataError:
+                return code, None
+
+        _, bench_bars = _fetch_chart(BENCHMARK_CODE)
+        if not bench_bars:
+            raise market_feed.MarketDataError(f"基准 {BENCHMARK_CODE} 历史日K未齐备，暂停排名和回测")
+        live_end_day = str(bench_bars[-1]["date"])
+        fetched_day = _now_iso(feed)[:10]
+
+        charts: dict[str, tuple[str, list[dict], dict]] = {
+            BENCHMARK_CODE: (
+                str(selected.get(BENCHMARK_CODE, {}).get("name") or CORE_ETF_NAMES.get(BENCHMARK_CODE, BENCHMARK_CODE)),
+                bench_bars,
+                {**selected.get(BENCHMARK_CODE, {}), "_fetched_day": fetched_day},
+            )
+        }
+        need_http_codes: list[str] = []
+        w_start = max(0, len(res_panel.dates) - limit)
+
+        for code, meta in selected.items():
+            if code == BENCHMARK_CODE:
+                continue
+            s_res = res_panel.series.get(code)
+            if s_res is None:
+                need_http_codes.append(code)
+                continue
+            last_i = t_res_end
+            while last_i >= w_start and (
+                res_panel.dates[last_i] > live_end_day
+                or not s_res.close[last_i]
+                or not s_res.adj_close[last_i]
+                or s_res.close[last_i] <= 0
+                or s_res.adj_close[last_i] <= 0
+            ):
+                last_i -= 1
+            if last_i < w_start or (last_i - w_start) < 30:
+                need_http_codes.append(code)
+                continue
+
+            need_append_live = live_end_day > res_panel.dates[last_i]
+            vol_meta = _clean_finite(meta.get("volume_lots"))
+            is_suspended_live = (
+                meta.get("tradable") is False
+                or (vol_meta is not None and vol_meta == 0.0 and not meta.get("volume_unknown"))
+            )
+            if need_append_live and (
+                meta.get("corrupt_quote")
+                or (str(meta.get("trade_date") or "") != live_end_day and not is_suspended_live)
+            ):
+                need_http_codes.append(code)
+                continue
+
+            raw_end_cl = float(s_res.close[last_i])
+            adj_end_cl = float(s_res.adj_close[last_i])
+            pc_live = _clean_finite(meta.get("prev_close")) if need_append_live else None
+            if need_append_live and pc_live is not None and pc_live > 0.0 and not is_suspended_live:
+                k_qfq = pc_live / adj_end_cl
+            else:
+                k_qfq = raw_end_cl / adj_end_cl
+
+            res_ind = s_res.industry
+            res_ind_eff = s_res.ind_eff_date
+            res_f_pub = s_res.fin_pub_date
+            res_f_stat = s_res.fin_stat_date
+            res_pyoy = s_res.profit_yoy
+            res_ryoy = s_res.revenue_yoy
+            res_cfo = s_res.cfo_to_or
+            res_debt = s_res.debt_ratio
+
+            stitched_bars: list[dict] = []
+            for idx_b in range(w_start, last_i + 1):
+                ac = s_res.adj_close[idx_b]
+                ao = s_res.adj_open[idx_b]
+                ah = s_res.adj_high[idx_b]
+                al = s_res.adj_low[idx_b]
+                if ac is None or ao is None or ah is None or al is None or ac <= 0:
+                    continue
+                bar_row: dict = {
+                    "date": res_panel.dates[idx_b],
+                    "open": float(ao) * k_qfq,
+                    "high": float(ah) * k_qfq,
+                    "low": float(al) * k_qfq,
+                    "close": float(ac) * k_qfq,
+                    # research.bars.volume 单位为「股」，实时快照 volume_lots / K线接口 / _close_updates 单位均为「手(100股)」。
+                    "volume": float(s_res.volume[idx_b] or 0.0) / 100.0,
+                    "turnover_rate": s_res.turnover[idx_b],
+                    "pe_ttm": s_res.pe[idx_b],
+                    "pb": s_res.pb[idx_b],
+                    "is_st": bool(s_res.is_st[idx_b]),
+                    "tradable": bool(s_res.tradable[idx_b]),
+                    "adjusted": True,
+                }
+                if res_ind is not None and res_ind[idx_b]:
+                    bar_row["industry"] = res_ind[idx_b]
+                    if res_ind_eff is not None and res_ind_eff[idx_b]:
+                        bar_row["industry_effective_date"] = res_ind_eff[idx_b]
+                if res_f_pub is not None and res_f_pub[idx_b] and res_f_stat is not None and res_f_stat[idx_b]:
+                    bar_row["financial_pub_date"] = res_f_pub[idx_b]
+                    bar_row["fin_stat_date"] = res_f_stat[idx_b]
+                    bar_row["profit_yoy"] = res_pyoy[idx_b] if res_pyoy is not None else None
+                    bar_row["revenue_yoy"] = res_ryoy[idx_b] if res_ryoy is not None else None
+                    bar_row["cfo_to_or"] = res_cfo[idx_b] if res_cfo is not None else None
+                    bar_row["debt_ratio"] = res_debt[idx_b] if res_debt is not None else None
+                    bar_row["roe"] = s_res.roe[idx_b]
+                stitched_bars.append(bar_row)
+
+            if need_append_live:
+                op_l = _clean_finite(meta.get("open"))
+                hi_l = _clean_finite(meta.get("high"))
+                lo_l = _clean_finite(meta.get("low"))
+                px_l = _clean_finite(meta.get("price"))
+                vol_l = vol_meta
+                turn_l = _clean_finite(meta.get("turnover_rate"))
+                trad_l = (not is_suspended_live) and bool(meta.get("tradable", True)) and (vol_l is not None and vol_l > 0.0)
+                carry_pit: dict = {}
+                if res_ind is not None and res_ind[last_i]:
+                    carry_pit["industry"] = res_ind[last_i]
+                    if res_ind_eff is not None and res_ind_eff[last_i]:
+                        carry_pit["industry_effective_date"] = res_ind_eff[last_i]
+                if res_f_pub is not None and res_f_pub[last_i] and res_f_stat is not None and res_f_stat[last_i]:
+                    carry_pit["financial_pub_date"] = res_f_pub[last_i]
+                    carry_pit["fin_stat_date"] = res_f_stat[last_i]
+                    carry_pit["profit_yoy"] = res_pyoy[last_i] if res_pyoy is not None else None
+                    carry_pit["revenue_yoy"] = res_ryoy[last_i] if res_ryoy is not None else None
+                    carry_pit["cfo_to_or"] = res_cfo[last_i] if res_cfo is not None else None
+                    carry_pit["debt_ratio"] = res_debt[last_i] if res_debt is not None else None
+                    carry_pit["roe"] = s_res.roe[last_i]
+                if trad_l and op_l and hi_l and lo_l and px_l and min(op_l, hi_l, lo_l, px_l) > 0:
+                    stitched_bars.append({
+                        **carry_pit,
+                        "date": live_end_day,
+                        "open": op_l,
+                        "high": max(hi_l, op_l, px_l),
+                        "low": min(lo_l, op_l, px_l),
+                        "close": px_l,
+                        "previous_close": pc_live,
+                        "volume": vol_l,
+                        "turnover_rate": turn_l,
+                        "pe_ttm": _clean_finite(meta.get("pe_dynamic")),
+                        "pb": _clean_finite(meta.get("pb")),
+                        "tradable": True,
+                        "price_basis": "raw",
+                    })
+                else:
+                    ref_px = px_l if (px_l and px_l > 0 and not is_suspended_live) else (
+                        pc_live if (pc_live and pc_live > 0) else raw_end_cl
+                    )
+                    stitched_bars.append({
+                        **carry_pit,
+                        "date": live_end_day,
+                        "open": ref_px,
+                        "high": ref_px,
+                        "low": ref_px,
+                        "close": ref_px,
+                        "previous_close": pc_live or raw_end_cl,
+                        "volume": 0.0,
+                        "turnover_rate": 0.0,
+                        "pe_ttm": _clean_finite(meta.get("pe_dynamic")),
+                        "pb": _clean_finite(meta.get("pb")),
+                        "tradable": False,
+                        "price_basis": "raw",
+                    })
+
+            name = str(meta.get("name") or s_res.name or code)
+            charts[code] = (name, stitched_bars, {**meta, "_fetched_day": fetched_day})
+
+        if need_http_codes:
+            # 防护阈：若新调入缺档股异常超过 24 只，放弃拼接回退有界实时面板，绝不在云机房 IP 触发百股并发拉图风暴。
+            if len(need_http_codes) > 24:
+                raise market_feed.MarketDataError("研究库与当前指数成分差异过大，回退实时活跃面板")
+            futs.extend(_QUANT_EXEC.submit(_fetch_chart, c) for c in need_http_codes)
+            for fut in futs:
+                code, bars = fut.result()
+                if not bars:
+                    continue
+                meta = selected.get(code, {})
+                name = str(meta.get("name") or CORE_ETF_NAMES.get(code, code))
+                charts[code] = (name, bars, {**meta, "_fetched_day": fetched_day})
+
+        missing = set(selected).union(extra_sorted).difference(charts)
+        if missing or not any(c != BENCHMARK_CODE for c in charts):
+            raise market_feed.MarketDataError(f"股票池 {pool} 历史日K未齐备（缺失 {len(missing)} 只），暂停排名")
+
+        return _build_panel_from_charts(charts, bench_code=BENCHMARK_CODE, data_source=f"live_pool:{pool}")
+
+    try:
+        return _live_panel(cache_key, build)
+    except market_feed.MarketDataError:
+        return None
+
+
 def _core_prices_complete(panel: _MarketPanel, t: int) -> bool:
     for code in CORE_ETF_NAMES:
         s = panel.series.get(code)
@@ -2421,6 +2672,9 @@ def normalize_strategy_params(strategy_id: str, raw_params: dict | None = None) 
         "industry_cap_pct": 100.0 if spec["asset_class"] == "etf" else _float_param("industry_cap_pct", 15.0, 100.0, fallback=100.0),
         "financial_filter": False if spec["asset_class"] == "etf" else src.get("financial_filter", defaults.get("financial_filter", False)),
     }
+    if spec["asset_class"] != "etf" and "max_drawdown_stop_pct" in src and src["max_drawdown_stop_pct"] not in (None, 0, 0.0):
+        dd_stop = _float_param("max_drawdown_stop_pct", 5.0, 40.0)
+        clean["max_drawdown_stop_pct"] = dd_stop
     if strategy_id == "rsrs_timing":
         clean["buy_threshold"] = _float_param("buy_threshold", 0.2, 1.5)
         clean["sell_threshold"] = _float_param("sell_threshold", -1.5, -0.2)
@@ -4306,12 +4560,17 @@ def run_portfolio_backtest(
                     available = _study.entries(available, t, equity, max_pos, single_cap)
                 picks = available[:open_slots]
                 weight_sum = sum(it["weight_hint"] for it in picks) or 1.0
-                # adaptive_alpha 按波动率倒数配权，并乘以大盘三级控仓系数；其余截面策略恒为 1.0。
+                # adaptive_alpha 按波动率倒数配权，并乘以大盘三级控仓系数；开启账户回撤熔断时超阈值自动降半仓保护本金。
                 exposure_scale = (
                     _regime_exposure_scale(panel, t, strategy_id, clean_params)
                     if strategy_id == "adaptive_alpha"
                     else 1.0
                 )
+                dd_stop_pct = float(clean_params.get("max_drawdown_stop_pct", 0.0) or 0.0)
+                dd_braked = False
+                if dd_stop_pct > 0.0 and peak_eq > 0.0 and ((peak_eq - equity) / peak_eq * 100.0) >= dd_stop_pct:
+                    exposure_scale *= 0.5
+                    dd_braked = True
                 kept_ind_w = {}
                 if industry_cap < 0.9999 and equity > 0.0:
                     for kc in kept_codes:
@@ -4335,6 +4594,8 @@ def run_portfolio_backtest(
                     if weight <= 1e-9:
                         continue
                     why_base = f"排名第 {rank_pos[item['code']]} · {item['reason']}"
+                    if dd_braked:
+                        why_base += " · 组合回撤半仓刹车"
                     queue_buy(item["code"], weight, f"{why_base} · 行业限额控仓" if was_clipped else why_base, item.get("atr"))
 
     # 计算综合绩效指标
@@ -5698,7 +5959,15 @@ def _live_signals_for_bot(
                 limit = 640
                 panel = _load_etf_panel(feed, limit=limit)
         else:
-            panel = _load_live_stock_panel(feed, pool, extra_codes=held_codes, max_stocks=36, limit=limit)
+            stitched = _load_stitched_research_live_stock_panel(
+                db, feed, pool, extra_codes=held_codes, limit=limit
+            )
+            if stitched is not None:
+                panel = stitched
+                if pit_panel is None:
+                    pit_panel = _load_research_panel(db, pool)
+            else:
+                panel = _load_live_stock_panel(feed, pool, extra_codes=held_codes, max_stocks=36, limit=limit)
         # 盘后先核验全截面再评分，避免丢掉新补回的交易日和晚到行情。
         if etf or _now_iso(feed) >= panel.dates[-1] + " 15:00:00":
             need_quotes = list(dict.fromkeys([panel.bench_code, *held_codes, *panel.series, *(verified_actions or {})]))
@@ -6223,6 +6492,8 @@ def create_bot(
     if strategy_id not in STRATEGY_BY_ID:
         raise ValueError(f"未知的量化策略：{strategy_id}")
     spec = STRATEGY_BY_ID[strategy_id]
+    if spec.get("shelf_tier") == "research_control" and payload.get("allow_research_control") is not True:
+        raise ValueError(f"「{spec['name']}」在历史实证中属于高磨损负期望研究对照策略，仅供历史回测对比，已拦截创建自动模拟舱")
 
     existing_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
     if existing_cnt >= MAX_BOTS_PER_USER:
@@ -6287,8 +6558,8 @@ def launch_staggered_bots(db, payload: dict, *, feed: market_feed.MarketFeed | N
     spec = STRATEGY_BY_ID[strategy_id]
     if spec["asset_class"] != "stock":
         raise ValueError("错峰 3 子舱仅支持股票定期调仓策略，不支持 ETF 策略")
-    if strategy_id in ("turtle_breakout", "short_reversal"):
-        raise ValueError("错峰 3 子舱仅支持定期调仓股票策略，不支持逐日信号触发型策略")
+    if spec.get("shelf_tier") == "research_control" or strategy_id in ("turtle_breakout", "short_reversal"):
+        raise ValueError("错峰 3 子舱仅支持正期望定期调仓主力策略，不支持研究对照或逐日信号策略")
 
     clean_params = normalize_strategy_params(strategy_id, payload.get("params"))
     rebal_days = int(clean_params["rebalance_days"])
@@ -6586,12 +6857,18 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
         candidates = [it for it in ranked if it['code'] not in positions] if etf else [it for it in ranked if it['code'] not in positions][:slots]
         weights = ranked if etf else candidates
         total = sum(it['weight_hint'] for it in weights)
-        # adaptive_alpha 与回测同口径：波动率倒数配权后乘以大盘三级控仓系数。
+        # adaptive_alpha 与回测同口径：波动率倒数配权后乘以大盘三级控仓系数；开启账户回撤熔断时超阈值自动降半仓。
         exposure_scale = (
             _regime_exposure_scale(panel, t_latest, strategy_id, params)
             if strategy_id == 'adaptive_alpha'
             else 1.0
         )
+        dd_stop_pct = float(params.get('max_drawdown_stop_pct', 0.0) or 0.0)
+        cur_peak = max(float(bot['peak_equity']), equity)
+        dd_braked = False
+        if not etf and dd_stop_pct > 0.0 and cur_peak > 0.0 and ((cur_peak - equity) / cur_peak * 100.0) >= dd_stop_pct:
+            exposure_scale *= 0.5
+            dd_braked = True
         industry_cap = 1.0 if etf else float(params.get('industry_cap_pct', 100.0)) / 100.0
 
         def _live_industry_of(c: str) -> str | None:
@@ -6620,7 +6897,7 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
         for item in weights:
             code = item['code']
             weight = (item['weight_hint'] / total) * (1.0 if etf else slots / max_pos) * exposure_scale
-            side, why = 'buy', item['reason']
+            side, why = 'buy', (f"{item['reason']} · 组合回撤半仓刹车" if dd_braked else item['reason'])
             if etf and code == SAFE_HAVEN_ETF and code in positions:
                 direction = _safe_haven_rebal_dir(equity, weight, positions[code]['quantity'] * quotes[code]['price'])
                 if direction == 0:

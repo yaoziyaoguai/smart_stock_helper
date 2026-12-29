@@ -3702,7 +3702,7 @@ class QuantAutoTests(unittest.TestCase):
                 feed.quotes[code].update(high=None, quote_at=feed.trade_date + " 15:00:00")
                 with mock.patch.object(quant_auto, "_record_close", wraps=quant_auto._record_close) as record:
                     with self.assertRaisesRegex(market_feed.MarketDataError, code + " 缺少完整同日日K"):
-                        quant_auto.create_bot(self.db, {"strategy_id": strategy}, feed=feed)
+                        quant_auto.create_bot(self.db, {"strategy_id": strategy, "allow_research_control": True}, feed=feed)
                 record.assert_called_once()
                 day, _, _, _, _, bench, panel = record.call_args.args[3]
                 self.assertEqual(day, feed.trade_date)
