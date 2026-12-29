@@ -2,6 +2,23 @@
 
 面向个人投资者的 A 股投研工作台。盘后先核对市场、持仓和自选，再记下一交易日的观察条件。手动模拟、自动策略与券商交割凭证分账保存。
 
+## 业界对标 Tier-0 / Tier-1 核心短板闭环：V3 在线选股恢复、免费财报自愈管线、券商原表直导与全景实盘策略舱 · 2026-12-29
+
+- **Tier-0A · V3 截面 Alpha 在线预测力 100% 恢复、研究对照策略禁建舱与副驾边界加固（`quant_v2.py` / `screener.py` / `today_brief.py` / `workbench_v2.py` / `quant_auto.py` / `live.js`）**：
+  - 修复 `score_cross_section_alpha` 在东财实时快照有 `ocf_per_share` 但缺 `cfo_to_or` 时将 `0.15` 毛利率权重退化为死常数 `50.0` 的四分支公式缺陷；`workbench_v2._scored_pool` 零网络拼接内存缓存的 `research.bars` 近 65 日因果前复权尾窗 + 当日快照传入 `score_pool_batch(..., bars_by_code=...)`，并在 `blend_bar_score_with_alpha` 支持按截面经验分位环 `_ALPHA_CS_RING` 用真实日 K 重算 `micro_crowd` 与 `on_in_mom`，四页（`#brief` / `#screener` / `#watch` / `#review`）分值 100% 一致；18 期非重叠 20 日样本外实测确认在线 `alpha_score` Rank IC 由 **`+0.0304` 恢复至 `+0.0877`**（`+0.0573`），在线 `total_score` Rank IC 由 **`+0.0320` 升至 `+0.0745`**。
+  - `quant_auto.create_bot` 与 `launch_staggered_bots` 服务端硬拦截 3 套已证伪负期望的 `research_control` 策略（`short_reversal` / `turtle_breakout` / `rsrs_timing`），前端 `#q-research-shelf` 标明「仅供对照 · 禁建舱」并禁用回测弹窗启动按钮。
+  - 收窄 `workbench_v2._PRIVATE_CHAT` 正则误杀，放行「券商板块」「25 元」「200 股」「50 万本金仓位」及长英文词等公共投研提问，纯个人持仓诊断自动分流零 Token 本地规则引擎且严守 `test_copilot_boundary` 隐私红线。
+- **Tier-0B · 纯免费数据源管线自愈、多租户日终 `O(1)` 提外层与运维健康探针（`provider_baostock.py` / `Dockerfile` / `research_history.py` / `market_feed.py` / `workbench_v2.py` / `live_http.py`）**：
+  - `provider_baostock.py` 接入 `GUANSHI_STATE_DIR`（容器持久化至 `/data/.guanshi`）跨发版保留冷却锁，并为长会话 `10001001` 未登录错误增加单次节流自动重登重试；`research_history.enrich_research` 按 `(prev_through_date, code)` 轮转补最旧缺口。
+  - `market_feed.py` 新增 `set_research_fallback_target` 与 `_load_research_pit_snapshot`，在东财 `datacenter-web` 限流或中证 `.xls` 失败时无缝降级至本地/PG `research.financials` / `industries` / `members` PIT 快照并同报告期回填 `cfo_to_or`。
+  - `workbench_v2._precompute_shared_eod_snapshot` 将多租户日终 `hs300` 60 股深评提到租户循环外共享（500 租户由 `30,000` 次降为 `60` 次）；`live_http.py` 补齐 `09:32` 晨间开盘同步、放宽 `15:05/15:10` 重试窗至 `23:30`、新增 `20:45` 每日免费东财季报增量补齐，并提供管理员专属 `GET /api/admin/ops-health`。
+- **Tier-1A · 主流券商 `.xls/.xlsx/CSV` 免改表直导、`#brief` 实盘持仓只读体检与 `#periodic` 纪律对照（`personal_statements.py` / `personal_records.py` / `personal.js` / `today_brief.py` / `today_brief.js` / `periodic.js`）**：
+  - `personal_statements.py` 原生支持 `.xlsx`（防 XXE / 4MB 解压炸弹）、BIFF8 `.xls`、HTML 表格伪 `.xls` 与 CSV/TSV，前 15 行自动寻表头、跳过底部合计、解包 `="000001"` 前导零并自动忽略逆回购/现金理财归集流水；保留默认按分恒等校验并提供显式勾选/一键重试兼容券商分批成交四舍五入均价。
+  - `#brief` 新增 `_inspect_personal_holdings_readonly` 严格只读扫描实盘记账持仓破止损、深回撤、急跌与事件排雷并输出真实 `coverage_scope`；`#periodic` 新增 `[data-discipline-summary]` 计划内已平仓净盈亏 vs 无计划临时起意交易对照卡。
+- **Tier-1B · 实盘策略舱全成分股零风暴拼接面板与组合回撤断路器（`quant_auto.py` / `live.js`）**：
+  - `_load_stitched_research_live_stock_panel` 拼接 `research.bars (<=T-1)`（因果 QFQ 折算 + 股→手成交量量纲统一）与单次 `pool_snapshot (T)`（含停牌股无损保留），仅对基准与 `<24` 只新进缺档股按需拉图，彻底消除实盘自动舱 `max_stocks=36` 流动性截断。
+  - `run_portfolio_backtest` 与 `open-v2` 实盘信号引擎同步支持可选 `max_drawdown_stop_pct`（组合回撤触线自动减半目标仓位，零改动 7 个冻结文件），回测弹窗提供单行业上限 `35%` 与组合回撤保护 `15%` 显式风控控件。
+
 ## 全链路小白真机体验打磨与 AI 无感本地降级闭环 · 2026-12-29
 
 - **AI 额度无感收口与 18 类小白多概念白话问答（`live_http.py` / `workbench_v2.py` / `live.js` / `today_brief.py`）**：
