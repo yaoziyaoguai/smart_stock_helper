@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 from queue import SimpleQueue
 import re
 import socket
@@ -1705,6 +1706,102 @@ _DEFAULT_IFZQ_COOLDOWN_UNTIL: float = 0.0
 _SHARED_CONS_CACHE = _TTLCache()
 _SHARED_FUNDA_CACHE = _TTLCache()
 _SHARED_RET_CACHE = _TTLCache()
+_RESEARCH_FALLBACK_LOCK = threading.Lock()
+_RESEARCH_FALLBACK_TARGET: object = None
+_RESEARCH_PIT_CACHE: dict[tuple[str, str], tuple[dict[str, dict], dict[str, tuple[str, ...]]]] = {}
+
+
+def set_research_fallback_target(db_or_research_target: object) -> None:
+    """注册生产/本机研究库路径或 DSN，供东财数据中心或中证列表限流时提供无前视 PIT 基本面与成分股容灾。"""
+    global _RESEARCH_FALLBACK_TARGET
+    with _RESEARCH_FALLBACK_LOCK:
+        _RESEARCH_FALLBACK_TARGET = db_or_research_target
+
+
+def _load_research_pit_snapshot(as_of_day: str, target_override: object = None) -> tuple[dict[str, dict], dict[str, tuple[str, ...]]]:
+    import db_backend
+    import live_research
+    import research_history
+
+    with _RESEARCH_FALLBACK_LOCK:
+        raw_target = target_override if target_override is not None else _RESEARCH_FALLBACK_TARGET
+    if raw_target is None:
+        return {}, {}
+    res_target = (
+        raw_target
+        if db_backend.is_postgres_target(raw_target)
+        else (Path(raw_target) if str(raw_target).endswith("research.sqlite3") else Path(str(raw_target)).with_name("research.sqlite3"))
+    )
+    try:
+        if not live_research.has_research_store(res_target):
+            return {}, {}
+        info = live_research.status(res_target)
+    except (*db_backend.OperationalError, OSError, ValueError):
+        return {}, {}
+    if info.get("status") != "ready" or not info.get("revision"):
+        return {}, {}
+    ckey = (f"{res_target}:{info['revision']}", as_of_day)
+    with _RESEARCH_FALLBACK_LOCK:
+        hit = _RESEARCH_PIT_CACHE.get(ckey)
+        if hit is not None:
+            return hit
+    funda_map: dict[str, dict] = {}
+    cons_map: dict[str, tuple[str, ...]] = {}
+    try:
+        with closing(research_history.open_research(res_target)) as rdb:
+            ind_by_code: dict[str, str] = {}
+            if db_backend.has_table(rdb, "industries"):
+                for code, eff_d, ind in rdb.execute(
+                    "SELECT code, effective_date, industry FROM industries WHERE effective_date <= ? ORDER BY code, effective_date ASC",
+                    (as_of_day,),
+                ).fetchall():
+                    if ind:
+                        ind_by_code[str(code)] = str(ind).strip()
+            if db_backend.has_table(rdb, "financials"):
+                for row in rdb.execute(
+                    """SELECT code, stat_date, pub_date, roe_ytd_pct, gp_margin_pct, ocf_per_share,
+                              cfo_to_or_pct, revenue_yoy_pct, net_profit_yoy_pct
+                       FROM financials
+                       WHERE pub_date <= ? AND pub_date >= stat_date
+                       ORDER BY code ASC, stat_date ASC, pub_date ASC""",
+                    (as_of_day,),
+                ).fetchall():
+                    c = str(row[0])
+                    funda_map[c] = {
+                        "industry": ind_by_code.get(c),
+                        "fin_stat_date": str(row[1]),
+                        "fin_pub_date": str(row[2]),
+                        "roe": float(row[3]) if row[3] is not None else None,
+                        "gross_margin": float(row[4]) if row[4] is not None else None,
+                        "gp_margin": float(row[4]) if row[4] is not None else None,
+                        "ocf_per_share": float(row[5]) if row[5] is not None else None,
+                        "cfo_to_or": float(row[6]) if row[6] is not None else None,
+                        "revenue_yoy": float(row[7]) if row[7] is not None else None,
+                        "net_profit_yoy": float(row[8]) if row[8] is not None else None,
+                        "funda_source": "research_pit_fallback",
+                    }
+            for c, ind_v in ind_by_code.items():
+                if c not in funda_map:
+                    funda_map[c] = {"industry": ind_v, "funda_source": "research_pit_fallback"}
+            w_row = rdb.execute("SELECT stamp FROM weeks WHERE anchor <= ? ORDER BY week DESC LIMIT 1", (as_of_day,)).fetchone()
+            if w_row is not None:
+                m_codes = tuple(str(r[0]) for r in rdb.execute("SELECT code FROM members WHERE stamp = ? ORDER BY code", (w_row[0],)).fetchall())
+                if m_codes:
+                    cons_map["000300"] = m_codes
+            if db_backend.has_table(rdb, "zz500_weeks") and db_backend.has_table(rdb, "zz500_members"):
+                zw_row = rdb.execute("SELECT stamp FROM zz500_weeks WHERE anchor <= ? ORDER BY week DESC LIMIT 1", (as_of_day,)).fetchone()
+                if zw_row is not None:
+                    zm_codes = tuple(str(r[0]) for r in rdb.execute("SELECT code FROM zz500_members WHERE stamp = ? ORDER BY code", (zw_row[0],)).fetchall())
+                    if zm_codes:
+                        cons_map["000905"] = zm_codes
+    except (*db_backend.OperationalError, OSError, ValueError):
+        return {}, {}
+    entry = (funda_map, cons_map)
+    with _RESEARCH_FALLBACK_LOCK:
+        if len(_RESEARCH_PIT_CACHE) >= 6 and ckey not in _RESEARCH_PIT_CACHE:
+            _RESEARCH_PIT_CACHE.clear()
+        _RESEARCH_PIT_CACHE[ckey] = entry
+    return entry
 
 _FUNDA_FIELDS = ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "fin_stat_date", "fin_pub_date")
 _FUNDA_EXTRA_FIELDS = ("gp_margin", "ocf_per_share", "cfo_to_or")
@@ -1761,8 +1858,10 @@ class MarketFeed:
         time_fn=time.monotonic,
         em_cooldown_seconds: float = EM_COOLDOWN_SECONDS,
         enable_datacenter_funda: bool | None = None,
+        research_fallback_target: object = None,
     ):
         self._uses_default_http = http_get is None and type(self) is MarketFeed
+        self._research_fallback_target = research_fallback_target
         self._http_get = http_get if http_get is not None else _default_http_get
         self._clock = clock
         self._time = time_fn
@@ -2470,10 +2569,21 @@ class MarketFeed:
             f"&filter={quote(filter_expr, safe='()=')}"
             f"&pageSize={max(80, len(chunk) + 10)}"
         )
+        as_of_day = self._now().strftime("%Y-%m-%d")
+        allow_pit_fb = self._uses_default_http or self._research_fallback_target is not None
+        pit_funda_map = _load_research_pit_snapshot(as_of_day, self._research_fallback_target)[0] if allow_pit_fb else {}
         try:
             payload = self._get_json(url, timeout=5.5)
         except MarketDataError:
-            return {}
+            if not pit_funda_map:
+                return {}
+            fb_out: dict[str, dict] = {}
+            for canon in chunk:
+                pit_rec = pit_funda_map.get(canon)
+                if pit_rec:
+                    fb_out[canon] = dict(pit_rec)
+                    self._funda_cache.set(f"funda:{canon}", dict(pit_rec), ttl=900.0, stale_ttl=3600.0)
+            return fb_out
         rows = _list_node(_dict_node(payload, "result"), "data")
         out: dict[str, dict] = {}
         for r in rows:
@@ -2488,9 +2598,13 @@ class MarketFeed:
             ocf_ps = _num(r.get("MGJYXJJE"))
             cfo_or = _num(r.get("CFO_TO_OR")) if "CFO_TO_OR" in r else None
             stat_date = _first_iso_date(r, "REPORTDATE")
+            pit_rec = pit_funda_map.get(canon) if pit_funda_map else None
+            if cfo_or is None and pit_rec and pit_rec.get("fin_stat_date") == stat_date:
+                cfo_or = pit_rec.get("cfo_to_or")
+            ind_val = str(raw_b).strip() if raw_b not in (None, "", "-") else (pit_rec.get("industry") if pit_rec else None)
             # 保留 REPORTDATE 元数据供上层披露日核对；当 WEIGHTAVG_ROE 缺失回退隐含/快照 ROE 时，合并层标记 roe_undated=True 防止误年化。
             rec = {
-                "industry": str(raw_b).strip() if raw_b not in (None, "", "-") else None,
+                "industry": ind_val,
                 "fin_stat_date": stat_date,
                 "fin_pub_date": _first_iso_date(r, "NOTICE_DATE", "UPDATE_DATE"),
                 "roe": roe_val,
@@ -2505,7 +2619,12 @@ class MarketFeed:
             self._funda_cache.set(f"funda:{canon}", dict(rec), ttl=21600.0, stale_ttl=86400.0)
         for canon in chunk:
             if canon not in out:
-                self._funda_cache.set(f"funda:{canon}", {}, ttl=3600.0, stale_ttl=7200.0)
+                pit_rec = pit_funda_map.get(canon) if pit_funda_map else None
+                if pit_rec:
+                    out[canon] = dict(pit_rec)
+                    self._funda_cache.set(f"funda:{canon}", dict(pit_rec), ttl=900.0, stale_ttl=3600.0)
+                else:
+                    self._funda_cache.set(f"funda:{canon}", {}, ttl=3600.0, stale_ttl=7200.0)
         return out
 
     def batch_fundamentals(self, codes: list[str]) -> dict[str, dict]:
@@ -2994,10 +3113,20 @@ class MarketFeed:
     def _get_csindex_codes(self, index_code: str) -> list[str]:
         url = CSINDEX_URLS[index_code]
         cache_store = _SHARED_CONS_CACHE if self._uses_default_http else self._cache
+        allow_pit_fb = self._uses_default_http or self._research_fallback_target is not None
 
         def _load_cons() -> tuple[str, ...]:
-            raw = self._http_get(url, timeout=8.0)
-            return tuple(_parse_csindex_xls(raw))
+            try:
+                raw = self._http_get(url, timeout=8.0)
+                return tuple(_parse_csindex_xls(raw))
+            except MarketDataError:
+                if allow_pit_fb:
+                    as_of_day = self._now().strftime("%Y-%m-%d")
+                    _, cons_map = _load_research_pit_snapshot(as_of_day, self._research_fallback_target)
+                    fb_codes = cons_map.get(index_code)
+                    if fb_codes:
+                        return fb_codes
+                raise
 
         res = cache_store.get_or_load(f"cons:{index_code}", _load_cons, fresh_ttl=43200.0, stale_ttl=86400.0)
         return list(res)

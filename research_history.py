@@ -1994,35 +1994,46 @@ def enrich_research(
                 if r[0] not in etf_set
             )
         stock_codes = sorted(code_set)
-        ind_done = {
-            r[0]
+        ind_prev = {
+            str(r[0]): str(r[1] or "")
             for r in db.execute(
-                "SELECT code FROM enrichment_state WHERE scope='industry' AND through_date>=?",
-                (end,),
+                "SELECT code, through_date FROM enrichment_state WHERE scope='industry'"
             ).fetchall()
         }
-        fin_done = {
-            r[0]
+        fin_prev = {
+            str(r[0]): str(r[1] or "")
             for r in db.execute(
-                "SELECT code FROM enrichment_state WHERE scope='financials' AND through_date>=?",
-                (end,),
+                "SELECT code, through_date FROM enrichment_state WHERE scope='financials'"
             ).fetchall()
         }
-        em_done = {
-            r[0]
+        em_prev = {
+            str(r[0]): str(r[1] or "")
             for r in db.execute(
-                "SELECT code FROM enrichment_state WHERE scope=? AND through_date>=?",
-                (EASTMONEY_FINANCIAL_SCOPE, end),
+                "SELECT code, through_date FROM enrichment_state WHERE scope=?",
+                (EASTMONEY_FINANCIAL_SCOPE,),
             ).fetchall()
         }
-        pending_ind = [c for c in stock_codes if c not in ind_done] if industries else []
+        ind_done = {c for c, td in ind_prev.items() if td >= end}
+        fin_done = {c for c, td in fin_prev.items() if td >= end}
+        em_done = {c for c, td in em_prev.items() if td >= end}
+        pending_ind = (
+            sorted((c for c in stock_codes if c not in ind_done), key=lambda c: (ind_prev.get(c, ""), c))
+            if industries
+            else []
+        )
         if not financials:
             pending_fin = []
         elif financial_source == "eastmoney":
-            # 显式指定东财补齐时，同时覆盖尚未完成东财补充的历史已入库标的，实现非破坏性补列（营收同比/现金流）。
-            pending_fin = [c for c in stock_codes if c not in em_done]
+            # 显式指定东财补齐时，同时覆盖尚未完成东财补充的历史已入库标的，并按最久未刷新优先轮转。
+            pending_fin = sorted(
+                (c for c in stock_codes if c not in em_done),
+                key=lambda c: (em_prev.get(c, ""), c),
+            )
         else:
-            pending_fin = [c for c in stock_codes if c not in fin_done]
+            pending_fin = sorted(
+                (c for c in stock_codes if c not in fin_done),
+                key=lambda c: (fin_prev.get(c, ""), c),
+            )
 
         if not pending_etfs and not missing_etf_sec and not pending_ind and not pending_fin:
             return coverage(db)

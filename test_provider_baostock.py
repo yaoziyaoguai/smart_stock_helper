@@ -264,6 +264,26 @@ class ProviderTests(unittest.TestCase):
         with patch.object(data, "_session", return_value=nullcontext(bs)), self.assertRaises(data.DataUnavailable):
             data.collect_finance(CODE, "2024-12-02")
 
+    def test_paced_baostock_auto_relogins_once_on_10001001_and_respects_state_dir(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"GUANSHI_STATE_DIR": tmp}):
+                self.assertEqual(data._default_cooldown_path(), Path(tmp) / "baostock-cooldown.json")
+
+            raw_bs = Mock()
+            expired = Result([])
+            expired.error_code = "10001001"
+            ok_res = Result([raw(DAYS[0])])
+            raw_bs.query_history_k_data_plus.side_effect = [expired, ok_res]
+            raw_bs.login.return_value = Result([])
+            paced = data._PacedBaoStock(raw_bs, min_interval_sec=0.0, cooldown_path=Path(tmp) / "cd.json")
+            got = list(data._rows(paced.query_history_k_data_plus(CODE, data.PRICE_FIELDS), "测试重登"))
+            self.assertEqual(len(got), 1)
+            raw_bs.login.assert_called_once()
+            self.assertEqual(raw_bs.query_history_k_data_plus.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

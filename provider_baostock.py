@@ -10,6 +10,7 @@ import fcntl
 import json
 import logging
 from math import isfinite
+import os
 from pathlib import Path
 import re
 import socket
@@ -25,6 +26,7 @@ HISTORY_DAYS = 121
 UNIVERSE = "沪深300"
 TRACKING_ETF = "sh.510300"
 COOLDOWN_ERROR_CODE = "10001011"
+SESSION_EXPIRED_ERROR_CODE = "10001001"
 DEFAULT_COOLDOWN_SECONDS = 1800.0
 DEFAULT_QUERY_MIN_INTERVAL_SEC = 0.42
 
@@ -48,8 +50,15 @@ class NotTradingDay(ValueError):
     """交易日历确认该日休市。"""
 
 
+def _default_state_dir() -> Path:
+    raw = os.environ.get("GUANSHI_STATE_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".guanshi"
+
+
 def _default_cooldown_path() -> Path:
-    return Path.home() / ".guanshi" / "baostock-cooldown.json"
+    return _default_state_dir() / "baostock-cooldown.json"
 
 
 def _resolve_cooldown_path(cooldown_path: Path | str | None = None) -> Path:
@@ -201,13 +210,33 @@ class _PacedBaoStock:
             def _paced_query(*args, **kwargs):
                 self._pace()
                 res = attr(*args, **kwargs)
-                if str(getattr(res, "error_code", "0")) == COOLDOWN_ERROR_CODE:
+                err_code = str(getattr(res, "error_code", "0"))
+                if err_code == COOLDOWN_ERROR_CODE:
                     _raise_cooldown(
                         res,
                         name,
                         cooldown_path=self._cooldown_path,
                         cooldown_seconds=self._cooldown_seconds,
                     )
+                if err_code == SESSION_EXPIRED_ERROR_CODE and callable(getattr(self._bs, "login", None)):
+                    # 长任务会话偶发 10001001 用户未登录时单次节流重登并重放当前查询，避免整批回滚。
+                    self._pace()
+                    login_res = self._bs.login()
+                    _check(
+                        login_res,
+                        f"{name} 会话自动重登",
+                        cooldown_path=self._cooldown_path,
+                        cooldown_seconds=self._cooldown_seconds,
+                    )
+                    self._pace()
+                    res = attr(*args, **kwargs)
+                    if str(getattr(res, "error_code", "0")) == COOLDOWN_ERROR_CODE:
+                        _raise_cooldown(
+                            res,
+                            name,
+                            cooldown_path=self._cooldown_path,
+                            cooldown_seconds=self._cooldown_seconds,
+                        )
                 return res
             return _paced_query
         return attr
@@ -279,9 +308,9 @@ def _session(
     cd_path = _resolve_cooldown_path(cooldown_path)
     eff_interval = _resolve_min_interval(bs, min_interval_sec)
 
-    # 另一进程从同一出口匿名登出会使已有连接报 10001001，按用户而非按业务库串行。
-    directory = Path.home() / ".guanshi"
-    directory.mkdir(mode=0o700, exist_ok=True)
+    # 另一进程从同一出口匿名登出会使已有连接报 10001001，按持久化状态目录而非临时容器层串行。
+    directory = cd_path.parent if cooldown_path is not None else _default_state_dir()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / "baostock-session.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         check_cooldown(cooldown_path=cd_path)

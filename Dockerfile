@@ -4,7 +4,8 @@ ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    GUANSHI_DEFAULT_DB=/data/personal.sqlite3
+    GUANSHI_DEFAULT_DB=/data/personal.sqlite3 \
+    GUANSHI_STATE_DIR=/data/.guanshi
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \
