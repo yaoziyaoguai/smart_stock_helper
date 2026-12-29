@@ -5315,6 +5315,109 @@ class QuantAutoTests(unittest.TestCase):
         cnt_final = int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
         self.assertEqual(cnt_final, cnt_at_limit_minus_1)
 
+    def test_launch_staggered_bots_gating_anchors_atomicity_and_quota(self):
+        """验证 Seam 3A：>=50万 K=3 错峰子舱启动器的参数门控、分期锚点、资金精度、原子回滚与配额守卫。"""
+        # 1. 参数门控校验
+        with self.assertRaisesRegex(ValueError, "不少于 50 万元"):
+            quant_auto.launch_staggered_bots(
+                self.db,
+                {"strategy_id": "adaptive_alpha", "pool": "hs300", "initial_cash": 499_999.0},
+                feed=self.feed,
+            )
+        for bad_payload in (
+            {"strategy_id": "unknown", "pool": "hs300", "initial_cash": 600_000.0},
+            {"strategy_id": "etf_rotation", "pool": "etf_core", "initial_cash": 600_000.0},
+            {"strategy_id": "turtle_breakout", "pool": "hs300", "initial_cash": 600_000.0, "params": {"rebalance_days": 15}},
+            {"strategy_id": "short_reversal", "pool": "hs300", "initial_cash": 600_000.0, "params": {"rebalance_days": 15}},
+            {"strategy_id": "adaptive_alpha", "pool": "hs300", "initial_cash": 600_000.0, "params": {"rebalance_days": 8}},
+            {"strategy_id": "adaptive_alpha", "pool": "cyb", "initial_cash": 600_000.0},
+            {"strategy_id": "adaptive_alpha", "pool": "hs300", "initial_cash": 200_000_000.0},
+            {"strategy_id": "adaptive_alpha", "pool": "hs300", "initial_cash": float("nan")},
+            {"strategy_id": "adaptive_alpha", "pool": "hs300", "initial_cash": True},
+        ):
+            with self.subTest(bad_payload=bad_payload), self.assertRaises(ValueError):
+                quant_auto.launch_staggered_bots(self.db, bad_payload, feed=self.feed)
+
+        # 2. 正常启动（50万不可整除，验证分账总和精确无尾差、锚点错峰与子舱②③保持空仓 0 挂单）
+        res = quant_auto.launch_staggered_bots(
+            self.db,
+            {"strategy_id": "adaptive_alpha", "pool": "hs300", "initial_cash": 500_000.0, "params": {"rebalance_days": 15}},
+            feed=self.feed,
+        )
+        self.assertEqual(res["strategy_id"], "adaptive_alpha")
+        self.assertEqual(res["pool"], "hs300")
+        self.assertEqual(res["total_cash"], 500_000.0)
+        self.assertEqual(res["step_days"], 5)
+        self.assertEqual(res["sleeves"], 3)
+        self.assertEqual(len(res["bots"]), 3)
+
+        b1, b2, b3 = res["bots"]
+        self.assertTrue(b1["name"].endswith("·错峰①"))
+        self.assertTrue(b2["name"].endswith("·错峰②"))
+        self.assertTrue(b3["name"].endswith("·错峰③"))
+        self.assertEqual(round(b1["initial_cash"] + b2["initial_cash"] + b3["initial_cash"], 2), 500_000.0)
+        self.assertEqual((b1["initial_cash"], b2["initial_cash"], b3["initial_cash"]), (166666.67, 166666.67, 166666.66))
+
+        # 子舱②③均保留历史错峰锚点且当日无待执行信号，但拥有有效初始净值记录
+        row_b2 = self.db.execute("SELECT last_rebalance_date FROM v2_quant_bots WHERE id=?", (b2["id"],)).fetchone()
+        row_b3 = self.db.execute("SELECT last_rebalance_date FROM v2_quant_bots WHERE id=?", (b3["id"],)).fetchone()
+        self.assertIsNotNone(row_b2["last_rebalance_date"])
+        self.assertIsNotNone(row_b3["last_rebalance_date"])
+        self.assertLess(row_b2["last_rebalance_date"], row_b3["last_rebalance_date"])
+        for sleeve in (b2, b3):
+            sig_cnt = int(
+                self.db.execute(
+                    "SELECT COUNT(*) FROM v2_quant_signals WHERE bot_id=? AND status='pending'", (sleeve["id"],)
+                ).fetchone()[0]
+            )
+            nav_cnt = int(
+                self.db.execute("SELECT COUNT(*) FROM v2_quant_nav WHERE bot_id=?", (sleeve["id"],)).fetchone()[0]
+            )
+            self.assertEqual(sig_cnt, 0)
+            self.assertGreaterEqual(nav_cnt, 1)
+
+        # 3. 原子回滚：第 2 子舱失败时第 1 子舱一并回滚
+        cnt_before = int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        real_create = quant_auto.create_bot
+        calls = [0]
+
+        def _boom_second(db, payload, **kwargs):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise market_feed.MarketDataError("模拟第 2 子舱失败")
+            return real_create(db, payload, **kwargs)
+
+        with mock.patch.object(quant_auto, "create_bot", side_effect=_boom_second):
+            with self.assertRaises(market_feed.MarketDataError):
+                quant_auto.launch_staggered_bots(
+                    self.db,
+                    {"strategy_id": "low_vol_value", "pool": "hs300", "initial_cash": 600_000.0},
+                    feed=self.feed,
+                )
+        self.assertEqual(
+            int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0]),
+            cnt_before,
+        )
+
+        # 4. 配额守卫：已有 MAX_BOTS_PER_USER - 2 个活跃舱时拒绝 3 子舱启动，0 新增
+        need = quant_auto.MAX_BOTS_PER_USER - 2 - cnt_before
+        for idx in range(need):
+            quant_auto.create_bot(
+                self.db, {"strategy_id": "etf_rotation", "initial_cash": 100_000.0, "name": f"错峰占位{idx}"}, feed=self.feed
+            )
+        cnt_near = int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        self.assertEqual(cnt_near, quant_auto.MAX_BOTS_PER_USER - 2)
+        with self.assertRaises(ValueError):
+            quant_auto.launch_staggered_bots(
+                self.db,
+                {"strategy_id": "low_vol_value", "pool": "hs300", "initial_cash": 600_000.0},
+                feed=self.feed,
+            )
+        self.assertEqual(
+            int(self.db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0]),
+            cnt_near,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

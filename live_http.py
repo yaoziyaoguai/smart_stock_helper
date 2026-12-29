@@ -689,6 +689,13 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
             raise app.NotFound(str(exc)) from exc
     if path == "/api/v2/quant/bots" and method == "POST":
         return quant_auto.create_bot(db, body, feed=feed)
+    if path == "/api/v2/quant/bots/staggered" and method == "POST":
+        if not isinstance(body, dict):
+            raise ValueError("请提供有效的 JSON 请求对象")
+        fn = getattr(quant_auto, "launch_staggered_bots", None)
+        if fn is None:
+            raise ValueError("错峰分批启动接口未就绪")
+        return fn(db, body, feed=feed)
     if path == "/api/v2/quant/bots/action" and method == "POST":
         action = string_field(body, "action")
         if action == "sync_all":

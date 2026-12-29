@@ -768,6 +768,106 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
             f"未设保护条件：{'、'.join(unprotected_codes[:4])} 当前未挂载破位止损或移动止盈条件单。"
         )
 
+    # 组合破位最大风险敞口：优先按有效止损/移动止盈条件单加权计算，未覆盖股数按参考 8% 止损线估算并计入卖出税费。
+    active_stops_by_code: dict[str, list] = {}
+    for co in db.execute(
+        """
+        SELECT id, code, cond_type, oco_group_id, trigger_price, quantity, expire_date
+        FROM v2_conditional_orders
+        WHERE status = 'active' AND cond_type IN ('stop_loss', 'trailing_stop')
+        ORDER BY id DESC
+        """
+    ).fetchall():
+        exp_d = co["expire_date"]
+        if exp_d and str(exp_d) < today:
+            continue
+        active_stops_by_code.setdefault(str(co["code"]), []).append(co)
+
+    sl_items: list[dict] = []
+    conditional_protected_count = 0
+    unprotected_count = 0
+    for p in positions:
+        qty = int(p.get("quantity") or 0)
+        raw_px = p.get("price")
+        if qty <= 0 or raw_px is None or isinstance(raw_px, bool):
+            continue
+        px = float(raw_px)
+        if not math.isfinite(px) or px <= 0.0:
+            continue
+        code = str(p["code"])
+        is_etf = market_feed.is_etf_code(code)
+        px_dec = 3 if is_etf else 2
+        ref_stop = round(px * 0.92, px_dec)
+
+        covered_qty = 0
+        weighted_stop_num = 0.0
+        seen_oco: set[str] = set()
+        for co in active_stops_by_code.get(code, ()):
+            oco_g = co["oco_group_id"]
+            if oco_g:
+                oco_s = str(oco_g)
+                if oco_s in seen_oco:
+                    continue
+                seen_oco.add(oco_s)
+            trig_raw = co["trigger_price"]
+            co_qty = int(co["quantity"] or 0)
+            if trig_raw is None or co_qty <= 0:
+                continue
+            trig = float(trig_raw)
+            if not math.isfinite(trig) or trig <= 0.0 or trig >= px:
+                continue
+            take = min(co_qty, qty - covered_qty)
+            if take <= 0:
+                break
+            covered_qty += take
+            weighted_stop_num += take * trig
+
+        uncovered_qty = qty - covered_qty
+        if covered_qty > 0:
+            eff_stop = round((weighted_stop_num + uncovered_qty * ref_stop) / qty, px_dec)
+            stop_source = "conditional" if uncovered_qty == 0 else "partial"
+            conditional_protected_count += 1
+        else:
+            eff_stop = ref_stop
+            stop_source = "reference_8pct"
+            unprotected_count += 1
+
+        sell_fee = wb.calc_trade_fee(code, "sell", qty * eff_stop)
+        max_loss_yuan = round(max(0.0, (px - eff_stop) * qty) + sell_fee, 2)
+        max_loss_pct = round(max_loss_yuan / total_assets * 100.0, 2) if total_assets > 0.0 else 0.0
+        stop_distance_pct = round((px - eff_stop) / px * 100.0, 2) if px > 0.0 else 0.0
+        sl_items.append(
+            {
+                "code": code,
+                "name": str(p["name"]),
+                "quantity": qty,
+                "protected_qty": covered_qty,
+                "price": round(px, px_dec),
+                "stop_price": eff_stop,
+                "stop_source": stop_source,
+                "stop_distance_pct": stop_distance_pct,
+                "sell_fee": round(sell_fee, 2),
+                "max_loss_yuan": max_loss_yuan,
+                "max_loss_pct": max_loss_pct,
+            }
+        )
+    sl_items.sort(key=lambda x: (-x["max_loss_yuan"], x["code"]))
+    total_max_loss_yuan = round(math.fsum(it["max_loss_yuan"] for it in sl_items), 2)
+    total_max_loss_pct = (
+        round(total_max_loss_yuan / total_assets * 100.0, 2)
+        if (total_assets > 0.0 and sl_items)
+        else 0.0
+    )
+    stop_loss_exposure = {
+        "total_max_loss_yuan": total_max_loss_yuan,
+        "total_max_loss_pct": total_max_loss_pct,
+        "total_assets": round(total_assets, 2),
+        "holding_count": len(sl_items),
+        "conditional_protected_count": conditional_protected_count,
+        "unprotected_count": unprotected_count,
+        "items": sl_items,
+    }
+
     fully_protected = sum(p["protected_qty"] == p["quantity"] for p in positions)
     return {
         "attribution": attr_cached,
@@ -803,4 +903,5 @@ def get_trading_analytics(db, *, feed: market_feed.MarketFeed | None = None, acc
             "volatility_xray": volatility_xray,
             "risk_warnings": risk_warnings,
         },
+        "stop_loss_exposure": stop_loss_exposure,
     }

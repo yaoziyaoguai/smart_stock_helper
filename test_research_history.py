@@ -562,6 +562,89 @@ class HistoryTests(unittest.TestCase):
                 f_d4 = db.execute("SELECT back_adjust_factor FROM bars WHERE code=? AND date=?", (etf, d4)).fetchone()[0]
             self.assertAlmostEqual(f_d4, round(got[d3] * (0.334090 / 0.331600), 6), places=5)
 
+    def test_repair_research_hygiene_fixes_etf_st_securities_and_causal_factors_idempotently(self):
+        """校验 repair_research_hygiene 原子修复 ETF 脏 ST、缺失 ETF 证券主表与因果复权跳变，并保证二次运行幂等。"""
+        d1, d2, d3 = THU, FRI, MON
+        with patch.object(source, "_members", return_value=({A: "浦发银行", B: "白云机场"}, "2024-12-09")):
+            base = h.build_research(self.path, d1, d3)
+            h.enrich_research(self.path, etfs=True, industries=False, financials=False)
+
+        with sqlite3.connect(self.path) as db:
+            # 1) 注入 ETF 脏 is_st=1（以及保留普通股票 B 的真实 is_st=1 不应被误清）
+            db.execute("UPDATE bars SET is_st=1 WHERE code=? AND date IN (?,?)", (h.BENCHMARK, d1, d2))
+            db.execute("UPDATE bars SET is_st=1 WHERE code=? AND date=?", (B, d2))
+            # 2) 删除 2 只核心 ETF 的 securities 主表记录
+            db.execute("DELETE FROM securities WHERE code IN ('sh.510500', 'sh.511010')")
+            # 3) 对 sh.510500 在 d2/d3 注入异常负向复权跳变（原始昨收==今日前收，但因子骤降至 0.32622）
+            row_d1 = db.execute(
+                "SELECT close, back_adjust_factor FROM bars WHERE code=? AND date=?", ("sh.510500", d1)
+            ).fetchone()
+            base_f = float(row_d1[1])
+            bad_f = round(base_f * 0.32622, 6)
+            db.execute(
+                "UPDATE bars SET previous_close=?, back_adjust_factor=?, adjusted_close=round(close*?,6) "
+                "WHERE code='sh.510500' AND date=?",
+                (row_d1[0], bad_f, bad_f, d2),
+            )
+            row_d2 = db.execute("SELECT close FROM bars WHERE code='sh.510500' AND date=?", (d2,)).fetchone()
+            db.execute(
+                "UPDATE bars SET previous_close=?, back_adjust_factor=?, adjusted_close=round(close*?,6) "
+                "WHERE code='sh.510500' AND date=?",
+                (row_d2[0], bad_f, bad_f, d3),
+            )
+            db.commit()
+
+        rep1 = h.repair_research_hygiene(self.path)
+        self.assertEqual(rep1["etf_st_fixed"], 2)
+        self.assertEqual(rep1["securities_added"], 2)
+        self.assertEqual(rep1["factor_symbols_repaired"], 1)
+        self.assertEqual(rep1["factor_rows_repaired"], 2)
+        self.assertTrue(rep1["revision"])
+        self.assertNotEqual(rep1["revision"], base["revision"])
+
+        with closing(h.open_research(self.path)) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM bars WHERE code=? AND is_st!=0", (h.BENCHMARK,)).fetchone()[0],
+                0,
+            )
+            # 非 ETF 股票的真实 ST 标志必须完整保留
+            self.assertEqual(
+                db.execute("SELECT is_st FROM bars WHERE code=? AND date=?", (B, d2)).fetchone()[0],
+                1,
+            )
+            sec_etfs = {
+                r[0]: (r[1], r[2])
+                for r in db.execute(
+                    "SELECT code, security_type, status FROM securities WHERE code IN ({})".format(
+                        ",".join("?" for _ in h.CORE_ETF_CODES)
+                    ),
+                    h.CORE_ETF_CODES,
+                ).fetchall()
+            }
+            self.assertEqual(len(sec_etfs), len(h.CORE_ETF_CODES))
+            self.assertTrue(all(v == ("5", "1") for v in sec_etfs.values()))
+            repaired_rows = db.execute(
+                "SELECT date, close, back_adjust_factor, adjusted_close FROM bars "
+                "WHERE code='sh.510500' AND date IN (?,?) ORDER BY date",
+                (d2, d3),
+            ).fetchall()
+            for _, cl, f_val, adj_val in repaired_rows:
+                self.assertAlmostEqual(f_val, base_f, places=6)
+                self.assertAlmostEqual(adj_val, round(cl * base_f, 6), places=6)
+            notes = db.execute(
+                "SELECT kind, code FROM revision_notes WHERE kind='hygiene_causal_factor_repair'"
+            ).fetchall()
+            self.assertEqual(len(notes), 2)
+            self.assertEqual(h.coverage(db)["revision"], rep1["revision"])
+
+        # 二次执行严格幂等：0 变更、版本不变
+        rep2 = h.repair_research_hygiene(self.path)
+        self.assertEqual(rep2["etf_st_fixed"], 0)
+        self.assertEqual(rep2["securities_added"], 0)
+        self.assertEqual(rep2["factor_symbols_repaired"], 0)
+        self.assertEqual(rep2["factor_rows_repaired"], 0)
+        self.assertEqual(rep2["revision"], rep1["revision"])
+
     def test_zz500_members_validation_boundaries(self):
         """校验 _zz500_members 允许 495–505 成员并拦截越界、重复代码和未来快照日期。"""
         class ZZMock:

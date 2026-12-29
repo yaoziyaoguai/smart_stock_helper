@@ -2392,12 +2392,15 @@ def score_pool_batch(items: list[dict], mode: str = "swing") -> list[dict]:
     for idx, row in enumerate(out):
         alpha = alpha_map.get(row["code"])
         if alpha is None:
+            row["alpha_blended"] = False
             continue
         row["alpha_score"] = alpha["alpha_score"]
         row["alpha_percentile"] = alpha["alpha_percentile"]
         row["sector_percentile"] = alpha["sector_percentile"]
         row["alpha_grade"] = alpha["alpha_grade"]
+        row["alpha_blended"] = bool(should_blend)
         if should_blend:
+            row["alpha_factors"] = dict(alpha["alpha_factors"])
             it = items[idx] if isinstance(items[idx], dict) else {}
             is_st = bool(it.get("is_st", False))
             tradable = bool(it.get("tradable", True))
@@ -2411,6 +2414,63 @@ def score_pool_batch(items: list[dict], mode: str = "swing") -> list[dict]:
             row["rating"] = new_rating
             row["rating_label"] = meta["label"]
             row["rating_tone"] = meta["tone"]
+    return out
+
+
+def blend_bar_score_with_alpha(
+    bar_score: dict,
+    pool_alpha_row: dict | None,
+    *,
+    mode: str = "swing",
+    is_st: bool = False,
+    tradable: bool = True,
+) -> dict:
+    """将 160 日 K 线深度评分与多行业截面 V3 阿尔法统一口径融合；小池/单行业或无截面融合标记时原样返回。"""
+    if mode not in MODES:
+        raise ValueError("评分周期须为 swing 或 trend")
+    if not pool_alpha_row or not pool_alpha_row.get("alpha_blended"):
+        return bar_score
+    out = dict(bar_score)
+    if isinstance(bar_score.get("dimensions"), dict):
+        out["dimensions"] = dict(bar_score["dimensions"])
+    if isinstance(bar_score.get("levels"), dict):
+        out["levels"] = dict(bar_score["levels"])
+    if isinstance(bar_score.get("highlights"), list):
+        out["highlights"] = list(bar_score["highlights"])
+    if isinstance(bar_score.get("risks"), list):
+        out["risks"] = list(bar_score["risks"])
+    if isinstance(bar_score.get("metrics_ext"), dict):
+        out["metrics_ext"] = dict(bar_score["metrics_ext"])
+
+    af = pool_alpha_row.get("alpha_factors") or {}
+    dims = out.get("dimensions") or {}
+    deep_trend = float(dims["trend"])
+    fund_comp = _finite_default(af.get("fundamental"), 50.0)
+    micro_comp = _finite_default(af.get("micro_crowd"), 50.0)
+    on_in_comp = _finite_default(af.get("on_in_mom"), 50.0)
+    if mode == "trend":
+        raw_alpha = 0.45 * fund_comp + 0.25 * micro_comp + 0.15 * on_in_comp + 0.15 * deep_trend
+        w_base, w_alpha = 0.35, 0.65
+    else:
+        raw_alpha = 0.30 * fund_comp + 0.30 * micro_comp + 0.20 * on_in_comp + 0.20 * deep_trend
+        w_base, w_alpha = 0.45, 0.55
+    eff_alpha = _clamp(raw_alpha)
+    if is_st and eff_alpha > 35.0:
+        eff_alpha = 35.0
+    blended = int(round(_clamp(w_base * bar_score["total_score"] + w_alpha * eff_alpha)))
+    if is_st and blended > 35:
+        blended = 35
+    new_rating = _classify_rating(blended, bar_score["dimensions"]["trend"], is_st, tradable)
+    meta = RATING_META[new_rating]
+    out["total_score"] = blended
+    out["rating"] = new_rating
+    out["rating_label"] = meta["label"]
+    out["rating_tone"] = meta["tone"]
+    out["alpha_score"] = round(eff_alpha, 1)
+    out["alpha_percentile"] = pool_alpha_row.get("alpha_percentile")
+    out["sector_percentile"] = pool_alpha_row.get("sector_percentile")
+    out["alpha_grade"] = pool_alpha_row.get("alpha_grade")
+    out["alpha_blended"] = True
     return out
 
 

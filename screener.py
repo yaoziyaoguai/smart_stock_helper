@@ -110,6 +110,14 @@ class Scan:
             if self.above and not above:
                 continue
             score = quant_v2.score_stock_with_bars(self.raw[code], bars, mode=self.info['mode'])
+            if row.get('alpha_blended'):
+                score = quant_v2.blend_bar_score_with_alpha(
+                    score,
+                    row,
+                    mode=self.info['mode'],
+                    is_st=bool(self.raw[code].get('is_st')),
+                    tradable=bool(self.raw[code].get('tradable', True)),
+                )
             verified.append({
                 **row, **score, 'bar_scored': True, 'above_ma20': above,
                 'highlight': (score.get('highlights') or [row['highlight']])[0],
@@ -163,6 +171,8 @@ class Scan:
             }
             if isinstance(r.get('metrics_ext'), dict):
                 item['metrics_ext'] = dict(r['metrics_ext'])
+            if isinstance(r.get('alpha_factors'), dict):
+                item['alpha_factors'] = dict(r['alpha_factors'])
             if isinstance(r.get('highlights'), list):
                 item['highlights'] = list(r['highlights'])
             if isinstance(r.get('risks'), list):

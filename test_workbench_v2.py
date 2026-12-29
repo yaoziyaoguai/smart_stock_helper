@@ -7105,6 +7105,83 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
         for raw_code in ("D45", "J68", "C39"):
             self.assertNotIn(raw_code, wrap)
 
+    def test_stop_loss_exposure_empty_conditional_partial_and_reference(self):
+        """验证 Seam 3B：get_trading_analytics 准确汇总空仓、条件单全保护、部分保护与 8% 参考止损线的最大破位敞口及卖出税费。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "sl_exposure.sqlite3"
+            guanshi.initialize(db_path)
+            feed = FakeMarketFeed(datetime(2026, 12, 10, 14, 0, tzinfo=SHANGHAI), "2026-12-10")
+            base_q = dict(feed.quotes["sh.600036"])
+            feed.quotes["sh.600036"] = dict(base_q, code="sh.600036", name="招商银行", price=40.0)
+            feed.quotes["sh.688256"] = dict(base_q, code="sh.688256", name="寒武纪", price=100.0)
+            feed.quotes["sh.510300"] = dict(base_q, code="sh.510300", name="沪深300ETF", board="ETF", industry="—", price=4.000)
+
+            with guanshi.connect(db_path) as db:
+                workbench_v2.ensure_v2_schema(db, feed=feed)
+                # 1. 空仓状态
+                ana0 = workbench_v2.get_trading_analytics(db, feed=feed)
+                sl0 = ana0["stop_loss_exposure"]
+                self.assertEqual(sl0["total_max_loss_yuan"], 0.0)
+                self.assertEqual(sl0["total_max_loss_pct"], 0.0)
+                self.assertEqual(sl0["conditional_protected_count"], 0)
+                self.assertEqual(sl0["unprotected_count"], 0)
+                self.assertEqual(sl0["items"], [])
+
+                # 2. 写入 3 笔持仓 + 2 笔有效条件单（全保护 stop_loss + 部分保护 trailing_stop），ETF 无条件单走 8% 参考线
+                with db:
+                    db.execute("UPDATE v2_account SET cash = 200000.0 WHERE id = 1")
+                    db.execute(
+                        """INSERT INTO v2_positions(code, name, quantity, locked_today_qty, locked_date,
+                               corp_baseline_date, avg_cost, cost_basis_cents, last_price, last_price_date, updated_at)
+                           VALUES
+                           ('sh.600036', '招商银行', 1000, 0, '2026-12-09', '2026-12-09', 40.0, 4000000, 40.0, '2026-12-10', '2026-12-10 14:00:00'),
+                           ('sh.688256', '寒武纪', 1000, 0, '2026-12-09', '2026-12-09', 100.0, 10000000, 100.0, '2026-12-10', '2026-12-10 14:00:00'),
+                           ('sh.510300', '沪深300ETF', 10000, 0, '2026-12-09', '2026-12-09', 4.0, 4000000, 4.0, '2026-12-10', '2026-12-10 14:00:00')"""
+                    )
+                    db.execute(
+                        """INSERT INTO v2_conditional_orders(
+                               code, name, side, cond_type, trigger_price, quantity, status, created_at, updated_at)
+                           VALUES
+                           ('sh.600036', '招商银行', 'sell', 'stop_loss', 38.0, 1000, 'active', '2026-12-10 10:00:00', '2026-12-10 10:00:00'),
+                           ('sh.688256', '寒武纪', 'sell', 'trailing_stop', 95.0, 500, 'active', '2026-12-10 10:00:00', '2026-12-10 10:00:00')"""
+                    )
+
+                ana = workbench_v2.get_trading_analytics(db, feed=feed)
+                sl = ana["stop_loss_exposure"]
+                self.assertEqual(sl["conditional_protected_count"], 2)
+                self.assertEqual(sl["unprotected_count"], 1)
+                self.assertEqual(len(sl["items"]), 3)
+                by_code = {it["code"]: it for it in sl["items"]}
+
+                # sh.600036：1000 股全保护在 38.0 -> 价差 2000 + 卖出税费
+                fee_cmb = workbench_v2.calc_trade_fee("sh.600036", "sell", 38_000.0)
+                self.assertEqual(by_code["sh.600036"]["stop_source"], "conditional")
+                self.assertEqual(by_code["sh.600036"]["stop_price"], 38.0)
+                self.assertEqual(by_code["sh.600036"]["max_loss_yuan"], round(2000.0 + fee_cmb, 2))
+
+                # sh.688256：500 股条件单 95.0 + 500 股未覆盖走 8% 参考 92.0 -> 加权止损 93.5
+                fee_cam = workbench_v2.calc_trade_fee("sh.688256", "sell", 93_500.0)
+                self.assertEqual(by_code["sh.688256"]["stop_source"], "partial")
+                self.assertEqual(by_code["sh.688256"]["protected_qty"], 500)
+                self.assertEqual(by_code["sh.688256"]["stop_price"], 93.5)
+                self.assertEqual(by_code["sh.688256"]["max_loss_yuan"], round(6500.0 + fee_cam, 2))
+
+                # sh.510300：无条件单 -> 8% 参考线 3.680（3 位小数），ETF 免印花税
+                fee_etf = workbench_v2.calc_trade_fee("sh.510300", "sell", 36_800.0)
+                self.assertEqual(by_code["sh.510300"]["stop_source"], "reference_8pct")
+                self.assertEqual(by_code["sh.510300"]["stop_price"], 3.68)
+                self.assertEqual(by_code["sh.510300"]["max_loss_yuan"], round(3200.0 + fee_etf, 2))
+
+                expected_total = round(
+                    by_code["sh.600036"]["max_loss_yuan"]
+                    + by_code["sh.688256"]["max_loss_yuan"]
+                    + by_code["sh.510300"]["max_loss_yuan"],
+                    2,
+                )
+                self.assertEqual(sl["total_max_loss_yuan"], expected_total)
+                # 总资产 = 200000 现金 + 40000 + 100000 + 40000 持仓 = 380000
+                self.assertEqual(sl["total_max_loss_pct"], round(expected_total / 380_000.0 * 100.0, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

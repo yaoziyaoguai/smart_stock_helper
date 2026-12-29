@@ -6206,7 +6206,14 @@ def _record_close(db, bot, positions, cycle, stamp: str, *, verified_codes=froze
     return eq_r
 
 
-def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None, predecessor_id: int | None = None) -> dict:
+def create_bot(
+    db,
+    payload: dict,
+    *,
+    feed: market_feed.MarketFeed | None = None,
+    predecessor_id: int | None = None,
+    _initial_last_rebalance_date: str | None = None,
+) -> dict:
     """创建独立策略舱，收盘信号不产生当日成交。"""
     feed = feed or market_feed.default_feed()
     workbench_v2.ensure_v2_schema(db, feed=feed)
@@ -6258,14 +6265,111 @@ def create_bot(db, payload: dict, *, feed: market_feed.MarketFeed | None = None,
         returning = ' RETURNING id' if db_backend.is_postgres_conn(db) else ''
         cur = db.execute("""INSERT INTO v2_quant_bots(
             name, strategy_id, status, pool, initial_cash, cash, params_json, started_date,
-            last_synced_at, peak_equity, created_at, execution_version, predecessor_id)
-            VALUES(?,?,'active',?,?,?,?,?,?,?,?,'open-v2',?)""" + returning,
+            last_rebalance_date, last_synced_at, peak_equity, created_at, execution_version, predecessor_id)
+            VALUES(?,?,'active',?,?,?,?,?,?,?,?,?,'open-v2',?)""" + returning,
             (bot_name, strategy_id, eff_pool, initial_cash, initial_cash, params_json, stamp[:10],
-             stamp, initial_cash, stamp, predecessor_id))
+             _initial_last_rebalance_date, stamp, initial_cash, stamp, predecessor_id))
         bot_id = int(cur.fetchone()[0] if returning else cur.lastrowid)
         bot = dict(db.execute('SELECT * FROM v2_quant_bots WHERE id=?', (bot_id,)).fetchone())
         _settle_close(db, bot, {}, signal_input, stamp)
     return get_bot_detail(db, bot_id, feed=feed)
+
+
+def launch_staggered_bots(db, payload: dict, *, feed: market_feed.MarketFeed | None = None) -> dict:
+    """原子创建 3 个错峰调仓股票子舱（仅限 >=50 万元、调仓周期 >=9 日的定期调仓股票策略），任一子舱失败全量回滚。"""
+    feed = feed or market_feed.default_feed()
+    workbench_v2.ensure_v2_schema(db, feed=feed)
+    if not isinstance(payload, dict):
+        raise ValueError("错峰分批启动参数须为 JSON 对象")
+    strategy_id = str(payload.get("strategy_id") or "").strip()
+    if strategy_id not in STRATEGY_BY_ID:
+        raise ValueError(f"未知的量化策略：{strategy_id}")
+    spec = STRATEGY_BY_ID[strategy_id]
+    if spec["asset_class"] != "stock":
+        raise ValueError("错峰 3 子舱仅支持股票定期调仓策略，不支持 ETF 策略")
+    if strategy_id in ("turtle_breakout", "short_reversal"):
+        raise ValueError("错峰 3 子舱仅支持定期调仓股票策略，不支持逐日信号触发型策略")
+
+    clean_params = normalize_strategy_params(strategy_id, payload.get("params"))
+    rebal_days = int(clean_params["rebalance_days"])
+    if rebal_days < 9:
+        raise ValueError("错峰 3 子舱要求调仓周期至少 9 个交易日，避免子舱间距过密")
+
+    eff_pool = str(payload.get("pool") or spec["default_pool"]).strip()
+    if eff_pool not in ("hs300", "zz500", "csi800"):
+        raise ValueError(f"错峰 3 子舱仅支持 hs300 / zz500 / csi800 标的池：{eff_pool}")
+
+    raw_cash = payload.get("initial_cash")
+    if isinstance(raw_cash, bool) or not isinstance(raw_cash, (int, float)) or not math.isfinite(float(raw_cash)):
+        raise ValueError("错峰 3 子舱总本金须为有效数字")
+    total_cash = round(float(raw_cash), 2)
+    if total_cash < 500_000.0:
+        raise ValueError("错峰 3 子舱启动需总本金不少于 50 万元，避免拆舱后高价龙头不足 1 手")
+    if total_cash > 100_000_000.0:
+        raise ValueError("错峰 3 子舱总本金须在 50 万元至 1 亿元之间")
+
+    existing_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+    if existing_cnt + 3 > MAX_BOTS_PER_USER:
+        raise ValueError(
+            f"错峰 3 子舱需同时创建 3 个自动策略舱，当前已有 {existing_cnt}/{MAX_BOTS_PER_USER} 个，请先删除不需要的策略"
+        )
+
+    dates = _live_signals_for_bot(
+        db, strategy_id, eff_pool, clean_params, [], prev_regime='risk_on', feed=feed
+    )[6].dates
+    if not dates:
+        raise ValueError("缺少可用交易日历，暂无法创建错峰子舱")
+
+    step = max(3, rebal_days // 3)
+    anchor_1 = None
+    anchor_2 = dates[max(0, len(dates) - 1 - (rebal_days - step))]
+    anchor_3 = dates[max(0, len(dates) - 1 - max(1, rebal_days - 2 * step))]
+
+    c1 = round(total_cash / 3.0, 2)
+    c2 = round(total_cash / 3.0, 2)
+    c3 = round(total_cash - c1 - c2, 2)
+
+    raw_prefix = str(payload.get("name") or "").strip()
+    prefix = raw_prefix[:26] if raw_prefix else spec["name"][:26]
+    sleeve_specs = (
+        (f"{prefix}·错峰①", c1, anchor_1),
+        (f"{prefix}·错峰②", c2, anchor_2),
+        (f"{prefix}·错峰③", c3, anchor_3),
+    )
+
+    with db_backend.transaction(db):
+        if db_backend.is_postgres_conn(db):
+            db.execute("SELECT id FROM v2_account WHERE id = 1 FOR UPDATE").fetchone()
+        active_cnt = int(db.execute("SELECT COUNT(*) FROM v2_quant_bots WHERE archived_at IS NULL").fetchone()[0])
+        if active_cnt + 3 > MAX_BOTS_PER_USER:
+            raise ValueError(
+                f"错峰 3 子舱需同时创建 3 个自动策略舱，当前已有 {active_cnt}/{MAX_BOTS_PER_USER} 个，请先删除不需要的策略"
+            )
+        bots = [
+            create_bot(
+                db,
+                {
+                    "strategy_id": strategy_id,
+                    "pool": eff_pool,
+                    "initial_cash": sleeve_cash,
+                    "params": clean_params,
+                    "name": sleeve_name,
+                },
+                feed=feed,
+                _initial_last_rebalance_date=anchor,
+            )
+            for sleeve_name, sleeve_cash, anchor in sleeve_specs
+        ]
+
+    return {
+        "strategy_id": strategy_id,
+        "name": spec["name"],
+        "pool": eff_pool,
+        "total_cash": total_cash,
+        "step_days": step,
+        "sleeves": 3,
+        "bots": bots,
+    }
 
 
 def launch_core_satellite_bots(db, payload: dict, *, feed: market_feed.MarketFeed | None = None) -> dict:

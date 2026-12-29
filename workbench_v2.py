@@ -6827,6 +6827,29 @@ def _pool_snapshot_token(
         )
 
 
+def _lookup_cached_pool_alpha(feed, code: str, mode: str) -> dict | None:
+    """从同 feed 已缓存的多行业股票池评分中提取该股的 V3 截面阿尔法行，供个股工作台复用统一口径。"""
+    try:
+        feed_ref = weakref.ref(feed)
+    except TypeError:
+        return None
+    with _SCORED_POOL_LOCK:
+        for pool_k in ("hs300", "csi800", "zz500"):
+            hit = _SCORED_POOL_CACHE.get((feed_ref, pool_k, mode))
+            if hit is None:
+                continue
+            search_pairs = hit[1]
+            for row, _ in search_pairs:
+                if row.get("code") == code:
+                    if row.get("alpha_blended"):
+                        out = dict(row)
+                        if isinstance(row.get("alpha_factors"), dict):
+                            out["alpha_factors"] = dict(row["alpha_factors"])
+                        return out
+                    break
+    return None
+
+
 def _feed_method_sig(feed: object, attr: str) -> tuple:
     """返回数据源方法稳定标识（消除临时 bound method id() 地址复用或伪失效）。"""
     inst_dict = getattr(feed, "__dict__", None)
@@ -7155,6 +7178,15 @@ def inspect_stock_workspace(
     ).fetchall()
 
     score = quant_v2.score_stock_with_bars(detail, day_chart["bars"], mode=mode)
+    alpha_row = _lookup_cached_pool_alpha(feed, canon, mode)
+    if alpha_row is not None:
+        score = quant_v2.blend_bar_score_with_alpha(
+            score,
+            alpha_row,
+            mode=mode,
+            is_st=bool(detail.get("is_st")),
+            tradable=bool(detail.get("tradable", True)),
+        )
     if events_data.get("risk_flags"):
         score = dict(score, risks=[*(f"事件排雷提醒：{fl}" for fl in events_data["risk_flags"]), *score["risks"]])
 

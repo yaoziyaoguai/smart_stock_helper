@@ -329,7 +329,7 @@ const TodayBrief = (() => {
           ${item.highlight ? `<p class="brief-opp-note">${esc(item.highlight)}</p>` : ''}
           <div class="brief-opp-foot">
             <a class="v2-btn sm primary" href="#watch?code=${encodeURIComponent(item.code)}">看K线与点位 →</a>
-            <a class="v2-btn sm" href="#review">记明日计划</a>
+            <button type="button" class="v2-btn sm" data-brief-plan="${esc(item.code)}">记明日计划</button>
           </div>
         </article>
       `;
@@ -511,6 +511,46 @@ const TodayBrief = (() => {
       const inp = screen.querySelector('#brief-cap-input');
       if (inp && document.activeElement !== inp) inp.value = String(Math.round(nextCfg.capital / 10000));
     };
+
+    const gridEl = screen.querySelector('#brief-opp-grid');
+    if (gridEl) {
+      gridEl.onclick = ev => {
+        const planBtn = ev.target.closest('[data-brief-plan]');
+        if (!planBtn) return;
+        const code = planBtn.dataset.briefPlan;
+        const item = (data.opportunities || []).find(it => it && it.code === code);
+        if (!item) return;
+        const curCfg = RefCapital.get();
+        const sized = sizePosition({
+          capital: curCfg.capital,
+          riskPct: curCfg.riskPct,
+          posCapPct,
+          code: item.code,
+          price: item.price,
+          stopLoss: item.stop_loss_price,
+        });
+        if (typeof openQuickPlanModal === 'function') {
+          openQuickPlanModal(
+            {code: item.code, name: item.name, price: item.price, trade_date: data.trade_date},
+            {
+              levels: {
+                support_price: item.support_price,
+                entry_low: item.support_price,
+                stop_loss_price: sized.stopLoss || item.stop_loss_price,
+                resistance_price: item.resistance_price,
+              },
+              action_guide: item.action_guide,
+              highlight: item.highlight,
+            },
+            null,
+            sized.minLot,
+            sized.qty >= sized.minLot ? sized.qty : sized.minLot,
+          );
+        } else if (typeof location !== 'undefined') {
+          location.hash = '#review';
+        }
+      };
+    }
 
     const bar = screen.querySelector('#brief-cap-bar');
     if (bar) {

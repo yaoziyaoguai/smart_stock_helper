@@ -2775,3 +2775,242 @@ test('3 分钟今日简报、50 万风险预算仓位试算、双舱横幅、研
   assert.match(acVisible, /class="daily-next"/);
   assert.doesNotMatch(acVisible, BANNED_RE);
 });
+
+test('Stage-3 UX 收口：#brief 就地预填计划弹窗、#watch V3 徽标与抖动静默、K=3 错峰门禁、破位风险敞口卡与违禁词守护', async () => {
+  const BANNED_RE = /未启用排雷|覆盖不全无法冻结|前瞻冻结|历史回填|批次 [0-9a-f]{10}|缺少稳定编号|本组分摊净收益|金额尾差|下次窗口：未排定|初筛|精算/;
+  const briefSrc = readFileSync(join(__dirname, 'today_brief.js'), 'utf8');
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const actionsSrc = readFileSync(join(__dirname, 'actions.js'), 'utf8');
+  const slice = (src, startMarker, endMarker) => {
+    const start = src.indexOf(startMarker);
+    const end = src.indexOf(endMarker, start);
+    assert.ok(start >= 0 && end > start, `missing slice ${startMarker} .. ${endMarker}`);
+    return src.slice(start, end);
+  };
+
+  // 1. #brief data-brief-plan 点击 -> 调用 openQuickPlanModal 并带入当前 RefCapital 试算出的 initialQtyOverride
+  const memStore = new Map();
+  const modalCalls = [];
+  const sampleBriefData = {
+    trade_date: '2026-12-28',
+    mode_label: '波段策略',
+    traffic_light: {code: 'green', label: '偏暖可攻', temperature: 64, pos_cap_pct: 75, summary: '市场偏强', indices: [], leading_sectors: []},
+    risk_alerts: {status: 'clear', pending_count: 0, holding_risk_count: 0, top_items: []},
+    opportunities: [
+      {
+        code: 'sz.000333', name: '美的集团', industry: 'C38电气机械和器材制造业',
+        price: 72, pct_change: 1.45, total_score: 84, rating_label: '重点关注', rating_tone: 'bull',
+        alpha_grade: 'A', sector_percentile: 94, stop_loss_price: 67, support_price: 70, resistance_price: 78,
+        stop_source: 'kline_atr', action_guide: '回踩 70 附近低吸', highlight: 'ROE 稳健',
+      },
+      {
+        code: 'sh.600519', name: '贵州茅台', industry: '白酒',
+        price: 1500, pct_change: 0.2, total_score: 79, rating_label: '关注', rating_tone: 'bull',
+        stop_loss_price: 1400, support_price: 1460, resistance_price: 1620,
+        stop_source: 'kline_atr', action_guide: '缩量低吸', highlight: '龙头消费',
+      },
+    ],
+    featured_strategies: [],
+    core_satellite: [],
+  };
+  const briefGridEl = {innerHTML: '', onclick: null};
+  const briefCapBarEl = {innerHTML: '', onclick: null, querySelector: () => null};
+  const briefScreen = {
+    innerHTML: '',
+    querySelector: sel => (sel === '#brief-opp-grid' ? briefGridEl : (sel === '#brief-cap-bar' ? briefCapBarEl : null)),
+    querySelectorAll: () => [],
+  };
+  const briefCtx = {
+    URLSearchParams,
+    Intl,
+    navGeneration: 1,
+    redirectingToAuth: false,
+    currentMode: 'swing',
+    currentUser: {id: 11},
+    localStorage: {getItem: k => memStore.get(k) ?? null, setItem: (k, v) => memStore.set(k, String(v))},
+    escapeHtml: s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c])),
+    api: async url => {
+      assert.match(url, /^\/api\/v2\/brief\?/);
+      return sampleBriefData;
+    },
+    ActionCenter: {sameSession: async () => true},
+    openQuickPlanModal: (...args) => modalCalls.push(args),
+    location: {hash: '#brief'},
+  };
+  runInNewContext(
+    slice(liveSrc, 'function normalizeCodeClient', '// 客户端内存 SWR 缓存') + '\n' + briefSrc + '\n;this.__tb = TodayBrief;',
+    briefCtx,
+  );
+  await briefCtx.__tb.open(briefScreen, 1);
+  assert.match(briefScreen.innerHTML, /<button type="button" class="v2-btn sm" data-brief-plan="sz\.000333">记明日计划<\/button>/);
+  assert.doesNotMatch(briefScreen.innerHTML, /<a class="v2-btn sm" href="#review">记明日计划<\/a>/);
+  assert.doesNotMatch(briefScreen.innerHTML, BANNED_RE);
+  assert.equal(typeof briefGridEl.onclick, 'function');
+
+  // 50 万默认本金下点击美的集团 -> 预填 1300 股
+  briefGridEl.onclick({target: {closest: sel => (sel === '[data-brief-plan]' ? {dataset: {briefPlan: 'sz.000333'}} : null)}});
+  assert.equal(modalCalls.length, 1);
+  assert.deepEqual({...modalCalls[0][0]}, {code: 'sz.000333', name: '美的集团', price: 72, trade_date: '2026-12-28'});
+  assert.equal(modalCalls[0][1].levels.support_price, 70);
+  assert.equal(modalCalls[0][1].levels.stop_loss_price, 67);
+  assert.equal(modalCalls[0][1].levels.resistance_price, 78);
+  assert.equal(modalCalls[0][2], null);
+  assert.equal(modalCalls[0][3], 100);
+  assert.equal(modalCalls[0][4], 1300);
+
+  // 切换参考本金为 20 万后，点击美的集团重算为 500 股；点击茅台（买不起 1 手）回退为 minLot=100
+  briefCtx.__tb.RefCapital.set({capital: 200000});
+  briefGridEl.onclick({target: {closest: sel => (sel === '[data-brief-plan]' ? {dataset: {briefPlan: 'sz.000333'}} : null)}});
+  assert.equal(modalCalls[1][4], 500);
+  briefGridEl.onclick({target: {closest: sel => (sel === '[data-brief-plan]' ? {dataset: {briefPlan: 'sh.600519'}} : null)}});
+  assert.equal(modalCalls[2][3], 100);
+  assert.equal(modalCalls[2][4], 100);
+
+  // 2. openQuickPlanModal 第 5 参数 initialQtyOverride：无持仓且 >= minLot 时预填，有持仓或 < minLot 时不覆盖
+  const modalEls = {
+    'plan-modal': {hidden: true},
+    'plan-modal-title': {textContent: ''},
+    'plan-modal-body': {innerHTML: '', querySelectorAll: () => []},
+    'plan-modal-close': {},
+    'qp-trig': {value: '', oninput: null},
+    'qp-qty': {value: ''},
+    'qp-submit': {disabled: false, textContent: ''},
+    'quick-plan-form': {onsubmit: null},
+    'qp-rationale': {focus() {}},
+  };
+  const planCtx = {
+    Intl,
+    byId: id => modalEls[id] || null,
+    openModalEl: () => {},
+    closeQuickPlanModal: () => {},
+    nextWeekdayStr: () => '2026-12-29',
+    planQtyConstraint: () => ({min: 100, step: 100}),
+    escapeHtml: briefCtx.escapeHtml,
+  };
+  runInNewContext([
+    "'use strict';",
+    slice(liveSrc, 'function normalizeCodeClient', '// 客户端内存 SWR 缓存'),
+    slice(liveSrc, 'function fmtNum(', 'function showToast('),
+    slice(liveSrc, 'const PLAN_DIR_OPTIONS =', '/* 全局周期切换 */'),
+    ';this.__openPlan = openQuickPlanModal;',
+  ].join('\n'), planCtx);
+  planCtx.__openPlan(
+    {code: 'sz.000333', name: '美的集团', price: 72, trade_date: '2026-12-28'},
+    {levels: {support_price: 70, entry_low: 70, stop_loss_price: 67, resistance_price: 78}, action_guide: '回踩低吸'},
+    null,
+    100,
+    1300,
+  );
+  assert.match(modalEls['plan-modal-body'].innerHTML, /id="qp-qty"[^>]*value="1300"/);
+  assert.doesNotMatch(modalEls['plan-modal-body'].innerHTML, BANNED_RE);
+
+  // 小于 minLot 时回退 minLot=100；已有持仓时优先使用可卖股数 400
+  planCtx.__openPlan(
+    {code: 'sz.000333', name: '美的集团', price: 72, trade_date: '2026-12-28'},
+    {levels: {support_price: 70, entry_low: 70, stop_loss_price: 67, resistance_price: 78}},
+    null,
+    100,
+    50,
+  );
+  assert.match(modalEls['plan-modal-body'].innerHTML, /id="qp-qty"[^>]*value="100"/);
+  planCtx.__openPlan(
+    {code: 'sz.000333', name: '美的集团', price: 72, trade_date: '2026-12-28'},
+    {levels: {support_price: 70, entry_low: 70, stop_loss_price: 67, resistance_price: 78}},
+    {quantity: 600, sellable_qty: 400},
+    100,
+    1300,
+  );
+  assert.match(modalEls['plan-modal-body'].innerHTML, /id="qp-qty"[^>]*value="400"/);
+
+  // 3. #qbt-stagger-btn 门禁（>=50万、仅股票策略、rebalance_days>=9、且 #qbt-launch-btn 已启用）
+  const gateCtx = {};
+  runInNewContext([
+    "'use strict';",
+    slice(liveSrc, 'function evalQbtStaggerGate(', 'function openQuantBacktestModal('),
+    ';this.__gate = evalQbtStaggerGate;',
+  ].join('\n'), gateCtx);
+  const g = gateCtx.__gate;
+  assert.equal(g({launchEnabled: false, assetClass: 'stock', rebalanceDays: 10, initialCash: 600000}).enabled, false);
+  const etfGate = g({launchEnabled: true, assetClass: 'etf', rebalanceDays: 15, initialCash: 1000000});
+  assert.equal(etfGate.enabled, false);
+  assert.match(etfGate.reason, /ETF/);
+  const shortRebalGate = g({launchEnabled: true, assetClass: 'stock', rebalanceDays: 5, initialCash: 600000});
+  assert.equal(shortRebalGate.enabled, false);
+  assert.match(shortRebalGate.reason, /9/);
+  const lowCashGate = g({launchEnabled: true, assetClass: 'stock', rebalanceDays: 10, initialCash: 499999});
+  assert.equal(lowCashGate.enabled, false);
+  assert.match(lowCashGate.reason, /50 万/);
+  const okGate = g({launchEnabled: true, assetClass: 'stock', rebalanceDays: 9, initialCash: 500000});
+  assert.equal(okGate.enabled, true);
+  assert.doesNotMatch([etfGate.reason, shortRebalGate.reason, lowCashGate.reason, okGate.reason].join(' '), BANNED_RE);
+  assert.match(liveSrc, /id="qbt-launch-btn">以此参数启动自动模拟舱<\/button>/);
+  assert.match(liveSrc, /id="qbt-stagger-btn"[^>]*>错峰 3 子舱启动（≥50万）<\/button>/);
+  assert.match(liveSrc, /api\('\/api\/v2\/quant\/bots\/staggered', 'POST'/);
+
+  // 4. stop_loss_exposure 持仓破位最大风险敞口卡（空仓 + 持仓明细 + 违禁词校验）
+  const sleCtx = {Intl, escapeHtml: briefCtx.escapeHtml};
+  runInNewContext([
+    "'use strict';",
+    slice(liveSrc, 'function normalizeCodeClient', '// 客户端内存 SWR 缓存'),
+    slice(liveSrc, 'function fmtNum(', 'function showToast('),
+    slice(liveSrc, 'function renderStopLossExposureCardHtml(', 'function mountTradeAnalyticsDom('),
+    ';this.__renderSle = renderStopLossExposureCardHtml;',
+  ].join('\n'), sleCtx);
+  assert.equal(sleCtx.__renderSle(null), '');
+  const emptySleHtml = sleCtx.__renderSle({
+    total_max_loss_yuan: 0,
+    total_max_loss_pct: 0,
+    conditional_protected_count: 0,
+    unprotected_count: 0,
+    items: [],
+  });
+  assert.match(emptySleHtml, /持仓破位最大风险敞口/);
+  assert.match(emptySleHtml, /当前空仓，破位风险敞口 ¥0\.00/);
+  assert.doesNotMatch(emptySleHtml, BANNED_RE);
+
+  const filledSleHtml = sleCtx.__renderSle({
+    total_max_loss_yuan: 14250.5,
+    total_max_loss_pct: 2.85,
+    conditional_protected_count: 1,
+    unprotected_count: 1,
+    items: [
+      {code: 'sz.000333', name: '美的集团', quantity: 1000, price: 72.0, stop_price: 67.0, max_loss_yuan: 5075.5, max_loss_pct: 1.02, source: 'conditional'},
+      {code: 'sh.510300', name: '沪深300ETF', quantity: 20000, price: 4.125, stop_price: 3.795, max_loss_yuan: 9175.0, max_loss_pct: 1.83, source: 'reference_8pct'},
+    ],
+  });
+  assert.match(filledSleHtml, /持仓破位最大风险敞口/);
+  assert.match(filledSleHtml, /14,250\.50/);
+  assert.match(filledSleHtml, /2\.85%/);
+  assert.match(filledSleHtml, /已设条件止损 1 只/);
+  assert.match(filledSleHtml, /仅参考止损 1 只/);
+  assert.match(filledSleHtml, /条件止损/);
+  assert.match(filledSleHtml, /参考止损/);
+  assert.match(filledSleHtml, /3\.795/);
+  assert.doesNotMatch(filledSleHtml, BANNED_RE);
+  assert.match(liveSrc, /id="ana-import-btn"/);
+
+  // 5. #watch V3 Alpha 徽标 + fast-deep-note >=3 抑制 + #actions 无论有无待办常驻 #brief 入口 + #screener 工具栏入口
+  assert.match(liveSrc, /Math\.abs\(Number\(priorFast\.total_score\) - Number\(score\.total_score\)\) >= 3 \|\| priorFast\.rating_label !== score\.rating_label/);
+  assert.match(liveSrc, /score\.alpha_grade \? `<span class="alpha-pill alpha-\$\{escapeHtml\(String\(score\.alpha_grade\)\.toLowerCase\(\)\)\}">Alpha \$\{escapeHtml\(score\.alpha_grade\)\}/);
+  assert.match(liveSrc, /<a class="v2-btn sm" href="#brief">⚡ 3 分钟简报<\/a>/);
+  const fastDeepLine = liveSrc.slice(liveSrc.indexOf('const fastDeepDiffHtml'), liveSrc.indexOf('const industryShort'));
+  assert.doesNotMatch(fastDeepLine, BANNED_RE);
+
+  const acWithItems = runInNewContext(actionsSrc + '\nActionCenter', {
+    URLSearchParams,
+    api: async p => (p === '/api/auth/session' ? {user: {id: 1}} : {
+      items: [{id: 'ev1', kind: 'price', priority: 1, quality: 'verified', code: 'sh.600519', reason: '触及目标价', observed_at: '10:00'}],
+      health: {jobs: {}}, windows: [], last_success_at: '10:00', next_window: null,
+    }),
+    cacheEpoch: 0, inflightGets: new Map(), readCache: () => null, writeCache: () => {},
+    navGeneration: 1, redirectingToAuth: false, currentUser: {id: 1},
+    escapeHtml: v => String(v), logBackgroundWarning: e => { throw e; },
+  });
+  const acRootBusy = {isConnected: true, innerHTML: '', querySelectorAll: () => []};
+  await acWithItems.home(acRootBusy, 1, {state: 'trading', now: '2026-12-09 10:15:00'});
+  const acBusyVisible = acRootBusy.innerHTML.replace(/<details>[\s\S]*?<\/details>/g, '');
+  assert.match(acBusyVisible, /<a class="brief-link" href="#brief">⚡ 3 分钟今日简报<\/a>/);
+  assert.match(acBusyVisible, /data-event="ev1"/);
+  assert.match(acBusyVisible, /class="daily-next"/);
+  assert.doesNotMatch(acBusyVisible, BANNED_RE);
+});

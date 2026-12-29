@@ -132,9 +132,9 @@ const ActionCenter = (() => {
         <span>${escapeHtml(label)}</span>
         <a href="${escapeHtml(url)}" class="v2-btn sm primary">${escapeHtml(operation)}</a></div>
         <div class="daily-links">
+          <a class="brief-link" href="#brief">⚡ 3 分钟今日简报</a>
           ${url === '#actions' ? '' : `<a class="ac-home-title" href="#actions">待办 ${escapeHtml(items.length)}</a>`}
           ${url === '#periodic?source=simulation' ? '' : '<a class="pd-link" href="#periodic?source=simulation">周月总结</a>'}
-          <a class="brief-link" href="#brief">3 分钟简报</a>
           ${!items.length && !hasHealthIssue ? '<span class="ac-calm-ok">✅ 持仓与计划暂无警报</span>' : ''}
           <details>${health(data, false)}</details>
         </div>

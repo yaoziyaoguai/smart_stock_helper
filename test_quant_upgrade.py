@@ -1879,6 +1879,123 @@ class Fix2HonestScoringAndAnalyticsTests(unittest.TestCase):
                 self.assertIsNone(risk["top_industry_weight_pct"])
                 self.assertFalse(any("单一行业集中度较高" in w for w in risk["risk_warnings"]))
 
+    def test_seam1_unified_v3_blend_across_screener_deep_and_watch(self):
+        """验证 Seam 1：多行业池 score_pool_batch -> Scan._batch 深评与 #watch 复用完全一致的 V3 融合口径，小池原样不改分。"""
+        from test_workbench_v2 import FakeMarketFeed
+        import workbench_v2 as wb
+
+        industries = ("半导体", "白酒", "银行", "医药生物", "汽车")
+        items: list[dict] = []
+        for idx in range(25):
+            ind = industries[idx % len(industries)]
+            rank_in_ind = idx // len(industries)
+            code = f"sh.60{2000 + idx}"
+            is_st = idx == 24
+            items.append({
+                "code": code,
+                "name": f"ST测试{idx}" if is_st else f"测试股{idx}",
+                "board": "主板",
+                "industry": ind,
+                "price": 25.0 + idx * 0.2,
+                "open": 25.1 + idx * 0.2,
+                "prev_close": 24.9 + idx * 0.2,
+                "high": 25.5 + idx * 0.2,
+                "low": 24.7 + idx * 0.2,
+                "pct_change": 1.2 - rank_in_ind * 0.3,
+                "chg_5d": 3.5 - rank_in_ind * 1.1,
+                "chg_60d": 16.0 - rank_in_ind * 4.0,
+                "turnover_rate": 1.1 + rank_in_ind * 1.2,
+                "volume_ratio": 1.05 + rank_in_ind * 0.2,
+                "pe_dynamic": 11.0 + rank_in_ind * 10.0,
+                "pb": 1.7 + rank_in_ind * 0.5,
+                "roe": 24.0 - rank_in_ind * 3.5,
+                "gp_margin": 50.0 - rank_in_ind * 5.0,
+                "ocf_per_share": 2.6 - rank_in_ind * 0.4,
+                "cfo_to_or": 22.0 - rank_in_ind * 4.0,
+                "revenue_yoy": 20.0 - rank_in_ind * 4.0,
+                "net_profit_yoy": 23.0 - rank_in_ind * 4.5,
+                "total_mv_yi": 320.0,
+                "is_st": is_st,
+                "tradable": True,
+                "trade_date": "2026-12-10",
+            })
+
+        # 1) score_pool_batch 始终附带 alpha_blended，且仅多行业大池附带 alpha_factors
+        small_rows = quant_v2.score_pool_batch(items[:6], mode="swing")
+        self.assertTrue(all(r["alpha_blended"] is False and "alpha_factors" not in r for r in small_rows))
+        big_rows = quant_v2.score_pool_batch(items, mode="trend")
+        self.assertTrue(all(r["alpha_blended"] is True and isinstance(r.get("alpha_factors"), dict) for r in big_rows))
+
+        # 2) blend_bar_score_with_alpha 对未融合行/None 严格透传；对融合行按公式重算并遵守 ST<=35 封顶
+        sample_bar_score = {
+            "mode": "trend",
+            "total_score": 76,
+            "rating": "strong_bull",
+            "rating_label": "强势主升",
+            "rating_tone": "bull",
+            "dimensions": {"trend": 80, "volume": 72, "momentum": 70, "fundamental": 78},
+            "levels": {"support_price": 24.0},
+            "highlights": ["h1"],
+            "risks": ["r1"],
+            "metrics_ext": {"bias20_pct": 2.0},
+        }
+        self.assertIs(quant_v2.blend_bar_score_with_alpha(sample_bar_score, None, mode="trend"), sample_bar_score)
+        self.assertIs(quant_v2.blend_bar_score_with_alpha(sample_bar_score, small_rows[0], mode="trend"), sample_bar_score)
+
+        blended_st = quant_v2.blend_bar_score_with_alpha(
+            sample_bar_score, big_rows[0], mode="trend", is_st=True, tradable=True
+        )
+        self.assertLessEqual(blended_st["total_score"], 35)
+        self.assertLessEqual(blended_st["alpha_score"], 35.0)
+        self.assertEqual(blended_st["rating"], "avoid")
+        self.assertTrue(blended_st["alpha_blended"])
+        # 绝不篡改入参 bar_score
+        self.assertEqual(sample_bar_score["total_score"], 76)
+
+        # 3) 端到端一致性：#screener 深评 (Scan._batch) == #watch (get_stock_workbench)
+        class _MultiIndustryFeed(FakeMarketFeed):
+            def __init__(self, dt, td, pool_items):
+                super().__init__(dt, td)
+                self._pool_items = [dict(x) for x in pool_items]
+                for it in self._pool_items:
+                    self.quotes[it["code"]] = dict(it)
+
+            def pool_snapshot(self, pool="hs300", watch_codes=None):
+                return [dict(x) for x in self._pool_items]
+
+        target_code = items[0]["code"]
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "seam1.sqlite3"
+            guanshi.initialize(db_path)
+            feed = _MultiIndustryFeed(datetime(2026, 12, 10, 15, 30, tzinfo=SHANGHAI), "2026-12-10", items)
+            with guanshi.connect(db_path) as db:
+                res = wb.screen_pool(db, pool="hs300", mode="trend", enrich_bars=True, limit=30, feed=feed)
+                row_deep = next(r for r in res["rows"] if r["code"] == target_code)
+                self.assertTrue(row_deep["bar_scored"])
+                self.assertTrue(row_deep["alpha_blended"])
+
+                watch = wb.inspect_stock_workspace(db, target_code, mode="trend", include_backtest=False, feed=feed)
+                w_score = watch["score"]
+                self.assertTrue(w_score["alpha_blended"])
+                self.assertEqual(w_score["total_score"], row_deep["total_score"])
+                self.assertEqual(w_score["alpha_score"], row_deep["alpha_score"])
+                self.assertEqual(w_score["alpha_grade"], row_deep["alpha_grade"])
+                self.assertEqual(w_score["sector_percentile"], row_deep["sector_percentile"])
+                self.assertEqual(w_score["rating"], row_deep["rating"])
+
+            # 小池（6只）不触发 alpha_blended，#watch 严格保持原 score_stock_with_bars 结果
+            small_feed = _MultiIndustryFeed(datetime(2026, 12, 10, 15, 30, tzinfo=SHANGHAI), "2026-12-10", items[:6])
+            with guanshi.connect(db_path) as db:
+                wb.screen_pool(db, pool="hs300", mode="trend", enrich_bars=False, limit=10, feed=small_feed)
+                watch_small = wb.inspect_stock_workspace(db, target_code, mode="trend", include_backtest=False, feed=small_feed)
+                raw_bar = quant_v2.score_stock_with_bars(
+                    small_feed.stock_detail(target_code),
+                    small_feed.stock_chart(target_code, "day", 160)["bars"],
+                    mode="trend",
+                )
+                self.assertEqual(watch_small["score"]["total_score"], raw_bar["total_score"])
+                self.assertNotIn("alpha_blended", watch_small["score"])
+
 
 if __name__ == "__main__":
     unittest.main()

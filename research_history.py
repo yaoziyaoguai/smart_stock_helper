@@ -1084,6 +1084,145 @@ def reconcile_recent_factors(path=DEFAULT_PATH, *, lookback_days=10):
         )
 
 
+def repair_research_hygiene(path=DEFAULT_PATH) -> dict:
+    """原子修复研究库历史卫生问题：ETF 脏 ST 标记归零、6 只核心 ETF 证券主表补齐、以及全历史因果复权因子链修复。"""
+    with _research_session(path, require_existing=True) as db:
+        _setup(db)
+        _require_ready(db)
+        detected_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+        with db_backend.transaction(db):
+            # 1) 场内 ETF 不存在 ST 风险警示，归零历史脏标
+            st_codes = [
+                str(r[0])
+                for r in db.execute("SELECT DISTINCT code FROM bars WHERE is_st != 0").fetchall()
+            ]
+            etf_st_codes = [c for c in st_codes if _is_etf_code(c)]
+            etf_st_fixed = 0
+            if etf_st_codes:
+                marks = ",".join("?" for _ in etf_st_codes)
+                cur = db.execute(
+                    f"UPDATE bars SET is_st = 0 WHERE is_st != 0 AND code IN ({marks})",
+                    etf_st_codes,
+                )
+                etf_st_fixed = int(cur.rowcount or 0)
+
+            # 2) 补齐 6 大核心 ETF 的 securities 主表记录
+            existing_etf_sec = {
+                str(r[0])
+                for r in db.execute(
+                    f"SELECT code FROM securities WHERE code IN ({','.join('?' for _ in CORE_ETF_CODES)})",
+                    CORE_ETF_CODES,
+                ).fetchall()
+            }
+            missing_etf_sec = [c for c in CORE_ETF_CODES if c not in existing_etf_sec]
+            securities_added = len(missing_etf_sec)
+            if missing_etf_sec:
+                db.executemany(
+                    """
+                    INSERT INTO securities(code,name,ipo_date,out_date,security_type,status)
+                    VALUES(?,?,'','','5','1')
+                    ON CONFLICT(code) DO NOTHING
+                    """,
+                    ((c, CORE_ETF_NAMES[c]) for c in missing_etf_sec),
+                )
+
+            # 3) 逐标的按日期升序步进因果复权因子链，修复异常跳变与负向漂移并写入审计日志
+            bar_updates: list[tuple[float, float | None, str, str]] = []
+            rev_notes: list[tuple[str, str, str, str, str, str, str]] = []
+            repaired_symbols: set[str] = set()
+            cur_code: str | None = None
+            factor: float | None = None
+            v_prev: float = 1.0
+            scale: float = 1.0
+            prev_raw_close: float | None = None
+
+            for raw_code, day, raw_close, raw_pre, raw_factor in _raw_tuple_cursor(
+                db,
+                "SELECT code, date, close, previous_close, back_adjust_factor FROM bars ORDER BY code, date ASC",
+                (),
+            ):
+                code = str(raw_code)
+                if code != cur_code:
+                    cur_code = code
+                    factor = None
+                    v_prev = 1.0
+                    scale = 1.0
+                    prev_raw_close = None
+
+                close_f = float(raw_close) if raw_close is not None else None
+                pre_f = float(raw_pre) if raw_pre is not None else None
+                stored_f = float(raw_factor) if raw_factor is not None else None
+
+                if stored_f is None or not math.isfinite(stored_f) or stored_f <= 0.0:
+                    if close_f is not None and math.isfinite(close_f) and close_f > 0.0:
+                        prev_raw_close = close_f
+                    continue
+
+                if factor is None:
+                    factor = stored_f
+                    v_prev = stored_f
+                    scale = 1.0
+                else:
+                    has_ratio_jump = (
+                        prev_raw_close is not None
+                        and prev_raw_close > 0.0
+                        and pre_f is not None
+                        and math.isfinite(pre_f)
+                        and pre_f > 0.0
+                        and abs(prev_raw_close / pre_f - 1.0) > 0.005
+                    )
+                    if stored_f != v_prev or has_ratio_jump:
+                        factor, scale = _step_causal_factor(
+                            factor, v_prev, stored_f, scale, prev_raw_close, pre_f
+                        )
+                        v_prev = stored_f
+                    if abs(factor - stored_f) > 1e-5:
+                        new_factor = round(factor, 6)
+                        new_adj = (
+                            round(close_f * new_factor, 6)
+                            if (close_f is not None and math.isfinite(close_f))
+                            else None
+                        )
+                        bar_updates.append((new_factor, new_adj, str(day), code))
+                        rev_notes.append((
+                            detected_at,
+                            str(day),
+                            code,
+                            "hygiene_causal_factor_repair",
+                            str(stored_f),
+                            str(new_factor),
+                            "repair_research_hygiene",
+                        ))
+                        repaired_symbols.add(code)
+
+                if close_f is not None and math.isfinite(close_f) and close_f > 0.0:
+                    prev_raw_close = close_f
+
+            factor_rows_repaired = len(bar_updates)
+            factor_symbols_repaired = len(repaired_symbols)
+            if bar_updates:
+                db.executemany(
+                    "UPDATE bars SET back_adjust_factor=?, adjusted_close=? WHERE date=? AND code=?",
+                    bar_updates,
+                )
+                db.executemany(
+                    "INSERT INTO revision_notes(detected_at,date,code,kind,old_value,new_value,source) VALUES(?,?,?,?,?,?,?)",
+                    rev_notes,
+                )
+
+            if etf_st_fixed > 0 or securities_added > 0 or factor_rows_repaired > 0:
+                _publish(db)
+            rev_row = db.execute("SELECT revision FROM build_state WHERE id=1").fetchone()
+            revision = str(rev_row[0]) if rev_row and rev_row[0] is not None else None
+            return {
+                "etf_st_fixed": etf_st_fixed,
+                "securities_added": securities_added,
+                "factor_symbols_repaired": factor_symbols_repaired,
+                "factor_rows_repaired": factor_rows_repaired,
+                "revision": revision,
+            }
+
+
 def _require_ready(db):
     row = db.execute("""
         SELECT s.start, s."end", s.warmup_start
