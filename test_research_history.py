@@ -2022,3 +2022,164 @@ class BaoStockGuardTests(unittest.TestCase):
         for bad in (-0.1, True, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 source._resolve_min_interval(sdk_mock, bad)
+
+    def test_auto_backfill_drip_feeds_securities_and_progresses_stage1_to_stage2_and_cooldown_backoff(self):
+        """验证后台低频影子库回填：securities 严格纳入 max_items 分批预算、在库期间零污染原 hs300、冷却自动退避、追平新交易日后 Stage1 -> Stage2 -> completed 原子演进。"""
+        zz_keep = "sz.002001"
+        zz_new = "sz.002003"
+        stage2_start = "2024-12-09"
+
+        class AutoBackfillVendor(Vendor):
+            def __init__(self):
+                super().__init__()
+                self.basic_calls: list[str] = []
+
+            def query_stock_basic(self, code):
+                self.basic_calls.append(code)
+                return Result([
+                    dict(code=code, code_name=f"证券{code[-4:]}", ipoDate="2010-01-01", outDate="", type="1", status="1")
+                ])
+
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                self.calls.append((code, start_date, end_date))
+                return Result([quote(code, day) for day in trading(start_date, end_date)])
+
+            def query_daily_history_k_AStock(self, date):
+                return Result([quote(A, date), quote(B, date), quote(zz_keep, date), quote(zz_new, date)])
+
+            def query_adjust_factor(self, code, start_date, end_date):
+                return Result([])
+
+            def query_stock_industry(self, code=None, date=""):
+                codes = [A, B, zz_keep, zz_new] if code is None else [code]
+                return Result([
+                    dict(updateDate="2020-01-02", code=c, code_name=c, industry="J66货币金融服务", industryClassification="证监会行业分类")
+                    for c in codes
+                ])
+
+            def query_profit_data(self, code, year, quarter):
+                stat_d = h._quarter_end_iso(year, quarter)
+                pub_d = (date.fromisoformat(stat_d) + timedelta(days=25)).isoformat()
+                return Result([
+                    dict(code=code, statDate=stat_d, pubDate=pub_d, roeAvg="0.12", gpMargin="0.35", npMargin="0.18", netProfit="1000000", MBRevenue="5000000")
+                ])
+
+            def query_growth_data(self, code, year, quarter):
+                stat_d = h._quarter_end_iso(year, quarter)
+                pub_d = (date.fromisoformat(stat_d) + timedelta(days=25)).isoformat()
+                return Result([
+                    dict(code=code, statDate=stat_d, pubDate=pub_d, YOYNI="0.10", YOYPNI="0.11", YOYEPSBasic="0.09", YOYEquity="0.08")
+                ])
+
+            def query_cash_flow_data(self, code, year, quarter):
+                stat_d = h._quarter_end_iso(year, quarter)
+                pub_d = (date.fromisoformat(stat_d) + timedelta(days=25)).isoformat()
+                return Result([dict(code=code, statDate=stat_d, pubDate=pub_d, CFOToOR="0.22")])
+
+            def query_balance_data(self, code, year, quarter):
+                stat_d = h._quarter_end_iso(year, quarter)
+                pub_d = (date.fromisoformat(stat_d) + timedelta(days=25)).isoformat()
+                return Result([dict(code=code, statDate=stat_d, pubDate=pub_d, liabilityToAsset="0.45")])
+
+        def zz_members(api, day, dates):
+            if day < MON:
+                return ({zz_keep: "中证保留"}, "2024-12-09")
+            return ({zz_keep: "中证保留", zz_new: "中证新进"}, MON)
+
+        v = AutoBackfillVendor()
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            patch.object(source, "_session", side_effect=lambda **kw: nullcontext(v)),
+            patch.object(source, "_members", side_effect=HistoryTests.members),
+            patch.object(source, "_zz500_members", side_effect=zz_members),
+            patch.object(h, "AUTO_BACKFILL_STAGE1_START", THU),
+            patch.object(h, "AUTO_BACKFILL_STAGE2_START", stage2_start),
+            patch.object(h, "_AUTO_BACKFILL_STAGE2_DONE_FLOOR", "2024-12-10"),
+        ):
+            live_db = Path(tmp_dir) / "live_research.sqlite3"
+            state_dir = Path(tmp_dir) / "state"
+            # 初始线上为 300-only 研究库（截止 FRI，无 zz500）
+            init_cov = h.build_research(live_db, THU, FRI, universe="hs300")
+            self.assertEqual(init_cov["status"], "ready")
+            self.assertFalse(init_cov["has_zz500"])
+            orig_rev = init_cov["revision"]
+
+            # 1) 冷却保护激活时：0 次 BaoStock 调用，直接写入 cooldown_backoff
+            v.calls.clear()
+            v.basic_calls.clear()
+            source._record_cooldown("test rate limit", cooldown_path=state_dir / "baostock-cooldown.json", cooldown_seconds=600.0)
+            cd_res = h.step_auto_backfill(live_db, anchor_day=FRI, state_dir=state_dir, build_batch_size=2)
+            self.assertEqual(cd_res["action"], "cooldown_backoff")
+            self.assertTrue(h.get_auto_backfill_status(state_dir=state_dir)["baostock_in_cooldown"])
+            self.assertEqual(v.calls, [])
+            source.clear_cooldown(cooldown_path=state_dir / "baostock-cooldown.json")
+
+            # 2) Stage 1 按 build_batch_size=2 分步推进：包含 securities 亦按每步 <=2 只蚂蚁搬家，期间线上库保持只读原版本
+            stage1_actions: list[str] = []
+            max_basic_per_step = 0
+            for _ in range(30):
+                v.basic_calls.clear()
+                # 模拟回填途中新收盘日推进到 MON，验证发布前自动 extend_research 追平至 MON
+                res = h.step_auto_backfill(
+                    live_db,
+                    anchor_day=MON,
+                    state_dir=state_dir,
+                    build_batch_size=2,
+                    industry_batch_size=2,
+                    financial_baostock_batch_size=1,
+                )
+                stage1_actions.append(res["action"])
+                max_basic_per_step = max(max_basic_per_step, len(v.basic_calls))
+                if res["action"] != "published":
+                    cur_live = h._inspect_target_coverage(live_db)
+                    self.assertEqual(cur_live["revision"], orig_rev)
+                    self.assertFalse(cur_live["has_zz500"])
+                else:
+                    break
+            self.assertEqual(stage1_actions[-1], "published")
+            self.assertIn("build_step", stage1_actions)
+            self.assertIn("hygiene_repaired", stage1_actions)
+            self.assertIn("enrich_industries", stage1_actions)
+            self.assertIn("enrich_financials", stage1_actions)
+            # build_batch_size=2 时单步 query_stock_basic 调用绝不超过 2（加上 extend_research 追平 MON 时最多 1 只 zz_new + B = 2）
+            self.assertLessEqual(max_basic_per_step, 2)
+            self.assertFalse((state_dir / "staging_csi800_3y.sqlite3").exists())
+
+            after_s1 = h._inspect_target_coverage(live_db)
+            self.assertEqual((after_s1["status"], after_s1["start"], after_s1["end"]), ("ready", THU, MON))
+            self.assertTrue(after_s1["has_zz500"])
+            self.assertEqual(after_s1["core_etfs_ready"], 6)
+            self.assertGreaterEqual(after_s1["industry_symbols"], 2)
+            self.assertGreaterEqual(after_s1["financial_symbols"], 2)
+            s1_rev = after_s1["revision"]
+
+            # 3) 继续触发自动进入 Stage 2（更长历史区间 stage2_start..MON），全部封口后原子升级上线
+            stage2_actions: list[str] = []
+            for _ in range(35):
+                res2 = h.step_auto_backfill(
+                    live_db,
+                    anchor_day=MON,
+                    state_dir=state_dir,
+                    build_batch_size=3,
+                    industry_batch_size=3,
+                    financial_baostock_batch_size=2,
+                )
+                stage2_actions.append(res2["action"])
+                if res2["action"] != "published":
+                    self.assertEqual(h._inspect_target_coverage(live_db)["revision"], s1_rev)
+                else:
+                    break
+            self.assertEqual(stage2_actions[-1], "published")
+            self.assertFalse((state_dir / "staging_csi800_10y.sqlite3").exists())
+
+            after_s2 = h._inspect_target_coverage(live_db)
+            self.assertEqual((after_s2["status"], after_s2["start"], after_s2["end"]), ("ready", stage2_start, MON))
+            self.assertTrue(after_s2["has_zz500"])
+            self.assertNotEqual(after_s2["revision"], s1_rev)
+
+            # 4) Stage 2 完成后再次调度立即进入 O(1) noop_completed，不再发起任何上游请求
+            v.calls.clear()
+            v.basic_calls.clear()
+            done_res = h.step_auto_backfill(live_db, anchor_day=MON, state_dir=state_dir)
+            self.assertEqual((done_res["stage"], done_res["action"]), ("completed", "noop_completed"))
+            self.assertEqual((v.calls, v.basic_calls), ([], []))

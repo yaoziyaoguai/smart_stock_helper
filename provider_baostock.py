@@ -29,12 +29,17 @@ COOLDOWN_ERROR_CODE = "10001011"
 SESSION_EXPIRED_ERROR_CODE = "10001001"
 DEFAULT_COOLDOWN_SECONDS = 1800.0
 DEFAULT_QUERY_MIN_INTERVAL_SEC = 0.42
+BACKGROUND_QUERY_MIN_INTERVAL_SEC = 1.25
+BACKGROUND_COOLDOWN_SECONDS = 21600.0
 
 _ACTIVE_COOLDOWN_PATH: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
     "baostock_cooldown_path", default=None
 )
 _ACTIVE_COOLDOWN_SECONDS: contextvars.ContextVar[float] = contextvars.ContextVar(
     "baostock_cooldown_seconds", default=DEFAULT_COOLDOWN_SECONDS
+)
+_ACTIVE_MIN_INTERVAL_SEC: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "baostock_min_interval_sec", default=None
 )
 
 
@@ -159,17 +164,53 @@ def _is_real_baostock(bs) -> bool:
     return isinstance(mod_file, str) and bool(mod_file)
 
 
+def _validate_non_negative_finite(value: float, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not isfinite(float(value))
+        or float(value) < 0.0
+    ):
+        raise ValueError(f"{name} 须为非负有限数值")
+    return float(value)
+
+
+@contextmanager
+def gentle_pacing(
+    min_interval_sec: float = BACKGROUND_QUERY_MIN_INTERVAL_SEC,
+    *,
+    cooldown_seconds: float = BACKGROUND_COOLDOWN_SECONDS,
+    cooldown_path: Path | str | None = None,
+):
+    """为后台静默历史回填注入更宽的串行查询间隔与长冷却退避，绝不挤占主流程或触发高频封禁。"""
+    req_int = _validate_non_negative_finite(min_interval_sec, "min_interval_sec")
+    req_cd = _validate_non_negative_finite(cooldown_seconds, "cooldown_seconds")
+    cur_int = _ACTIVE_MIN_INTERVAL_SEC.get()
+    eff_int = req_int if cur_int is None else max(float(cur_int), req_int)
+    eff_cd = max(float(_ACTIVE_COOLDOWN_SECONDS.get()), req_cd)
+    tok_int = _ACTIVE_MIN_INTERVAL_SEC.set(eff_int)
+    tok_cd = _ACTIVE_COOLDOWN_SECONDS.set(eff_cd)
+    tok_path = (
+        _ACTIVE_COOLDOWN_PATH.set(Path(cooldown_path).expanduser())
+        if cooldown_path is not None
+        else None
+    )
+    try:
+        yield
+    finally:
+        if tok_path is not None:
+            _ACTIVE_COOLDOWN_PATH.reset(tok_path)
+        _ACTIVE_COOLDOWN_SECONDS.reset(tok_cd)
+        _ACTIVE_MIN_INTERVAL_SEC.reset(tok_int)
+
+
 def _resolve_min_interval(bs, min_interval_sec: float | None = None) -> float:
     if min_interval_sec is not None:
-        if (
-            isinstance(min_interval_sec, bool)
-            or not isinstance(min_interval_sec, (int, float))
-            or not isfinite(float(min_interval_sec))
-            or float(min_interval_sec) < 0.0
-        ):
-            raise ValueError("min_interval_sec 须为非负有限数值")
-        return float(min_interval_sec)
-    return DEFAULT_QUERY_MIN_INTERVAL_SEC if _is_real_baostock(bs) else 0.0
+        return _validate_non_negative_finite(min_interval_sec, "min_interval_sec")
+    if not _is_real_baostock(bs):
+        return 0.0
+    ctx_int = _ACTIVE_MIN_INTERVAL_SEC.get()
+    return max(DEFAULT_QUERY_MIN_INTERVAL_SEC, float(ctx_int) if ctx_int is not None else 0.0)
 
 
 class _PacedBaoStock:
@@ -301,21 +342,27 @@ def _session(
     *,
     min_interval_sec: float | None = None,
     cooldown_path: Path | str | None = None,
-    cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+    cooldown_seconds: float | None = None,
 ):
     import baostock as bs
 
     cd_path = _resolve_cooldown_path(cooldown_path)
     eff_interval = _resolve_min_interval(bs, min_interval_sec)
+    eff_cooldown = (
+        float(_ACTIVE_COOLDOWN_SECONDS.get())
+        if cooldown_seconds is None
+        else _validate_non_negative_finite(cooldown_seconds, "cooldown_seconds")
+    )
 
     # 另一进程从同一出口匿名登出会使已有连接报 10001001，按持久化状态目录而非临时容器层串行。
-    directory = cd_path.parent if cooldown_path is not None else _default_state_dir()
+    has_custom_cd = cooldown_path is not None or _ACTIVE_COOLDOWN_PATH.get() is not None
+    directory = cd_path.parent if has_custom_cd else _default_state_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / "baostock-session.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         check_cooldown(cooldown_path=cd_path)
         tok_path = _ACTIVE_COOLDOWN_PATH.set(cd_path)
-        tok_sec = _ACTIVE_COOLDOWN_SECONDS.set(float(cooldown_seconds))
+        tok_sec = _ACTIVE_COOLDOWN_SECONDS.set(eff_cooldown)
         try:
             with redirect_stdout(sys.stderr):
                 prev_timeout = socket.getdefaulttimeout()
@@ -325,14 +372,14 @@ def _session(
                         bs.login(),
                         "匿名登录",
                         cooldown_path=cd_path,
-                        cooldown_seconds=cooldown_seconds,
+                        cooldown_seconds=eff_cooldown,
                     )
                     try:
                         yield _PacedBaoStock(
                             bs,
                             min_interval_sec=eff_interval,
                             cooldown_path=cd_path,
-                            cooldown_seconds=cooldown_seconds,
+                            cooldown_seconds=eff_cooldown,
                         )
                     finally:
                         try:

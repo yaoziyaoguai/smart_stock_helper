@@ -284,6 +284,45 @@ class ProviderTests(unittest.TestCase):
             raw_bs.login.assert_called_once()
             self.assertEqual(raw_bs.query_history_k_data_plus.call_count, 2)
 
+    def test_gentle_pacing_elevates_real_interval_and_cooldown_while_keeping_mock_fast(self):
+        import json
+        import types
+
+        real_like = types.ModuleType("baostock")
+        real_like.__file__ = "/opt/venv/lib/python3.12/site-packages/baostock/__init__.py"
+        mock_like = Mock()
+
+        self.assertAlmostEqual(data._resolve_min_interval(real_like), data.DEFAULT_QUERY_MIN_INTERVAL_SEC)
+        self.assertEqual(data._resolve_min_interval(mock_like), 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cd_path = Path(tmp) / "bg-cooldown.json"
+            with data.gentle_pacing(1.5, cooldown_seconds=21600.0, cooldown_path=cd_path):
+                self.assertAlmostEqual(data._resolve_min_interval(real_like), 1.5)
+                # Mock 环境下仍保持 0.0 秒，不拖慢测试套件
+                self.assertEqual(data._resolve_min_interval(mock_like), 0.0)
+                with data.gentle_pacing(0.8, cooldown_seconds=3600.0):
+                    # 嵌套取更严格的慢速上限
+                    self.assertAlmostEqual(data._resolve_min_interval(real_like), 1.5)
+
+                blocked = Result([])
+                blocked.error_code = "10001011"
+                blocked.error_msg = "rate limited"
+                sdk = Mock()
+                sdk.login.return_value = Result([])
+                sdk.query_trade_dates.return_value = blocked
+                with patch.dict("sys.modules", baostock=sdk):
+                    with self.assertRaises(data.BaoStockCooldownError):
+                        with data._session() as api:
+                            api.query_trade_dates(start_date=DAYS[0], end_date=DAYS[1])
+                saved = json.loads(cd_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["cooldown_seconds"], 21600.0)
+
+            # 退出上下文后恢复默认节流与默认冷却参数
+            self.assertAlmostEqual(data._resolve_min_interval(real_like), data.DEFAULT_QUERY_MIN_INTERVAL_SEC)
+            self.assertEqual(data._ACTIVE_COOLDOWN_SECONDS.get(), data.DEFAULT_COOLDOWN_SECONDS)
+            self.assertIsNone(data._ACTIVE_COOLDOWN_PATH.get())
+
 
 if __name__ == "__main__":
     unittest.main()

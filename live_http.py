@@ -178,6 +178,7 @@ def _collect_admin_ops_health(db, target_path) -> dict:
             "eastmoney_in_cooldown": bool(mf._is_em_in_cooldown()),
             "baostock_cooldown": bs_cd,
         },
+        "auto_backfill": research_history.get_auto_backfill_status(),
         "outbox_failed_or_unknown": outbox_failed,
         "quant_bg_last_tick_at": _OPS_HEARTBEAT.get("quant_bg_last_tick_at"),
     }
@@ -1574,14 +1575,41 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 last_selection_try = -9999.0
                 last_eod_try_m = -9999.0
                 last_auto_try_m = -9999.0
+                # 启动满 2 分钟后在静默窗口执行首步低频回填，之后严格按 25 分钟间隔蚂蚁搬家推进。
+                last_backfill_try_m = time.monotonic() - 1380.0
                 while not bg_stop.wait(60.0):
                     _OPS_HEARTBEAT["quant_bg_last_tick_at"] = app.now().isoformat(timespec="seconds")
                     now_cn = app.now()
-                    if now_cn.weekday() >= 5:
-                        continue
-                    day_str = now_cn.strftime("%Y-%m-%d")
                     hm = (now_cn.hour, now_cn.minute)
                     now_m = time.monotonic()
+                    is_weekday = now_cn.weekday() < 5
+                    in_backfill_busy_window = is_weekday and (
+                        ((9, 10) <= hm <= (15, 35))
+                        or ((20, 15) <= hm <= (21, 15))
+                    )
+                    if (
+                        research_history.is_auto_backfill_enabled()
+                        and not in_backfill_busy_window
+                        and (now_m - last_backfill_try_m) >= 1500.0
+                    ):
+                        last_backfill_try_m = now_m
+                        try:
+                            res_t = path if db_backend.is_postgres_target(path) else Path(str(path)).with_name("research.sqlite3")
+                            latest_arch_day = None
+                            try:
+                                with closing(app.connect(path)) as bf_db:
+                                    arow = bf_db.execute("SELECT MAX(day) FROM archives").fetchone()
+                                    latest_arch_day = str(arow[0]) if arow and arow[0] else None
+                            except (*db_backend.OperationalError, ValueError):
+                                latest_arch_day = None
+                            bf_res = research_history.step_auto_backfill(res_t, anchor_day=latest_arch_day)
+                            if bf_res.get("action") == "published":
+                                quant_auto.invalidate_quant_caches()
+                        except (*db_backend.OperationalError, OSError, ValueError, RuntimeError):
+                            log.warning("后台静默历史研究库回填单步未完成，将在下个静默周期续跑", exc_info=True)
+                    if not is_weekday:
+                        continue
+                    day_str = now_cn.strftime("%Y-%m-%d")
                     in_session = ((9, 28) <= hm <= (11, 32)) or ((12, 58) <= hm <= (15, 6))
                     if in_session and (now_m - last_patrol_m) >= 180.0:
                         try:

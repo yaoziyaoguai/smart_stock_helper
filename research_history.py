@@ -586,16 +586,18 @@ def _fetch_security(api, code):
     return (code, row["code_name"], row["ipoDate"], row["outDate"], row["type"], row["status"])
 
 
-def _sync_securities(db, api):
+def _sync_securities(db, api, *, max_items: int | None = None) -> tuple[int, bool]:
     # 离线桩未实现 query_stock_basic 时跳过；真实采集核实退市与上市日期以区分周快照滞后和行情缺口。
     if not hasattr(api, "query_stock_basic"):
-        return
+        return 0, False
     missing = [r[0] for r in db.execute("""
         SELECT s.code FROM symbols s LEFT JOIN securities sec ON sec.code=s.code
         WHERE sec.code IS NULL ORDER BY s.code
     """)]
     if not missing:
-        return
+        return 0, False
+    target = missing if max_items is None else missing[:max_items]
+    has_more = len(missing) > len(target)
     sec_upsert = """
         INSERT INTO securities(code,name,ipo_date,out_date,security_type,status) VALUES(?,?,?,?,?,?)
         ON CONFLICT(code) DO UPDATE SET
@@ -609,13 +611,14 @@ def _sync_securities(db, api):
             with db:
                 db.executemany(sec_upsert, batch)
     batch = []
-    for code in missing:
+    for code in target:
         batch.append(_fetch_security(api, code))
         if len(batch) >= 25:
             save(batch)
             batch.clear()
     if batch:
         save(batch)
+    return len(target), has_more
 
 
 @contextmanager
@@ -667,16 +670,30 @@ def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, m
                 SELECT 1 FROM symbols s LEFT JOIN securities sec ON sec.code=s.code
                 WHERE sec.code IS NULL LIMIT 1
             """).fetchone() is not None
-            if not sealed or (max_items is None and missing_meta):
+            meta_incomplete = False
+            if not sealed or missing_meta:
                 with bs_source._session() as api:
+                    tasks_used = 0
                     if not sealed:
-                        _build_jobs(db, api, start, end, max_items, include_zz500=use_zz500)
+                        tasks_used = _build_jobs(db, api, start, end, max_items, include_zz500=use_zz500)
                         w, wd, s, sd = _totals(db)
                         zw, zwd = _zz500_totals(db)
                         sealed = w > 0 and w == wd and zw == zwd and (not use_zz500 or zw == w) and s == sd
-                    if sealed and (published or max_items is None):
-                        _sync_securities(db, api)
-            if sealed:
+                        if sealed:
+                            missing_meta = db.execute("""
+                                SELECT 1 FROM symbols s LEFT JOIN securities sec ON sec.code=s.code
+                                WHERE sec.code IS NULL LIMIT 1
+                            """).fetchone() is not None
+                    if sealed and missing_meta and hasattr(api, "query_stock_basic"):
+                        if published or max_items is None:
+                            _sync_securities(db, api)
+                        else:
+                            rem = max(0, max_items - tasks_used)
+                            if rem > 0:
+                                _, meta_incomplete = _sync_securities(db, api, max_items=rem)
+                            else:
+                                meta_incomplete = True
+            if sealed and not meta_incomplete:
                 with db_backend.transaction(db):
                     _publish(db)
             elif published:
@@ -688,7 +705,7 @@ def build_research(path=DEFAULT_PATH, start="2023-12-01", end="2026-12-02", *, m
             return coverage(db)
 
 
-def _build_jobs(db, api, start, end, max_items, *, include_zz500=False):
+def _build_jobs(db, api, start, end, max_items, *, include_zz500=False) -> int:
     tasks = 0
     _seed(db, api, start, end, include_zz500=include_zz500)
     for week, day in db.execute("SELECT week,anchor FROM weeks WHERE stamp IS NULL ORDER BY week").fetchall():
@@ -696,14 +713,14 @@ def _build_jobs(db, api, start, end, max_items, *, include_zz500=False):
             _store_members(db, api, week, day)
         tasks += 1
         if tasks == max_items:
-            return
+            return tasks
     if include_zz500 or _zz500_totals(db)[0] > 0:
         for week, day in db.execute("SELECT week,anchor FROM zz500_weeks WHERE stamp IS NULL ORDER BY week").fetchall():
             with db_backend.transaction(db):
                 _store_zz500_members(db, api, week, day)
             tasks += 1
             if tasks == max_items:
-                return
+                return tasks
     trading = {r[0] for r in db.execute("SELECT date FROM calendar")}
     warmup = min(trading)
     jobs = db.execute("SELECT code FROM symbols WHERE done=0 ORDER BY CASE WHEN code=? THEN 0 ELSE 1 END,code", (BENCHMARK,)).fetchall()
@@ -725,7 +742,7 @@ def _build_jobs(db, api, start, end, max_items, *, include_zz500=False):
                     db.execute("UPDATE symbols SET done=1 WHERE code=?", (code,))
                 tasks += 1
                 if tasks == max_items:
-                    return
+                    return tasks
                 continue
             raise bs_source.DataUnavailable(f"未取得 {code} 在研究期内的任何行情")
         with db_backend.transaction(db):
@@ -733,7 +750,8 @@ def _build_jobs(db, api, start, end, max_items, *, include_zz500=False):
             db.execute("UPDATE symbols SET done=1 WHERE code=?", (code,))
         tasks += 1
         if tasks == max_items:
-            return
+            return tasks
+    return tasks
 
 
 def _append_day(db, api, day):
@@ -1945,12 +1963,15 @@ def enrich_research(
     financials: bool = True,
     max_items: int | None = None,
     financial_source: str = "auto",
+    baostock_max_items: int | None = None,
 ) -> dict:
     """可断点续跑地补齐 6 大核心 ETF 日线、按生效日对齐的行业变更史与按 pubDate 对齐的季报指标。"""
     if financial_source not in ("auto", "baostock", "eastmoney"):
         raise ValueError(f"不支持的财报数据源：{financial_source}")
     if max_items is not None and (type(max_items) is not int or max_items < 1):
         raise ValueError("max_items 须为正整数")
+    if baostock_max_items is not None and (type(baostock_max_items) is not int or baostock_max_items < 0):
+        raise ValueError("baostock_max_items 须为非负整数")
     with _research_session(path, require_existing=True) as db:
         _setup(db)
         start, end, warmup = _require_ready(db)
@@ -2084,16 +2105,18 @@ def enrich_research(
                 )
             bar_bounds: dict[str, tuple[str, str]] = {}
             ipo_map: dict[str, str] = {}
+            out_map: dict[str, str] = {}
             if pending_ind or pending_fin:
                 bar_bounds = {
                     r[0]: (str(r[1]), str(r[2]))
                     for r in db.execute("SELECT code, MIN(date), MAX(date) FROM bars GROUP BY code").fetchall()
                 }
-                ipo_map = {
-                    str(r[0]): str(r[1])
-                    for r in db.execute("SELECT code, ipo_date FROM securities").fetchall()
-                    if r[1]
-                }
+                for raw_c, raw_ipo, raw_out in db.execute("SELECT code, ipo_date, out_date FROM securities").fetchall():
+                    c_str = str(raw_c)
+                    if raw_ipo:
+                        ipo_map[c_str] = str(raw_ipo)
+                    if raw_out:
+                        out_map[c_str] = str(raw_out)
 
             q_start = (date.fromisoformat(warmup) - timedelta(days=400)).isoformat()
             all_quarters = _quarter_pairs_between(q_start, end)
@@ -2113,6 +2136,7 @@ def enrich_research(
                 for code in target_fin:
                     _first_d, last_d = bar_bounds[code]
                     ipo_iso = ipo_map.get(code, "")
+                    out_iso = out_map.get(code, "")
                     ipo_floor = (date.fromisoformat(ipo_iso) - timedelta(days=370)).isoformat() if ipo_iso else ""
                     raw_items = em_by_code.get(code, ())
                     filtered = [
@@ -2124,11 +2148,13 @@ def enrich_research(
                         em_state_rows.append((code, "financials", end, now_iso))
                         em_state_rows.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                         tasks += 1
-                    elif code in fin_done:
-                        # 退市或东财缺失但本地已有 BaoStock 季报：保留原记录，标记东财补齐轮已核查。
+                    elif code in fin_done or (bool(out_iso) and out_iso <= last_d and fin_prev.get(code, "") >= last_d):
+                        # 退市或东财缺失但本地已有完整季报：保留原记录，标记东财补齐轮已核查。
                         em_state_rows.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                     else:
                         fallback_fin_outer.append(code)
+                if baostock_max_items is not None:
+                    fallback_fin_outer = fallback_fin_outer[:baostock_max_items]
                 if em_items or em_state_rows:
                     if em_items:
                         _upsert_eastmoney_financials(db, fin_upsert, em_items)
@@ -2246,6 +2272,7 @@ def enrich_research(
                                     for code in target_fin:
                                         _first_d, last_d = bar_bounds[code]
                                         ipo_iso = ipo_map.get(code, "")
+                                        out_iso = out_map.get(code, "")
                                         ipo_floor = (date.fromisoformat(ipo_iso) - timedelta(days=370)).isoformat() if ipo_iso else ""
                                         raw_items = em_by_code.get(code, ())
                                         filtered = [
@@ -2256,7 +2283,7 @@ def enrich_research(
                                             em_items.extend(filtered)
                                             em_done_states.append((code, "financials", end, now_iso))
                                             em_done_states.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
-                                        elif code in fin_done:
+                                        elif code in fin_done or (bool(out_iso) and out_iso <= last_d and fin_prev.get(code, "") >= last_d):
                                             em_done_states.append((code, EASTMONEY_FINANCIAL_SCOPE, end, now_iso))
                                         else:
                                             fallback_fin.append(code)
@@ -2267,6 +2294,8 @@ def enrich_research(
                                             db.executemany(state_upsert, em_done_states)
                                         dirty = True
                                         tasks += len(target_fin) - len(fallback_fin)
+                                if baostock_max_items is not None:
+                                    fallback_fin = fallback_fin[:baostock_max_items]
 
                             for code in fallback_fin:
                                 if max_items is not None and tasks >= max_items:
@@ -2414,4 +2443,465 @@ def sync_sqlite_research_to_pg(source_sqlite: Path, pg_target: str) -> dict:
         "has_zz500": pg_cov.get("has_zz500"),
         "zz500_weeks_done": pg_cov.get("zz500_weeks_done"),
     }
+
+
+AUTO_BACKFILL_STAGE1_ID = "stage1_csi800_3y"
+AUTO_BACKFILL_STAGE1_START = "2023-12-01"
+AUTO_BACKFILL_STAGE2_ID = "stage2_csi800_10y"
+AUTO_BACKFILL_STAGE2_START = "2015-01-05"
+_AUTO_BACKFILL_STAGE2_DONE_FLOOR = "2015-01-10"
+
+
+def is_auto_backfill_enabled() -> bool:
+    return os.environ.get("GUANSHI_AUTO_BACKFILL", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _auto_backfill_dir(state_dir: Path | str | None = None) -> Path:
+    return Path(state_dir).expanduser() if state_dir is not None else bs_source._default_state_dir()
+
+
+def _read_auto_backfill_file(sdir: Path) -> dict:
+    p = sdir / "auto_backfill_state.json"
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_auto_backfill_file(sdir: Path, payload: dict) -> dict:
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    p = sdir / "auto_backfill_state.json"
+    tmp = p.with_name(f"{p.name}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+    return payload
+
+
+def get_auto_backfill_status(*, state_dir: Path | str | None = None) -> dict:
+    sdir = _auto_backfill_dir(state_dir)
+    saved = _read_auto_backfill_file(sdir)
+    cd_path = (sdir / "baostock-cooldown.json") if state_dir is not None else None
+    cd = bs_source.get_cooldown_state(cooldown_path=cd_path)
+    base = {
+        "enabled": is_auto_backfill_enabled(),
+        "stage": "idle",
+        "action": "never_run",
+    }
+    base.update(saved)
+    base["enabled"] = is_auto_backfill_enabled()
+    base["baostock_in_cooldown"] = cd is not None
+    if cd is not None:
+        base["baostock_cooldown_until"] = cd.get("cooldown_until")
+    return base
+
+
+def _inspect_target_coverage(target) -> dict:
+    if target is None:
+        return {"status": "missing", "start": None, "end": None, "revision": None}
+    if db_backend.is_postgres_target(target):
+        with closing(open_research(target)) as db:
+            if not db_backend.has_table(db, "span"):
+                return {"status": "missing", "start": None, "end": None, "revision": None}
+            return coverage(db)
+    p = Path(target).expanduser()
+    if not p.is_file():
+        return {"status": "missing", "start": None, "end": None, "revision": None}
+    with closing(open_research(p)) as db:
+        return coverage(db)
+
+
+def _staging_enrichment_gaps(staging_file: Path, st_end: str) -> tuple[int, int, int]:
+    """统计暂存研究库内具备日线的个股中尚未补齐 PIT 行业与季报的剩余数量。"""
+    etf_set = set(CORE_ETF_CODES)
+    with closing(open_research(staging_file)) as rdb:
+        bar_stocks = {
+            str(r[0])
+            for r in rdb.execute("SELECT DISTINCT code FROM bars").fetchall()
+            if str(r[0]) not in etf_set
+        }
+        if not bar_stocks:
+            return 0, 0, 0
+        if not db_backend.has_table(rdb, "enrichment_state"):
+            return len(bar_stocks), len(bar_stocks), len(bar_stocks)
+        ind_done = {
+            str(r[0])
+            for r in rdb.execute(
+                "SELECT code FROM enrichment_state WHERE scope='industry' AND through_date>=?",
+                (st_end,),
+            ).fetchall()
+        }
+        fin_done = {
+            str(r[0])
+            for r in rdb.execute(
+                "SELECT code FROM enrichment_state WHERE scope IN ('financials', ?) AND through_date>=?",
+                (EASTMONEY_FINANCIAL_SCOPE, st_end),
+            ).fetchall()
+        }
+    return len(bar_stocks), len(bar_stocks - ind_done), len(bar_stocks - fin_done)
+
+
+def _cleanup_staging_files(staging_file: Path) -> None:
+    for suffix in ("", "-wal", "-shm", ".build.lock"):
+        try:
+            Path(str(staging_file) + suffix).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _publish_staging_to_target(staging_file: Path, research_target) -> dict:
+    with _research_session(staging_file, require_existing=True) as wsrc:
+        wsrc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    if db_backend.is_postgres_target(research_target):
+        return sync_sqlite_research_to_pg(staging_file, str(research_target))
+    target_path = Path(research_target).expanduser()
+    ro_uri = staging_file.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(ro_uri, uri=True, timeout=30)) as src_db:
+        src_db.row_factory = sqlite3.Row
+        src_cov = coverage(src_db)
+        if src_cov.get("status") != "ready":
+            raise ValueError("暂存研究库尚未就绪，拒绝切换至目标 SQLite 研究库")
+        with _research_session(target_path, require_existing=False) as dst_db:
+            src_db.backup(dst_db)
+    dst_cov = _inspect_target_coverage(target_path)
+    if dst_cov.get("status") != "ready" or dst_cov.get("revision") != src_cov.get("revision"):
+        raise RuntimeError(
+            f"SQLite 研究库原子切换校验失败：src={src_cov.get('revision')} dst={dst_cov.get('revision')}"
+        )
+    return dst_cov
+
+
+def _summarize_staging_progress(st_cov: dict) -> dict:
+    return {
+        "staging_status": st_cov.get("status"),
+        "staging_start": st_cov.get("start"),
+        "staging_end": st_cov.get("end"),
+        "weeks_done": st_cov.get("weeks_done", 0),
+        "weeks_total": st_cov.get("weeks_total", 0),
+        "zz500_weeks_done": st_cov.get("zz500_weeks_done", 0),
+        "zz500_weeks_total": st_cov.get("zz500_weeks_total", 0),
+        "symbols_done": st_cov.get("symbols_done", 0),
+        "symbols_total": st_cov.get("symbols_total", 0),
+        "core_etfs_ready": st_cov.get("core_etfs_ready", 0),
+        "industry_symbols": st_cov.get("industry_symbols", 0),
+        "financial_symbols": st_cov.get("financial_symbols", 0),
+        "rows": st_cov.get("rows", 0),
+    }
+
+
+def step_auto_backfill(
+    research_target,
+    *,
+    anchor_day: str | None = None,
+    state_dir: Path | str | None = None,
+    build_batch_size: int = 15,
+    industry_batch_size: int = 60,
+    financial_baostock_batch_size: int = 1,
+    min_interval_sec: float = bs_source.BACKGROUND_QUERY_MIN_INTERVAL_SEC,
+    cooldown_seconds: float = bs_source.BACKGROUND_COOLDOWN_SECONDS,
+) -> dict:
+    """单步推进低频影子研究库回填（先 3 年 csi800，再 10+ 年 csi800），100% 封口后原子替换上线。"""
+    if type(build_batch_size) is not int or build_batch_size < 1:
+        raise ValueError("build_batch_size 须为正整数")
+    if type(industry_batch_size) is not int or industry_batch_size < 1:
+        raise ValueError("industry_batch_size 须为正整数")
+    if type(financial_baostock_batch_size) is not int or financial_baostock_batch_size < 1:
+        raise ValueError("financial_baostock_batch_size 须为正整数")
+
+    sdir = _auto_backfill_dir(state_dir)
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    prev = _read_auto_backfill_file(sdir)
+    now_cn = datetime.now(ZoneInfo("Asia/Shanghai"))
+    now_iso = now_cn.isoformat(timespec="seconds")
+    cd_path = (sdir / "baostock-cooldown.json") if state_dir is not None else None
+    log = logging.getLogger("guanshi.research_history")
+
+    lock_file = sdir / "auto-backfill.lock"
+    with lock_file.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {**prev, "enabled": is_auto_backfill_enabled(), "action": "locked_skip", "checked_at": now_iso}
+
+        cd = bs_source.get_cooldown_state(cooldown_path=cd_path)
+        if cd is not None:
+            return _write_auto_backfill_file(
+                sdir,
+                {
+                    **prev,
+                    "action": "cooldown_backoff",
+                    "cooldown_until": cd.get("cooldown_until"),
+                    "last_step_at": now_iso,
+                },
+            )
+
+        live_cov = _inspect_target_coverage(research_target)
+        live_ready = live_cov.get("status") == "ready"
+        live_has_zz500 = bool(live_cov.get("has_zz500"))
+        live_start = str(live_cov.get("start") or "9999-99-99")
+        live_end = str(live_cov.get("end") or "")
+
+        if not live_ready or not live_has_zz500:
+            stage_id = AUTO_BACKFILL_STAGE1_ID
+            target_start = AUTO_BACKFILL_STAGE1_START
+            staging_file = sdir / "staging_csi800_3y.sqlite3"
+        elif live_start > _AUTO_BACKFILL_STAGE2_DONE_FLOOR:
+            stage_id = AUTO_BACKFILL_STAGE2_ID
+            target_start = AUTO_BACKFILL_STAGE2_START
+            staging_file = sdir / "staging_csi800_10y.sqlite3"
+        else:
+            for old_name in ("staging_csi800_3y.sqlite3", "staging_csi800_10y.sqlite3"):
+                _cleanup_staging_files(sdir / old_name)
+            return _write_auto_backfill_file(
+                sdir,
+                {
+                    "stage": "completed",
+                    "action": "noop_completed",
+                    "live_start": live_cov.get("start"),
+                    "live_end": live_cov.get("end"),
+                    "live_rows": live_cov.get("rows"),
+                    "live_revision": live_cov.get("revision"),
+                    "last_step_at": now_iso,
+                    "last_error": None,
+                },
+            )
+
+        end_candidates = [
+            d for d in (anchor_day, live_end)
+            if isinstance(d, str) and len(d) == 10
+        ]
+        eff_end = (
+            max(end_candidates)
+            if end_candidates
+            else (now_cn.date() - timedelta(days=1)).isoformat()
+        )
+        if eff_end <= target_start:
+            return _write_auto_backfill_file(
+                sdir,
+                {
+                    **prev,
+                    "stage": stage_id,
+                    "action": "waiting_valid_anchor_day",
+                    "target_start": target_start,
+                    "anchor_day": eff_end,
+                    "last_step_at": now_iso,
+                },
+            )
+
+        hygiene_key = str(prev.get("hygiene_done_stage") or "")
+        em_swept_key = str(prev.get("em_swept_key") or "")
+
+        try:
+            with bs_source.gentle_pacing(
+                min_interval_sec=min_interval_sec,
+                cooldown_seconds=cooldown_seconds,
+                cooldown_path=cd_path,
+            ):
+                st_cov = _inspect_target_coverage(staging_file)
+                if st_cov.get("status") != "ready":
+                    b_start = str(st_cov.get("start") or target_start)
+                    b_end = str(st_cov.get("end") or eff_end)
+                    st_cov = build_research(
+                        staging_file,
+                        b_start,
+                        b_end,
+                        max_items=build_batch_size,
+                        universe="csi800",
+                    )
+                    return _write_auto_backfill_file(
+                        sdir,
+                        {
+                            "stage": stage_id,
+                            "action": "build_step",
+                            "target_start": b_start,
+                            "target_end": b_end,
+                            "hygiene_done_stage": hygiene_key,
+                            "em_swept_key": em_swept_key,
+                            **_summarize_staging_progress(st_cov),
+                            "last_step_at": now_iso,
+                            "last_error": None,
+                        },
+                    )
+
+                st_end = str(st_cov["end"])
+                stage_span_tag = f"{stage_id}:{st_cov['start']}:{st_end}"
+
+                if hygiene_key != stage_span_tag:
+                    repair_research_hygiene(staging_file)
+                    st_cov = _inspect_target_coverage(staging_file)
+                    return _write_auto_backfill_file(
+                        sdir,
+                        {
+                            "stage": stage_id,
+                            "action": "hygiene_repaired",
+                            "hygiene_done_stage": stage_span_tag,
+                            "em_swept_key": em_swept_key,
+                            **_summarize_staging_progress(st_cov),
+                            "last_step_at": now_iso,
+                            "last_error": None,
+                        },
+                    )
+
+                if int(st_cov.get("core_etfs_ready") or 0) < int(st_cov.get("core_etfs_total") or len(CORE_ETF_CODES)):
+                    st_cov = enrich_research(
+                        staging_file,
+                        etfs=True,
+                        industries=False,
+                        financials=False,
+                        max_items=len(CORE_ETF_CODES),
+                    )
+                    return _write_auto_backfill_file(
+                        sdir,
+                        {
+                            "stage": stage_id,
+                            "action": "enrich_etfs",
+                            "hygiene_done_stage": stage_span_tag,
+                            "em_swept_key": em_swept_key,
+                            **_summarize_staging_progress(st_cov),
+                            "last_step_at": now_iso,
+                            "last_error": None,
+                        },
+                    )
+
+                total_stocks, pending_ind, pending_fin = _staging_enrichment_gaps(staging_file, st_end)
+                if pending_ind > 0:
+                    st_cov = enrich_research(
+                        staging_file,
+                        etfs=False,
+                        industries=True,
+                        financials=False,
+                        max_items=industry_batch_size,
+                    )
+                    _, pending_ind_after, pending_fin_after = _staging_enrichment_gaps(staging_file, st_end)
+                    return _write_auto_backfill_file(
+                        sdir,
+                        {
+                            "stage": stage_id,
+                            "action": "enrich_industries",
+                            "hygiene_done_stage": stage_span_tag,
+                            "em_swept_key": em_swept_key,
+                            "stock_total": total_stocks,
+                            "pending_industries": pending_ind_after,
+                            "pending_financials": pending_fin_after,
+                            **_summarize_staging_progress(st_cov),
+                            "last_step_at": now_iso,
+                            "last_error": None,
+                        },
+                    )
+
+                if pending_fin > 0:
+                    if em_swept_key != stage_span_tag:
+                        st_cov = enrich_research(
+                            staging_file,
+                            etfs=False,
+                            industries=False,
+                            financials=True,
+                            financial_source="auto",
+                            max_items=None,
+                            baostock_max_items=financial_baostock_batch_size,
+                        )
+                        _, _, pending_fin_after = _staging_enrichment_gaps(staging_file, st_end)
+                        # 若东财批量覆盖了超过本轮 BaoStock 配额的在市个股、或全部已完成，则标记东财首轮已扫完。
+                        swept_ok = (pending_fin_after == 0) or ((pending_fin - pending_fin_after) > financial_baostock_batch_size)
+                        new_em_key = stage_span_tag if swept_ok else em_swept_key
+                    else:
+                        st_cov = enrich_research(
+                            staging_file,
+                            etfs=False,
+                            industries=False,
+                            financials=True,
+                            financial_source="baostock",
+                            max_items=financial_baostock_batch_size,
+                        )
+                        _, _, pending_fin_after = _staging_enrichment_gaps(staging_file, st_end)
+                        new_em_key = em_swept_key
+                    return _write_auto_backfill_file(
+                        sdir,
+                        {
+                            "stage": stage_id,
+                            "action": "enrich_financials",
+                            "hygiene_done_stage": stage_span_tag,
+                            "em_swept_key": new_em_key,
+                            "stock_total": total_stocks,
+                            "pending_industries": 0,
+                            "pending_financials": pending_fin_after,
+                            **_summarize_staging_progress(st_cov),
+                            "last_step_at": now_iso,
+                            "last_error": None,
+                        },
+                    )
+
+                # 所有日线、6 大 ETF、PIT 行业与 16 列季报已 100% 齐备；追平期间新增收盘日后原子切换上线。
+                fresh_live = _inspect_target_coverage(research_target)
+                catchup_candidates = [
+                    d for d in (st_end, anchor_day, fresh_live.get("end"))
+                    if isinstance(d, str) and len(d) == 10
+                ]
+                required_end = max(catchup_candidates)
+                if required_end > st_end:
+                    st_cov = extend_research(staging_file, required_end)
+                pub_cov = _publish_staging_to_target(staging_file, research_target)
+                _cleanup_staging_files(staging_file)
+                log.info(
+                    "后台历史研究库阶段 %s 已原子发布上线：%s..%s rows=%s rev=%s",
+                    stage_id,
+                    pub_cov.get("start"),
+                    pub_cov.get("end"),
+                    pub_cov.get("rows"),
+                    pub_cov.get("revision"),
+                )
+                return _write_auto_backfill_file(
+                    sdir,
+                    {
+                        "stage": stage_id,
+                        "action": "published",
+                        "published_start": pub_cov.get("start"),
+                        "published_end": pub_cov.get("end"),
+                        "published_rows": pub_cov.get("rows"),
+                        "published_revision": pub_cov.get("revision"),
+                        "has_zz500": pub_cov.get("has_zz500"),
+                        "last_step_at": now_iso,
+                        "last_error": None,
+                    },
+                )
+        except bs_source.BaoStockCooldownError as exc:
+            log.warning("后台历史回填触发 BaoStock 冷却保护，自动静默退避：%s", exc)
+            cd_after = bs_source.get_cooldown_state(cooldown_path=cd_path)
+            return _write_auto_backfill_file(
+                sdir,
+                {
+                    **prev,
+                    "stage": stage_id,
+                    "action": "cooldown_backoff",
+                    "cooldown_until": cd_after.get("cooldown_until") if cd_after else None,
+                    "last_step_at": now_iso,
+                    "last_error": str(exc),
+                },
+            )
+        except bs_source.DataUnavailable as exc:
+            log.warning("后台历史回填遇到上游临时缺数，下轮静默窗口自动续跑：%s", exc)
+            return _write_auto_backfill_file(
+                sdir,
+                {
+                    **prev,
+                    "stage": stage_id,
+                    "action": "transient_error",
+                    "last_step_at": now_iso,
+                    "last_error": str(exc),
+                },
+            )
+        except BaseException as exc:
+            _write_auto_backfill_file(
+                sdir,
+                {
+                    **prev,
+                    "stage": stage_id,
+                    "action": "failed",
+                    "last_step_at": now_iso,
+                    "last_error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+            raise
 

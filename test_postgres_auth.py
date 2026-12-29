@@ -1774,7 +1774,94 @@ class TestPostgresMultiUserAndMigration(unittest.TestCase):
                     db=udb,
                 )
                 self.assertEqual(saved["active_id"], "pg15-reuse")
-                self.assertEqual(llm_provider.public_config(cfg_target, db=udb)["active_id"], "pg15-reuse")
+                self.assertEqual(
+                    llm_provider.public_config(cfg_target, db=udb)["active_id"], "pg15-reuse"
+                )
+
+    def test_step_auto_backfill_publishes_to_postgres_research_atomically(self) -> None:
+        """实库验证 step_auto_backfill 将影子 SQLite csi800 研究库原子同步至 PostgreSQL research.* 并清理暂存文件。"""
+        from contextlib import nullcontext
+        from datetime import date, timedelta
+        import provider_baostock as source
+        from test_provider_baostock import Result
+        from test_research_history import A, B, FRI, THU, Vendor, quote, trading
+
+        zz_code = "sz.002001"
+
+        class PgBackfillVendor(Vendor):
+            def query_stock_basic(self, code):
+                return Result([dict(code=code, code_name=code, ipoDate="2010-01-01", outDate="", type="1", status="1")])
+
+            def query_history_k_data_plus(self, code, fields, start_date, end_date, frequency, adjustflag):
+                return Result([quote(code, day) for day in trading(start_date, end_date)])
+
+            def query_adjust_factor(self, code, start_date, end_date):
+                return Result([])
+
+            def query_stock_industry(self, code=None, date=""):
+                codes = [A, zz_code] if code is None else [code]
+                return Result([
+                    dict(updateDate="2020-01-02", code=c, code_name=c, industry="C39计算机通信", industryClassification="证监会行业分类")
+                    for c in codes
+                ])
+
+            def query_profit_data(self, code, year, quarter):
+                stat_d = research_history._quarter_end_iso(year, quarter)
+                pub_d = (date.fromisoformat(stat_d) + timedelta(days=20)).isoformat()
+                return Result([
+                    dict(code=code, statDate=stat_d, pubDate=pub_d, roeAvg="0.15", gpMargin="0.40", npMargin="0.20", netProfit="2000000", MBRevenue="8000000")
+                ])
+
+            def query_growth_data(self, code, year, quarter):
+                stat_d = research_history._quarter_end_iso(year, quarter)
+                pub_d = (date.fromisoformat(stat_d) + timedelta(days=20)).isoformat()
+                return Result([
+                    dict(code=code, statDate=stat_d, pubDate=pub_d, YOYNI="0.12", YOYPNI="0.12", YOYEPSBasic="0.11", YOYEquity="0.09")
+                ])
+
+            def query_cash_flow_data(self, code, year, quarter):
+                stat_d = research_history._quarter_end_iso(year, quarter)
+                pub_d = (date.fromisoformat(stat_d) + timedelta(days=20)).isoformat()
+                return Result([dict(code=code, statDate=stat_d, pubDate=pub_d, CFOToOR="0.25")])
+
+            def query_balance_data(self, code, year, quarter):
+                stat_d = research_history._quarter_end_iso(year, quarter)
+                pub_d = (date.fromisoformat(stat_d) + timedelta(days=20)).isoformat()
+                return Result([dict(code=code, statDate=stat_d, pubDate=pub_d, liabilityToAsset="0.35")])
+
+        v = PgBackfillVendor()
+        with (
+            tempfile.TemporaryDirectory() as tmp_sdir,
+            patch.object(source, "_session", side_effect=lambda **kw: nullcontext(v)),
+            patch.object(source, "_members", return_value=({A: "浦发银行"}, "2024-12-09")),
+            patch.object(source, "_zz500_members", return_value=({zz_code: "新和成"}, "2024-12-09")),
+            patch.object(research_history, "AUTO_BACKFILL_STAGE1_START", THU),
+            patch.object(research_history, "_AUTO_BACKFILL_STAGE2_DONE_FLOOR", THU),
+        ):
+            sdir = Path(tmp_sdir)
+            last = {}
+            for _ in range(20):
+                last = research_history.step_auto_backfill(
+                    self.dsn,
+                    anchor_day=FRI,
+                    state_dir=sdir,
+                    build_batch_size=5,
+                    industry_batch_size=5,
+                    financial_baostock_batch_size=5,
+                )
+                if last["action"] == "published":
+                    break
+            self.assertEqual(last.get("action"), "published")
+            self.assertFalse((sdir / "staging_csi800_3y.sqlite3").exists())
+            with closing(research_history.open_research(self.dsn)) as pg_res:
+                pg_cov = research_history.coverage(pg_res)
+                self.assertEqual((pg_cov["status"], pg_cov["start"], pg_cov["end"]), ("ready", THU, FRI))
+                self.assertTrue(pg_cov["has_zz500"])
+                self.assertEqual(pg_cov["core_etfs_ready"], 6)
+                self.assertEqual(pg_cov["industry_symbols"], 2)
+                self.assertEqual(pg_cov["financial_symbols"], 2)
+            done = research_history.step_auto_backfill(self.dsn, anchor_day=FRI, state_dir=sdir)
+            self.assertEqual((done["stage"], done["action"]), ("completed", "noop_completed"))
 
 
 if __name__ == "__main__":

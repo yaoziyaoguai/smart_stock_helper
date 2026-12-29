@@ -7577,6 +7577,8 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 self.assertTrue(ops["ok"])
                 self.assertIn("research", ops)
                 self.assertIn("upstreams", ops)
+                self.assertIn("auto_backfill", ops)
+                self.assertIn("stage", ops["auto_backfill"])
 
                 # 4) 复合仓位算账 + 多概念小白提问同时覆盖算账与术语，且不夹带无关个股核验头
                 ans_calc = workbench_v2.chat_stock_ai(
