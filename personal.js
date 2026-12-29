@@ -33,9 +33,10 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
   }
   const codeOf = item => item.code === null ? '' : item.code.split('.').at(-1);
   const sideOf = side => side === 'buy' ? '买入' : '卖出';
-  const title = row => `${escapeHtml(codeOf(row))} ${row.kind === 'trade' ? sideOf(row.side) : entryNames[row.kind]}`;
+  const nameOf = (item, names) => (item && item.code && names && names[item.code]) ? ` ${escapeHtml(names[item.code])}` : '';
+  const title = (row, names) => `${escapeHtml(codeOf(row))}${nameOf(row, names)} ${row.kind === 'trade' ? sideOf(row.side) : entryNames[row.kind]}`;
   const timestamp = value => value.replace('T',' ') + (value.length === 16 ? ':00' : '');
-  const identify = item => `${escapeHtml(item.business_at)} · ${escapeHtml(codeOf(item))} ${sideOf(item.side)}`;
+  const identify = (item, names) => `${escapeHtml(item.business_at)} · ${escapeHtml(codeOf(item))}${nameOf(item, names)} ${sideOf(item.side)}`;
 
   let destination = null;
   function locate(item, asOf = null) {
@@ -134,12 +135,12 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       ${s.balance_intervals.map(i => `<p><a href="#pr-versions" data-balance="${escapeHtml(i.source_ids.at(-1))}">${escapeHtml(i.start_at)} 至 ${escapeHtml(i.end_at)}</a>
         · ${i.difference_fen === null ? (i.status === 'conflict' ? '余额冲突' : '现金证据不全') : (i.difference_fen>0?'+':'')+fen(i.difference_fen)+' 元'}</p>`).join('')}
       ${s.gaps.filter(g => !g.includes('余额待查差额')).map(g => `<p class="pr-warning">${escapeHtml(g.replace(/^[a-f0-9]{64}：/, ''))}</p>`).join('')}
-      ${s.positions.map(p => `<p><b>${escapeHtml(p.code)}</b> · ${p.quantity} 股 · 成本 ${fen(p.cost_fen)} 元</p>`).join('')}
+      ${s.positions.map(p => { const nm = data.code_names?.[p.code]; return `<p><b>${nm ? escapeHtml(nm) + ' · ' : ''}${escapeHtml(p.code)}</b> · ${p.quantity} 股 · 成本 ${fen(p.cost_fen)} 元</p>`; }).join('')}
     </section>`;
   }
 
-  function reportLabel(r) {
-    return `${identify(r)} · ${reportNames[r.status]} · 第 ${r.version} 版`;
+  function reportLabel(r, names) {
+    return `${identify(r, names)} · ${reportNames[r.status]} · 第 ${r.version} 版`;
   }
 
   function reports(data, history) {
@@ -151,7 +152,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       ${data.reports.map(r => {
         const matches = data.links.filter(l => l.event_id === r.event_id);
         return `<article class="pr-item" data-report="${r.status}">
-          <div class="pr-row"><b>${reportLabel(r)}</b>${history ? '' : `<button class="v2-btn sm" data-edit-report="${r.event_id}">修改或撤销</button>`}</div>
+          <div class="pr-row"><b>${reportLabel(r, data.code_names)}</b>${history ? '' : `<button class="v2-btn sm" data-edit-report="${r.event_id}">修改或撤销</button>`}</div>
           <div>${r.quantity === null ? '股数未填' : r.quantity+' 股'} · ${r.price === null ? '价格未填' : escapeHtml(r.price)+' 元'}${r.note ? ' · '+escapeHtml(r.note) : ''}</div>
           <small>${escapeHtml(r.recorded_at)} 登记 · ${matches.length ? `已关联 ${matches.length} 笔凭证` : '未关联凭证'}</small>
         </article>`;
@@ -216,7 +217,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       section.open = true;
       section.querySelector('summary').focus({preventScroll:true});
       section.scrollIntoView({block:'start'});
-      showToast('已展开交割单导入区：选择或粘贴券商 CSV，先预览差异再确认入账');
+      showToast('已展开交割单导入区：选择券商 Excel（.xls/.xlsx）或 CSV，先预览差异再确认入账');
     } else if (byId('pr-alias')) {
       byId('pr-new').open = true;
       byId('pr-new').dataset.thenImport = 'yes';
@@ -268,7 +269,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       ${result.items.map(row => {
         const prior = row.classification === 'conflict' ? data.entries.find(e => e.entry_key === row.entry_key) : null;
         return `<article class="pr-item" data-classification="${row.classification}">
-          <b>第 ${row.line} 行 · ${classifications[row.classification]} · ${title(row)}</b> ${escapeHtml(row.business_at)}
+          <b>第 ${row.line} 行 · ${classifications[row.classification]} · ${title(row, result.code_names || data.code_names)}</b> ${escapeHtml(row.business_at)}
           ${row.candidate_batch ? `<small>${escapeHtml(row.changes.join('、') || '与已导入内容一致，不重复记账')}</small><details><summary>查看核验依据</summary>同号原批次 ${escapeHtml(row.candidate_batch)}</details>` : ''}
           ${prior ? `<div class="pr-warning">上一版：${amounts(prior)}</div><b>本次：</b>` : ''}
           ${snapshot ? `<div>此前 ${row.before_qty === null ? '无记录' : row.before_qty+' 股'} → </div>` : ''}${amounts(row)}
@@ -355,6 +356,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
     };
     input.onsubmit = event => {
       event.preventDefault();
+      document.getElementById('toast')?.classList.remove('show');
       invalidate();
       const at = revision;
       const allowRounded = byId('pr-allow-rounded')?.checked === true;
@@ -399,7 +401,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
           && !matches.some(m => m.event_id === r.event_id));
         const closed = data.summary.closed.find(r => r.entry_key === row.entry_key);
         return `<article class="pr-item" data-source="${escapeHtml(row.entry_key)}" data-entry="${i}" ${isTrade ? 'data-personal-trade' : ''}>
-          <div class="pr-row"><b>${title(row)}</b><time>${escapeHtml(row.business_at)}</time></div>
+          <div class="pr-row"><b>${title(row, data.code_names)}</b><time>${escapeHtml(row.business_at)}</time></div>
           ${amounts(row)}
           ${row.problem ? `<p class="pr-warning">${escapeHtml(row.problem)} · 数量和收益待核</p><details><summary>查看核验依据</summary>批次 ${escapeHtml(row.batch_digest)}</details>` : ''}
           ${closed ? `<b>已实现净收益 ${fen(closed.realized_pnl_fen)} 元</b>` : ''}
@@ -419,10 +421,10 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       }).join('')}
       <details id="pr-versions"><summary>查看核验依据 · 含更正与撤销</summary>
         ${data.batches.map(b => `<p tabindex="-1" data-source="${escapeHtml(b.digest)}">批次 ${escapeHtml(b.digest)} · ${escapeHtml(b.recorded_at)} · ${b.kind === 'snapshot' ? '持仓快照' : '交割单'} · ${escapeHtml(b.parser_version)} · ${escapeHtml(b.row_count)} 行${b.balance_fen === null ? '' : ` · 流水末时点 ${escapeHtml(b.balance_at)} 余额 ${escapeHtml(fen(b.balance_fen))} 元`}</p>`).join('')}
-        ${data.history.map(r => `<div class="pr-item"><b>${title(r)} · 第 ${r.version} 版</b> ${escapeHtml(r.business_at)}
+        ${data.history.map(r => `<div class="pr-item"><b>${title(r, data.code_names)} · 第 ${r.version} 版</b> ${escapeHtml(r.business_at)}
           <div>${escapeHtml(r.recorded_at)} 记入 · ${r.status === 'revoked' ? '已撤销 · ' : ''}${escapeHtml(r.reason)}</div>${amounts(r)}</div>`).join('')}
         ${data.checkpoint_history.map(r => `<p>${escapeHtml(r.source)} · ${escapeHtml(r.as_at)} · 第 ${r.revision} 版 · ${fen(r.cash_fen)} 元 · ${escapeHtml(r.recorded_at)} 登记</p>`).join('')}
-        ${data.report_history.map(r => `<p>${reportLabel(r)} · ${escapeHtml(r.recorded_at)} 登记</p>`).join('')}
+        ${data.report_history.map(r => `<p>${reportLabel(r, data.code_names)} · ${escapeHtml(r.recorded_at)} 登记</p>`).join('')}
       </details>
     </section>`;
   }
@@ -462,7 +464,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
         <div class="pr-row"><h2>实盘交割记账</h2><div id="pr-switch"></div></div>
         <p>仅登记和核对你在券商独立完成的操作。与手动、自动模拟分账，不合并收益。 ${accounts.length ? '' : '<button type="button" class="v2-btn sm" data-start="receipt">看交割示例</button>'}</p>
         <details id="pr-new" ${accounts.length ? '' : 'open'}><summary>新建个人账户</summary>
-          <p id="pr-new-step-hint" style="margin:6px 0 8px;font-size:12px;color:var(--text-sub)" ${accounts.length ? 'hidden' : ''}>第 1 步：先给实盘账本起个别名（例如“招商证券”），点击「新建」后即可上传或粘贴交割单 CSV。</p>
+          <p id="pr-new-step-hint" style="margin:6px 0 8px;font-size:12px;color:var(--text-sub)" ${accounts.length ? 'hidden' : ''}>第 1 步：先给实盘账本起个别名（例如“招商证券”），点击「新建」后即可直接上传券商 Excel（.xls/.xlsx）或 CSV 交割单。</p>
           <form class="pr-row" novalidate><input id="pr-alias" aria-label="账户别名" required maxlength="32" placeholder="仅填别名，不填账号"><button id="pr-add" class="v2-btn">新建</button></form></details>
         <div id="pr-receipt" hidden role="status"></div><div id="pr-error" hidden role="alert"></div>
       </section><div id="pr-body"></div></div>`;

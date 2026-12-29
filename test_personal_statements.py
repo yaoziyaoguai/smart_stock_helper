@@ -266,3 +266,14 @@ class StatementParsing(unittest.TestCase):
         html_res = statements.parse(html_xls)
         self.assertEqual(html_res["errors"], [])
         self.assertEqual((html_res["rows"][0]["code"], html_res["rows"][0]["amount_fen"]), ("sz.002594", 5210000))
+
+        # 4) 带后缀动作的券商逆回购/理财流水（如「国债逆回购拆出」「逆回购购回」）自动识别跳过
+        repo_csv = (
+            "发生日期,成交时间,业务名称,市场,证券代码,委托编号,成交编号,成交数量,成交均价,成交金额,手续费,发生金额\n"
+            "2026-12-15,10:05:12,证券买入,深A,=\"000001\",W1,F1,2000,13.50,27000.00,6.75,-27006.75\n"
+            "2026-12-18,14:35:00,国债逆回购拆出,沪A,204001,W2,F2,1000,2.15,100000.00,1.00,-100001.00\n"
+        )
+        repo_res = statements.parse(repo_csv)
+        self.assertEqual(repo_res["errors"], [])
+        self.assertEqual(len(repo_res["rows"]), 1)
+        self.assertEqual(len(repo_res.get("ignored", [])), 1)

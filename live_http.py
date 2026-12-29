@@ -235,13 +235,13 @@ class _SessionAuthCache:
             self._sessions.clear()
             self._settings_entry = None
 
-    def resolve_get(self, cookie_header: str | None) -> tuple[bool, dict | None] | None:
+    def resolve_get(self, cookie_header: str | None, *, host_header: str | None = None) -> tuple[bool, dict | None] | None:
         env_flag = os.environ.get("GUANSHI_AUTH_REQUIRED", "").strip()
         now_m = time.monotonic()
         active_entry = self._active_entry
         if active_entry is None or now_m >= active_entry[0] or active_entry[1] != env_flag:
             return None
-        token = auth_service.extract_session_token(cookie_header) if cookie_header else None
+        token = auth_service.extract_session_token(cookie_header, host_header=host_header) if cookie_header else None
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest() if token is not None else None
         with self._lock:
             if self._active_entry is None or now_m >= self._active_entry[0] or self._active_entry[1] != env_flag:
@@ -255,13 +255,13 @@ class _SessionAuthCache:
                 return None
             return active, dict(sess_hit[1])
 
-    def query_and_store(self, db, cookie_header: str | None) -> tuple[bool, dict | None]:
+    def query_and_store(self, db, cookie_header: str | None, *, host_header: str | None = None) -> tuple[bool, dict | None]:
         env_flag = os.environ.get("GUANSHI_AUTH_REQUIRED", "").strip()
         active = True if self.force_auth_required else auth_service.is_auth_active(db)
-        token = auth_service.extract_session_token(cookie_header) if cookie_header else None
+        token = auth_service.extract_session_token(cookie_header, host_header=host_header) if cookie_header else None
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest() if token is not None else None
         session_user = (
-            auth_service.authenticate_cookie(db, cookie_header, _token=token, _token_hash=token_hash)
+            auth_service.authenticate_cookie(db, cookie_header, host_header=host_header, _token=token, _token_hash=token_hash)
             if token is not None
             else None
         )
@@ -1077,12 +1077,13 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
 
         def _handle_auth_api(self, db, url_path, body):
             cookie = self.headers.get("Cookie")
+            req_host_hdr = self.headers.get("Host")
             if url_path == "/api/auth/session" and self.command == "GET":
-                resolved = session_cache.resolve_get(cookie)
+                resolved = session_cache.resolve_get(cookie, host_header=req_host_hdr)
                 if resolved is not None:
                     active, session_user = resolved
                 else:
-                    active, session_user = session_cache.query_and_store(db, cookie)
+                    active, session_user = session_cache.query_and_store(db, cookie, host_header=req_host_hdr)
                 settings = session_cache.get_settings(db)
                 if session_user is not None:
                     self.as_json(
@@ -1137,7 +1138,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                     db, user["id"], user_agent=self.headers.get("User-Agent", "")
                 )
                 session_cache.invalidate()
-                cookie_val = auth_service.format_session_cookie(token, secure=self._is_secure_cookie())
+                cookie_val = auth_service.format_session_cookie(token, secure=self._is_secure_cookie(), host_header=req_host_hdr)
                 self.as_json(
                     200,
                     {
@@ -1173,7 +1174,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                     db, user["id"], user_agent=self.headers.get("User-Agent", "")
                 )
                 session_cache.invalidate()
-                cookie_val = auth_service.format_session_cookie(token, secure=self._is_secure_cookie())
+                cookie_val = auth_service.format_session_cookie(token, secure=self._is_secure_cookie(), host_header=req_host_hdr)
                 self.as_json(
                     201,
                     {
@@ -1191,7 +1192,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 return
 
             if url_path == "/api/auth/onboarding" and self.command == "POST":
-                session_user = auth_service.authenticate_cookie(db, cookie)
+                session_user = auth_service.authenticate_cookie(db, cookie, host_header=req_host_hdr)
                 if session_user is None:
                     raise auth_service.AuthenticationError("请先登录观市账户")
                 self._verify_csrf(session_user)
@@ -1199,17 +1200,17 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 return
 
             if url_path == "/api/auth/logout" and self.command == "POST":
-                session_user = auth_service.authenticate_cookie(db, cookie)
+                session_user = auth_service.authenticate_cookie(db, cookie, host_header=req_host_hdr)
                 if session_user is not None:
                     self._verify_csrf(session_user)
-                    auth_service.revoke_session(db, cookie)
+                    auth_service.revoke_session(db, cookie, host_header=req_host_hdr)
                 session_cache.invalidate()
-                cookie_val = auth_service.format_session_cookie(None, secure=self._is_secure_cookie())
+                cookie_val = auth_service.format_session_cookie(None, secure=self._is_secure_cookie(), host_header=req_host_hdr)
                 self.as_json(200, {"ok": True}, extra_headers=[("Set-Cookie", cookie_val)])
                 return
 
             if url_path == "/api/auth/admin" and self.command in {"GET", "POST"}:
-                session_user = auth_service.authenticate_cookie(db, cookie)
+                session_user = auth_service.authenticate_cookie(db, cookie, host_header=req_host_hdr)
                 if session_user is None:
                     raise auth_service.AuthenticationError("请先登录观市账户")
                 if self.command == "POST":
@@ -1237,7 +1238,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 return
 
             if url_path == "/api/auth/admin/user-quota" and self.command == "POST":
-                session_user = auth_service.authenticate_cookie(db, cookie)
+                session_user = auth_service.authenticate_cookie(db, cookie, host_header=req_host_hdr)
                 if session_user is None:
                     raise auth_service.AuthenticationError("请先登录观市账户")
                 self._verify_csrf(session_user)
@@ -1258,7 +1259,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 return
 
             if url_path == "/api/auth/admin/invites" and self.command == "POST":
-                session_user = auth_service.authenticate_cookie(db, cookie)
+                session_user = auth_service.authenticate_cookie(db, cookie, host_header=req_host_hdr)
                 if session_user is None:
                     raise auth_service.AuthenticationError("请先登录观市账户")
                 self._verify_csrf(session_user)
@@ -1287,7 +1288,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                 raise ValueError("action 仅支持 create 或 revoke")
 
             if url_path in {"/api/auth/admin/ops-health", "/api/admin/ops-health"} and self.command == "GET":
-                session_user = auth_service.authenticate_cookie(db, cookie)
+                session_user = auth_service.authenticate_cookie(db, cookie, host_header=req_host_hdr)
                 if session_user is None:
                     raise auth_service.AuthenticationError("请先登录观市账户")
                 if session_user["role"] != "admin":
@@ -1332,13 +1333,13 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                     return
                 if filename in {"live.html", "auth.html"}:
                     cookie_hdr = self.headers.get("Cookie")
-                    resolved_page = session_cache.resolve_get(cookie_hdr)
+                    resolved_page = session_cache.resolve_get(cookie_hdr, host_header=req_host)
                     if resolved_page is not None:
                         active, sess_u = resolved_page
                         signed_in = sess_u is not None
                     else:
                         with closing(app.connect(path)) as db:
-                            active, sess_u = session_cache.query_and_store(db, cookie_hdr)
+                            active, sess_u = session_cache.query_and_store(db, cookie_hdr, host_header=req_host)
                             signed_in = sess_u is not None
                     if filename == "live.html" and active and not signed_in:
                         if url.query:
@@ -1392,13 +1393,13 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                         return
                     cookie_hdr = self.headers.get("Cookie")
                     if self.command == "GET":
-                        resolved_api = session_cache.resolve_get(cookie_hdr)
+                        resolved_api = session_cache.resolve_get(cookie_hdr, host_header=req_host)
                         if resolved_api is not None:
                             active, session_user = resolved_api
                         else:
-                            active, session_user = session_cache.query_and_store(db, cookie_hdr)
+                            active, session_user = session_cache.query_and_store(db, cookie_hdr, host_header=req_host)
                     else:
-                        active, session_user = session_cache.query_and_store(db, cookie_hdr)
+                        active, session_user = session_cache.query_and_store(db, cookie_hdr, host_header=req_host)
                     if active:
                         if session_user is None:
                             raise auth_service.AuthenticationError("请先登录观市账户")

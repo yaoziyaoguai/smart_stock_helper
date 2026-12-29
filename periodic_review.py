@@ -452,6 +452,7 @@ def report(db, params, now, user, feed):
         issues=book["issues"],
         capital_events=[r for r in current if r["kind"] not in ("trade", "snapshot")],
         unpaired=[r for r in current if r["kind"] == "trade" and r["remaining_qty"]],
+        code_names=dict(book.get("code_names") or {}),
     )
 
 

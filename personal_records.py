@@ -1,6 +1,7 @@
 """个人凭证的账户边界。只读行动来源，绝不向模拟盘写入成交。"""
 
 from collections import Counter, defaultdict
+from contextlib import closing
 import csv
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -546,9 +547,90 @@ def overview(db, owner, cutoff, *, observing=False):
     )
 
 
+def resolve_local_stock_names(db, codes) -> dict[str, str]:
+    """严格只读、零外联解析股票代码对应的中文简称（本地账本表 -> 只读研究库 -> 内存已缓存行情）。"""
+    clean_codes = sorted({str(c).strip() for c in (codes or ()) if c and "." in str(c)})
+    if not clean_codes:
+        return {}
+    names: dict[str, str] = {}
+    for tbl in ("v2_watchlist", "v2_positions", "v2_trade_plans", "v2_candidate_snapshots"):
+        missing = [c for c in clean_codes if c not in names]
+        if not missing or not db_backend.has_table(db, tbl):
+            continue
+        ph = ",".join("?" for _ in missing)
+        try:
+            for code_v, name_v in db.execute(
+                f"SELECT code, MAX(name) FROM {tbl} WHERE code IN ({ph}) AND name IS NOT NULL AND TRIM(name) != '' GROUP BY code",
+                tuple(missing),
+            ).fetchall():
+                if code_v and name_v and str(name_v).strip() != str(code_v).strip():
+                    names[str(code_v)] = str(name_v).strip()
+        except (*db_backend.OperationalError, ValueError):
+            pass
+
+    missing = [c for c in clean_codes if c not in names]
+    if missing:
+        try:
+            import live_research
+            import research_history
+
+            res_t = live_research.research_path(db)
+            if res_t is not None and live_research.has_research_store(res_t):
+                with closing(research_history.open_research(res_t)) as rdb:
+                    ph = ",".join("?" for _ in missing)
+                    if db_backend.has_table(rdb, "securities"):
+                        for code_v, name_v in rdb.execute(
+                            f"SELECT code, name FROM securities WHERE code IN ({ph})",
+                            tuple(missing),
+                        ).fetchall():
+                            if code_v and name_v and str(name_v).strip() != str(code_v).strip():
+                                names[str(code_v)] = str(name_v).strip()
+                    still = [c for c in missing if c not in names]
+                    if still and db_backend.has_table(rdb, "members"):
+                        ph2 = ",".join("?" for _ in still)
+                        for code_v, name_v in rdb.execute(
+                            f"SELECT code, MAX(name) FROM members WHERE code IN ({ph2}) GROUP BY code",
+                            tuple(still),
+                        ).fetchall():
+                            if code_v and name_v and str(name_v).strip() != str(code_v).strip():
+                                names[str(code_v)] = str(name_v).strip()
+        except (*db_backend.OperationalError, OSError, ValueError):
+            pass
+
+    missing = [c for c in clean_codes if c not in names]
+    if missing:
+        try:
+            import market_feed
+
+            feed = market_feed.default_feed()
+            q_dict = getattr(feed, "quotes", None)
+            if isinstance(q_dict, dict):
+                for c in missing:
+                    q_it = q_dict.get(c)
+                    if isinstance(q_it, dict) and q_it.get("name") and str(q_it["name"]).strip() != c:
+                        names[c] = str(q_it["name"]).strip()
+            cache_obj = getattr(feed, "_cache", None)
+            if cache_obj is not None and hasattr(cache_obj, "inspect"):
+                for c in [x for x in missing if x not in names]:
+                    st_q, q_it = cache_obj.inspect(f"q:{c}")
+                    if st_q in ("fresh", "stale") and isinstance(q_it, dict) and q_it.get("name") and str(q_it["name"]).strip() != c:
+                        names[c] = str(q_it["name"]).strip()
+        except (AttributeError, TypeError, ValueError, KeyError):
+            pass
+    return names
+
+
 def book(db, account, cutoff):
     books, _ = _books(db, account["owner"], cutoff, account)
-    return books[0]
+    out = books[0]
+    all_codes = {
+        *(e.get("code") for e in out.get("entries", ())),
+        *(e.get("code") for e in out.get("history", ())),
+        *(p.get("code") for p in out.get("summary", {}).get("positions", ())),
+        *(r.get("code") for r in out.get("reports", ())),
+    }
+    out["code_names"] = resolve_local_stock_names(db, all_codes)
+    return out
 
 
 def _derive(account, cutoff, values, pending, rules):
@@ -812,6 +894,7 @@ def _preview(db, account, body, now):
         repeated=repeated,
         unmatched=sum(r["kind"] == "trade" and r["classification"] != "duplicate" for r in items),
         preview_token=None if errors or not items else _token(account, kind, digest),
+        code_names=resolve_local_stock_names(db, {r.get("code") for r in items}),
     )
     if parsed.get("ignored"):
         out_preview["ignored"] = list(parsed["ignored"])

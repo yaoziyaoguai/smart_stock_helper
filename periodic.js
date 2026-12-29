@@ -123,10 +123,11 @@ const PeriodicReview = (() => {
     draw();
   }
 
-  function attribution(item) {
+  function attribution(item, names) {
     const labels = {reference_pnl_fen:'触发价对照', actual_pnl_fen:'实际净收益', buy_gap_fen:'买入价差',sell_gap_fen:'卖出价差',
       reference_fee_fen:'参考扣费',actual_fee_fen:'凭证费用',fee_gap_fen:'费用差',residual_fen:'其余未拆分差额'};
-    return `<article class="pd-attribution" data-attribution><h3>${escapeHtml(item.code)} · ${item.quantity} 股</h3>
+    const nm = names && item.code ? names[item.code] : '';
+    return `<article class="pd-attribution" data-attribution><h3>${nm ? escapeHtml(nm) + ' · ' : ''}${escapeHtml(item.code)} · ${item.quantity} 股</h3>
       <p>${escapeHtml(item.reason)}</p>
       ${item.status === 'verified' ? facts(Object.entries(labels).map(([key,label]) => [label, `<span data-money="${key}">${fen(item[key])}</span>`]))
           : '<p class="pd-note">归因未知，不汇总为收益。</p>'}
@@ -145,10 +146,10 @@ const PeriodicReview = (() => {
     return `<h2>实际与参考 <small>金额单位：元</small></h2>
       <p>按计划触发价作假设对照，不是成交。${r.reference === 'gross' ? '参考为毛收益，未扣费。' : '参考按模拟费率扣费，仅比较费用差。'}实际只扣交割凭证费用。</p>
       ${disciplineHtml}
-      ${r.attributions.length ? `<div class="pd-breakdown">${r.attributions.map(attribution).join('')}</div>` : '<p class="pd-note">本期没有可比较的完整交易。</p>'}
+      ${r.attributions.length ? `<div class="pd-breakdown">${r.attributions.map(it => attribution(it, r.code_names)).join('')}</div>` : '<p class="pd-note">本期没有可比较的完整交易。</p>'}
       <h3>不并入价差</h3>
       ${facts([['外部资金',fen(r.external_flow_fen)],['分红与税款',fen(r.income_fen)],['未匹配',`${r.unmatched_qty} 股`],['期末现金记录',fen(r.idle_cash_fen)]])}
-      ${[...r.unpaired,...r.capital_events].map(row => `<p>${number(row.code)} ${escapeHtml(row.business_at)} ${originButton(row.entry_key,'other','原始记录')}</p>`).join('')}
+      ${[...r.unpaired,...r.capital_events].map(row => { const nm = r.code_names && row.code ? r.code_names[row.code] : ''; return `<p>${nm ? escapeHtml(nm) + ' · ' : ''}${number(row.code)} ${escapeHtml(row.business_at)} ${originButton(row.entry_key,'other','原始记录')}</p>`; }).join('')}
       ${r.carry.length ? `<h3>跨期持有</h3>${r.carry.map(i => plan(i,r.end)).join('')}` : ''}
       ${notes(r.gaps)}`;
   }
@@ -156,9 +157,10 @@ const PeriodicReview = (() => {
   function proof(row, data) {
     const linked = data.links.filter(l => l.entry_key === row.entry_key);
     const feeParts = {commission:'佣金', transfer:'过户费', stamp:'印花税', other:'其他费用'};
+    const nm = data.code_names && row.code ? data.code_names[row.code] : '';
     return `<button id="pd-back" class="v2-btn">← 返回复盘</button>
       <h2>个人原始凭证 · 第 ${row.version} 版</h2>
-      <p>${escapeHtml(data.account.alias)} · ${escapeHtml(row.code)} · ${escapeHtml(row.business_at)}</p>
+      <p>${escapeHtml(data.account.alias)} · ${nm ? escapeHtml(nm) + ' ' : ''}${escapeHtml(row.code)} · ${escapeHtml(row.business_at)}</p>
       <p>${escapeHtml(row.recorded_at)} 登记 · ${escapeHtml(row.reason)}</p>
       ${row.kind === 'trade' ? `<div class="pd-fill"><b>${row.side === 'buy' ? '买入' : '卖出'}</b><p data-proof-amount>${moneyRow(row)}</p>
          ${facts(Object.entries(feeParts).map(([key, label]) => [label,fen(row.fees[key])]))}</div>`

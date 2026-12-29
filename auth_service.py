@@ -623,10 +623,24 @@ def create_session(db, user_id: int, *, user_agent: str = "") -> tuple[str, dict
     return raw_token, {"csrf_token": csrf_token, "expires_at": _utc_iso(expires_dt)}
 
 
-def extract_session_token(cookie_header: str | None) -> str | None:
-    """零分配快速提取会话 Token；仅在出现引号、转义、非常规空白或重复同名键时回退 SimpleCookie。"""
-    if not cookie_header or SESSION_COOKIE not in cookie_header:
+def session_cookie_name_for_host(host_header: str | None) -> str:
+    """本机多端口同时打开不同试用库时按端口隔离 Cookie 名，线上域名与标准 80/443 端口严格保持 guanshi_session。"""
+    if not host_header:
+        return SESSION_COOKIE
+    h = host_header.strip().lower()
+    host_part, sep, port_part = h.rpartition(":")
+    if not sep or not port_part.isdigit() or port_part in ("80", "443"):
+        return SESSION_COOKIE
+    if host_part in ("127.0.0.1", "localhost", "[::1]"):
+        return f"{SESSION_COOKIE}_{port_part}"
+    return SESSION_COOKIE
+
+
+def _extract_named_cookie(cookie_header: str | None, cookie_name: str) -> str | None:
+    if not cookie_header or cookie_name not in cookie_header:
         return None
+    prefix = f"{cookie_name}="
+    prefix_len = len(prefix)
     if (
         '"' not in cookie_header
         and "\\" not in cookie_header
@@ -634,13 +648,13 @@ def extract_session_token(cookie_header: str | None) -> str | None:
         and cookie_header.isascii()
         and cookie_header.isprintable()
     ):
-        idx = cookie_header.find(_COOKIE_PREFIX)
+        idx = cookie_header.find(prefix)
         if (
             idx >= 0
             and (idx == 0 or cookie_header[:idx].rstrip(" \t").endswith(";"))
-            and cookie_header.find(SESSION_COOKIE, idx + _COOKIE_PREFIX_LEN) < 0
+            and cookie_header.find(cookie_name, idx + prefix_len) < 0
         ):
-            val_start = idx + _COOKIE_PREFIX_LEN
+            val_start = idx + prefix_len
             end = cookie_header.find(";", val_start)
             val = (cookie_header[val_start:end] if end >= 0 else cookie_header[val_start:]).strip(" \t")
             if not val:
@@ -653,20 +667,37 @@ def extract_session_token(cookie_header: str | None) -> str | None:
         jar.load(cookie_header)
     except CookieError:
         return None
-    morsel = jar.get(SESSION_COOKIE)
+    morsel = jar.get(cookie_name)
     if morsel is None or not morsel.value:
         return None
     return morsel.value
+
+
+def extract_session_token(cookie_header: str | None, *, host_header: str | None = None) -> str | None:
+    """优先提取当前本机端口专属会话 Token，不存在时无缝兼容通用 guanshi_session（无 host_header 直调时亦兼容单一端口专属键）。"""
+    target_name = session_cookie_name_for_host(host_header)
+    if target_name != SESSION_COOKIE:
+        tok = _extract_named_cookie(cookie_header, target_name)
+        if tok is not None:
+            return tok
+    tok_base = _extract_named_cookie(cookie_header, SESSION_COOKIE)
+    if tok_base is not None or host_header is not None or not cookie_header or SESSION_COOKIE not in cookie_header:
+        return tok_base
+    m_ports = re.findall(rf"\b({SESSION_COOKIE}_\d{{2,5}})=", cookie_header)
+    if len(set(m_ports)) == 1:
+        return _extract_named_cookie(cookie_header, m_ports[0])
+    return None
 
 
 def authenticate_cookie(
     db,
     cookie_header: str | None,
     *,
+    host_header: str | None = None,
     _token: str | None = None,
     _token_hash: str | None = None,
 ) -> dict | None:
-    token = _token if _token is not None else extract_session_token(cookie_header)
+    token = _token if _token is not None else extract_session_token(cookie_header, host_header=host_header)
     if not token or not db_backend.has_table(db, "auth_sessions"):
         return None
     tok_hash = _token_hash if _token_hash is not None else _sha256_hex(token)
@@ -727,8 +758,8 @@ def update_onboarding(db, user_id: int, change: dict) -> dict:
         return state
 
 
-def revoke_session(db, cookie_header: str | None) -> None:
-    token = extract_session_token(cookie_header)
+def revoke_session(db, cookie_header: str | None, *, host_header: str | None = None) -> None:
+    token = extract_session_token(cookie_header, host_header=host_header)
     if not token or not db_backend.has_table(db, "auth_sessions"):
         return
     prefix = _table_prefix(db)
@@ -736,9 +767,10 @@ def revoke_session(db, cookie_header: str | None) -> None:
         db.execute(f"DELETE FROM {prefix}auth_sessions WHERE token_hash = ?", (_sha256_hex(token),))
 
 
-def format_session_cookie(token: str | None, *, secure: bool) -> str:
+def format_session_cookie(token: str | None, *, secure: bool, host_header: str | None = None) -> str:
+    cookie_name = session_cookie_name_for_host(host_header)
     token_val = token if token is not None else ""
-    parts = [f"{SESSION_COOKIE}={token_val}", "Path=/", "HttpOnly", "SameSite=Lax"]
+    parts = [f"{cookie_name}={token_val}", "Path=/", "HttpOnly", "SameSite=Lax"]
     if token:
         parts.append(f"Max-Age={SESSION_TTL_SECONDS}")
     else:

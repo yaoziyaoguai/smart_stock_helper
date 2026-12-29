@@ -7578,6 +7578,73 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
                 self.assertIn("research", ops)
                 self.assertIn("upstreams", ops)
 
+                # 4) 复合仓位算账 + 多概念小白提问同时覆盖算账与术语，且不夹带无关个股核验头
+                ans_calc = workbench_v2.chat_stock_ai(
+                    db,
+                    {
+                        "code": "sh.688256",
+                        "mode": "swing",
+                        "question": "50 万本金买 25 元的股票一次买 200 股合适吗？顺便用大白话讲讲什么是最大回撤和夏普比率？",
+                        "local_fallback": True,
+                    },
+                    user=member,
+                    feed=feed,
+                )
+                self.assertIn("5,000 元", ans_calc["answer"])
+                self.assertIn("1.00%", ans_calc["answer"])
+                self.assertIn("最大回撤", ans_calc["answer"])
+                self.assertIn("夏普比率", ans_calc["answer"])
+                self.assertNotIn("本地核验", ans_calc["answer"])
+
+                # 5) 本机多端口 Cookie 隔离与生产单域名兼容校验
+                c1 = auth_service.format_session_cookie("tok_p1", secure=False, host_header="127.0.0.1:18791")
+                c2 = auth_service.format_session_cookie("tok_p2", secure=False, host_header="127.0.0.1:18792")
+                self.assertTrue(c1.startswith("guanshi_session_18791=tok_p1;"))
+                self.assertTrue(c2.startswith("guanshi_session_18792=tok_p2;"))
+                merged_jar = "guanshi_session_18791=tok_p1; guanshi_session_18792=tok_p2; guanshi_session=legacy_tok"
+                self.assertEqual(
+                    auth_service.extract_session_token(merged_jar, host_header="127.0.0.1:18791"),
+                    "tok_p1",
+                )
+                self.assertEqual(
+                    auth_service.extract_session_token(merged_jar, host_header="127.0.0.1:18792"),
+                    "tok_p2",
+                )
+                self.assertEqual(
+                    auth_service.extract_session_token("guanshi_session=legacy_tok", host_header="127.0.0.1:18791"),
+                    "legacy_tok",
+                )
+                self.assertTrue(
+                    auth_service.format_session_cookie("prod_tok", secure=True, host_header="stock.wangjinkun333.me")
+                    .startswith("guanshi_session=prod_tok;")
+                )
+
+                # 6) 挂载只读 research.sqlite3 时 personal/preview 与 book 正确解析股票中文简称（防漏引 closing 回归）
+                res_dbp = dbp.with_name("research.sqlite3")
+                with closing(sqlite3.connect(res_dbp)) as rconn:
+                    rconn.execute("CREATE TABLE span(start_date TEXT, end_date TEXT)")
+                    rconn.execute("INSERT INTO span VALUES('2026-01-01', '2026-12-28')")
+                    rconn.execute("CREATE TABLE securities(code TEXT PRIMARY KEY, name TEXT)")
+                    rconn.execute("INSERT INTO securities VALUES('sz.000001', '平安银行')")
+                    rconn.commit()
+                prev_nm = live_http.dispatch(
+                    db,
+                    "POST",
+                    "/api/v2/personal/preview",
+                    {},
+                    {
+                        "account_id": aid,
+                        "kind": "statement",
+                        "raw_text": (
+                            "发生日期,成交时间,业务名称,市场,证券代码,委托编号,成交编号,成交数量,成交均价,成交金额,手续费,发生金额\n"
+                            "2026-12-08,10:05:12,证券买入,深A,=\"000001\",W9,F9,2000,13.50,27000.00,6.75,-27006.75\n"
+                        ),
+                    },
+                    user=member,
+                    feed=feed,
+                )
+                self.assertEqual(prev_nm["code_names"].get("sz.000001"), "平安银行")
+
 
 if __name__ == "__main__":
     unittest.main()

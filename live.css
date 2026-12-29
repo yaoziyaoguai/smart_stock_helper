@@ -1225,9 +1225,14 @@ html[data-theme="dark"] .ma60-c { color: #2dd4bf; }
 }
 .plan-layout {
   display: grid;
-  grid-template-columns: 350px minmax(0, 1fr);
+  grid-template-columns: 340px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+}
+@media (max-width: 1520px) {
+  .plan-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* 模拟交易双栏工作台 */

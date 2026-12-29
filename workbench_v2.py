@@ -14179,14 +14179,28 @@ def _chat_evidence(facts: dict) -> str:
 
 
 def _answer_beginner_concept_question(question: str, detail: dict, score: dict) -> str | None:
-    """回答纯小白关于常见炒股与量化名词的白话百科问题，并结合当前标的给出直观实例。"""
+    """回答纯小白关于常见炒股与量化名词、本金分仓与单笔买多少股合适的白话百科问题。"""
     q = (question or "").strip()
     if not q:
         return None
     ql = q.lower()
-    is_concept_ask = any(
-        w in q for w in ("什么是", "啥是", "啥意思", "什么意思", "怎么看", "怎么理解", "解释", "看不懂", "不懂", "什么叫", "有什么区别", "区别", "怎么算")
-    ) or (len(q) <= 14 and ("?" in q or "？" in q))
+    m_cap = re.search(r"(\d+(?:\.\d+)?)\s*万", q)
+    m_px = re.search(r"(\d+(?:\.\d+)?)\s*(?:元|块)", q)
+    m_sh = re.search(r"(\d+)\s*股", q)
+    m_lot = re.search(r"(\d+)\s*手", q) if m_sh is None else None
+    has_sizing_calc = bool(m_cap and m_px and (m_sh or m_lot) and any(w in q for w in ("合适", "可以吗", "行吗", "够吗", "重吗", "轻吗", "怎么", "多少")))
+    has_alloc_ask = any(w in q for w in ("分仓", "怎么分配", "分配仓位", "几只合适", "买几只", "单票仓位"))
+    is_concept_ask = (
+        has_sizing_calc
+        or has_alloc_ask
+        or any(
+            w in q for w in (
+                "什么是", "啥是", "啥意思", "什么意思", "怎么看", "怎么理解", "解释",
+                "看不懂", "不懂", "什么叫", "有什么区别", "区别", "怎么算", "讲讲", "大白话",
+            )
+        )
+        or (len(q) <= 14 and ("?" in q or "？" in q))
+    )
     if not is_concept_ask:
         return None
 
@@ -14198,6 +14212,45 @@ def _answer_beginner_concept_question(question: str, detail: dict, score: dict) 
     res = lv.get("resistance_price")
     pe = detail.get("pe_dynamic")
     roe = detail.get("roe")
+
+    matched: list[str] = []
+    if has_sizing_calc and m_cap is not None and m_px is not None:
+        cap_wan = float(m_cap.group(1))
+        cap_yuan = cap_wan * 10_000.0
+        px_val = float(m_px.group(1))
+        qty_val = int(m_sh.group(1)) if m_sh is not None else int(m_lot.group(1)) * 100
+        cost_yuan = px_val * qty_val
+        weight_pct = (cost_yuan / cap_yuan * 100.0) if cap_yuan > 0 else 0.0
+        risk_budget_yuan = cap_yuan * 0.015
+        norm_lo = cap_yuan * 0.10
+        norm_hi = cap_yuan * 0.20
+        norm_sh_lo = max(100, int(norm_lo // max(px_val, 0.01) // 100) * 100)
+        norm_sh_hi = max(100, int(norm_hi // max(px_val, 0.01) // 100) * 100)
+        if weight_pct < 3.0:
+            verdict_line = (
+                f"**仓位明显偏轻（试错观察仓）**：仅动用本金的 **{weight_pct:.2f}%**，即便该股涨 10% 对总账户贡献也只有 `+{weight_pct * 0.1:.2f}%`，"
+                f"且 A 股单笔最低 5 元佣金在小单上摩擦占比更高。若只是先买一点感受盘感可以，若作为正式建仓则偏少。"
+            )
+        elif weight_pct <= 22.0:
+            verdict_line = f"**仓位比例均衡合理**：占总本金 **{weight_pct:.1f}%**，兼顾了单票收益弹性与分散风控。"
+        else:
+            verdict_line = f"**单票仓位偏重**：占总本金 **{weight_pct:.1f}%**（超过 20% 常规上限），一旦遇到行业黑天鹅回撤较大，建议分批或控仓。"
+        matched.append(
+            f"### {cap_wan:g} 万本金买 {px_val:g} 元股票 × {qty_val} 股算账评估\n"
+            f"- **本次下单金额**：`{px_val:g} 元 × {qty_val} 股 = {cost_yuan:,.0f} 元`（占 {cap_wan:g} 万本金 **{weight_pct:.2f}%**）。\n"
+            f"- **结论**：{verdict_line}\n"
+            f"- **{cap_wan:g} 万本金常规分仓参考**：上班族通常分 **4–6 只** 持仓（单只占 `10%–20%`，即 **{norm_lo/1e4:.1f} 万–{norm_hi/1e4:.1f} 万元**，按 {px_val:g} 元约 **{norm_sh_lo}–{norm_sh_hi} 股**），"
+            f"并按 **单笔最大止损亏总本金 1.5%（约 ¥{risk_budget_yuan:,.0f}）** 反推股数上限（可直接在「3 分钟今日简报」或看盘页仓位试算条查看）。"
+        )
+    elif has_alloc_ask:
+        cap_wan = float(m_cap.group(1)) if m_cap is not None else 50.0
+        cap_yuan = cap_wan * 10_000.0
+        matched.append(
+            f"### {cap_wan:g} 万本金怎么分仓更稳健？\n"
+            f"- **总仓位先看大盘红绿灯**：大盘偏暖可 `60%–80%`，震荡期建议 `≤ 50%`，弱势防守期 `≤ 30%` 留足现金。\n"
+            f"- **单只股票上限（4–6 只分散）**：单票常规占总本金 **`10%–20%`**（以 {cap_wan:g} 万为例即单只 **{cap_wan*0.1:.1f} 万–{cap_wan*0.2:.1f} 万元**），同一行业合计不超过 `35%`，避免押注单一赛道。\n"
+            f"- **按止损定股数（1.5% 铁律）**：每笔买入前先设止损价，把「跌破止损最多亏多少钱」控制在总本金 **`1%–1.5%`（约 ¥{cap_yuan*0.01:,.0f}–¥{cap_yuan*0.015:,.0f}）** 以内。"
+        )
 
     entries: list[tuple[tuple[str, ...], str]] = [
         (("止损",), (
@@ -14291,11 +14344,10 @@ def _answer_beginner_concept_question(question: str, detail: dict, score: dict) 
         )),
     ]
 
-    matched: list[str] = []
     for keywords, body in entries:
         if any(k in ql for k in keywords):
             matched.append(body)
-            if len(matched) >= 3:
+            if len(matched) >= 4:
                 break
     return "\n\n".join(matched) if matched else None
 
@@ -14521,12 +14573,18 @@ def chat_stock_ai(
             pass
 
     concept_ans = _answer_beginner_concept_question(question, detail, score)
-    if portfolio_requested:
+    if pure_personal_portfolio:
         tool_traces.append('本地模拟组合分析')
         answer = _local_portfolio_answer(db, feed)
     elif concept_ans is not None and not allow_plan and len(mentioned_codes) == 0:
         tool_traces.append('本地小白投研百科')
         answer = concept_ans
+        if portfolio_requested and any(w in question for w in ('我的', '账户', '当前持仓', '现有持仓', '诊断', '体检')):
+            tool_traces.append('本地模拟组合分析')
+            answer = f"{concept_ans}\n\n{_local_portfolio_answer(db, feed)}"
+    elif portfolio_requested:
+        tool_traces.append('本地模拟组合分析')
+        answer = _local_portfolio_answer(db, feed)
     elif len(mentioned_codes) >= 2 or ("对比" in question and len(mentioned_codes) == 1):
         cmp_list = mentioned_codes if len(mentioned_codes) >= 2 else [detail["code"], mentioned_codes[0]]
         c_data, trace = _execute_copilot_tool(db, 'compare_stocks', {'codes': cmp_list}, mode=mode, feed=feed,
@@ -14587,9 +14645,10 @@ def chat_stock_ai(
             f"- **核心依据**：{'；'.join(score['highlights'])}{ev_note}"
         )
 
+    final_text = answer if tool_traces == ['本地小白投研百科'] else f'{evidence}\n\n{answer}'
     result = {
         'facts': facts,
-        'answer': f'{evidence}\n\n{answer}',
+        'answer': final_text,
         "model": "quant-v2-local",
         "source": "quant_rule",
         "tool_traces": tool_traces,

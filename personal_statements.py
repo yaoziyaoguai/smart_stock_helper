@@ -203,6 +203,35 @@ _IGNORED_DIRECTIONS = frozenset({
     "放弃认购",
     "撤单",
 })
+_IGNORED_DIRECTION_KEYWORDS = (
+    "逆回购",
+    "质押回购",
+    "报价回购",
+    "拆出质押",
+    "质押购回",
+    "天添利",
+    "天天发",
+    "现金宝",
+    "保证金理财",
+    "货币基金",
+    "新股申购",
+    "申购配号",
+    "中签摇号",
+    "市值申购",
+    "利息归本",
+    "活期结息",
+)
+
+
+def _is_ignored_direction(raw_dir: str) -> bool:
+    s = (raw_dir or "").strip()
+    if not s:
+        return False
+    if s in _IGNORED_DIRECTIONS:
+        return True
+    if any(b in s for b in ("股票", "证券买", "证券卖", "红利", "分红", "派息", "送股", "转增", "补税", "银证")):
+        return False
+    return any(k in s for k in _IGNORED_DIRECTION_KEYWORDS)
 
 
 def _hash(value) -> str:
@@ -715,7 +744,7 @@ def _read_rows(text: str, mapping: dict, errors: list, ignored: list | None = No
                 if ignored is not None:
                     ignored.append(dict(line=line, reason="已跳过表尾汇总行"))
                 continue
-            if raw_dir in _IGNORED_DIRECTIONS:
+            if _is_ignored_direction(raw_dir):
                 if ignored is not None:
                     ignored.append(dict(line=line, reason=f"已自动跳过非股票流水（{raw_dir}）"))
                 continue

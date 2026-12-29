@@ -5767,6 +5767,7 @@ function mountScreenerDom(screen, seq, data) {
             ${screenerFilters.above_ma20 ? 'disabled title="移除均线条件后可单独切换深评"' : 'title="补充近 160 日走势，重新计算评分"'}>
             ${screenerFilters.above_ma20 ? '均线筛选含深评' : screenerFilters.enrich_bars ? '已开 K线深评' : '开启 K线深评'}
           </button>
+          <span class="pill ${screenerFilters.enrich_bars || screenerFilters.above_ma20 ? 'bull' : 'neutral'}" style="font-size:11.5px" title="盘口快评用实时快照毫秒粗筛；开启 K线深评后补充 160 日 K 线，与今日简报和个股页评分 100% 一致">${screenerFilters.enrich_bars || screenerFilters.above_ma20 ? '口径：K线深评（与简报/个股一致）' : '口径：盘口快评（点左侧开启深评对齐简报分）'}</span>
           <span style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-sub)">Alpha分级 ${Guide.term('alpha')}</span>
           <button type="button" class="v2-btn sm${isAdvOpen || activeFilterCnt > 0 ? ' primary' : ''}" id="sc-toggle-adv">
             多因子筛选${activeFilterCnt > 0 ? ` (${activeFilterCnt})` : ''}
@@ -7200,6 +7201,8 @@ function mountReviewDom(screen, seq, rev, params) {
         rev.market_wrap_source = res.source;
         box.innerHTML = renderAnalysisText(res);
         btn.textContent = '重新生成 AI 复盘';
+        showToast(res.source === 'ai' ? 'AI 盘后复盘已更新' : '已按最新盘后数据刷新本地量化复盘摘要');
+        box.scrollIntoView({behavior: 'smooth', block: 'nearest'});
       } catch (err) {
         if (!btn.isConnected || seq !== navGeneration) return;
         showToast(displayError(err));
