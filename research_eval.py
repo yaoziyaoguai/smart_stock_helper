@@ -439,17 +439,25 @@ def factor_ic_decay_eval(
                 last_t = rec_t
         overlap_lags = max(0, math.ceil(h / step) - 1)
         mean_ic = (math.fsum(ics) / len(ics)) if ics else None
+        non_overlap_mean_ic = (math.fsum(non_overlap_ics) / len(non_overlap_ics)) if non_overlap_ics else None
         icir = _sample_icir(ics)
         non_overlap_icir = _sample_icir(non_overlap_ics)
         nw_t = _newey_west_tstat(ics, min_lags=overlap_lags)
         hit_rate = (sum(1 for x in ics if x > 0.0) / len(ics)) if ics else None
+        non_overlap_hit_rate = (
+            (sum(1 for x in non_overlap_ics if x > 0.0) / len(non_overlap_ics))
+            if non_overlap_ics
+            else None
+        )
         horizons_out[h] = {
             "horizon": h,
             "mean_ic": round(mean_ic, 6) if mean_ic is not None else None,
+            "non_overlap_mean_ic": round(non_overlap_mean_ic, 6) if non_overlap_mean_ic is not None else None,
             "icir": round(icir, 4) if icir is not None else None,
             "non_overlap_icir": round(non_overlap_icir, 4) if non_overlap_icir is not None else None,
             "newey_west_t": round(nw_t, 4) if nw_t is not None else None,
             "hit_rate": round(hit_rate, 4) if hit_rate is not None else None,
+            "non_overlap_hit_rate": round(non_overlap_hit_rate, 4) if non_overlap_hit_rate is not None else None,
             "periods": len(ics),
             "non_overlap_periods": len(non_overlap_ics),
             "series": [

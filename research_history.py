@@ -2235,9 +2235,11 @@ def enrich_research(
                                 ):
                                     transitions = [(code, obs[0][0], obs[0][1], obs[0][2], "BaoStock query_stock_industry")]
                             if transitions is None:
-                                check_dates = [d for d in week_anchors if first_d <= d <= last_d]
-                                if not check_dates or check_dates[0] != first_d:
-                                    check_dates.insert(0, first_d)
+                                prev_ind_td = ind_prev.get(code, "")
+                                scan_from = prev_ind_td if (prev_ind_td and prev_ind_td >= first_d) else first_d
+                                check_dates = [d for d in week_anchors if scan_from <= d <= last_d]
+                                if not check_dates or check_dates[0] != scan_from:
+                                    check_dates.insert(0, scan_from)
                                 if check_dates[-1] != last_d:
                                     check_dates.append(last_d)
                                 transitions = _collect_industry_transitions(api, code, check_dates)
@@ -2307,10 +2309,18 @@ def enrich_research(
                                 _first_d, last_d = bar_bounds[code]
                                 ipo_iso = ipo_map.get(code, "")
                                 ipo_floor = (date.fromisoformat(ipo_iso) - timedelta(days=370)).isoformat() if ipo_iso else ""
+                                prev_fin_td = fin_prev.get(code, "")
+                                inc_floor = ""
+                                if prev_fin_td:
+                                    try:
+                                        inc_floor = (date.fromisoformat(prev_fin_td) - timedelta(days=760)).isoformat()
+                                    except ValueError:
+                                        inc_floor = ""
+                                eff_floor = max(ipo_floor, inc_floor)
                                 rows_by_yq: dict[tuple[int, int], list[dict]] = {}
                                 for y, q in all_quarters:
                                     pe = _quarter_end_iso(y, q)
-                                    if pe > last_d or (ipo_floor and pe < ipo_floor):
+                                    if pe > last_d or (eff_floor and pe < eff_floor):
                                         continue
                                     rows_by_yq[(y, q)] = bs_source.fetch_quarter_financials(api, code, y, q)
                                 _compute_revenue_yoy(rows_by_yq)
@@ -2584,22 +2594,9 @@ def _validate_staging_ready_for_publish(src_cov: dict, total_stocks: int) -> Non
 
 
 def _advance_existing_enrichment_through(staging_file: Path, old_end: str, new_end: str) -> None:
-    """短周期（<=14 天）追平已有股票收盘日后，保留已完成标的进度并仅把新调入无标记股票留给增量补齐。"""
-    if new_end <= old_end:
-        return
-    day_gap = (date.fromisoformat(new_end) - date.fromisoformat(old_end)).days
-    now_iso = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
-    with _research_session(staging_file, require_existing=True) as db:
-        with db_backend.transaction(db):
-            db.execute(
-                "UPDATE enrichment_state SET through_date=?, updated_at=? WHERE scope='industry' AND through_date>=?",
-                (new_end, now_iso, old_end),
-            )
-            if day_gap <= 14:
-                db.execute(
-                    "UPDATE enrichment_state SET through_date=?, updated_at=? WHERE scope IN ('financials', ?) AND through_date>=?",
-                    (new_end, now_iso, EASTMONEY_FINANCIAL_SCOPE, old_end),
-                )
+    """日线追平不得在未实际查询行业与财报数据源前虚增 enrichment_state.through_date；增量区间统一留给 enrich_research 实查推进。"""
+    _ = (staging_file, old_end, new_end)
+    return
 
 
 def _publish_staging_to_target(staging_file: Path, research_target, *, total_stocks: int = 0) -> dict | None:
@@ -2976,8 +2973,6 @@ def step_auto_backfill(
                     st_cov = extend_research(staging_file, required_end)
                     new_end = str(st_cov["end"])
                     new_span_tag = f"{stage_id}:{st_cov['start']}:{new_end}"
-                    if new_end > old_end:
-                        _advance_existing_enrichment_through(staging_file, old_end, new_end)
                     _, pending_ind_c, pending_fin_c = _staging_enrichment_gaps(staging_file, new_end)
                     return _write_auto_backfill_file(
                         sdir,

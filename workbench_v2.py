@@ -6778,8 +6778,9 @@ _SCORED_POOL_CACHE: dict[tuple, tuple] = {}
 _POOL_OPTIONS: tuple[dict[str, str], ...] = tuple(
     {"id": k, "label": v["label"]} for k, v in market_feed.POOL_DEFS.items()
 )
-_GET_SNAP_SIG = operator.itemgetter(
+_SNAP_SIG_FIELDS: tuple[str, ...] = (
     "code",
+    "trade_date",
     "name",
     "industry",
     "price",
@@ -6793,12 +6794,21 @@ _GET_SNAP_SIG = operator.itemgetter(
     "pe_dynamic",
     "pb",
     "roe",
+    "roe_undated",
+    "gp_margin",
+    "gross_margin",
+    "ocf_per_share",
+    "cfo_to_or",
+    "cfo_to_or_pct",
     "revenue_yoy",
     "net_profit_yoy",
+    "fin_stat_date",
+    "fin_pub_date",
     "total_mv_yi",
     "is_st",
     "tradable",
 )
+_GET_SNAP_SIG = operator.itemgetter(*_SNAP_SIG_FIELDS)
 
 
 def _pool_snapshot_token(
@@ -6807,41 +6817,83 @@ def _pool_snapshot_token(
     *,
     snapshot: list[dict] | None = None,
 ) -> object:
-    """优先使用 PoolSnapshot._snapshot_rev O(1) 判重；无修订号时按内容摘要确保 csi800 任一子池刷新或测试桩原地变更即时失效。"""
+    """优先使用 PoolSnapshot._snapshot_rev O(1) 判重；无修订号时按完整 V3 财务与日期字段摘要确保跨日或原地变更即时失效。"""
     rev = getattr(raw_items, "_snapshot_rev", None)
     if rev is None and snapshot is not None:
         rev = getattr(snapshot, "_snapshot_rev", None)
     if rev is not None:
         return ("rev", rev)
     if type(feed) is market_feed.MarketFeed:
-        return ("real_sig", tuple((it.get("code"), it.get("price"), it.get("quote_at")) for it in raw_items))
+        return (
+            "real_sig",
+            tuple(
+                (
+                    it.get("code"),
+                    it.get("trade_date"),
+                    it.get("price"),
+                    it.get("quote_at"),
+                    it.get("industry"),
+                    it.get("roe"),
+                    it.get("gp_margin"),
+                    it.get("ocf_per_share"),
+                    it.get("cfo_to_or"),
+                    it.get("revenue_yoy"),
+                    it.get("net_profit_yoy"),
+                    it.get("fin_pub_date"),
+                )
+                for it in raw_items
+            ),
+        )
     try:
         return tuple(map(_GET_SNAP_SIG, raw_items))
     except KeyError:
-        return tuple(
-            (
-                it.get("code"),
-                it.get("name"),
-                it.get("industry"),
-                it.get("price"),
-                it.get("pct_change"),
-                it.get("chg_5d"),
-                it.get("chg_60d"),
-                it.get("volume_ratio"),
-                it.get("turnover_rate"),
-                it.get("high"),
-                it.get("low"),
-                it.get("pe_dynamic"),
-                it.get("pb"),
-                it.get("roe"),
-                it.get("revenue_yoy"),
-                it.get("net_profit_yoy"),
-                it.get("total_mv_yi"),
-                it.get("is_st"),
-                it.get("tradable"),
-            )
-            for it in raw_items
-        )
+        return tuple(tuple(it.get(k) for k in _SNAP_SIG_FIELDS) for it in raw_items)
+
+
+def _current_research_alpha_rev(db) -> str | None:
+    if db is None:
+        return None
+    try:
+        rt = live_research.research_path(db)
+        if rt is None or not live_research.has_research_store(rt):
+            return None
+        info = live_research.status(rt)
+    except (*db_backend.OperationalError, OSError, ValueError, AttributeError):
+        return None
+    if info.get("status") != "ready" or not info.get("revision"):
+        return None
+    return str(info["revision"])
+
+
+def _are_adjacent_trading_days(
+    db,
+    prev_day: str,
+    next_day: str,
+    *,
+    cal_set: set[str] | None = None,
+) -> bool:
+    """严格核验 next_day 是否为 prev_day 的紧邻下一交易日（中间不得存在任何已开市或日历未确认的交易日缺口）。"""
+    if not (_ISO_DAY_RE.fullmatch(prev_day) and _ISO_DAY_RE.fullmatch(next_day)):
+        return False
+    d0 = date.fromisoformat(prev_day)
+    d1 = date.fromisoformat(next_day)
+    gap = (d1 - d0).days
+    if gap <= 0 or gap > 15:
+        return False
+    has_db = db is not None and hasattr(db, "execute")
+    cur = d0 + timedelta(days=1)
+    while cur < d1:
+        iso = cur.isoformat()
+        if cal_set is not None and iso in cal_set:
+            return False
+        if has_db:
+            is_open, is_conf = _is_exchange_trading_day(db, iso)
+            if is_open or not is_conf:
+                return False
+        elif cur.weekday() < 5:
+            return False
+        cur += timedelta(days=1)
+    return True
 
 
 _RESEARCH_ALPHA_TAIL_LOCK = threading.Lock()
@@ -6898,51 +6950,86 @@ def _load_pool_alpha_bars_tail(
     raw_by_code: dict[str, dict],
     latest_td: str | None,
 ) -> dict[str, list[dict]]:
-    """零网络请求拼装 60 日复权 K 线尾部（feed 已缓存日线 + 本地/PG research.bars 因果拼接当日快照），消除线上 V3 单日退化。"""
+    """零网络请求拼装 60 日复权 K 线尾部（优先最新连续可核验序列；有交易日缺口时绝不将真实涨跌幅误折算为除权比例）。"""
     if not raw_by_code:
         return {}
     out: dict[str, list[dict]] = {}
+    res_end: str | None = None
+    grouped: dict[str, list[tuple[str, float, float, float | None, float]]] = {}
+    if db is not None:
+        try:
+            res_target = live_research.research_path(db)
+        except (*db_backend.OperationalError, OSError, ValueError, AttributeError):
+            res_target = None
+        if res_target is not None and live_research.has_research_store(res_target):
+            res_end, grouped = _load_raw_research_tail(res_target)
+
+    def _stock_eff_td(it: dict) -> str | None:
+        it_td = str(it.get("trade_date") or "").strip()
+        if _ISO_DAY_RE.fullmatch(it_td):
+            return it_td
+        if latest_td and _ISO_DAY_RE.fullmatch(latest_td):
+            return latest_td
+        return None
+
     feed_cache = getattr(feed, "_cache", None)
     if feed_cache is not None and hasattr(feed_cache, "inspect"):
-        for code in raw_by_code:
+        for code, it in raw_by_code.items():
+            eff_td = _stock_eff_td(it)
+            res_seq = grouped.get(code) or ()
+            res_code_last = ""
+            if res_seq:
+                for row_t in reversed(res_seq):
+                    if not eff_td or row_t[0] <= eff_td:
+                        res_code_last = row_t[0]
+                        break
             for lim in (160, 180, 250):
                 st, ch = feed_cache.inspect(f"chart:{code}:day:{lim}")
                 if st in ("fresh", "stale") and isinstance(ch, dict):
                     cbars = ch.get("bars")
                     if isinstance(cbars, list) and len(cbars) >= 21:
-                        if not latest_td or str(cbars[-1].get("date") or "") <= latest_td:
-                            out[code] = cbars
-                            break
-    if db is None:
-        return out
-    try:
-        res_target = live_research.research_path(db)
-    except (*db_backend.OperationalError, OSError, ValueError, AttributeError):
-        res_target = None
-    if res_target is None or not live_research.has_research_store(res_target):
-        return out
-    res_end, grouped = _load_raw_research_tail(res_target)
+                        c_last = str(cbars[-1].get("date") or "")
+                        if not _ISO_DAY_RE.fullmatch(c_last):
+                            continue
+                        if eff_td and c_last > eff_td:
+                            continue
+                        # 绝不允许落后的过期图表缓存压过更新的研究库历史序列
+                        if res_code_last and c_last < res_code_last:
+                            continue
+                        if eff_td and c_last < eff_td and not _are_adjacent_trading_days(db, c_last, eff_td):
+                            continue
+                        out[code] = cbars
+                        break
+
     if not res_end or not grouped:
         return out
-    if latest_td and _ISO_DAY_RE.fullmatch(latest_td):
-        gap_days = (date.fromisoformat(latest_td) - date.fromisoformat(res_end)).days
-        if gap_days > 15:
-            return out
+
     for code, it in raw_by_code.items():
         if code in out:
             continue
         seq = grouped.get(code)
         if not seq:
             continue
-        sub = [t for t in seq if t[0] <= latest_td] if (latest_td and latest_td < seq[-1][0]) else seq
+        eff_td = _stock_eff_td(it)
+        sub = [t for t in seq if t[0] <= eff_td] if (eff_td and eff_td < seq[-1][0]) else seq
         if len(sub) < 20:
+            continue
+        # 检查研究库内部序列是否存在超过长假上限的异常断档
+        has_internal_hole = any(
+            (date.fromisoformat(sub[i][0]) - date.fromisoformat(sub[i - 1][0])).days > 15
+            for i in range(1, len(sub))
+        )
+        if has_internal_hole:
             continue
         last_d, _, last_cl, _, last_fac = sub[-1]
         if last_cl <= 0.0 or last_fac <= 0.0:
             continue
         qfq_scale = 1.0
         append_today: dict | None = None
-        if latest_td and latest_td > last_d:
+        if eff_td and eff_td > last_d:
+            # 仅当 last_d 与当日报价所属交易日严格相邻（中间无缺失开市日）时，prev_close / last_cl 才代表真实除权折算因子
+            if not _are_adjacent_trading_days(db, last_d, eff_td):
+                continue
             pc = quant_v2._finite_or(it.get("prev_close"))
             op = quant_v2._finite_or(it.get("open"))
             pr = quant_v2._finite_or(it.get("price"))
@@ -6950,7 +7037,7 @@ def _load_pool_alpha_bars_tail(
             if pc is not None and pc > 0.0:
                 qfq_scale = pc / last_cl
             if op is not None and pr is not None and op > 0.0 and pr > 0.0 and bool(it.get("tradable", True)):
-                append_today = {"date": latest_td, "open": op, "close": pr, "turnover_rate": tv}
+                append_today = {"date": eff_td, "open": op, "close": pr, "turnover_rate": tv}
         inv_last = qfq_scale / last_fac
         bars_list = [
             {"date": d_i, "open": op_i * fac_i * inv_last, "close": cl_i * fac_i * inv_last, "turnover_rate": tv_i}
@@ -6971,74 +7058,128 @@ def invalidate_scored_pool_cache() -> None:
         _RESEARCH_ALPHA_TAIL_CACHE.clear()
 
 
-def _lookup_cached_pool_alpha(feed, code: str, mode: str, *, db=None) -> dict | None:
-    """从同 feed 已缓存的多行业股票池评分中提取该股的 V3 截面阿尔法行，供个股与复盘复用统一口径。"""
+def _lookup_cached_pool_alpha(
+    feed,
+    code: str,
+    mode: str,
+    *,
+    db=None,
+    preferred_pool: str | None = None,
+    expected_trade_date: str | None = None,
+    detail_quote: dict | None = None,
+) -> dict | None:
+    """按确定性对照池（显式指定 pool 或默认 hs300→csi800→zz500）提取并校验同交易日、同快照修订的 V3 截面阿尔法行，彻底消除访问顺序依赖。"""
     try:
         feed_ref = weakref.ref(feed)
     except TypeError:
         return None
 
-    def _find_in_cache() -> tuple[dict | None, bool]:
-        has_hs300 = False
-        with _SCORED_POOL_LOCK:
-            for pool_k in ("hs300", "csi800", "zz500"):
-                hit = _SCORED_POOL_CACHE.get((feed_ref, pool_k, mode))
-                if hit is None:
+    norm_pref: str | None = None
+    if preferred_pool:
+        try:
+            p_key, p_bk = market_feed.normalize_pool_key(preferred_pool)
+            if p_bk is None and p_key in ("hs300", "csi800", "zz500"):
+                norm_pref = p_key
+        except ValueError:
+            norm_pref = None
+
+    pool_order = (norm_pref,) if norm_pref is not None else ("hs300", "csi800", "zz500")
+    res_rev = _current_research_alpha_rev(db)
+
+    def _copy_alpha_row(row: dict, pool_k: str) -> dict | None:
+        row_td = str(row.get("trade_date") or "").strip()
+        if expected_trade_date and row_td and row_td != expected_trade_date:
+            return None
+        if isinstance(detail_quote, dict):
+            d_pub = detail_quote.get("fin_pub_date")
+            r_pub = row.get("fin_pub_date")
+            if d_pub is not None and r_pub is not None and str(d_pub) != str(r_pub):
+                return None
+        if not row.get("alpha_blended"):
+            return None
+        out = dict(row)
+        out["alpha_pool"] = pool_k
+        out["alpha_pool_label"] = market_feed.POOL_DEFS.get(pool_k, {}).get("label", pool_k)
+        if isinstance(row.get("alpha_factors"), dict):
+            out["alpha_factors"] = dict(row["alpha_factors"])
+        return out
+
+    for pool_k in pool_order:
+        can_local = (
+            (type(feed) is market_feed.MarketFeed and feed._cache.inspect(f"pool:{pool_k}")[0] in ("fresh", "stale"))
+            or (type(feed) is not market_feed.MarketFeed)
+        )
+        if can_local:
+            # 小样本单测夹具（如 FakeMarketFeed 默认 <20 只且无 _pool_items/hs300_codes）从不启用截面 Alpha，直接跳过避免无谓遍历
+            if (
+                type(feed) is not market_feed.MarketFeed
+                and not hasattr(feed, "_pool_items")
+                and not hasattr(feed, "hs300_codes")
+                and isinstance(getattr(feed, "quotes", None), dict)
+                and len(feed.quotes) < 20
+            ):
+                return None
+            try:
+                snapshot = feed.pool_snapshot(pool_k)
+            except (market_feed.MarketDataError, ValueError, KeyError, AttributeError, TypeError):
+                snapshot = None
+            if snapshot is not None:
+                raw_items = [it for it in (snapshot or ()) if _usable_quote(it, allow_stale=True)]
+                if len(raw_items) < 20:
+                    if any(it.get("code") == code for it in raw_items):
+                        return None
                     continue
-                if pool_k == "hs300":
-                    has_hs300 = True
-                search_pairs = hit[1]
+                base_tok = _pool_snapshot_token(feed, raw_items, snapshot=snapshot)
+                key = (feed_ref, pool_k, mode)
+                with _SCORED_POOL_LOCK:
+                    hit = _SCORED_POOL_CACHE.get(key)
+                if hit is None or hit[0][:2] != (base_tok, res_rev):
+                    raw_by_code = {it["code"]: dict(it) for it in raw_items if it.get("code")}
+                    industries_in_pool = sorted(
+                        {it["industry"] for it in raw_items if it.get("industry") not in (None, "", "—")}
+                    )[:48]
+                    latest_td_warm = max(
+                        (
+                            str(it.get("trade_date") or "").strip()
+                            for it in raw_items
+                            if _ISO_DAY_RE.fullmatch(str(it.get("trade_date") or "").strip())
+                        ),
+                        default=None,
+                    )
+                    alpha_bars = _load_pool_alpha_bars_tail(db, feed, raw_by_code, latest_td_warm)
+                    scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode, bars_by_code=alpha_bars or None)
+                    scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] or 0.0), x["code"]))
+                    p_lbl = market_feed.POOL_DEFS.get(pool_k, {}).get("label", pool_k)
+                    for row in scored:
+                        row.update(bar_scored=False, above_ma20=None, event_risks=())
+                        if row.get("alpha_blended"):
+                            row["alpha_pool"] = pool_k
+                            row["alpha_pool_label"] = p_lbl
+                    search_pairs = [(r, f"{r['code']} {r['name']} {r['industry']}".lower()) for r in scored]
+                    hit = ((base_tok, res_rev, bool(alpha_bars)), search_pairs, raw_by_code, industries_in_pool)
+                    with _SCORED_POOL_LOCK:
+                        if len(_SCORED_POOL_CACHE) >= 64 and key not in _SCORED_POOL_CACHE:
+                            _SCORED_POOL_CACHE.clear()
+                        _SCORED_POOL_CACHE[key] = hit
+                _, search_pairs, raw_by_code, _ = hit
+                if code in raw_by_code:
+                    for row, _ in search_pairs:
+                        if row.get("code") == code:
+                            return _copy_alpha_row(row, pool_k)
+                    return None
+                continue
+
+        # 实盘 feed 尚未在内存缓存该股票池快照时：仅在已有评分缓存与研究库版本、交易日及披露日严格一致时复用
+        with _SCORED_POOL_LOCK:
+            hit = _SCORED_POOL_CACHE.get((feed_ref, pool_k, mode))
+        if hit is not None and hit[0][1] == res_rev:
+            _, search_pairs, raw_by_code, _ = hit
+            if code in raw_by_code:
                 for row, _ in search_pairs:
                     if row.get("code") == code:
-                        if row.get("alpha_blended"):
-                            out = dict(row)
-                            if isinstance(row.get("alpha_factors"), dict):
-                                out["alpha_factors"] = dict(row["alpha_factors"])
-                            return out, True
-                        break
-        return None, has_hs300
-
-    found, has_hs300 = _find_in_cache()
-    if found is not None or has_hs300:
-        return found
-
-    # 仅在零外网阻塞风险时（实盘 feed 已有 pool:hs300 内存快照，或离线研究 feed 预载 hs300_codes）预热一次，
-    # 避免用户冷启动直达 #watch / #review 与先看 #brief / #screener 出现评分差。
-    can_warm_locally = (
-        (type(feed) is market_feed.MarketFeed and feed._cache.inspect("pool:hs300")[0] in ("fresh", "stale"))
-        or (type(feed) is not market_feed.MarketFeed and hasattr(feed, "hs300_codes"))
-    )
-    if not can_warm_locally:
-        return None
-    try:
-        snapshot = feed.pool_snapshot("hs300")
-    except (market_feed.MarketDataError, ValueError, KeyError, AttributeError):
-        return None
-    raw_items = [it for it in (snapshot or ()) if _usable_quote(it, allow_stale=True)]
-    if not raw_items:
-        return None
-    raw_by_code = {it["code"]: dict(it) for it in raw_items if it.get("code")}
-    if not raw_by_code:
-        return None
-    industries_in_pool = sorted({it["industry"] for it in raw_items if it.get("industry") not in (None, "", "—")})[:48]
-    latest_td_warm = max(
-        (str(it.get("trade_date") or "").strip() for it in raw_items if _ISO_DAY_RE.fullmatch(str(it.get("trade_date") or "").strip())),
-        default=None,
-    )
-    alpha_bars = _load_pool_alpha_bars_tail(db, feed, raw_by_code, latest_td_warm)
-    scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode, bars_by_code=alpha_bars or None)
-    scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] or 0.0), x["code"]))
-    for row in scored:
-        row.update(bar_scored=False, above_ma20=None, event_risks=())
-    search_pairs = [(r, f"{r['code']} {r['name']} {r['industry']}".lower()) for r in scored]
-    token = (_pool_snapshot_token(feed, raw_items, snapshot=snapshot), bool(alpha_bars))
-    key = (feed_ref, "hs300", mode)
-    with _SCORED_POOL_LOCK:
-        if len(_SCORED_POOL_CACHE) >= 64 and key not in _SCORED_POOL_CACHE:
-            _SCORED_POOL_CACHE.clear()
-        _SCORED_POOL_CACHE[key] = (token, search_pairs, raw_by_code, industries_in_pool)
-    found, _ = _find_in_cache()
-    return found
+                        return _copy_alpha_row(row, pool_k)
+                return None
+    return None
 
 
 def _feed_method_sig(feed: object, attr: str) -> tuple:
@@ -7147,17 +7288,12 @@ def screen_pool(
     can_cache = norm_pool != "watchlist" and len(raw_items) > 0
     risk = dict(status='disabled', checked=[], unknown={}, excluded=[], flags={}, cached_announcements=[],
                 sources={}, rule='未启用排雷', version=None, fetched_at=None)
-    has_res_alpha = False
-    try:
-        rt_chk = live_research.research_path(db)
-        has_res_alpha = bool(rt_chk is not None and live_research.has_research_store(rt_chk))
-    except (*db_backend.OperationalError, OSError, ValueError, AttributeError):
-        has_res_alpha = False
+    res_rev = _current_research_alpha_rev(db) if can_cache else None
     key = (weakref.ref(feed), norm_pool, mode)
     base_tok = _pool_snapshot_token(feed, raw_items, snapshot=snapshot) if can_cache else None
     with _SCORED_POOL_LOCK:
         hit = _SCORED_POOL_CACHE.get(key) if can_cache else None
-    if hit is not None and (hit[0] == (base_tok, has_res_alpha) or (not has_res_alpha and hit[0] == (base_tok, False))):
+    if hit is not None and hit[0][:2] == (base_tok, res_rev):
         _, search_pairs, raw_by_code, industries_in_pool = hit
     else:
         # 同一批的分数、财务和代码必须来自同一份行情；缓存不包含自选状态、风险结论和筛选偏好。
@@ -7166,15 +7302,19 @@ def screen_pool(
         alpha_bars = _load_pool_alpha_bars_tail(db, feed, raw_by_code, latest_td)
         scored = quant_v2.score_pool_batch(list(raw_by_code.values()), mode=mode, bars_by_code=alpha_bars or None)
         scored.sort(key=lambda x: (-x["total_score"], -(x["pct_change"] or 0.0), x["code"]))
+        p_lbl = market_feed.POOL_DEFS.get(norm_pool, {}).get("label", norm_pool)
         # 无风险标记的行可以直接分页，Scan.page 会复制输出的可变字段。
         for row in scored:
             row.update(bar_scored=False, above_ma20=None, event_risks=())
+            if row.get("alpha_blended"):
+                row["alpha_pool"] = norm_pool
+                row["alpha_pool_label"] = p_lbl
         search_pairs = [(r, f"{r['code']} {r['name']} {r['industry']}".lower()) for r in scored]
         if can_cache:
             with _SCORED_POOL_LOCK:
                 if len(_SCORED_POOL_CACHE) >= 64 and key not in _SCORED_POOL_CACHE:
                     _SCORED_POOL_CACHE.clear()
-                _SCORED_POOL_CACHE[key] = ((base_tok, bool(alpha_bars)), search_pairs, raw_by_code, industries_in_pool)
+                _SCORED_POOL_CACHE[key] = ((base_tok, res_rev, bool(alpha_bars)), search_pairs, raw_by_code, industries_in_pool)
 
     bounds = [('roe', min_roe, None), ('pe_dynamic', None, max_pe), ('total_mv_yi', min_mv, max_mv),
               ('turnover_rate', min_turnover, max_turnover), ('volume_ratio', min_vol_ratio, None)]
@@ -7304,6 +7444,7 @@ def inspect_stock_workspace(
     *,
     period: str = "day",
     mode: str = "swing",
+    pool: str | None = None,
     include_backtest: bool = False,
     include_events: bool = True,
     allow_partial: bool = False,
@@ -7390,7 +7531,15 @@ def inspect_stock_workspace(
     ).fetchall()
 
     score = quant_v2.score_stock_with_bars(detail, day_chart["bars"], mode=mode)
-    alpha_row = _lookup_cached_pool_alpha(feed, canon, mode, db=db)
+    alpha_row = _lookup_cached_pool_alpha(
+        feed,
+        canon,
+        mode,
+        db=db,
+        preferred_pool=pool,
+        expected_trade_date=str(detail.get("trade_date") or "") or None,
+        detail_quote=detail,
+    )
     if alpha_row is not None:
         score = quant_v2.blend_bar_score_with_alpha(
             score,
@@ -7400,6 +7549,9 @@ def inspect_stock_workspace(
             tradable=quant_v2.effective_tradable(detail),
             bars=day_chart["bars"],
         )
+        if alpha_row.get("alpha_pool"):
+            score["alpha_pool"] = alpha_row["alpha_pool"]
+            score["alpha_pool_label"] = alpha_row.get("alpha_pool_label") or alpha_row["alpha_pool"]
     if events_data.get("risk_flags"):
         score = dict(score, risks=[*(f"事件排雷提醒：{fl}" for fl in events_data["risk_flags"]), *score["risks"]])
 
@@ -8472,7 +8624,14 @@ def get_daily_review(
         if bars:
             scored = quant_v2.score_stock_with_bars(q, bars, mode=mode)
             if not is_historical_view:
-                alpha_row = _lookup_cached_pool_alpha(feed, code, mode, db=db)
+                alpha_row = _lookup_cached_pool_alpha(
+                    feed,
+                    code,
+                    mode,
+                    db=db,
+                    expected_trade_date=eff_trade_date,
+                    detail_quote=q,
+                )
                 if alpha_row is not None:
                     scored = quant_v2.blend_bar_score_with_alpha(
                         scored,
@@ -13307,6 +13466,7 @@ def _patrol_single_schema(
 
     cand_succeeded = 0
     cand_failed = 0
+    cal_unconfirmed = 0
     if snapshot_eod:
         if pos_rows or filled or triggered or corporate_events:
             get_account_overview(db, feed=feed, overview_meta=overview_meta, prefetched_quotes=quotes,
@@ -13317,9 +13477,19 @@ def _patrol_single_schema(
         clock_day = now_cn.date().isoformat()
         hm = (now_cn.hour, now_cn.minute)
         is_open_day, is_cal_conf = _is_exchange_trading_day(db, clock_day, feed=feed)
+        if hm >= (15, 0) and not is_cal_conf:
+            cal_unconfirmed = 1
+            scheduler_health.record(
+                db,
+                'freeze',
+                stamp,
+                len(quant_v2.MODES),
+                0,
+                f'{clock_day} 交易所日历待确认，暂缓收盘候选归档',
+            )
         # 仅在上海时间当日收盘后（>= 15:00）且确认为交易所开市日时执行前瞻收盘候选采集；
         # 若大盘概览报错或行情所属日期滞后，按 (clock_day, mode) 记录 failed 并计入 failed 计数以便外层调度重试，已错过当日窗口的历史日期保留缺口绝不伪造 live_frozen。
-        if is_open_day and is_cal_conf and hm >= (15, 0):
+        elif is_open_day and is_cal_conf and hm >= (15, 0):
             for m_freeze in quant_v2.MODES:
                 done_run = db.execute(
                     """
@@ -13366,6 +13536,7 @@ def _patrol_single_schema(
         "warned": warned,
         "candidate_succeeded": cand_succeeded,
         "candidate_failed": cand_failed,
+        "calendar_unconfirmed": cal_unconfirmed,
     }
 
 
@@ -13384,6 +13555,7 @@ def run_scheduled_patrol_all_users(
         "warned": 0,
         "candidate_succeeded": 0,
         "candidate_failed": 0,
+        "calendar_unconfirmed": 0,
         "failed": 0,
         "missing_quotes": 0,
     }
@@ -13523,6 +13695,7 @@ def run_scheduled_patrol_all_users(
                 stats["warned"] += res["warned"]
                 stats["candidate_succeeded"] += res.get("candidate_succeeded", 0)
                 stats["candidate_failed"] += res.get("candidate_failed", 0)
+                stats["calendar_unconfirmed"] += res.get("calendar_unconfirmed", 0)
                 stats["failed"] += res.get("candidate_failed", 0)
             except (
                 market_feed.MarketDataError,
@@ -14161,19 +14334,45 @@ def _format_tool_budget_fallback(traces: list[str], payload_notes: list[str]) ->
     return f"{head}\n{trace_txt}" + (f"\n\n数据摘要：\n{raw_tail}" if raw_tail else "")
 
 
+_CN_QTY_TOKEN = r'(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万亿]+)'
 _PRIVATE_CHAT = re.compile(
     r'账号|股东号|客户号|资金号|身份证|证件|姓名|名字|我叫|我是|手机|电话|邮箱|地址|私密|备注|个人记录|个人登记|'
     r'交割|成交单|对账单|交易流水|凭证|密钥|密碼|密码|口令|令牌|银行卡|'
-    r'(?:我的|个人|账户|模拟|实盘|当前|现有)[^。！？\n]{0,8}(?:持仓|仓位|资产|现金|成本|本金|余额|自选|委托|账户)|'
-    r'(?:持仓|买入|卖出|成交|委托|均价|成本|余额|现金|总资产)\s*[:：]?\s*\d+(?:\.\d+)?\s*(?:股|手|元)|'
+    r'(?:我的|个人|账户|模拟|实盘|当前|现有)[^。！？\n]{0,12}(?:持仓|仓位|资产|现金|成本|本金|余额|自选|委托|账户)|'
+    rf'我(?:目前|现在|当前|手里|手上|账户里|昨天|今天|上周|刚|已经|以|按|在|用)?[^。！？\n]{{0,18}}(?:持有|拿着|拿了|买了|买入|卖了|卖出|建仓|加仓|减仓|补仓|清仓|满仓|半仓|重仓|轻仓|被套|套牢|浮亏|浮盈|赚了|亏了)|'
+    rf'我有[^。！？\n]{{0,18}}(?:{_CN_QTY_TOKEN}\s*(?:股|手|万|元|块)|(?:sh\.|sz\.|bj\.)?\d{{6}}|股票|仓位|持仓|底仓)|'
+    rf'(?:买价|买入价|卖价|卖出价|成交价|成交均价|持仓价|成本价|建仓价|补仓价|我的均价|持仓均价|持仓成本)\s*(?:是|为|在|约|=|:|：)?\s*{_CN_QTY_TOKEN}|'
+    rf'(?:持仓|持有|买入|卖出|成交|委托|建仓|加仓|减仓|补仓|被套|均价|成本|余额|现金|总资产|总共|合计|共计|共)\s*[:：]?\s*{_CN_QTY_TOKEN}\s*(?:股|手|元)|'
+    rf'(?:数量|股数|手数)\s*(?:是|为|=|:|：)\s*{_CN_QTY_TOKEN}\s*(?:股|手)?|'
     r'\d{7,}|[\t\n@=]|://|\bbearer\b|\btoken\b|secret|api.?key|password|cookie|\bsk-|'
     r'(?=[a-z0-9_-]{12,})(?:[a-z_-]*\d[a-z0-9_-]*|[a-z0-9]*[_-][a-z0-9_-]*)', re.I)
 
+_PUBLIC_RESEARCH_TOPICS = (
+    '走势', '估值', '公告', '财报', '技术面', '基本面', '支撑', '压力',
+    '止损', '止盈', '风险', '板块', '行业', '对比', '筛选',
+)
 
-def _public_turn(text: str, user: dict | None) -> str:
-    # 财务记录、身份或密钥可能跨列跨行，整条隔离，不能仅替换命中的一个字段。
-    if _PRIVATE_CHAT.search(text) or (user is not None and any(
-            user.get(key) and user[key] in text for key in ('display_name', 'email'))):
+
+def _has_private_chat_content(text: str, user: dict | None) -> bool:
+    if not text:
+        return False
+    if _PRIVATE_CHAT.search(text):
+        return True
+    if user is not None and any(user.get(key) and user[key] in text for key in ('display_name', 'email')):
+        return True
+    return False
+
+
+def _public_turn(text: str, user: dict | None, *, is_history: bool = False, allow_plan: bool = False) -> str:
+    # 财务记录、持仓明细、身份或密钥可能跨句跨列，命中后整条脱敏重构，绝不保留私人数字或原文片段。
+    if _has_private_chat_content(text, user):
+        if is_history:
+            return '（本地个人账户或交易上下文已隔离，未外发）'
+        if allow_plan and '计划' in text:
+            return '请仅基于公开行情与公开事件为当前证券制定观察或交易计划。'
+        topics = '、'.join(term for term in _PUBLIC_RESEARCH_TOPICS if term in text)
+        if topics:
+            return f'请只解读当前证券的公开行情与事件（重点关注：{topics}）。'
         return '请只解读当前证券的公开行情与事件。'
     if '计划' in text:
         symbols = re.findall(r'(?<!\d)(?:sh\.|sz\.|bj\.)?\d{6}(?!\d)', text, re.I)
@@ -14201,10 +14400,20 @@ def _answer_beginner_concept_question(question: str, detail: dict, score: dict) 
     m_sh = re.search(r"(\d+)\s*股", q)
     m_lot = re.search(r"(\d+)\s*手", q) if m_sh is None else None
     has_sizing_calc = bool(m_cap and m_px and (m_sh or m_lot) and any(w in q for w in ("合适", "可以吗", "行吗", "够吗", "重吗", "轻吗", "怎么", "多少")))
-    has_alloc_ask = any(w in q for w in ("分仓", "怎么分配", "分配仓位", "几只合适", "买几只", "单票仓位"))
+    has_alloc_ask = any(
+        w in q
+        for w in (
+            "分仓", "怎么分配", "分配仓位", "几只合适", "买几只", "单票仓位",
+            "几成仓", "买几成", "多少仓位", "仓位比较稳", "单只股票一般买",
+        )
+    )
+    has_t1_sell_ask = any(
+        w in q for w in ("明天能卖", "今天买明天", "当天能卖", "次日能卖", "隔天能卖", "什么时候能卖")
+    )
     is_concept_ask = (
         has_sizing_calc
         or has_alloc_ask
+        or has_t1_sell_ask
         or any(
             w in q for w in (
                 "什么是", "啥是", "啥意思", "什么意思", "怎么看", "怎么理解", "解释",
@@ -14281,9 +14490,9 @@ def _answer_beginner_concept_question(question: str, detail: dict, score: dict) 
             "- **压力位**：历史上涨到这里容易遇抛压、涨不动的阻力区，靠近压力位一般不建议盲目追高。\n"
             + (f"- **以 {name} 为例**：当前支撑参考 **{sup} 元**，上方压力参考 **{res} 元**，破位止损参考 **{sl} 元**。" if (sup is not None and res is not None) else "")
         )),
-        (("t+1", "锁仓", "可卖"), (
-            "### 什么是 A 股「T+1 锁仓」？\n"
-            "- **大白话**：A 股规定今天（T 日）买入的股票，当天不能卖出，必须等到下一个交易日（T+1 日）才能卖出。\n"
+        (("t+1", "锁仓", "可卖", "明天能卖", "今天买明天", "当天能卖", "次日能卖", "隔天能卖", "什么时候能卖"), (
+            "### 什么是 A 股「T+1 锁仓」？（什么时候能卖？）\n"
+            "- **大白话**：A 股规定今天（T 日）新买入的股票，当天不能卖出，必须等到下一个交易日（T+1 日）才能卖出；如果你手里拿的是昨天及更早买入的旧仓，今天或明天交易时段随时可以卖出。\n"
             "- 观市模拟盘严格按真实 A 股规则执行：当天买完会在持仓里标注「T+1 锁仓」，次日自动解锁变成「可卖股数」。"
         )),
         (("oco", "条件单", "双边"), (
@@ -14326,9 +14535,9 @@ def _answer_beginner_concept_question(question: str, detail: dict, score: dict) 
             "- **RSRS**：量化策略用来衡量沪深 300 指数中期支撑与压力强弱的趋势温度计，偏强时顺势持仓，转弱时自动减仓避险。"
         )),
         (("alpha", "阿尔法"), (
-            "### 什么是「同业阿尔法分级（Alpha A/B/C/D）」？\n"
-            "- **大白话**：不拿银行和芯片硬比，而是把股票放回**同一个行业里横向打分**（综合估值性价比、盈利现金流质量与量价健康度）。\n"
-            "- **Alpha A** = 同业前 20% 优选，**B** = 前 50%，**C / D** = 在同行业中相对偏弱。"
+            "### 什么是「截面阿尔法分级（Alpha A/B/C/D）」？\n"
+            "- **大白话**：先把股票的估值性价比、盈利现金流质量、换手拥挤度放在同行业与全股票池中综合打分，再按**当前对照股票池的全池排名分位**定为 A/B/C/D 四档。\n"
+            "- **分级门槛**：**Alpha A** = 全池前 20% 优选，**B** = 全池前 45%，**C** = 全池前 75%，**D** = 全池后 25%（ST 股固定为 D）；当同行业有效样本 ≥ 3 只时，标签还会并列展示「同业前 X%」，样本不足 3 只或缺少行业分类时不冒充同业排名。"
         )),
         (("滑点", "印花税", "手续费", "佣金"), (
             "### 什么是「手续费、印花税和滑点」？\n"
@@ -14364,6 +14573,214 @@ def _answer_beginner_concept_question(question: str, detail: dict, score: dict) 
     return "\n\n".join(matched) if matched else None
 
 
+_CN_DIGIT_VAL = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNIT_VAL = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_LOCAL_COLLOQUIAL_STOCK_ALIASES: tuple[tuple[str, str], ...] = (
+    ("贵州茅台", "sh.600519"),
+    ("平安银行", "sz.000001"),
+    ("招商银行", "sh.600036"),
+    ("宁德时代", "sz.300750"),
+    ("寒武纪", "sh.688256"),
+    ("比亚迪", "sz.002594"),
+    ("五粮液", "sz.000858"),
+    ("中国神华", "sh.601088"),
+    ("紫金矿业", "sh.601899"),
+    ("三一重工", "sh.600031"),
+    ("陕西煤业", "sh.601225"),
+    ("中信证券", "sh.600030"),
+    ("中芯国际", "sh.688981"),
+    ("恒瑞医药", "sh.600276"),
+    ("茅台", "sh.600519"),
+    ("招行", "sh.600036"),
+    ("宁王", "sz.300750"),
+    ("神华", "sh.601088"),
+)
+
+
+def _cn_or_arabic_to_int(token: str) -> int | None:
+    s = (token or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    total = 0
+    section = 0
+    num = 0
+    saw_any = False
+    for ch in s:
+        if ch in _CN_DIGIT_VAL:
+            num = _CN_DIGIT_VAL[ch]
+            saw_any = True
+        elif ch in _CN_UNIT_VAL:
+            saw_any = True
+            unit = _CN_UNIT_VAL[ch]
+            if unit == 10000:
+                section = (section + (num or 1)) * unit
+                total += section
+                section = 0
+            else:
+                section += (num if num else (1 if unit == 10 else 0)) * unit
+            num = 0
+        else:
+            return None
+    val = total + section + num
+    return val if (saw_any and val > 0) else None
+
+
+def _parse_local_stated_position(question: str, *, is_private: bool) -> dict | None:
+    """仅在本地模式下提取用户口述的单票股数/手数与买入成本价，用于本机计算浮盈亏与止损距离。"""
+    q = (question or "").strip()
+    if not q:
+        return None
+    m_cost = re.search(
+        r"(?:买价|买入价|持仓价|成本价|建仓价|补仓价|持仓均价|持仓成本|我的均价|成本|均价)\s*(?:是|为|在|约|=|:|：)?\s*(\d+(?:\.\d+)?)",
+        q,
+    )
+    if m_cost is None:
+        m_cost = re.search(r"(?:以|按|在)\s*(\d+(?:\.\d+)?)\s*(?:元|块)?\s*(?:买|建仓|加仓|补仓)", q)
+    cost_val = float(m_cost.group(1)) if m_cost is not None else None
+    if cost_val is not None and cost_val <= 0:
+        cost_val = None
+
+    qty_shares: int | None = None
+    if is_private or cost_val is not None:
+        m_qty = re.search(
+            r"(?:持有|拿着|拿了|买了|买入|建仓|加仓|补仓|共|共计|总共|合计|数量(?:是|为|=|:|：)?|股数(?:是|为|=|:|：)?|手数(?:是|为|=|:|：)?)\s*([0-9]+|[零〇一二两三四五六七八九十百千万]+)\s*(股|手)",
+            q,
+        )
+        if m_qty is None and (is_private or cost_val is not None):
+            m_qty = re.search(
+                r"我有[^。！？\n]{0,14}?([0-9]+|[零〇一二两三四五六七八九十百千万]+)\s*(股|手)",
+                q,
+            )
+        if m_qty is not None:
+            base_n = _cn_or_arabic_to_int(m_qty.group(1))
+            if base_n is not None and base_n > 0:
+                qty_shares = base_n * 100 if m_qty.group(2) == "手" else base_n
+
+    if cost_val is None and qty_shares is None:
+        return None
+    if cost_val is None and not any(w in q for w in ("风险", "亏", "赚", "浮亏", "浮盈", "被套", "止损")):
+        return None
+    return {"qty": qty_shares, "cost": cost_val}
+
+
+def _resolve_local_mentioned_stock(
+    db,
+    question: str,
+    mentioned_codes: list[str],
+    feed: market_feed.MarketFeed,
+) -> str | None:
+    """100% 本地（零网络请求）识别用户在提问中明确点名的单只股票代码或中文简称。"""
+    if len(mentioned_codes) == 1:
+        return mentioned_codes[0]
+    if len(mentioned_codes) > 1:
+        return None
+    q = (question or "").strip()
+    if not q:
+        return None
+
+    name_to_code: dict[str, str] = {}
+    q_dict = getattr(feed, "quotes", None)
+    if isinstance(q_dict, dict):
+        for c_k, q_it in q_dict.items():
+            if isinstance(q_it, dict) and q_it.get("name"):
+                nm = str(q_it["name"]).strip()
+                if len(nm) >= 2 and nm != c_k:
+                    name_to_code.setdefault(nm, str(c_k))
+    for _, _, _, c_k, _, nm in getattr(market_feed, "_QQ_SECTOR_PROXIES", ()):
+        if len(nm) >= 2:
+            name_to_code.setdefault(nm, c_k)
+    try:
+        for tbl in ("v2_watchlist", "v2_positions"):
+            if db_backend.has_table(db, tbl, current_schema_only=True):
+                for r_c, r_n in db.execute(f"SELECT code, name FROM {tbl}").fetchall():
+                    if r_c and r_n and len(str(r_n).strip()) >= 2:
+                        name_to_code.setdefault(str(r_n).strip(), str(r_c))
+    except (*db_backend.OperationalError, ValueError):
+        pass
+    try:
+        import live_research
+        import research_history
+
+        res_t = live_research.research_path(db)
+        if res_t is not None and live_research.has_research_store(res_t):
+            with closing(research_history.open_research(res_t)) as rdb:
+                if db_backend.has_table(rdb, "securities"):
+                    for r_c, r_n in rdb.execute("SELECT code, name FROM securities").fetchall():
+                        if r_c and r_n and len(str(r_n).strip()) >= 2:
+                            name_to_code.setdefault(str(r_n).strip(), str(r_c))
+    except (*db_backend.OperationalError, OSError, ValueError):
+        pass
+    for alias, c_k in _LOCAL_COLLOQUIAL_STOCK_ALIASES:
+        name_to_code.setdefault(alias, c_k)
+
+    hits: list[str] = []
+    masked = q
+    for nm, c_k in sorted(name_to_code.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if nm in masked:
+            masked = masked.replace(nm, " ")
+            if c_k not in hits:
+                hits.append(c_k)
+    return hits[0] if len(hits) == 1 else None
+
+
+def _format_local_stated_position_answer(detail: dict, score: dict, stated: dict) -> str:
+    name = str(detail.get("name") or detail.get("code") or "该标的")
+    code = str(detail.get("code") or "")
+    cur_px = detail.get("price")
+    lv = score.get("levels") if isinstance(score.get("levels"), dict) else {}
+    sl = lv.get("stop_loss_price")
+    sup = lv.get("support_price")
+    res = lv.get("resistance_price")
+    qty = stated.get("qty")
+    cost = stated.get("cost")
+
+    lines = [f"### 本地个人持仓与风控测算（仅本机计算，未外发）"]
+    if cur_px is None or float(cur_px) <= 0:
+        lines.append(f"- **核算标的**：**{name}（{code}）** 当前缺少有效实时报价，暂不估算账面盈亏。")
+        return "\n".join(lines)
+
+    px = float(cur_px)
+    if cost is not None and qty is not None:
+        pnl_yuan = (px - cost) * qty
+        pnl_pct = (px / cost - 1.0) * 100.0
+        mkt_val = px * qty
+        cost_val = cost * qty
+        lines.append(
+            f"- **核算口径**：**{name}（{code}）** · 按你提供的 **{qty} 股**、成本 **{cost:.2f} 元** 对比现价 **{px:.2f} 元**"
+        )
+        lines.append(
+            f"- **账面浮动盈亏（未扣交易税费）**：**{pnl_yuan:+,.2f} 元（{pnl_pct:+.2f}%）**，当前市值约 **{mkt_val:,.2f} 元**（成本本金 {cost_val:,.2f} 元）"
+        )
+    elif cost is not None:
+        pnl_pct = (px / cost - 1.0) * 100.0
+        lines.append(
+            f"- **核算口径**：**{name}（{code}）** · 按你提供的成本 **{cost:.2f} 元** 对比现价 **{px:.2f} 元**，账面浮动比例 **{pnl_pct:+.2f}%**（未扣交易税费）"
+        )
+    elif qty is not None:
+        lines.append(
+            f"- **核算口径**：**{name}（{code}）** · 按你提供的 **{qty} 股** × 现价 **{px:.2f} 元**，当前持仓市值约 **{px * qty:,.2f} 元**"
+        )
+
+    if sl is not None and float(sl) > 0:
+        sl_v = float(sl)
+        dist_pct = (sl_v / px - 1.0) * 100.0
+        sl_tail = ""
+        if cost is not None and qty is not None:
+            sl_pnl = (sl_v - cost) * qty
+            sl_tail = f"；若触及该止损位，对应账面约 **{sl_pnl:+,.2f} 元**"
+        if px <= sl_v:
+            lines.append(
+                f"- **风控警示**：现价 **{px:.2f} 元** 已处于或跌破系统破位止损参考位 **{sl_v:.2f} 元**{sl_tail}，需警惕趋势走弱，切忌盲目摊平补仓。"
+            )
+        else:
+            lines.append(
+                f"- **止损与关键位距离**：系统破位止损参考 **{sl_v:.2f} 元**（距现价 **{dist_pct:+.2f}%**{sl_tail}），支撑参考 **{sup} 元** / 上方压力 **{res} 元**。"
+            )
+    return "\n".join(lines)
+
+
 def chat_stock_ai(
     db,
     payload: dict,
@@ -14393,15 +14810,27 @@ def chat_stock_ai(
     lv = score['levels']
     facts = ws['ai_facts']
     evidence = _chat_evidence(facts)
-    portfolio_requested = any(k in question for k in ('持仓', '仓位', '组合风险', '相关性', '行为归因'))
+    is_general_sizing_ask = any(
+        w in question
+        for w in ("分仓", "怎么分配", "分配仓位", "几只合适", "买几只", "单票仓位", "几成仓", "买几成", "多少仓位", "仓位比较稳", "单只股票一般买")
+    )
+    portfolio_requested = (
+        any(k in question for k in ('持仓', '组合风险', '相关性', '行为归因'))
+        or ('仓位' in question and not is_general_sizing_ask)
+    )
     plan_request = re.search(r'(?:生成|制定|创建|添加|新建|写|保存|落库)[^。！？\n]{0,20}计划', question)
     allow_plan = plan_request is not None and not re.search(
         r'不要|不许|不必|别|不用|无需|不能|禁止|取消|如何|怎么|备注|交割单|公告原文', question[:plan_request.end()])
+    has_public_research_intent = any(
+        w in question for w in ('公告', '对比', '筛选', '板块', '行业', '财报', '为什么', '走势', '估值', '技术面', '基本面', '支撑', '压力', '新闻', '解禁')
+    )
     pure_personal_portfolio = (
-        portfolio_requested
-        and not allow_plan
-        and bool(re.search(r'我的|当前|现有|诊断|体检|账户|组合风险|行为归因', question))
-        and not any(w in question for w in ('公告', '对比', '筛选', '板块', '财报', '为什么', '走势', '估值'))
+        not allow_plan
+        and not has_public_research_intent
+        and (
+            (portfolio_requested and bool(re.search(r'我的|当前|现有|诊断|体检|账户|组合风险|行为归因', question)))
+            or _has_private_chat_content(question, user)
+        )
     )
     adapter = None if (bool(payload.get("local_fallback")) or pure_personal_portfolio) else _active_llm_adapter(db)
     tool_traces: list[str] = []
@@ -14411,8 +14840,8 @@ def chat_stock_ai(
     if adapter is not None:
         clean_history = llm_provider.sanitize_chat_history(payload.get('history'), max_turns=6, max_chars=1200)
         for turn in clean_history:
-            turn['content'] = _public_turn(turn['content'], user)
-        public_request = _public_turn(question, user)
+            turn['content'] = _public_turn(turn['content'], user, is_history=True)
+        public_request = _public_turn(question, user, allow_plan=allow_plan)
         question = f"{public_request}\n本地提供的公开数据（JSON，只读）：{ai_facts.canonical(_public_snapshot(ws))}"
         sys_prompt = (
             '你是观市投研副驾。按需查询公开行情、对比股票、筛选公开股票池。'
@@ -14585,20 +15014,59 @@ def chat_stock_ai(
         except ValueError:
             pass
 
+    page_facts = facts
+    page_digest = ws["ai_digest"]
+    is_private_q = _has_private_chat_content(question, user)
+    stated_pos = _parse_local_stated_position(question, is_private=is_private_q)
+    target_local_code: str | None = None
+    if not allow_plan and "对比" not in question and "pk" not in q_low and len(mentioned_codes) <= 1:
+        cand_code = _resolve_local_mentioned_stock(db, question, mentioned_codes, feed)
+        if cand_code and cand_code != detail["code"]:
+            try:
+                ws_cand = _copilot_workspace(db, cand_code, mode, feed, user)
+                ws = ws_cand
+                detail = ws["detail"]
+                score = ws["score"]
+                lv = score["levels"]
+                facts = ws["ai_facts"]
+                evidence = _chat_evidence(facts)
+                target_local_code = cand_code
+            except (market_feed.MarketDataError, ValueError, KeyError):
+                target_local_code = None
+        elif cand_code == detail["code"]:
+            target_local_code = cand_code
+
     concept_ans = _answer_beginner_concept_question(question, detail, score)
-    if pure_personal_portfolio:
-        tool_traces.append('本地模拟组合分析')
-        answer = _local_portfolio_answer(db, feed)
-    elif concept_ans is not None and not allow_plan and len(mentioned_codes) == 0:
-        tool_traces.append('本地小白投研百科')
-        answer = concept_ans
-        if portfolio_requested and any(w in question for w in ('我的', '账户', '当前持仓', '现有持仓', '诊断', '体检')):
-            tool_traces.append('本地模拟组合分析')
-            answer = f"{concept_ans}\n\n{_local_portfolio_answer(db, feed)}"
-    elif portfolio_requested:
-        tool_traces.append('本地模拟组合分析')
-        answer = _local_portfolio_answer(db, feed)
-    elif len(mentioned_codes) >= 2 or ("对比" in question and len(mentioned_codes) == 1):
+    wants_stock_diag = (
+        stated_pos is not None
+        or (target_local_code is not None and not is_general_sizing_ask)
+        or any(
+            w in question
+            for w in (
+                "走势", "技术面", "基本面", "财报", "公告", "解禁",
+                "亏多少", "赚多少", "浮亏", "浮盈", "被套", "现在风险", "风险大吗",
+            )
+        )
+    )
+
+    def _build_local_stock_diag() -> str:
+        blocks: list[str] = []
+        if stated_pos is not None:
+            blocks.append(_format_local_stated_position_answer(detail, score, stated_pos))
+        event_lines = [line for line in facts['events'].values() if line.startswith('[')]
+        ev_note = '\n- **事件记录**：' + '；'.join(event_lines) if event_lines else ''
+        blocks.append(
+            f"基于本地量化引擎对 **{detail['name']}（{detail['code']}）** 的测算：\n"
+            f"- **{score['mode_label']}评级**：**{score['total_score']} 分 · {score['rating_label']}**（趋势 {score['dimensions']['trend']} / 量价 {score['dimensions']['volume']} / 动量 {score['dimensions']['momentum']} / 基本面 {score['dimensions']['fundamental']}）\n"
+            f"- **参考点位**：关注区间 **{lv['entry_low']}–{lv['entry_high']} 元**，上方压力 **{lv['resistance_price']} 元**，破位止损 **{lv['stop_loss_price']} 元**（盈亏比 {lv['risk_reward']}）\n"
+            f"- **核心依据**：{'；'.join(score['highlights'])}{ev_note}"
+        )
+        if concept_ans is not None:
+            tool_traces.append('本地小白投研百科')
+            blocks.append(concept_ans)
+        return "\n\n".join(blocks)
+
+    if len(mentioned_codes) >= 2 or ("对比" in question and len(mentioned_codes) == 1):
         cmp_list = mentioned_codes if len(mentioned_codes) >= 2 else [detail["code"], mentioned_codes[0]]
         c_data, trace = _execute_copilot_tool(db, 'compare_stocks', {'codes': cmp_list}, mode=mode, feed=feed,
                                               created_plans=created_plans, user=user)
@@ -14613,7 +15081,7 @@ def chat_stock_ai(
             ]
             answer = f"本地横向对比（{score['mode_label']}）：\n" + "\n".join(lines)
     elif allow_plan:
-        target_c = mentioned_codes[0] if mentioned_codes else detail["code"]
+        target_c = mentioned_codes[0] if mentioned_codes else (target_local_code or detail["code"])
         dir_pick = "buy_breakout" if "突破" in question else ("stop_loss" if "止损" in question else ("take_profit" if "止盈" in question else "buy_dip"))
         p_res, trace = _execute_copilot_tool(
             db,
@@ -14636,6 +15104,21 @@ def chat_stock_ai(
                 f"- **计划点位**：触发价 **{pl['trigger_price']} 元** / 止损保护价 **{pl['stop_price']} 元**\n"
                 f"- 可前往「每日复盘」一键转为挂单或 OCO 双边保护条件单。"
             )
+    elif wants_stock_diag and (stated_pos is not None or not pure_personal_portfolio):
+        tool_traces.append('本地单股量化与风控测算')
+        answer = _build_local_stock_diag()
+    elif pure_personal_portfolio:
+        tool_traces.append('本地模拟组合分析')
+        answer = _local_portfolio_answer(db, feed)
+    elif concept_ans is not None:
+        tool_traces.append('本地小白投研百科')
+        answer = concept_ans
+        if portfolio_requested and any(w in question for w in ('我的', '账户', '当前持仓', '现有持仓', '诊断', '体检')):
+            tool_traces.append('本地模拟组合分析')
+            answer = f"{concept_ans}\n\n{_local_portfolio_answer(db, feed)}"
+    elif portfolio_requested:
+        tool_traces.append('本地模拟组合分析')
+        answer = _local_portfolio_answer(db, feed)
     elif any(k in q_low for k in ("选股", "筛选", "推荐几只")):
         s_res, trace = _execute_copilot_tool(db, "screen_market_stocks", {"pool": "hs300", "limit": 5}, mode=mode, feed=feed, created_plans=created_plans)
         tool_traces.append(trace)
@@ -14649,19 +15132,12 @@ def chat_stock_ai(
             coverage = f"{s_res['rule']}，未核验 {s_res['unchecked']} 只"
             answer = f"**{s_res['pool_label']}** · {coverage}。筛选结果：\n" + "\n".join(lines)
     else:
-        event_lines = [line for line in facts['events'].values() if line.startswith('[')]
-        ev_note = '\n- **事件记录**：' + '；'.join(event_lines) if event_lines else ''
-        answer = (
-            f"基于本地量化引擎对 **{detail['name']}（{detail['code']}）** 的测算：\n"
-            f"- **{score['mode_label']}评级**：**{score['total_score']} 分 · {score['rating_label']}**（趋势 {score['dimensions']['trend']} / 量价 {score['dimensions']['volume']} / 动量 {score['dimensions']['momentum']} / 基本面 {score['dimensions']['fundamental']}）\n"
-            f"- **参考点位**：关注区间 **{lv['entry_low']}–{lv['entry_high']} 元**，上方压力 **{lv['resistance_price']} 元**，破位止损 **{lv['stop_loss_price']} 元**（盈亏比 {lv['risk_reward']}）\n"
-            f"- **核心依据**：{'；'.join(score['highlights'])}{ev_note}"
-        )
+        answer = _build_local_stock_diag()
 
     final_text = answer if tool_traces == ['本地小白投研百科'] else f'{evidence}\n\n{answer}'
     result = {
-        'facts': facts,
-        'ai_digest': ws['ai_digest'],
+        'facts': page_facts,
+        'ai_digest': page_digest,
         'answer': final_text,
         "model": "quant-v2-local",
         "source": "quant_rule",

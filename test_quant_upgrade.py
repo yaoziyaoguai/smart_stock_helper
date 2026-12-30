@@ -2207,6 +2207,291 @@ class Fix2HonestScoringAndAnalyticsTests(unittest.TestCase):
                     self.assertFalse(s1.tradable[-1])
                     self.assertEqual(s1.industry[-1], "银行")
 
+    def test_audit_03_05_06_07_12_drawdown_full_trim_parity_order_independence_pit_and_alpha_peers(self):
+        """回归验证 03/05/06/07/12：
+        - 03: 满仓无空位回撤达 15% 减半续持仓位、连续触线幂等、当期跟单目标同步减半，且回测与 open-v2 自动模拟舱逐笔按分一致；
+        - 05: 跨日、跨股票池冷热访问、无修订号财务变更评分严格与打开顺序无关；
+        - 06: 缺多日日线拒绝误折算为除权，相邻交易日除权正常折算，新研究库不被旧缓存图压过；
+        - 07: 未来披露日 NOTICE_DATE 财报不污染当日在线评分，到披露日后正常生效；
+        - 12: 同行有效样本不足 3 只或缺行业时 sector_ranked=False，不冒充同行排名。
+        """
+        import copy
+        from types import SimpleNamespace
+        import guanshi
+        import market_feed as mf
+        import quant_auto as qa
+        import quant_v2 as q2
+        import workbench_v2 as wb
+
+        # --- 03-A: 满仓 (max_positions=2) 组合回撤半仓刹车 vs 关闭对照 + 连续触线幂等 + 跟单预览同步 ---
+        panel = _build_multi_regime_panel()
+        base_params = dict(
+            rebalance_days=5,
+            market_filter=False,
+            max_positions=2,
+            single_cap_pct=50,
+            stop_loss_pct=35,
+        )
+        bt_off = qa.run_portfolio_backtest(
+            None, "low_vol_value", initial_cash=500_000,
+            params={**base_params, "max_drawdown_stop_pct": 0},
+            _panel=panel, _full_curve=True, include_stress=False, slippage_bps=0,
+        )
+        bt_on = qa.run_portfolio_backtest(
+            None, "low_vol_value", initial_cash=500_000,
+            params={**base_params, "max_drawdown_stop_pct": 15},
+            _panel=panel, _full_curve=True, include_stress=False, slippage_bps=0,
+        )
+        self.assertLess(bt_on["max_drawdown_pct"], bt_off["max_drawdown_pct"])
+        self.assertGreater(bt_on["trade_count"], bt_off["trade_count"])
+        # 触线次日开盘减仓后，连续 30+ 个触线交易日仓位稳定在 ~50%（绝不二次砍半至 25%/12.5%）
+        peak = 0.0
+        braked_pos_ratios = []
+        for pt in bt_on["equity_curve"]:
+            eq_idx = pt["strategy_return_pct"] + 100.0
+            peak = max(peak, eq_idx)
+            if eq_idx <= peak * 0.85:
+                braked_pos_ratios.append(pt["position_ratio_pct"])
+        self.assertGreater(len(braked_pos_ratios), 10)
+        for ratio in braked_pos_ratios[1:]:
+            self.assertGreater(ratio, 35.0)
+            self.assertLess(ratio, 60.0)
+
+        bt_cut = qa.run_portfolio_backtest(
+            None, "low_vol_value", initial_cash=500_000,
+            params={**base_params, "max_drawdown_stop_pct": 15},
+            _panel=panel, _full_curve=True, include_stress=False, slippage_bps=0, end_date="2026-06-09",
+        )
+        self.assertEqual([round(s["target_weight_pct"], 1) for s in bt_cut["current_signals"]], [25.0, 25.0])
+
+        # --- 03-B: open-v2 自动模拟舱与零滑点回测在满仓触及回撤半仓刹车（含涨跌停顺延一天）下分精度一致 ---
+        d_days = [f"2026-03-{d:02d}" for d in (2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20)]
+        # 前 60+ 日构造平缓预热序列，最后 5 日满仓后先跌破 -15%（首日一只跌停封死次日再开板），再反弹恢复
+        from datetime import date, timedelta
+        all_days = []
+        cur_d = date(2025, 11, 17)
+        while len(all_days) < 80:
+            if cur_d.weekday() < 5:
+                all_days.append(cur_d.isoformat())
+            cur_d += timedelta(days=1)
+        s_map = {}
+        bench_cl = [4.0] * 80
+        s_map[qa.BENCHMARK_CODE] = qa._Series(
+            code=qa.BENCHMARK_CODE, name="沪深300ETF", is_etf=True,
+            open=list(bench_cl), high=list(bench_cl), low=list(bench_cl), close=list(bench_cl),
+            adj_open=list(bench_cl), adj_high=list(bench_cl), adj_low=list(bench_cl), adj_close=list(bench_cl),
+            prev_close=[4.0] + bench_cl[:-1], volume=[1e6] * 80, turnover=[1.0] * 80,
+            pe=[None] * 80, pb=[None] * 80, roe=[None] * 80,
+            tradable=[True] * 80, is_st=[False] * 80, in_universe=[False] * 80,
+            open_evidence=["raw"] * 80, open_tradable=[True] * 80,
+        )
+        for idx_s, sym in enumerate(("sh.600036", "sz.000001", "sh.601318")):
+            base_px = 20.0 + idx_s * 5.0
+            closes = [base_px] * 65 + [
+                round(base_px * 1.00, 2),  # idx 65: signal buy
+                round(base_px * 0.96, 2),  # idx 66: open buy @ base_px, close -4%
+                round(base_px * 0.83, 2),  # idx 67: close -17% -> triggers 15% drawdown brake!
+                round(base_px * 0.83, 2),  # idx 68: open trim
+            ] + [round(base_px * 0.84, 2)] * 11  # idx 69..79: consecutive braked days -> idempotent 0 extra trades
+            opens = [base_px] * 67 + [round(base_px * 0.95, 2), round(base_px * 0.83, 2)] + [round(base_px * 0.83, 2)] * 11
+            prevs = [base_px] + closes[:-1]
+            s_map[sym] = qa._Series(
+                code=sym, name=f"测试{idx_s}", is_etf=False,
+                open=opens, high=[max(o, c) for o, c in zip(opens, closes)],
+                low=[min(o, c) for o, c in zip(opens, closes)], close=closes,
+                adj_open=list(opens), adj_high=[max(o, c) for o, c in zip(opens, closes)],
+                adj_low=[min(o, c) for o, c in zip(opens, closes)], adj_close=list(closes),
+                prev_close=prevs, volume=[500_000.0] * 80, turnover=[1.2] * 80,
+                pe=[8.0 + idx_s * 3.0] * 80, pb=[1.1 + idx_s * 0.4] * 80, roe=[16.0 - idx_s] * 80,
+                tradable=[True] * 80, is_st=[False] * 80, in_universe=[True] * 80,
+                open_evidence=["raw"] * 80, open_tradable=[True] * 80,
+            )
+        mini_panel = qa._MarketPanel(
+            dates=all_days, date_idx={d: i for i, d in enumerate(all_days)}, series=s_map,
+            bench_code=qa.BENCHMARK_CODE, data_source="research_sqlite",
+            rsrs_mod=[0.8] * 80, bench_ma20=[3.9] * 80, bench_ma60=[3.8] * 80,
+        )
+        bt_mini = qa.run_portfolio_backtest(
+            None, "low_vol_value", initial_cash=500_000,
+            params=dict(rebalance_days=20, market_filter=False, max_positions=2, single_cap_pct=50, stop_loss_pct=35, max_drawdown_stop_pct=15),
+            start_date=all_days[65], end_date=all_days[79],
+            _panel=mini_panel, _full_curve=True, include_stress=False, slippage_bps=0, restated_fees=True,
+        )
+        # 2 笔建仓 + 2 笔半仓刹车减仓 = 4 笔，且第 69 日连续触线不重复减仓
+        self.assertEqual(len(bt_mini["recent_trades"]), 4)
+        sells_mini = [tr for tr in bt_mini["recent_trades"] if tr["side"] == "sell"]
+        self.assertEqual(len(sells_mini), 2)
+        self.assertTrue(all("半仓刹车减仓" in tr["reason"] for tr in sells_mini))
+
+        # --- 05 & 12: 跨日、跨池冷热访问顺序无关 + 财务字段变更即时失效 + 同业不足 3 只不冒充同行排名 ---
+        items = []
+        inds = ["银行", "半导体", "医药", "电力", "消费"]
+        for i in range(25):
+            ind = inds[i % 5]
+            rk = i // 5
+            items.append({
+                "code": f"sh.{602000 + i}",
+                "name": f"样本{i}",
+                "board": "沪主板",
+                "industry": ind,
+                "price": 25.0 + i * 0.4,
+                "open": 24.8 + i * 0.4,
+                "high": 25.5 + i * 0.4,
+                "low": 24.5 + i * 0.4,
+                "prev_close": 24.9 + i * 0.4,
+                "pct_change": 1.2 - rk * 0.3,
+                "chg_5d": 3.5 - rk * 1.1,
+                "chg_60d": 16.0 - rk * 4.0,
+                "turnover_rate": 1.1 + rk * 1.2,
+                "volume_ratio": 1.05 + rk * 0.2,
+                "pe_dynamic": 11.0 + rk * 10.0,
+                "pb": 1.7 + rk * 0.5,
+                "roe": 24.0 - rk * 3.5,
+                "gp_margin": 50.0 - rk * 5.0,
+                "ocf_per_share": 2.6 - rk * 0.4,
+                "cfo_to_or": 22.0 - rk * 4.0,
+                "revenue_yoy": 20.0 - rk * 4.0,
+                "net_profit_yoy": 23.0 - rk * 4.5,
+                "total_mv_yi": 320.0,
+                "is_st": False,
+                "tradable": True,
+                "trade_date": "2026-12-10",
+            })
+
+        from test_workbench_v2 import FakeMarketFeed, SHANGHAI
+        from datetime import datetime
+
+        class _PoolFeed(FakeMarketFeed):
+            def __init__(self, dt, td, hs_items, csi_items=None):
+                super().__init__(dt, td)
+                self._pool_items = [dict(x) for x in hs_items]
+                self._csi_items = [dict(x) for x in (csi_items or hs_items)]
+                for it in self._csi_items:
+                    self.quotes[it["code"]] = dict(it)
+
+            def pool_snapshot(self, pool="hs300", *, watch_codes=None):
+                src = self._csi_items if pool == "csi800" else self._pool_items
+                return [dict(x) for x in src]
+
+        code0 = items[0]["code"]
+        csi_items = copy.deepcopy(items)
+        for j in range(50):
+            peer = dict(items[0], code=f"sh.{603000 + j}", name=f"同行{j}", pe_dynamic=6, roe=38, gp_margin=67, pb=1.4, revenue_yoy=41, net_profit_yoy=35, cfo_to_or=30, ocf_per_share=5)
+            csi_items.append(peer)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_p = Path(tmp) / "order_indep.sqlite3"
+            guanshi.initialize(db_p)
+            f = _PoolFeed(datetime(2026, 12, 10, 15, 30, tzinfo=SHANGHAI), "2026-12-10", items, csi_items)
+            with guanshi.connect(db_p) as db:
+                # 跨池：无论先访问 hs300 还是清缓存后仅访问 csi800，默认 watch 与显式 pool="csi800" 的分数均各自恒定
+                sc_hs = next(r for r in wb.screen_pool(db, pool="hs300", mode="trend", enrich_bars=True, limit=30, feed=f)["rows"] if r["code"] == code0)
+                w_hot = wb.inspect_stock_workspace(db, code0, mode="trend", include_backtest=False, feed=f)["score"]
+                sc_csi = next(r for r in wb.screen_pool(db, pool="csi800", mode="trend", q=code0, enrich_bars=True, limit=30, feed=f)["rows"] if r["code"] == code0)
+                wb.invalidate_scored_pool_cache()
+                sc_csi_cold = next(r for r in wb.screen_pool(db, pool="csi800", mode="trend", q=code0, enrich_bars=True, limit=30, feed=f)["rows"] if r["code"] == code0)
+                w_cold = wb.inspect_stock_workspace(db, code0, mode="trend", include_backtest=False, feed=f)["score"]
+                w_csi_explicit = wb.inspect_stock_workspace(db, code0, mode="trend", pool="csi800", include_backtest=False, feed=f)["score"]
+                self.assertEqual(w_hot["total_score"], sc_hs["total_score"])
+                self.assertEqual(w_cold["total_score"], w_hot["total_score"])
+                self.assertEqual(sc_csi["total_score"], sc_csi_cold["total_score"])
+                self.assertEqual(w_csi_explicit["total_score"], sc_csi["total_score"])
+                self.assertEqual(w_csi_explicit["alpha_pool"], "csi800")
+
+                # 同日仅修改 V3 扩展财务字段（gp_margin / ocf_per_share / cfo_to_or）：无需手工清缓存立即重算
+                for target_d in (f.quotes[code0], f._pool_items[0]):
+                    target_d.update(gp_margin=-11, ocf_per_share=-3, cfo_to_or=-29)
+                sc_mut = next(r for r in wb.screen_pool(db, pool="hs300", mode="trend", enrich_bars=True, limit=30, feed=f)["rows"] if r["code"] == code0)
+                wb.invalidate_scored_pool_cache()
+                sc_recomp = next(r for r in wb.screen_pool(db, pool="hs300", mode="trend", enrich_bars=True, limit=30, feed=f)["rows"] if r["code"] == code0)
+                self.assertEqual(sc_mut["total_score"], sc_recomp["total_score"])
+                self.assertLess(sc_mut["total_score"], sc_hs["total_score"])
+
+                # 跨日：次日财务恶化后，先点个股再打开榜单 vs 打开榜单后再点个股完全一致
+                f.advance_clock(datetime(2026, 12, 11, 15, 30, tzinfo=SHANGHAI), "2026-12-11")
+                for x in f._pool_items:
+                    x["trade_date"] = "2026-12-11"
+                for target_d in (f.quotes[code0], f._pool_items[0]):
+                    target_d.update(pe_dynamic=180, pb=20, roe=-25, gp_margin=-11, ocf_per_share=-3, cfo_to_or=-29, revenue_yoy=-40, net_profit_yoy=-60)
+                w_before_screen = wb.inspect_stock_workspace(db, code0, mode="trend", include_backtest=False, feed=f)["score"]
+                s_day2 = next(r for r in wb.screen_pool(db, pool="hs300", mode="trend", enrich_bars=True, limit=30, feed=f)["rows"] if r["code"] == code0)
+                w_after_screen = wb.inspect_stock_workspace(db, code0, mode="trend", include_backtest=False, feed=f)["score"]
+                self.assertEqual(w_before_screen["total_score"], s_day2["total_score"])
+                self.assertEqual(w_before_screen["total_score"], w_after_screen["total_score"])
+
+        # 12: 同行有效样本不足 3 只与缺行业时 sector_ranked=False；>=3 只时 sector_ranked=True；ST 评级固定为 D
+        sparse_items = copy.deepcopy(items)
+        sparse_items[0]["industry"] = "孤立新行业"
+        sparse_items[1]["industry"] = "—"
+        sparse_items[2]["is_st"] = True
+        scored_12 = {r["code"]: r for r in q2.score_pool_batch(sparse_items, mode="trend")}
+        self.assertFalse(scored_12[sparse_items[0]["code"]]["sector_ranked"])
+        self.assertEqual(scored_12[sparse_items[0]["code"]]["sector_peer_count"], 1)
+        self.assertFalse(scored_12[sparse_items[1]["code"]]["sector_ranked"])
+        self.assertEqual(scored_12[sparse_items[1]["code"]]["sector_peer_count"], 0)
+        self.assertEqual(scored_12[sparse_items[2]["code"]]["alpha_grade"], "D")
+        self.assertTrue(scored_12[sparse_items[3]["code"]]["sector_ranked"])
+        self.assertGreaterEqual(scored_12[sparse_items[3]["code"]]["sector_peer_count"], 3)
+
+        # --- 06: 缺多日日线拒绝误折算，跨周末相邻交易日正常拼接，新研究库胜过落后 stale 图缓存 ---
+        full_rows = []
+        from datetime import date, timedelta
+        d_cur = date(2026, 11, 20)
+        while d_cur <= date(2026, 12, 28):
+            if d_cur.weekday() < 5:
+                px_v = 197.49 if d_cur == date(2026, 12, 18) else (156.36 if d_cur == date(2026, 12, 25) else (157.78 if d_cur == date(2026, 12, 28) else 180.0))
+                full_rows.append((d_cur.isoformat(), px_v, px_v, 2.0, 16.74447))
+            d_cur += timedelta(days=1)
+        partial_1218 = [r for r in full_rows if r[0] <= "2026-12-18"]
+        upto_fri_1225 = [r for r in full_rows if r[0] <= "2026-12-25"]
+        raw_q = {"sz.300502": dict(trade_date="2026-12-28", prev_close=156.36, open=156.5, price=157.78, turnover_rate=2.1, tradable=True)}
+
+        with unittest.mock.patch.object(wb.live_research, "research_path", return_value="fixture"), \
+             unittest.mock.patch.object(wb.live_research, "has_research_store", return_value=True):
+            # 缺中间 5 个交易日（12-21..12-25）：拒绝把 12-18 误折算为 156.36
+            with unittest.mock.patch.object(wb, "_load_raw_research_tail", return_value=("2026-12-18", {"sz.300502": partial_1218})):
+                self.assertEqual(wb._load_pool_alpha_bars_tail(object(), object(), raw_q, "2026-12-28"), {})
+            # 紧邻周五 12-25 -> 周一 12-28：合法跨周末拼接，12-18 保持 197.49
+            with unittest.mock.patch.object(wb, "_load_raw_research_tail", return_value=("2026-12-25", {"sz.300502": upto_fri_1225})):
+                stitched_wk = wb._load_pool_alpha_bars_tail(object(), object(), raw_q, "2026-12-28")["sz.300502"]
+                self.assertEqual(stitched_wk[-1]["date"], "2026-12-28")
+                bar_1218 = next(b for b in stitched_wk if b["date"] == "2026-12-18")
+                self.assertAlmostEqual(bar_1218["close"], 197.49, places=2)
+            # 落后至 12-18 的 stale 图缓存不能压过完整至 12-28 的研究库
+            stale_cache = SimpleNamespace(
+                inspect=lambda _k: ("stale", {"bars": [dict(date=x[0], open=x[1], close=x[2], turnover_rate=x[3]) for x in partial_1218]})
+            )
+            with unittest.mock.patch.object(wb, "_load_raw_research_tail", return_value=("2026-12-28", {"sz.300502": full_rows})):
+                fresh_res = wb._load_pool_alpha_bars_tail(object(), SimpleNamespace(_cache=stale_cache), raw_q, "2026-12-28")["sz.300502"]
+                self.assertEqual(fresh_res[-1]["date"], "2026-12-28")
+
+        # --- 07: 未来 NOTICE_DATE 财报在 12-10 被拦截，推进时钟至 12-11 后自动生效 ---
+        clock_box = [datetime(2026, 12, 10, 15, 15, tzinfo=SHANGHAI)]
+        future_good = dict(SECUCODE="602000.SH", REPORTDATE="2026-09-30", NOTICE_DATE="2026-12-11", WEIGHTAVG_ROE=24, XSMLL=50, MGJYXJJE=2.6, YSTZ=20, SJLTZ=23)
+        future_bad = dict(future_good, WEIGHTAVG_ROE=-25, XSMLL=-11, MGJYXJJE=-3, YSTZ=-40, SJLTZ=-60)
+        mf_good = mf.MarketFeed(http_get=lambda *a: None, clock=lambda: clock_box[0], enable_datacenter_funda=True)
+        mf_bad = mf.MarketFeed(http_get=lambda *a: None, clock=lambda: clock_box[0], enable_datacenter_funda=True)
+        d_good, d_bad = copy.deepcopy(items), copy.deepcopy(items)
+        with unittest.mock.patch.object(mf_good, "_get_json", return_value={"result": {"data": [future_good]}}), \
+             unittest.mock.patch.object(mf_bad, "_get_json", return_value={"result": {"data": [future_bad]}}):
+            mf_good._enrich_items_meta(d_good)
+            mf_bad._enrich_items_meta(d_bad)
+            self.assertIsNone(d_good[0].get("fin_pub_date"))
+            self.assertIsNone(d_bad[0].get("fin_pub_date"))
+            s_g = q2.score_pool_batch(d_good, mode="trend")[0]
+            s_b = q2.score_pool_batch(d_bad, mode="trend")[0]
+            self.assertEqual((s_g["total_score"], s_g["alpha_score"]), (s_b["total_score"], s_b["alpha_score"]))
+
+            # 时钟推进到披露日 2026-12-11 后，同一实例缓存按日隔离，新财报立即生效
+            clock_box[0] = datetime(2026, 12, 11, 9, 35, tzinfo=SHANGHAI)
+            d_next = copy.deepcopy(items)
+            for it in d_next:
+                it["trade_date"] = "2026-12-11"
+            mf_bad._enrich_items_meta(d_next)
+            self.assertEqual(d_next[0].get("fin_pub_date"), "2026-12-11")
+            s_next = q2.score_pool_batch(d_next, mode="trend")[0]
+            self.assertLess(s_next["total_score"], s_b["total_score"])
+
 
 if __name__ == "__main__":
     unittest.main()

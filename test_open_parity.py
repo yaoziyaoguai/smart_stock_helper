@@ -2802,3 +2802,124 @@ class OpeningParity(unittest.TestCase):
         with self.assertRaisesRegex(market_feed.MarketDataError, r'sh\.510300.*未核实.*断层'):
             qa.sync_bot(self.db, bot_long['id'], feed=feed_long)
         self.assertEqual(_bot_ledger(self.db, bot_long['id']), saved)
+
+    def test_drawdown_brake_full_position_trim_deferral_and_idempotency_parity(self):
+        """03: 满仓无空位触及 15% 组合回撤保护时，非调仓日减半续持、跌停顺延次日补减、连续触线幂等，且 open-v2 与零滑点回测逐笔按分一致。"""
+        base = QuantFakeFeed()
+        days = _weekdays(base.trade_date, 45)
+        params = {
+            'market_filter': False,
+            'max_positions': 2,
+            'single_cap_pct': 50.0,
+            'rebalance_days': 20,
+            'stop_loss_pct': 35.0,
+            'max_drawdown_stop_pct': 15.0,
+        }
+
+        def _clone_feed_at(day_str: str, hms: str, bars_map: dict[str, list[dict]]) -> QuantFakeFeed:
+            f = QuantFakeFeed()
+            f.days = [b['date'] for b in bars_map[qa.BENCHMARK_CODE]]
+            f.trade_date = day_str
+            f.now_dt = datetime.fromisoformat(f'{day_str}T{hms}+08:00')
+            f.bars_by_code = {c: [dict(b) for b in bs] for c, bs in bars_map.items()}
+            for code, bs in f.bars_by_code.items():
+                last = bs[-1]
+                prev = bs[-2]
+                lo, hi = market_feed.calc_price_limits(code, prev['close'], day=day_str)
+                f.quotes[code].update(
+                    trade_date=day_str,
+                    quote_at=f'{day_str} {hms}',
+                    open=last['open'],
+                    high=last['high'],
+                    low=last['low'],
+                    price=last['close'],
+                    prev_close=prev['close'],
+                    limit_down=lo,
+                    limit_up=hi,
+                    volume_lots=last['volume'],
+                    turnover_rate=last['turnover_rate'],
+                    tradable=True,
+                )
+            return f
+
+        bars_t0 = {c: [dict(b) for b in bs] for c, bs in base.bars_by_code.items()}
+        for c, bs in bars_t0.items():
+            q0 = base.quotes[c]
+            bs[-1].update(pe_ttm=q0['pe_dynamic'], pb=q0['pb'], roe=q0['roe'])
+
+        feed_t0 = _clone_feed_at(base.trade_date, '20:30:00', bars_t0)
+        bot = qa.create_bot(self.db, dict(strategy_id='low_vol_value', params=params, initial_cash=500_000), feed=feed_t0)
+        held_codes = [s['code'] for s in bot['pending_signals'] if s['side'] == 'buy']
+        self.assertEqual(len(held_codes), 2)
+        lock_code, free_code = held_codes[0], held_codes[1]
+
+        bars_seq = {c: [dict(b) for b in bs] for c, bs in bars_t0.items()}
+
+        def _append_day(day_str: str, close_scale: float, *, lock_limit_down_open: bool = False):
+            for c, bs in bars_seq.items():
+                prev_c = bs[-1]['close']
+                digits = 3 if market_feed.is_etf_code(c) else 2
+                lo, _hi = market_feed.calc_price_limits(c, prev_c, day=day_str)
+                is_held = c in held_codes
+                if lock_limit_down_open and c == lock_code:
+                    op = lo
+                    cl = lo
+                    hi_p = lo
+                    lo_p = lo
+                else:
+                    sc = close_scale if is_held else 1.0
+                    op = round(prev_c, digits)
+                    cl = round(prev_c * sc, digits)
+                    hi_p = round(max(op, cl), digits)
+                    lo_p = round(min(op, cl), digits)
+                bs.append(dict(
+                    date=day_str, open=op, high=hi_p, low=lo_p, close=cl,
+                    previous_close=prev_c, volume=150_000.0, amount=cl * 150_000.0 * 100.0,
+                    turnover_rate=1.4, tradable=True, price_basis='raw',
+                    pe_ttm=base.quotes[c]['pe_dynamic'], pb=base.quotes[c]['pb'], roe=base.quotes[c]['roe'],
+                ))
+
+        day1, day2, day3, day4, day5 = days[1], days[2], days[3], days[4], days[5]
+        # day1: 开盘满仓买入 2 只，收盘跌 9%（回撤 ~9% < 15%，不刹车）
+        _append_day(day1, 0.91)
+        b1 = qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day1, '15:30:00', bars_seq))
+        self.assertEqual(len(b1['orders']), 2)
+        self.assertEqual(b1['pending_signals'], [])
+
+        # day2: 非定期调仓日再跌 9%（累计回撤 ~17.2% >= 15%）-> 收盘自动冻结 2 条目标权重 25% 的减仓信号
+        _append_day(day2, 0.91)
+        b2 = qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day2, '15:30:00', bars_seq))
+        self.assertEqual(len(b2['pending_signals']), 2)
+        self.assertTrue(all(s['side'] == 'sell' and abs(s['weight'] - 0.25) < 1e-9 for s in b2['pending_signals']))
+
+        # day3: lock_code 一字跌停无法卖出，仅 free_code 成功减半；收盘仅对未减成的 lock_code 重新挂次日 25% 减仓，free_code 严格幂等不重复减
+        _append_day(day3, 1.00, lock_limit_down_open=True)
+        b3 = qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day3, '15:30:00', bars_seq))
+        self.assertEqual(len(b3['orders']), 3)
+        self.assertEqual([s['code'] for s in b3['pending_signals']], [lock_code])
+
+        # day4: lock_code 开板正常完成减半；收盘回撤仍 >15%，但两只均已降至 ~25%，0 条新减仓信号
+        _append_day(day4, 1.00)
+        b4 = qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day4, '15:30:00', bars_seq))
+        self.assertEqual(len(b4['orders']), 4)
+        self.assertEqual(b4['pending_signals'], [])
+
+        # day5: 连续触线观察日，严格 0 新成交
+        _append_day(day5, 1.00)
+        b5 = qa.sync_bot(self.db, bot['id'], feed=_clone_feed_at(day5, '15:30:00', bars_seq))
+        self.assertEqual(len(b5['orders']), 4)
+
+        # 追加尾随观察日供 lookback_days=40 回测对齐起点 base.trade_date，逐笔按分核对回测与 open-v2 完全一致
+        replay_bars = {c: [dict(b) for b in bs] for c, bs in bars_seq.items()}
+        for tail_d in days[6:40]:
+            for c, bs in replay_bars.items():
+                last_c = bs[-1]['close']
+                bs.append(dict(bs[-1], date=tail_d, open=last_c, high=last_c, low=last_c, close=last_c, previous_close=last_c))
+        replay_feed = _clone_feed_at(days[39], '16:00:00', replay_bars)
+        qa.invalidate_quant_caches()
+        history = qa.run_portfolio_backtest(
+            self.db, 'low_vol_value', params=b5['params'], initial_cash=500_000,
+            lookback_days=40, slippage_bps=0, feed=replay_feed,
+        )
+        self.assertEqual(history['period_start'], base.trade_date)
+        self._assert_fill_parity(history, b5, day5)

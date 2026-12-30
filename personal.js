@@ -4,10 +4,10 @@ const PersonalRecords = (() => {
   const base = '/api/v2/personal/';
   const reportNames = {reported:'已操作', partial:'部分执行', skipped:'未做', changed_mind:'改主意', busy:'没时间', unfilled:'未成交', revoked:'撤销自报'};
   const entryNames = {snapshot:'持仓快照', dividend:'现金分红', bonus:'送转', tax:'补税', deposit:'入金', withdrawal:'出金'};
-  const fees = {commission:'佣金', transfer:'过户费', stamp:'印花税', other:'其他费用'};
-  const classifications = {new:'新增', duplicate:'重复', conflict:'冲突', unidentified:'未带券商成交号，请确认是否重复'};
+  const fees = {commission:'佣金', transfer:'过户费', stamp:'印花税', other:'其他规费(经手/证管)'};
+  const classifications = {new:'新增', duplicate:'重复', conflict:'冲突', unidentified:'无成交号待确认'};
   const fields = {date:'业务日期', time:'时间', direction:'业务类型', code:'证券代码', market:'市场', order_ref:'委托编号',
-    trade_ref:'成交编号', quantity:'股数', price:'成交价', amount:'成交额', ...fees, fee:'费用合计', net:'净发生额', avg_cost:'成本价'};
+    trade_ref:'成交编号', quantity:'股数', price:'成交价', amount:'成交额', ...fees, other:'其他费用', reg_fee:'规费', handling:'经手费', regulation:'证管费', fee:'费用合计', net:'净发生额', avg_cost:'成本价'};
   function buildSample(asOf) {
     // 锚定到不晚于当前系统时点的相邻两日，保证在历史回放与实盘任意日期下都不会误触发“未来日期”拦截
     const base = typeof asOf === 'string' && /^\d{4}-\d{2}-\d{2}/.test(asOf) ? asOf.slice(0, 10) : '2025-12-10';
@@ -217,7 +217,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       section.open = true;
       section.querySelector('summary').focus({preventScroll:true});
       section.scrollIntoView({block:'start'});
-      showToast('已展开交割单导入区：选择券商 Excel（.xls/.xlsx）或 CSV，先预览差异再确认入账');
+      showToast('已展开交割单导入区：选择券商 Excel（.xls/.xlsx）或 CSV，先预览核对再确认入账');
     } else if (byId('pr-alias')) {
       byId('pr-new').open = true;
       byId('pr-new').dataset.thenImport = 'yes';
@@ -241,13 +241,13 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
           <p>支持直接选择东方财富、同花顺、华泰、招商、中信、国君、银河等导出的交割单（<code>.csv / .tsv / .xls / .xlsx</code>），自动跳过顶部说明行及逆回购/理财结息流水，并兼容券商合并均价。</p>
           <p>红利入账按分红，股息红利税补缴按补税，银证转入和转出按证券账户的入金和出金。预览时核对净发生额的正负与费用。</p>
         </details>
-        <p>仅导入脱敏内容，不要包含姓名、账号或联系方式。文件在本机读取，脱敏解析后仅保存交易事实。</p>
+        <p>支持直接选择券商导出的原文件：文件仅在本机浏览器与你的私有账本内脱敏解析，自动剥离股东号/资金号等敏感列（若手工粘贴文本，请勿粘贴姓名与身份证号）。</p>
         <label class="v2-field">交割单文件（CSV / TSV / XLS / XLSX）<input id="pr-file" type="file" accept=".csv,.tsv,.txt,.xls,.xlsx"></label>
         <span role="status" id="pr-file-status"></span>
         <label class="v2-field">粘贴或检查原文<textarea id="pr-text" required rows="5" maxlength="204800"></textarea></label>
-        <label class="ac-check" id="pr-rounded-wrap"><input id="pr-allow-rounded" type="checkbox">兼容券商合并成交四舍五入均价（保留真实整分成交额）</label>
+        <label class="ac-check" id="pr-rounded-wrap" title="常规无需勾选；仅当同笔委托分多次成交、券商导出四舍五入合并均价提示金额相差几分钱时勾选"><input id="pr-allow-rounded" type="checkbox">兼容券商合并均价（常规免勾，仅分笔合并差几分钱时启用）</label>
         <div class="pr-row"><button type="button" id="pr-example" class="v2-btn">填入脱敏示例</button>
-          <button id="pr-preview" class="v2-btn primary">预览差异</button></div>
+          <button id="pr-preview" class="v2-btn primary">预览并核对</button></div>
       </form><div id="pr-result" aria-live="polite"></div></details>`;
   }
 
@@ -258,11 +258,34 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       ? `${fields[name]}：${value === null ? '未提供' : '第 '+value+' 列'}` : `${escapeHtml(name)} → ${fields[value]}`).join(' · ');
     const conflict = count('conflict');
     const unidentified = count('unidentified');
+    const sheetList = Array.isArray(result.sheets) && result.sheets.length > 1 ? result.sheets : [];
+    const awaitingSheetPick = sheetList.length > 1 && !result.selected_sheet && !result.items.length
+      && result.errors.length === 1 && String(result.errors[0].reason || '').includes('检测到多张非空工作表');
+    const sheetPickerHtml = sheetList.length
+      ? `<div class="pr-sheet-picker" role="group" aria-label="选择导入工作表" style="margin:8px 0;padding:10px 12px;border:1px solid var(--brand-c, var(--border));border-radius:8px;background:var(--surface-2)">
+          <div style="font-size:13px;margin-bottom:8px"><b>检测到 ${sheetList.length} 张非空工作表</b>${result.selected_sheet ? `（当前预览：<b>${escapeHtml(result.selected_sheet)}</b>）` : ' —— 请先点选要导入的成交明细表（自动避免把汇总说明页重复记账）'}：</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${sheetList.map(sh => {
+              const active = result.selected_sheet === sh.name;
+              const lbl = `${sh.name}${sh.hidden ? ' [隐藏]' : ''} (${sh.row_count}行)`;
+              return `<button type="button" class="v2-btn sm${active ? ' primary' : ''}" data-pr-sheet="${escapeHtml(sh.name)}" aria-pressed="${active}">${escapeHtml(lbl)}</button>`;
+            }).join('')}
+          </div>
+        </div>`
+      : '';
+    if (awaitingSheetPick) {
+      return `<section id="pr-review" tabindex="-1">
+        <h2>核对账户：${escapeHtml(result.account.alias)}</h2>
+        ${sheetPickerHtml}
+        <div class="ac-buttons"><button id="pr-cancel" class="v2-btn">取消预览</button></div>
+      </section>`;
+    }
     return `<section id="pr-review" tabindex="-1">
       <h2>核对账户：${escapeHtml(result.account.alias)}</h2>
+      ${sheetPickerHtml}
       ${result.balance_fen === null ? '' : `<p>本次核对余额 ${fen(result.balance_fen)} 元 · 未生成调整单</p>`}
       <p>${Object.keys(classifications).map(k => `${classifications[k]} ${count(k)}`).join(' · ')} · <span title="尚未与盘后计划卡关联核对的成交笔数，不影响本次正常入账">待关联计划 ${result.unmatched}</span>${Array.isArray(result.ignored) && result.ignored.length ? ` · 已跳过非股流水 ${result.ignored.length}` : ''} · 错误 ${result.errors.length}</p>
-      <details><summary>列映射 · ${escapeHtml(result.parser_version)}</summary>${mapping}</details>
+      ${mapping ? `<details><summary>已识别表头字段（点此展开核对）</summary>${mapping}</details>` : ''}
       ${Array.isArray(result.ignored) && result.ignored.length ? `<details><summary>已自动跳过 ${result.ignored.length} 条非股票/汇总流水（不影响股票与分红入账）</summary>${result.ignored.map(ig => `<p style="font-size:12px;color:var(--text-sub);margin:4px 0">${ig.line ? '第 '+ig.line+' 行：' : ''}${escapeHtml(ig.reason)}</p>`).join('')}</details>` : ''}
       ${result.errors.map(e => `<p class="pr-warning">${e.line === null ? '' : '第 '+e.line+' 行：'}${escapeHtml(e.reason)}</p>`).join('')}
       ${result.errors.some(e => String(e.reason || '').includes('汇总均价')) ? '<p><button type="button" id="pr-retry-rounded" class="v2-btn sm">按券商合并均价一键兼容重算</button></p>' : ''}
@@ -287,6 +310,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
     const kind = byId('pr-kind'), file = byId('pr-file'), status = byId('pr-file-status');
     let revision = 0;
     let binaryBase64 = '';
+    let selectedSheetName = '';
     function toBase64(buf) {
       const bytes = new Uint8Array(buf);
       const chunks = [];
@@ -306,11 +330,15 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       result.replaceChildren();
     }
     input.oninput = ev => {
-      if (ev && ev.target === raw) binaryBase64 = '';
+      if (ev && ev.target === raw) {
+        binaryBase64 = '';
+        selectedSheetName = '';
+      }
       invalidate();
     };
     kind.onchange = () => {
       binaryBase64 = '';
+      selectedSheetName = '';
       invalidate();
       const snapshot = kind.value === 'snapshot';
       byId('pr-snapshot').hidden = !snapshot;
@@ -319,17 +347,19 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
     };
     byId('pr-example').onclick = () => {
       binaryBase64 = '';
+      selectedSheetName = '';
       invalidate();
       raw.value = kind.value === 'snapshot' ? '000001 300 10.03' : buildSample(data.as_of);
       status.textContent = '合成示例（非真实凭证）';
     };
+    file.onclick = () => { file.value = ''; };
     file.onchange = () => {
       const selected = file.files[0];
       if (!selected) return;
       binaryBase64 = '';
+      selectedSheetName = '';
       invalidate();
       raw.value = '';
-      file.value = '';
       const maxSize = /\.(xls|xlsx)$/i.test(selected.name || '') ? 262144 : 204800;
       if (selected.size > maxSize) { status.textContent = `文件超过 ${Math.round(maxSize / 1024)} KB，请拆分后导入`; return; }
       const at = revision;
@@ -339,8 +369,8 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
         if (at !== revision) return;
         if (kind.value === 'statement' && isBinarySpreadsheet(reader.result, selected.name)) {
           binaryBase64 = toBase64(reader.result);
-          raw.value = `[已载入 Excel 交割单：${selected.name}（${(selected.size / 1024).toFixed(1)} KB），点击「预览差异」自动解析并剥离敏感列]`;
-          status.textContent = `已载入 ${selected.name}，请点击「预览差异」核对`;
+          raw.value = `[已载入 Excel 交割单：${selected.name}（${(selected.size / 1024).toFixed(1)} KB），点击「预览并核对」自动解析并剥离敏感列]`;
+          status.textContent = `已载入 ${selected.name}，请点击「预览并核对」`;
           return;
         }
         for (const encoding of ['UTF-8','GB18030']) {
@@ -361,7 +391,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       const at = revision;
       const allowRounded = byId('pr-allow-rounded')?.checked === true;
       const payload = binaryBase64 && kind.value === 'statement'
-        ? {kind:kind.value, raw_base64:binaryBase64, balance:byId('pr-balance').value.trim(), ...(allowRounded ? {allow_rounded_avg:true} : {})}
+        ? {kind:kind.value, raw_base64:binaryBase64, balance:byId('pr-balance').value.trim(), ...(selectedSheetName ? {sheet_name:selectedSheetName} : {}), ...(allowRounded ? {allow_rounded_avg:true} : {})}
         : {kind:kind.value, raw_text:raw.value, balance:byId('pr-balance').value.trim(), ...(allowRounded ? {allow_rounded_avg:true} : {})};
       if (kind.value === 'snapshot') Object.assign(payload, {as_of:timestamp(byId('pr-as-at').value), cost_basis:byId('pr-basis').value});
       perform('preview', payload, preview => {
@@ -369,6 +399,12 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
         result.innerHTML = previewHtml(preview, data);
         byId('pr-review').focus();
         byId('pr-cancel').onclick = () => { invalidate(); raw.focus(); };
+        for (const sb of result.querySelectorAll('[data-pr-sheet]')) {
+          sb.onclick = () => {
+            selectedSheetName = sb.dataset.prSheet || '';
+            input.requestSubmit();
+          };
+        }
         const retryRounded = byId('pr-retry-rounded');
         if (retryRounded) {
           retryRounded.onclick = () => {
@@ -405,8 +441,8 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
           ${amounts(row)}
           ${row.problem ? `<p class="pr-warning">${escapeHtml(row.problem)} · 数量和收益待核</p><details><summary>查看核验依据</summary>批次 ${escapeHtml(row.batch_digest)}</details>` : ''}
           ${closed ? `<b>已实现净收益 ${fen(closed.realized_pnl_fen)} 元</b>` : ''}
-          <small>${escapeHtml(row.recorded_at)} 记入 · 第 ${row.version} 版 · ${escapeHtml(row.reason)}</small>
-          ${isTrade ? `<div>未分配 ${row.remaining_qty} 股 · 金额 ${fen(row.remaining_amount_fen)} · 税费 ${fen(row.remaining_fee_fen)}</div>` : ''}
+          <small>${escapeHtml(row.recorded_at)} 记入 · ${escapeHtml(row.reason)}${row.version > 1 ? ` · 第 ${row.version} 版` : ''}</small>
+          ${isTrade && matches.length && row.remaining_qty > 0 ? `<small style="display:block;color:var(--text-sub)">尚余 ${row.remaining_qty} 股未关联计划卡 · 金额 ${fen(row.remaining_amount_fen)} · 税费 ${fen(row.remaining_fee_fen)}</small>` : (isTrade && !matches.length ? `<small style="display:block;color:var(--text-sub)">暂未关联站内计划卡（不影响实盘净收益核算）</small>` : '')}
           ${data.invalid_links.filter(m => m.entry_key === row.entry_key).map(m => `<p class="pr-warning">待核 · ${escapeHtml(m.problem)}
             ${history ? '' : `<button class="v2-btn sm" data-unlink="${escapeHtml(m.event_id)}">解除错配</button>`}</p>`).join('')}
           ${matches.map(m => `<div class="pr-row">已关联 ${m.quantity} 股 · 金额 ${fen(m.amount_fen)} · 税费 ${fen(m.fee_fen)}
@@ -545,7 +581,7 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
       body.innerHTML = `<div id="pr-book" data-alias="${escapeHtml(account.alias)}">
         <div class="pr-row"><b>${history ? '只读回看 · '+escapeHtml(data.as_of) : escapeHtml(account.alias)}</b>
           <a class="v2-btn sm" href="#periodic" id="pr-review-link">周月复盘 →</a>
-          <form class="ac-buttons" id="pr-cutoff"><input id="pr-as-of" type="datetime-local" aria-label="按登记时间回看（上海时间）" step="1" value="${history ? escapeHtml(history.replace(' ','T')) : ''}" required>
+          <form class="ac-buttons" id="pr-cutoff"><span style="font-size:12px;color:var(--text-sub)">历史时点回看</span><input id="pr-as-of" type="datetime-local" aria-label="按登记时间回看（上海时间）" step="1" value="${history ? escapeHtml(history.replace(' ','T')) : ''}" required>
             <button id="pr-history-query" class="v2-btn sm">回看</button>${history ? '<button type="button" class="v2-btn" id="pr-current">返回最新</button>' : ''}</form></div>
         ${checklist(data,history)}
         <details id="pr-coverage" class="v2-card ac-panel">
@@ -585,7 +621,10 @@ ${sellDay},10:03:01,卖出,沪A,600036,A02,F03,300,10.50,3150.00,5.00,0.02,1.58,
         } catch (error) { if (active(token)) showError(error); }
         finally { busy = false; }
       }
-      const save = (endpoint, payload) => perform(endpoint,payload,() => load(account));
+      const save = (endpoint, payload) => perform(endpoint, payload, async () => {
+        await load(account);
+        if (endpoint === 'confirm') byId('pr-summary')?.scrollIntoView({block:'nearest'});
+      });
       for (const button of body.querySelectorAll('[data-edit-report]')) {
         button.onclick = () => editReport(data,button.dataset.editReport,save);
       }

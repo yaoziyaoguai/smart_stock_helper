@@ -2619,10 +2619,12 @@ class MarketFeed:
                 pit_rec = pit_funda_map.get(canon)
                 if pit_rec:
                     fb_out[canon] = dict(pit_rec)
-                    self._funda_cache.set(f"funda:{canon}", dict(pit_rec), ttl=900.0, stale_ttl=3600.0)
+                    self._funda_cache.set(f"funda:{canon}:{as_of_day}", dict(pit_rec), ttl=900.0, stale_ttl=3600.0)
             return fb_out
         rows = _list_node(_dict_node(payload, "result"), "data")
         out: dict[str, dict] = {}
+        best_sort_key: dict[str, tuple[str, str]] = {}
+        future_only_industry: dict[str, str] = {}
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -2630,20 +2632,33 @@ class MarketFeed:
             if canon is None:
                 continue
             raw_b = r.get("BOARD_NAME")
+            stat_date = _first_iso_date(r, "REPORTDATE")
+            pub_date = _first_iso_date(r, "NOTICE_DATE", "UPDATE_DATE")
+            pit_rec = pit_funda_map.get(canon) if pit_funda_map else None
+            ind_val = str(raw_b).strip() if raw_b not in (None, "", "-") else (pit_rec.get("industry") if pit_rec else None)
+            # 严禁未来披露日（pub_date > as_of_day）或披露早于报告期的异常财报污染当日在线评分与缓存
+            if pub_date is not None and (pub_date > as_of_day or (stat_date is not None and pub_date < stat_date)):
+                if ind_val and canon not in future_only_industry:
+                    future_only_industry[canon] = ind_val
+                continue
+            if stat_date is not None and stat_date > as_of_day:
+                if ind_val and canon not in future_only_industry:
+                    future_only_industry[canon] = ind_val
+                continue
+            sort_k = (stat_date or "", pub_date or "")
+            if canon in best_sort_key and sort_k < best_sort_key[canon]:
+                continue
             roe_val = _num(r.get("WEIGHTAVG_ROE"))
             gp_val = _num(r.get("XSMLL"))
             ocf_ps = _num(r.get("MGJYXJJE"))
             cfo_or = _num(r.get("CFO_TO_OR")) if "CFO_TO_OR" in r else None
-            stat_date = _first_iso_date(r, "REPORTDATE")
-            pit_rec = pit_funda_map.get(canon) if pit_funda_map else None
             if cfo_or is None and pit_rec and pit_rec.get("fin_stat_date") == stat_date:
                 cfo_or = pit_rec.get("cfo_to_or")
-            ind_val = str(raw_b).strip() if raw_b not in (None, "", "-") else (pit_rec.get("industry") if pit_rec else None)
             # 保留 REPORTDATE 元数据供上层披露日核对；当 WEIGHTAVG_ROE 缺失回退隐含/快照 ROE 时，合并层标记 roe_undated=True 防止误年化。
             rec = {
                 "industry": ind_val,
                 "fin_stat_date": stat_date,
-                "fin_pub_date": _first_iso_date(r, "NOTICE_DATE", "UPDATE_DATE"),
+                "fin_pub_date": pub_date,
                 "roe": roe_val,
                 "gross_margin": gp_val,
                 "gp_margin": gp_val,
@@ -2652,20 +2667,27 @@ class MarketFeed:
                 "revenue_yoy": _num(r.get("YSTZ")),
                 "net_profit_yoy": _num(r.get("SJLTZ")),
             }
+            best_sort_key[canon] = sort_k
             out[canon] = dict(rec)
-            self._funda_cache.set(f"funda:{canon}", dict(rec), ttl=21600.0, stale_ttl=86400.0)
+            self._funda_cache.set(f"funda:{canon}:{as_of_day}", dict(rec), ttl=21600.0, stale_ttl=86400.0)
         for canon in chunk:
             if canon not in out:
                 pit_rec = pit_funda_map.get(canon) if pit_funda_map else None
                 if pit_rec:
-                    out[canon] = dict(pit_rec)
-                    self._funda_cache.set(f"funda:{canon}", dict(pit_rec), ttl=900.0, stale_ttl=3600.0)
+                    merged_pit = dict(pit_rec)
+                    if not merged_pit.get("industry") and canon in future_only_industry:
+                        merged_pit["industry"] = future_only_industry[canon]
+                    out[canon] = merged_pit
+                    self._funda_cache.set(f"funda:{canon}:{as_of_day}", dict(merged_pit), ttl=900.0, stale_ttl=3600.0)
                 else:
-                    self._funda_cache.set(f"funda:{canon}", {}, ttl=3600.0, stale_ttl=7200.0)
+                    empty_rec = {"industry": future_only_industry[canon]} if canon in future_only_industry else {}
+                    if empty_rec:
+                        out[canon] = dict(empty_rec)
+                    self._funda_cache.set(f"funda:{canon}:{as_of_day}", dict(empty_rec), ttl=3600.0, stale_ttl=7200.0)
         return out
 
     def batch_fundamentals(self, codes: list[str]) -> dict[str, dict]:
-        """从东财数据中心批量拉取所属行业与核心盈利/增速指标（6小时缓存，独立于 push2 熔断）。"""
+        """从东财数据中心批量拉取所属行业与核心盈利/增速指标（按当日可见截止日隔离缓存，独立于 push2 熔断）。"""
         if not self._enable_datacenter_funda:
             return {}
         normalized: list[str] = []
@@ -2678,10 +2700,11 @@ class MarketFeed:
         if not normalized:
             return {}
 
+        as_of_day = self._now().strftime("%Y-%m-%d")
         results: dict[str, dict] = {}
         missing: list[str] = []
         for sym in normalized:
-            state, cached = self._funda_cache.inspect(f"funda:{sym}")
+            state, cached = self._funda_cache.inspect(f"funda:{sym}:{as_of_day}")
             if state in ("fresh", "stale"):
                 assert isinstance(cached, dict)
                 results[sym] = dict(cached)
@@ -2733,6 +2756,7 @@ class MarketFeed:
         ]
         if not need_codes:
             return
+        as_of_day = self._now().strftime("%Y-%m-%d")
         funda_map = self.batch_fundamentals(need_codes)
         for item in items:
             funda = funda_map.get(str(item.get("code", "")))
@@ -2740,7 +2764,18 @@ class MarketFeed:
                 continue
             if item.get("industry") in (None, "", "—") and funda.get("industry"):
                 item["industry"] = funda["industry"]
-            if funda.get("fin_pub_date") is not None:
+            f_pub = str(funda.get("fin_pub_date") or "").strip() or None
+            it_td = str(item.get("trade_date") or "").strip()
+            eff_cutoff = as_of_day
+            if len(it_td) == 10 and it_td < as_of_day:
+                try:
+                    if (date.fromisoformat(as_of_day) - date.fromisoformat(it_td)).days > 12:
+                        eff_cutoff = it_td
+                except ValueError:
+                    pass
+            if f_pub is not None:
+                if f_pub > eff_cutoff:
+                    continue
                 # 详情快照中的增速、毛利率没有披露日，不能填补这份财报的空项。
                 for key in (*_FUNDA_FIELDS, *_FUNDA_EXTRA_FIELDS):
                     if key != "roe":
@@ -2751,10 +2786,12 @@ class MarketFeed:
                 elif item.get("roe") is not None:
                     item["roe_undated"] = True
             elif item.get("fin_pub_date") is None:
+                has_any_metric = False
                 for key in (*_FUNDA_FIELDS, *_FUNDA_EXTRA_FIELDS):
                     if item.get(key) is None and funda.get(key) is not None:
                         item[key] = funda[key]
-                if item.get("roe") is not None:
+                        has_any_metric = True
+                if has_any_metric and item.get("roe") is not None:
                     item["roe_undated"] = True
 
     def cached_day_chart(self, code: str, limit: int = 160) -> dict | None:

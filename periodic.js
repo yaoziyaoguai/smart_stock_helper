@@ -55,9 +55,22 @@ const PeriodicReview = (() => {
     </details>`;
   }
 
+  function receiptHeadline(r) {
+    const rs = r.receipt_summary;
+    if (!rs || !rs.trade_count) return '';
+    const pnlTxt = rs.period_realized_pnl_fen !== null
+      ? `本期已平仓净收益 <b>${fen(rs.period_realized_pnl_fen)} 元</b>`
+      : (rs.sell_count ? '本期已平仓净收益待核对' : '本期暂无卖出平仓');
+    const feeTxt = rs.period_fee_fen !== null ? ` · 本期税费 ${fen(rs.period_fee_fen)} 元` : '';
+    const accTxt = rs.account_realized_pnl_fen !== null ? ` · 账户累计已实现 ${fen(rs.account_realized_pnl_fen)} 元` : '';
+    return `<div class="pd-note" data-receipt-headline style="margin:8px 0 12px;border-left:3px solid var(--brand-c);padding:8px 12px;border-radius:6px;background:var(--surface-2);color:var(--text)">
+      <b>实盘交割账本汇总（独立于计划关联）：</b>本期成交 ${rs.trade_count} 笔（买 ${rs.buy_count} / 卖 ${rs.sell_count}） · ${pnlTxt}${feeTxt}${accTxt}。
+      <a href="#personal">查看实盘凭证流水 →</a></div>`;
+  }
+
   function changes(r) {
     const riskItems = r.items.flatMap(i => i.risks);
-    return `<h2>本期重点</h2><ol class="pd-highlights">${r.highlights.slice(0,3).map(h => `<li data-highlight>${escapeHtml(h)}</li>`).join('')}</ol>
+    return `<h2>本期重点</h2>${receiptHeadline(r)}<ol class="pd-highlights">${r.highlights.slice(0,3).map(h => `<li data-highlight>${escapeHtml(h)}</li>`).join('')}</ol>
       <p>计划 ${r.counts.total} 项 · ${Object.entries(states).map(([key,name]) => `${name} ${r.counts[key]}`).join(' · ')}</p>
       <h3>提醒前已看到的变化</h3>
       ${riskItems.length ? riskItems.map(risk => `<p>${actionLink(risk.id,r.end,escapeHtml(risk.reason))} · ${risk.observed_at}</p>`).join('') : '<p>暂无对应记录，未替你推断原因。</p>'}
@@ -130,7 +143,7 @@ const PeriodicReview = (() => {
     return `<article class="pd-attribution" data-attribution><h3>${nm ? escapeHtml(nm) + ' · ' : ''}${escapeHtml(item.code)} · ${item.quantity} 股</h3>
       <p>${escapeHtml(item.reason)}</p>
       ${item.status === 'verified' ? facts(Object.entries(labels).map(([key,label]) => [label, `<span data-money="${key}">${fen(item[key])}</span>`]))
-          : '<p class="pd-note">归因未知，不汇总为收益。</p>'}
+          : '<p class="pd-note">未关联提前制定的站内计划卡，不作“计划触发价偏离归因”（实际成交盈亏已计入上方实盘交割账本汇总）。</p>'}
       <div class="ac-buttons">${item.buy_keys.map((key,i) => originButton(key,'buy','买入凭证 '+(i+1))).join('')}
         ${item.sell_keys.map((key,i) => originButton(key,'sell','卖出凭证 '+(i+1))).join('')}</div></article>`;
   }
@@ -140,15 +153,22 @@ const PeriodicReview = (() => {
     const plannedWin = verified.filter(a => Number(a.actual_pnl_fen) > 0).length;
     const plannedPnlFen = verified.reduce((s, a) => s + Number(a.actual_pnl_fen || 0), 0);
     const unpairedTrades = Array.isArray(r.unpaired) ? r.unpaired : [];
+    const unBuyQty = unpairedTrades.filter(t => t.side === 'buy').reduce((s, t) => s + Number(t.quantity || 0), 0);
+    const unSellQty = unpairedTrades.filter(t => t.side === 'sell').reduce((s, t) => s + Number(t.quantity || 0), 0);
+    const unParts = [];
+    if (unBuyQty) unParts.push(`买 ${unBuyQty} 股`);
+    if (unSellQty) unParts.push(`卖 ${unSellQty} 股`);
+    const unDetail = unParts.length ? unParts.join(' / ') : `合计流水 ${r.unmatched_qty} 股`;
     const disciplineHtml = (verified.length || unpairedTrades.length)
-      ? `<div class="pd-note" data-discipline-summary><b>交易纪律对照：</b>计划内闭环 ${verified.length} 组（盈利 ${plannedWin} 组 · 合计净盈亏 ${fen(plannedPnlFen)} 元） · 未关联计划的临时成交 ${unpairedTrades.length} 笔（共 ${r.unmatched_qty} 股${unpairedTrades.length ? '，建议核对是否属于盘中冲动追高或漏记计划' : ''}）。</div>`
+      ? `<div class="pd-note" data-discipline-summary><b>交易纪律对照：</b>计划内闭环 ${verified.length} 组（盈利 ${plannedWin} 组 · 计划内净盈亏 ${fen(plannedPnlFen)} 元） · 未关联站内计划的自主成交 ${unpairedTrades.length} 笔（${unDetail}${unpairedTrades.length ? '，实盘盈亏已在上方汇总，此处仅核对是否按计划执行' : ''}）。</div>`
       : '';
     return `<h2>实际与参考 <small>金额单位：元</small></h2>
-      <p>按计划触发价作假设对照，不是成交。${r.reference === 'gross' ? '参考为毛收益，未扣费。' : '参考按模拟费率扣费，仅比较费用差。'}实际只扣交割凭证费用。</p>
+      ${receiptHeadline(r)}
+      <p>按计划触发价作假设对照，不是成交。${r.reference === 'gross' ? '参考为毛收益，未扣费。' : '参考按标准费率扣费，仅比较费用差。'}实际只扣交割凭证费用。</p>
       ${disciplineHtml}
       ${r.attributions.length ? `<div class="pd-breakdown">${r.attributions.map(it => attribution(it, r.code_names)).join('')}</div>` : '<p class="pd-note">本期没有可比较的完整交易。</p>'}
       <h3>不并入价差</h3>
-      ${facts([['外部资金',fen(r.external_flow_fen)],['分红与税款',fen(r.income_fen)],['未匹配',`${r.unmatched_qty} 股`],['期末现金记录',fen(r.idle_cash_fen)]])}
+      ${facts([['外部资金',fen(r.external_flow_fen)],['分红与税款',fen(r.income_fen)],['未关联计划流水',unDetail],['期末现金记录',fen(r.idle_cash_fen)]])}
       ${[...r.unpaired,...r.capital_events].map(row => { const nm = r.code_names && row.code ? r.code_names[row.code] : ''; return `<p>${nm ? escapeHtml(nm) + ' · ' : ''}${number(row.code)} ${escapeHtml(row.business_at)} ${originButton(row.entry_key,'other','原始记录')}</p>`; }).join('')}
       ${r.carry.length ? `<h3>跨期持有</h3>${r.carry.map(i => plan(i,r.end)).join('')}` : ''}
       ${notes(r.gaps)}`;
@@ -176,7 +196,7 @@ const PeriodicReview = (() => {
         <label>周期<select id="pd-period">${options({month:'按月',week:'按周'},state.period)}</select></label>
         <label>截止日<input type="date" id="pd-as-of" value="${escapeHtml(state.day)}"></label>
         <label>个人观察期（交易日）<input id="pd-days" type="number" min="1" max="60" required value="${state.horizon}"></label>
-        <label>触发价参考<select id="pd-reference">${options({gross:'毛收益',net:'模拟扣费后'},state.reference)}</select></label>
+        <label>计划对照口径<select id="pd-reference">${options({gross:'触发价毛收益',net:'标准费率扣费对照'},state.reference)}</select></label>
         <button class="v2-btn primary" id="pd-query">查看复盘</button>
       </form>`;
   }

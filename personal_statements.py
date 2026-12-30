@@ -1,7 +1,7 @@
 """离线解析人民币交割单。只返回白名单字段及摘要，不接触账户、行情或模拟费率。"""
 
 import csv
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
 import hashlib
 from html.parser import HTMLParser
@@ -14,7 +14,7 @@ import zipfile
 import market_feed
 
 
-VERSION = "cn-statement-v1"
+VERSION = "cn-statement-v2"
 _COLUMNS = {
     "日期": "date",
     "成交日期": "date",
@@ -64,8 +64,10 @@ _COLUMNS = {
     "过户费": "transfer",
     "印花税": "stamp",
     "其他费用": "other",
-    "规费": "other",
     "其他杂费": "other",
+    "规费": "reg_fee",
+    "经手费": "handling",
+    "证管费": "regulation",
     "费用合计": "fee",
     "总费用": "fee",
     "税费合计": "fee",
@@ -76,7 +78,7 @@ _COLUMNS = {
     "实收付": "net",
     "资金发生数": "net",
 }
-# 次级别名列：仅当主表头未命中对应目标字段时补充映射，避免真实券商同时导出「业务名称+摘要」或「其他费用+经手费」时误报冲突。
+# 次级别名列：仅当主表头未命中对应目标字段时补充映射，避免真实券商同时导出「业务名称+摘要」时误报冲突。
 _SECONDARY_COLUMNS = {
     "摘要": "direction",
     "业务摘要": "direction",
@@ -84,8 +86,6 @@ _SECONDARY_COLUMNS = {
     "买卖标志": "direction",
     "委托类别": "direction",
     "业务类型": "direction",
-    "经手费": "other",
-    "证管费": "other",
 }
 _MARKETS = {
     "沪": "sh",
@@ -127,6 +127,8 @@ _MARKETS = {
     "BJ": "bj",
     "BSE": "bj",
 }
+_BASE_FEES = ("commission", "transfer", "stamp")
+_EXTRA_FEE_COLS = ("other", "reg_fee", "handling", "regulation")
 _FEES = ("commission", "transfer", "stamp", "other")
 _DIRECTIONS = {
     "买入": "buy",
@@ -278,6 +280,10 @@ def _norm_market_name(market: str) -> str:
 def _business_at(day: str, time: str) -> str:
     day = _unwrap_excel_text(day).replace(".", "-").replace("/", "-")
     time = _unwrap_excel_text(time)
+    if not time and " " in day:
+        parts = day.split(None, 1)
+        if len(parts) == 2:
+            day, time = parts[0], parts[1]
     try:
         day = date.fromisoformat(day).isoformat()
         if not time:
@@ -335,7 +341,115 @@ def check_cash(row):
     return implied if fee is None and implied else None
 
 
-def _parse_row(fields: dict, line: int, *, allow_rounded_avg: bool = False) -> dict:
+def _resolve_fee_breakdown(
+    fields: dict,
+    *,
+    mapped_fields: set[str],
+    direction: str,
+    amount_fen: int | None,
+    fee: int | None,
+    net_fen: int | None,
+) -> tuple[dict[str, int | None], int | None]:
+    """区分独立收费分项（经手费/证管费）与可能汇总列（规费/其他费用），在无总费/净额依据时拒绝含混组合。"""
+    base = {name: _fen(fields.get(name, "")) for name in _BASE_FEES}
+    v_other = _fen(fields.get("other", ""))
+    v_reg = _fen(fields.get("reg_fee", ""))
+    v_hand = _fen(fields.get("handling", ""))
+    v_csrc = _fen(fields.get("regulation", ""))
+    mapped_extra = mapped_fields & set(_EXTRA_FEE_COLS)
+    extra_vals = {
+        k: v
+        for k, v in (("other", v_other), ("reg_fee", v_reg), ("handling", v_hand), ("regulation", v_csrc))
+        if k in mapped_extra
+    }
+    has_any_extra = any(v is not None for v in extra_vals.values())
+    extra_complete = bool(mapped_extra) and all(extra_vals[k] is not None for k in mapped_extra)
+    base_complete = None not in base.values()
+
+    known_total: int | None = fee
+    if known_total is None and net_fen is not None and amount_fen is not None and direction in ("buy", "sell", "total"):
+        gross = amount_fen * (1 if direction == "sell" else -1)
+        if direction != "total":
+            implied = gross - net_fen
+            if implied >= 0:
+                known_total = implied
+
+    has_summary_col = ("other" in mapped_extra and v_other is not None) or ("reg_fee" in mapped_extra and v_reg is not None)
+    has_sub_col = ("handling" in mapped_extra and v_hand is not None) or ("regulation" in mapped_extra and v_csrc is not None)
+    has_two_summaries = ("other" in mapped_extra and v_other is not None) and ("reg_fee" in mapped_extra and v_reg is not None)
+
+    sub_sum = (v_hand or 0) + (v_csrc or 0)
+    both_subs_present = (v_hand is not None) and (v_csrc is not None)
+
+    # 构造所有合法的第四项（杂费/规费）候选值：独立相加 vs 规费汇总经手+证管 vs 其他费用汇总子项
+    candidates: list[int] = []
+    if has_any_extra:
+        cand_add = (v_other or 0) + (v_reg or 0) + sub_sum
+        candidates.append(cand_add)
+        if v_reg is not None and has_sub_col:
+            if (both_subs_present and v_reg == sub_sum) or (not both_subs_present and v_reg >= sub_sum):
+                candidates.append((v_other or 0) + v_reg)
+        if v_other is not None and (v_reg is not None or has_sub_col):
+            inner = v_reg if (v_reg is not None and (not has_sub_col or v_reg >= sub_sum)) else ( (v_reg or 0) + sub_sum )
+            full_inner_known = (v_reg is not None and not has_sub_col) or (v_reg is None and both_subs_present) or (v_reg is not None and both_subs_present and v_reg == sub_sum)
+            if (full_inner_known and v_other == inner) or (not full_inner_known and v_other >= inner):
+                candidates.append(v_other)
+            if v_reg is not None and has_sub_col and v_other >= v_reg + sub_sum:
+                candidates.append(v_other)
+    unique_cands = sorted(set(candidates))
+
+    other_eff: int | None = None
+    if not has_any_extra:
+        other_eff = None
+    elif not has_summary_col or (not has_sub_col and not has_two_summaries):
+        # 仅含独立明细列（经手费、证管费之一或两者）或仅含单一汇总列（其他费用或规费）
+        if extra_complete or known_total is not None:
+            other_eff = (v_other or 0) + (v_reg or 0) + sub_sum
+        else:
+            # 部分明细列留空且无总费时：不将其冒充完整总费，仅保留已知下界用于校验
+            other_eff = None
+    else:
+        # 同时出现汇总列（其他费用/规费）与子项列（经手费/证管费）或双汇总列
+        if known_total is not None and base_complete and extra_complete:
+            need_extra = known_total - sum(v for v in base.values() if v is not None)
+            if need_extra in unique_cands:
+                other_eff = need_extra
+            else:
+                raise ValueError("费用分项与费用合计不符")
+        elif len(unique_cands) == 1 and extra_complete:
+            # 例如其中一组全为 0，相加与包含结果完全一致
+            other_eff = unique_cands[0]
+        elif known_total is None:
+            raise ValueError("同时存在其他费用/规费与经手费/证管费且缺少费用合计或净发生额，无法判定包含关系")
+        else:
+            other_eff = min(unique_cands) if unique_cands else None
+
+    fees = {
+        "commission": base["commission"],
+        "transfer": base["transfer"],
+        "stamp": base["stamp"],
+        "other": other_eff,
+    }
+    if base_complete and extra_complete and other_eff is not None:
+        parts_total = sum(v for v in fees.values() if v is not None)
+        if fee is not None and parts_total != fee:
+            raise ValueError("费用分项与费用合计不符")
+        fee = parts_total
+    elif fee is not None and has_any_extra and other_eff is None:
+        min_extra = min(unique_cands) if unique_cands else 0
+        known_parts = sum(v for v in base.values() if v is not None) + min_extra
+        if fee < known_parts:
+            raise ValueError("已知费用分项超过实际总费")
+    return fees, fee
+
+
+def _parse_row(
+    fields: dict,
+    line: int,
+    *,
+    allow_rounded_avg: bool = False,
+    mapped_fields: set[str] | None = None,
+) -> dict:
     direction = _DIRECTIONS.get(fields["direction"])
     if direction is None:
         raise ValueError("方向无效，请对照交割单示例核对买卖、分红、补税或资金方向")
@@ -353,12 +467,18 @@ def _parse_row(fields: dict, line: int, *, allow_rounded_avg: bool = False) -> d
         if int(n) != n or n <= 0:
             raise ValueError("股数须为正整数")
         qty = int(n)
-    fees = {name: _fen(fields.get(name, "")) for name in _FEES}
-    fee = _fen(fields.get("fee", ""))
-    if None not in fees.values():
-        if fee is not None and sum(fees.values()) != fee:
-            raise ValueError("费用分项与费用合计不符")
-        fee = sum(fees.values())
+    amount_fen = _fen(fields.get("amount", ""))
+    raw_fee = _fen(fields.get("fee", ""))
+    net_fen = _fen(fields.get("net", ""), signed=True)
+    eff_mapped = mapped_fields if mapped_fields is not None else {k for k, v in fields.items() if v != ""}
+    fees, fee = _resolve_fee_breakdown(
+        fields,
+        mapped_fields=eff_mapped,
+        direction=direction,
+        amount_fen=amount_fen,
+        fee=raw_fee,
+        net_fen=net_fen,
+    )
     row = dict(
         line=line,
         business_at=moment,
@@ -367,9 +487,9 @@ def _parse_row(fields: dict, line: int, *, allow_rounded_avg: bool = False) -> d
         trade_ref=trade,
         identity=identity,
         quantity=qty,
-        amount_fen=_fen(fields.get("amount", "")),
+        amount_fen=amount_fen,
         fee_fen=fee,
-        net_cash_fen=_fen(fields.get("net", ""), signed=True),
+        net_cash_fen=net_fen,
         fees=fees,
     )
     if direction == "total":
@@ -513,7 +633,116 @@ def _safe_xml_root(xml_bytes: bytes) -> ET.Element:
     return ET.fromstring(xml_bytes)
 
 
-def _decode_xlsx_bytes(raw: bytes) -> str:
+_OOXML_DATE_NUMFMTS = frozenset({14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 57, 58})
+_OOXML_TIME_NUMFMTS = frozenset({18, 19, 20, 21, 32, 33, 34, 35, 45, 46, 47, 55, 56})
+_OOXML_DATETIME_NUMFMTS = frozenset({22})
+
+
+def _classify_ooxml_format_code(fmt_code: str) -> tuple[str | None, int]:
+    """识别 OOXML 自定义格式：返回 ('date'|'time'|'datetime'|'zeropad'|None, 零填充宽度)。"""
+    if not fmt_code:
+        return None, 0
+    primary = fmt_code.split(";", 1)[0]
+    cleaned = re.sub(r'"[^"]*"', "", primary)
+    cleaned = re.sub(r"\\.", "", cleaned)
+    cleaned = re.sub(r"_.", "", cleaned)
+    has_elapsed_time = bool(re.search(r"\[[hmsHMS]+\]", cleaned))
+    cleaned = re.sub(r"\[[^\]]*\]", "", cleaned).strip()
+    if re.fullmatch(r"0{2,12}", cleaned):
+        return "zeropad", len(cleaned)
+    low = cleaned.lower()
+    if not low or "general" in low or any(ch in low for ch in ("#", "?", "@")):
+        return None, 0
+    # 若含有 0 且并非分秒小数（如 .000），则为普通数值格式
+    low_no_subsec = re.sub(r"s\.0+", "s", low)
+    if "0" in low_no_subsec:
+        return None, 0
+    has_date = any(tok in low for tok in ("y", "d", "年", "日")) or bool(re.search(r"(?:y[^h]*m|m[^s]*d|月)", low))
+    has_time = has_elapsed_time or any(tok in low for tok in ("h", "s", "am/pm", "a/p", "时", "秒"))
+    if has_date and has_time:
+        return "datetime", 0
+    if has_date:
+        return "date", 0
+    if has_time:
+        return "time", 0
+    return None, 0
+
+
+def _parse_xlsx_styles(zf: zipfile.ZipFile, names: set[str]) -> list[tuple[str | None, int]]:
+    """解析 xl/styles.xml 中每个 cellXfs 样式索引对应的日期/时间/前导零格式类型。"""
+    if "xl/styles.xml" not in names:
+        return []
+    root = _safe_xml_root(zf.read("xl/styles.xml"))
+    custom_fmts: dict[int, str] = {}
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "numFmt":
+            raw_id = el.attrib.get("numFmtId", "")
+            if raw_id.isdigit():
+                custom_fmts[int(raw_id)] = el.attrib.get("formatCode", "")
+    xfs_styles: list[tuple[str | None, int]] = []
+    for parent in root.iter():
+        if parent.tag.rsplit("}", 1)[-1] == "cellXfs":
+            for xf in parent:
+                if xf.tag.rsplit("}", 1)[-1] != "xf":
+                    continue
+                raw_id = xf.attrib.get("numFmtId", "0")
+                fmt_id = int(raw_id) if raw_id.isdigit() else 0
+                apply_raw = xf.attrib.get("applyNumberFormat")
+                if apply_raw in ("0", "false"):
+                    xfs_styles.append((None, 0))
+                    continue
+                if fmt_id in _OOXML_DATE_NUMFMTS:
+                    xfs_styles.append(("date", 0))
+                elif fmt_id in _OOXML_TIME_NUMFMTS:
+                    xfs_styles.append(("time", 0))
+                elif fmt_id in _OOXML_DATETIME_NUMFMTS:
+                    xfs_styles.append(("datetime", 0))
+                elif fmt_id in custom_fmts:
+                    xfs_styles.append(_classify_ooxml_format_code(custom_fmts[fmt_id]))
+                else:
+                    xfs_styles.append((None, 0))
+            break
+    return xfs_styles
+
+
+def _excel_serial_to_iso(raw_v: str, kind: str, *, is_1904: bool, sheet_label: str, cell_ref: str) -> str:
+    try:
+        serial = Decimal(raw_v.strip())
+    except Exception:
+        raise ValueError(f"工作表「{sheet_label}」单元格 {cell_ref} 日期或时间数值无效") from None
+    if not serial.is_finite() or serial < 0 or serial > Decimal("2958465"):
+        raise ValueError(f"工作表「{sheet_label}」单元格 {cell_ref} 日期序号超出合法范围")
+    days_int = int(serial)
+    frac = serial - Decimal(days_int)
+    total_sec = int((frac * Decimal(86400)).to_integral_value(rounding=ROUND_HALF_UP))
+    if total_sec >= 86400:
+        days_int += 1
+        total_sec -= 86400
+    hh, rem = divmod(total_sec, 3600)
+    mm, ss = divmod(rem, 60)
+    if kind == "time" or (days_int == 0 and kind != "date"):
+        return f"{hh:02d}:{mm:02d}:{ss:02d}"
+    if is_1904:
+        base_d = date(1904, 1, 1) + timedelta(days=days_int)
+    else:
+        if days_int == 0 or days_int == 60:
+            raise ValueError(f"工作表「{sheet_label}」单元格 {cell_ref} 含无效的 1900 闰年日期序号 {days_int}")
+        if days_int < 60:
+            base_d = date(1899, 12, 31) + timedelta(days=days_int)
+        else:
+            base_d = date(1899, 12, 30) + timedelta(days=days_int)
+    if kind == "datetime" or total_sec > 0:
+        return f"{base_d.isoformat()} {hh:02d}:{mm:02d}:{ss:02d}"
+    return base_d.isoformat()
+
+
+def _decode_xlsx_workbook(
+    raw: bytes,
+    *,
+    sheet_name: str | None = None,
+    allow_multi_default: bool = False,
+) -> tuple[str, list[dict], str | None]:
     if len(raw) > 262_144:
         raise ValueError("表格文件超过 256 KB 上限，请按月拆分后导入")
     try:
@@ -533,51 +762,161 @@ def _decode_xlsx_bytes(raw: bytes) -> str:
                             if node.tag.endswith("}t") or node.tag == "t"
                         ]
                         shared.append("".join(parts))
-            sheets = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
-            if not sheets:
+
+            xfs_styles = _parse_xlsx_styles(zf, names)
+            is_1904 = False
+            sheet_entries: list[tuple[str, str, bool]] = []
+            if "xl/workbook.xml" in names:
+                wb_root = _safe_xml_root(zf.read("xl/workbook.xml"))
+                rels_map: dict[str, str] = {}
+                if "xl/_rels/workbook.xml.rels" in names:
+                    rel_root = _safe_xml_root(zf.read("xl/_rels/workbook.xml.rels"))
+                    for rel_el in rel_root.iter():
+                        if rel_el.tag.rsplit("}", 1)[-1] == "Relationship":
+                            rid = rel_el.attrib.get("Id", "")
+                            tgt = rel_el.attrib.get("Target", "").lstrip("/")
+                            if tgt and not tgt.startswith("xl/"):
+                                tgt = "xl/" + tgt
+                            if rid and tgt:
+                                rels_map[rid] = tgt
+                for el in wb_root.iter():
+                    tname = el.tag.rsplit("}", 1)[-1]
+                    if tname == "workbookPr":
+                        if el.attrib.get("date1904", "").lower() in ("1", "true"):
+                            is_1904 = True
+                    elif tname == "sheet":
+                        s_title = (el.attrib.get("name") or "").strip() or f"Sheet{len(sheet_entries) + 1}"
+                        state = (el.attrib.get("state") or "visible").strip()
+                        is_hidden = state in ("hidden", "veryHidden")
+                        rid = ""
+                        for ak, av in el.attrib.items():
+                            if ak == "r:id" or ak.endswith("}id"):
+                                rid = av
+                                break
+                        zpath = rels_map.get(rid, f"xl/worksheets/sheet{len(sheet_entries) + 1}.xml")
+                        if zpath in names:
+                            sheet_entries.append((s_title, zpath, is_hidden))
+
+            if not sheet_entries:
+                xml_sheets = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                if "xl/worksheets/sheet1.xml" in xml_sheets:
+                    xml_sheets = ["xl/worksheets/sheet1.xml", *[x for x in xml_sheets if x != "xl/worksheets/sheet1.xml"]]
+                sheet_entries = [(f"Sheet{idx + 1}", zp, False) for idx, zp in enumerate(xml_sheets)]
+
+            if not sheet_entries:
                 raise ValueError("xlsx 文件未找到工作表")
-            wroot = _safe_xml_root(zf.read("xl/worksheets/sheet1.xml" if "xl/worksheets/sheet1.xml" in names else sheets[0]))
-            out_lines: list[str] = []
-            for r_el in wroot.iter():
-                if not (r_el.tag.endswith("}row") or r_el.tag == "row"):
-                    continue
-                cells: dict[int, str] = {}
-                next_col = 0
-                for c_el in r_el:
-                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+
+            def _extract_sheet_lines(s_title: str, zpath: str) -> list[str]:
+                wroot = _safe_xml_root(zf.read(zpath))
+                out_lines: list[str] = []
+                for r_el in wroot.iter():
+                    if not (r_el.tag.endswith("}row") or r_el.tag == "row"):
                         continue
-                    ref = c_el.attrib.get("r", "")
-                    col_idx = _col_ref_to_idx(ref) if ref else next_col
-                    next_col = col_idx + 1
-                    ctype = c_el.attrib.get("t", "")
-                    val_str = ""
-                    if ctype == "inlineStr":
-                        parts = [
-                            (n.text or "")
-                            for n in c_el.iter()
-                            if n.tag.endswith("}t") or n.tag == "t"
-                        ]
-                        val_str = "".join(parts)
-                    else:
-                        v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
-                        raw_v = (v_el.text or "") if v_el is not None else ""
-                        if ctype == "s" and raw_v.isdigit():
-                            s_idx = int(raw_v)
-                            val_str = shared[s_idx] if 0 <= s_idx < len(shared) else ""
+                    cells: dict[int, str] = {}
+                    next_col = 0
+                    for c_el in r_el:
+                        if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                            continue
+                        ref = c_el.attrib.get("r", "")
+                        col_idx = _col_ref_to_idx(ref) if ref else next_col
+                        next_col = col_idx + 1
+                        ctype = c_el.attrib.get("t", "")
+                        s_attr = c_el.attrib.get("s", "")
+                        style_kind, pad_w = (
+                            xfs_styles[int(s_attr)]
+                            if (s_attr.isdigit() and 0 <= int(s_attr) < len(xfs_styles))
+                            else (None, 0)
+                        )
+                        val_str = ""
+                        if ctype == "inlineStr":
+                            parts = [
+                                (n.text or "")
+                                for n in c_el.iter()
+                                if n.tag.endswith("}t") or n.tag == "t"
+                            ]
+                            val_str = "".join(parts)
                         else:
-                            val_str = raw_v
-                    cells[col_idx] = re.sub(r"[\r\n\t]+", " ", val_str).strip()
-                if cells:
-                    max_c = max(cells)
-                    row_vals = [cells.get(i, "") for i in range(max_c + 1)]
-                    if any(row_vals):
-                        out_lines.append("\t".join(row_vals))
-            return "\n".join(out_lines)
+                            v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                            raw_v = (v_el.text or "") if v_el is not None else ""
+                            if ctype == "s" and raw_v.isdigit():
+                                s_idx = int(raw_v)
+                                val_str = shared[s_idx] if 0 <= s_idx < len(shared) else ""
+                            elif ctype == "e":
+                                raise ValueError(f"工作表「{s_title}」单元格 {ref or f'列{col_idx + 1}'} 包含公式错误值 {raw_v}")
+                            elif ctype in ("", "n") and raw_v.strip():
+                                if style_kind in ("date", "time", "datetime"):
+                                    val_str = _excel_serial_to_iso(
+                                        raw_v,
+                                        style_kind,
+                                        is_1904=is_1904,
+                                        sheet_label=s_title,
+                                        cell_ref=ref or f"列{col_idx + 1}",
+                                    )
+                                elif style_kind == "zeropad" and re.fullmatch(r"\d+(?:\.0+)?", raw_v.strip()):
+                                    val_str = raw_v.strip().split(".", 1)[0].zfill(pad_w)
+                                else:
+                                    val_str = raw_v
+                            else:
+                                val_str = raw_v
+                        cells[col_idx] = re.sub(r"[\r\n\t]+", " ", val_str).strip()
+                    if cells:
+                        max_c = max(cells)
+                        row_vals = [cells.get(i, "") for i in range(max_c + 1)]
+                        if any(row_vals):
+                            out_lines.append("\t".join(row_vals))
+                return out_lines
+
+            decoded_by_name: dict[str, list[str]] = {}
+            sheet_meta: list[dict] = []
+            for idx_s, (s_title, zpath, is_hidden) in enumerate(sheet_entries):
+                s_lines = _extract_sheet_lines(s_title, zpath)
+                decoded_by_name[s_title] = s_lines
+                if s_lines:
+                    sheet_meta.append(
+                        {
+                            "name": s_title,
+                            "index": idx_s,
+                            "hidden": is_hidden,
+                            "row_count": len(s_lines),
+                        }
+                    )
+
+            req_sheet = (sheet_name or "").strip() or None
+            if req_sheet is not None:
+                if req_sheet not in decoded_by_name:
+                    avail = "、".join(s["name"] for s in sheet_meta) or "无非空工作表"
+                    raise ValueError(f"未找到工作表「{req_sheet}」（可选：{avail}）")
+                return "\n".join(decoded_by_name[req_sheet]), sheet_meta, req_sheet
+
+            if len(sheet_meta) > 1 and not allow_multi_default:
+                desc = "、".join(
+                    f"{s['name']}（{'隐藏，' if s['hidden'] else ''}{s['row_count']}行）"
+                    for s in sheet_meta
+                )
+                raise ValueError(
+                    f"检测到多张非空工作表：{desc}。为避免漏记分表成交或重复计入汇总与明细，请选择要导入的工作表或拆分后分别导入"
+                )
+            chosen_name = (
+                next((s["name"] for s in sheet_meta if not s["hidden"]), sheet_meta[0]["name"])
+                if sheet_meta
+                else sheet_entries[0][0]
+            )
+            return "\n".join(decoded_by_name.get(chosen_name, [])), sheet_meta, chosen_name
     except (zipfile.BadZipFile, ET.ParseError) as exc:
         raise ValueError("xlsx 表格文件损坏或格式无效") from exc
 
 
-def _decode_xls_bytes(raw: bytes) -> str:
+def _decode_xlsx_bytes(raw: bytes, *, sheet_name: str | None = None) -> str:
+    text, _, _ = _decode_xlsx_workbook(raw, sheet_name=sheet_name, allow_multi_default=sheet_name is None)
+    return text
+
+
+def _decode_xls_workbook(
+    raw: bytes,
+    *,
+    sheet_name: str | None = None,
+    allow_multi_default: bool = False,
+) -> tuple[str, list[dict], str | None]:
     if len(raw) > 262_144:
         raise ValueError("表格文件超过 256 KB 上限，请按月拆分后导入")
     import xlrd
@@ -586,36 +925,80 @@ def _decode_xls_bytes(raw: bytes) -> str:
         book = xlrd.open_workbook(file_contents=raw)
         if book.nsheets < 1:
             raise ValueError("xls 文件未找到工作表")
-        sheet = book.sheet_by_index(0)
-        out_lines: list[str] = []
-        for r_idx in range(sheet.nrows):
-            row_vals: list[str] = []
-            for c_idx in range(sheet.ncols):
-                cell = sheet.cell(r_idx, c_idx)
-                val = cell.value
-                if cell.ctype == xlrd.XL_CELL_EMPTY or val is None:
-                    row_vals.append("")
-                elif cell.ctype == xlrd.XL_CELL_DATE:
-                    y, m, d, hh, mm, ss = xlrd.xldate_as_tuple(float(val), book.datemode)
-                    if y == 0:
-                        row_vals.append(f"{hh:02d}:{mm:02d}:{ss:02d}")
-                    elif hh == 0 and mm == 0 and ss == 0:
-                        row_vals.append(f"{y:04d}-{m:02d}-{d:02d}")
+        vis_list = getattr(book, "sheet_visibility", None) or [0] * book.nsheets
+        decoded_by_name: dict[str, list[str]] = {}
+        sheet_meta: list[dict] = []
+        for s_idx in range(book.nsheets):
+            sheet = book.sheet_by_index(s_idx)
+            s_title = (sheet.name or "").strip() or f"Sheet{s_idx + 1}"
+            is_hidden = bool(s_idx < len(vis_list) and vis_list[s_idx] != 0)
+            out_lines: list[str] = []
+            for r_idx in range(sheet.nrows):
+                row_vals: list[str] = []
+                for c_idx in range(sheet.ncols):
+                    cell = sheet.cell(r_idx, c_idx)
+                    val = cell.value
+                    if cell.ctype == xlrd.XL_CELL_EMPTY or val is None:
+                        row_vals.append("")
+                    elif cell.ctype == xlrd.XL_CELL_DATE:
+                        y, m, d, hh, mm, ss = xlrd.xldate_as_tuple(float(val), book.datemode)
+                        if y == 0:
+                            row_vals.append(f"{hh:02d}:{mm:02d}:{ss:02d}")
+                        elif hh == 0 and mm == 0 and ss == 0:
+                            row_vals.append(f"{y:04d}-{m:02d}-{d:02d}")
+                        else:
+                            row_vals.append(f"{y:04d}-{m:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}")
+                    elif cell.ctype == xlrd.XL_CELL_NUMBER:
+                        fval = float(val)
+                        if fval.is_integer():
+                            row_vals.append(str(int(fval)))
+                        else:
+                            row_vals.append(format(Decimal(str(val)), "f"))
+                    elif cell.ctype == xlrd.XL_CELL_ERROR:
+                        raise ValueError(f"工作表「{s_title}」第 {r_idx + 1} 行第 {c_idx + 1} 列包含公式错误")
                     else:
-                        row_vals.append(f"{y:04d}-{m:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}")
-                elif cell.ctype == xlrd.XL_CELL_NUMBER:
-                    fval = float(val)
-                    if fval.is_integer():
-                        row_vals.append(str(int(fval)))
-                    else:
-                        row_vals.append(format(Decimal(str(val)), "f"))
-                else:
-                    row_vals.append(re.sub(r"[\r\n\t]+", " ", str(val)).strip())
-            if any(row_vals):
-                out_lines.append("\t".join(row_vals))
-        return "\n".join(out_lines)
+                        row_vals.append(re.sub(r"[\r\n\t]+", " ", str(val)).strip())
+                if any(row_vals):
+                    out_lines.append("\t".join(row_vals))
+            decoded_by_name[s_title] = out_lines
+            if out_lines:
+                sheet_meta.append(
+                    {
+                        "name": s_title,
+                        "index": s_idx,
+                        "hidden": is_hidden,
+                        "row_count": len(out_lines),
+                    }
+                )
+
+        req_sheet = (sheet_name or "").strip() or None
+        if req_sheet is not None:
+            if req_sheet not in decoded_by_name:
+                avail = "、".join(s["name"] for s in sheet_meta) or "无非空工作表"
+                raise ValueError(f"未找到工作表「{req_sheet}」（可选：{avail}）")
+            return "\n".join(decoded_by_name[req_sheet]), sheet_meta, req_sheet
+
+        if len(sheet_meta) > 1 and not allow_multi_default:
+            desc = "、".join(
+                f"{s['name']}（{'隐藏，' if s['hidden'] else ''}{s['row_count']}行）"
+                for s in sheet_meta
+            )
+            raise ValueError(
+                f"检测到多张非空工作表：{desc}。为避免漏记分表成交或重复计入汇总与明细，请选择要导入的工作表或拆分后分别导入"
+            )
+        chosen_name = (
+            next((s["name"] for s in sheet_meta if not s["hidden"]), sheet_meta[0]["name"])
+            if sheet_meta
+            else (book.sheet_by_index(0).name or "Sheet1")
+        )
+        return "\n".join(decoded_by_name.get(chosen_name, [])), sheet_meta, chosen_name
     except xlrd.biffh.XLRDError as exc:
         raise ValueError("xls 表格文件解析失败，请另存为 CSV 或 TSV") from exc
+
+
+def _decode_xls_bytes(raw: bytes, *, sheet_name: str | None = None) -> str:
+    text, _, _ = _decode_xls_workbook(raw, sheet_name=sheet_name, allow_multi_default=sheet_name is None)
+    return text
 
 
 def _maybe_extract_html_table(text: str) -> str:
@@ -626,6 +1009,29 @@ def _maybe_extract_html_table(text: str) -> str:
         if parser.rows:
             return "\n".join("\t".join(r) for r in parser.rows)
     return text
+
+
+def _decode_with_sheets(
+    raw_text: str | bytes,
+    *,
+    sheet_name: str | None = None,
+) -> tuple[str, list[dict], str | None]:
+    if isinstance(raw_text, str):
+        return _maybe_extract_html_table(raw_text.removeprefix("﻿")), [], None
+    if not isinstance(raw_text, bytes):
+        raise ValueError("请提供 CSV、TSV 或 Excel 交割单文件")
+    if raw_text[:4] == b"PK\x03\x04":
+        return _decode_xlsx_workbook(raw_text, sheet_name=sheet_name, allow_multi_default=False)
+    if raw_text[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return _decode_xls_workbook(raw_text, sheet_name=sheet_name, allow_multi_default=False)
+    try:
+        decoded = raw_text.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            decoded = raw_text.decode("gb18030")
+        except UnicodeDecodeError:
+            raise ValueError("仅支持 UTF-8、GB18030 或标准 .xls/.xlsx 表格") from None
+    return _maybe_extract_html_table(decoded), [], None
 
 
 def _decode(raw_text: str | bytes) -> str:
@@ -722,6 +1128,7 @@ def _read_rows(text: str, mapping: dict, errors: list, ignored: list | None = No
     reader = csv.reader(tail_lines, delimiter=chosen_delim, strict=True)
     line_offset = header_line_idx + 1
 
+    mapped_field_set = set(mapping.values())
     rows, groups, totals = [], {}, {}
     try:
         for values in reader:
@@ -749,7 +1156,12 @@ def _read_rows(text: str, mapping: dict, errors: list, ignored: list | None = No
                     ignored.append(dict(line=line, reason=f"已自动跳过非股票流水（{raw_dir}）"))
                 continue
             try:
-                row = _parse_row(fields, line, allow_rounded_avg=allow_rounded_avg)
+                row = _parse_row(
+                    fields,
+                    line,
+                    allow_rounded_avg=allow_rounded_avg,
+                    mapped_fields=mapped_field_set,
+                )
                 key = (row["business_at"][:10], row["code"], row["order_ref"])
                 if row["kind"] == "total":
                     if key in totals:
@@ -775,15 +1187,43 @@ def _read_rows(text: str, mapping: dict, errors: list, ignored: list | None = No
     return rows
 
 
-def parse(raw_text: str | bytes, *, allow_rounded_avg: bool = False) -> dict:
+def parse(
+    raw_text: str | bytes,
+    *,
+    allow_rounded_avg: bool = False,
+    sheet_name: str | None = None,
+) -> dict:
     """输出可预览的合法行；errors 非空时调用方必须拒绝整批记账。"""
     rows, errors, mapping, ignored = [], [], {}, []
+    sheets_meta: list[dict] = []
+    selected_sheet: str | None = None
     try:
-        rows = _read_rows(_decode(raw_text), mapping, errors, ignored, allow_rounded_avg=allow_rounded_avg)
+        if isinstance(raw_text, bytes) and raw_text[:4] == b"PK\x03\x04":
+            try:
+                _, sheets_meta, _ = _decode_xlsx_workbook(raw_text, allow_multi_default=True)
+            except ValueError:
+                sheets_meta = []
+        elif isinstance(raw_text, bytes) and raw_text[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+            try:
+                _, sheets_meta, _ = _decode_xls_workbook(raw_text, allow_multi_default=True)
+            except ValueError:
+                sheets_meta = []
+        decoded_txt, sheets_from_dec, selected_sheet = _decode_with_sheets(raw_text, sheet_name=sheet_name)
+        if sheets_from_dec:
+            sheets_meta = sheets_from_dec
+        rows = _read_rows(decoded_txt, mapping, errors, ignored, allow_rounded_avg=allow_rounded_avg)
     except csv.Error:
         errors.append(dict(line=1, reason="请检查表头格式"))
     except ValueError as exc:
-        errors.append(dict(line=1, reason=str(exc)))
+        reason = str(exc)
+        if selected_sheet:
+            reason = f"工作表「{selected_sheet}」：{reason}"
+        errors.append(dict(line=1, reason=reason))
+    if selected_sheet and errors:
+        for err in errors:
+            msg = str(err.get("reason") or "")
+            if not msg.startswith(f"工作表「{selected_sheet}」") and not msg.startswith("检测到多张非空工作表"):
+                err["reason"] = f"工作表「{selected_sheet}」：{msg}"
     for row in rows:
         row["fingerprint"] = _fingerprint(row)
     # 保留无编号同秒成交的重数。文件顺序、编码和额外身份列不属于交易事实。
@@ -791,4 +1231,8 @@ def parse(raw_text: str | bytes, *, allow_rounded_avg: bool = False) -> dict:
     out = dict(rows=rows, errors=errors, mapping=mapping, version=VERSION, digest=digest)
     if ignored:
         out["ignored"] = ignored
+    if sheets_meta:
+        out["sheets"] = sheets_meta
+    if selected_sheet:
+        out["selected_sheet"] = selected_sheet
     return out

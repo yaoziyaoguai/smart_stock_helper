@@ -685,7 +685,52 @@ function syncGlobalPriceAlertsBadge(alerts) {
 }
 
 const bootCacheKey = mode => `bootstrap:${mode}`;
-const stockCacheKey = (code, period, mode) => `stock:${code}:${period}:${mode}`;
+function normalizeWatchRefPool(pool) {
+  const p = String(pool || '').trim().toLowerCase();
+  return (p === 'csi800' || p === 'zz500') ? p : '';
+}
+function resolveWatchRefPool(params, targetCode) {
+  const explicit = normalizeWatchRefPool(params && typeof params.get === 'function' ? (params.get('pool') || '') : '');
+  if (explicit) return explicit;
+  if (screenerReturn && normalizeCodeClient(screenerReturn.code || '') === normalizeCodeClient(targetCode || '')) {
+    return normalizeWatchRefPool(screenerReturn.pool || '');
+  }
+  return '';
+}
+const stockCacheKey = (code, period, mode, pool = '') => {
+  const refPool = normalizeWatchRefPool(pool);
+  return refPool ? `stock:${code}:${period}:${mode}:${refPool}` : `stock:${code}:${period}:${mode}`;
+};
+
+function formatAlphaTipText(item) {
+  if (!item || (!item.alpha_grade && item.alpha_percentile == null)) return '';
+  const poolLbl = item.alpha_pool_label ? `${item.alpha_pool_label}全池` : '全池';
+  const hasSec = item.sector_ranked === true && item.sector_percentile !== null && item.sector_percentile !== undefined && Number.isFinite(Number(item.sector_percentile));
+  const peerNote = hasSec
+    ? `所属行业有效同行 ${item.sector_peer_count || '≥3'} 只，并列展示同业前百分比`
+    : '所属行业有效同行不足 3 只或缺少行业分类，不冒充同业排名';
+  return `截面阿尔法分级（按${poolLbl}综合盈利质量、估值、拥挤度与隔夜动量分位）：Alpha A=全池前20%，B=前45%，C=前75%，D=后25%（ST股固定D）；${peerNote}。`;
+}
+
+function formatAlphaRankTail(item, {includeTipButton = true} = {}) {
+  if (!item) return '';
+  const poolLbl = item.alpha_pool_label ? `${item.alpha_pool_label}全池` : '全池';
+  const hasPoolPct = item.alpha_percentile !== null && item.alpha_percentile !== undefined && Number.isFinite(Number(item.alpha_percentile));
+  const poolTop = hasPoolPct ? Math.max(1, Math.round(100 - Number(item.alpha_percentile))) : null;
+  const hasSec = item.sector_ranked === true && item.sector_percentile !== null && item.sector_percentile !== undefined && Number.isFinite(Number(item.sector_percentile));
+  const secTop = hasSec ? Math.max(1, Math.round(100 - Number(item.sector_percentile))) : null;
+  const parts = [];
+  if (item.is_st) {
+    parts.push('ST风险降级');
+  } else {
+    if (poolTop !== null) parts.push(`${poolLbl}前 ${poolTop}%`);
+    if (secTop !== null) parts.push(`同业前 ${secTop}%`);
+  }
+  const tail = parts.length ? ` · ${escapeHtml(parts.join(' · '))}` : '';
+  if (!includeTipButton) return tail;
+  const tip = escapeHtml(formatAlphaTipText(item));
+  return `${tail}<button type="button" class="alpha-tip-btn" data-alpha-tip="${tip}" title="${tip}" aria-label="查看Alpha分级说明" style="background:none;border:0;padding:0 0 0 4px;margin:0;color:inherit;font:inherit;cursor:pointer;opacity:.82">ⓘ</button>`;
+}
 function screenerFiltersSig(f) {
   const obj = f || {};
   return [
@@ -1016,27 +1061,34 @@ function storeBootstrapPayload(boot, requestedCode, period, mode, ts, requestSeq
   return bootCore;
 }
 
-function storeStockPayload(stockWs, requestedCode, period, mode, ts = Date.now()) {
+function storeStockPayload(stockWs, requestedCode, period, mode, ts = Date.now(), pool = '') {
   const canonCode = stockWs.detail.code;
   if (stockWs.unavailable) {
-    swrCache.delete(stockCacheKey(canonCode, period, mode));
+    swrCache.delete(stockCacheKey(canonCode, period, mode, pool));
     return;
   }
-  writeCache(stockCacheKey(canonCode, period, mode), stockWs, ts);
+  writeCache(stockCacheKey(canonCode, period, mode, pool), stockWs, ts);
   if (requestedCode && requestedCode !== canonCode) {
-    writeCache(stockCacheKey(requestedCode, period, mode), stockWs, ts);
+    writeCache(stockCacheKey(requestedCode, period, mode, pool), stockWs, ts);
   }
 }
 
-function fetchStockWorkspaceDirect(code, period, mode) {
+function fetchStockWorkspaceDirect(code, period, mode, pool = '') {
   const normCode = normalizeCodeClient(code);
-  const key = stockCacheKey(normCode, period, mode);
-  const url = '/api/v2/stock?' + new URLSearchParams({code: normCode, period, mode});
-  return fetchCached(key, url, (ws, ts) => storeStockPayload(ws, normCode, period, mode, ts));
+  const refPool = normalizeWatchRefPool(pool);
+  const key = stockCacheKey(normCode, period, mode, refPool);
+  const q = new URLSearchParams({code: normCode, period, mode});
+  if (refPool) q.set('pool', refPool);
+  const url = '/api/v2/stock?' + q;
+  return fetchCached(key, url, (ws, ts) => storeStockPayload(ws, normCode, period, mode, ts, refPool));
 }
 
-function fetchStockWorkspace(code, period, mode) {
+function fetchStockWorkspace(code, period, mode, pool = '') {
   const normCode = normalizeCodeClient(code);
+  const refPool = normalizeWatchRefPool(pool);
+  if (refPool) {
+    return fetchStockWorkspaceDirect(normCode, period, mode, refPool);
+  }
   const key = stockCacheKey(normCode, period, mode);
   const existingStock = inflightGets.get(key);
   if (existingStock) return existingStock;
@@ -1982,7 +2034,7 @@ function openPkCompareModal() {
   const rowBuilder = (label, renderCell) => `<tr><td style="font-weight:700;color:var(--text-sub);white-space:nowrap">${label}</td>${list.map(renderCell).join('')}</tr>`;
 
   body.innerHTML = `
-    <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px">同组占优指标会高亮对比 · 综合总分 = 65% 四维（趋势/量价/动量/基本面）加权 + 35% 同业阿尔法排名${mixedScoreBasis ? '；<span style="color:var(--watch-c);font-weight:650">提示：评分依据不同，请先看各分项，总分不排高低</span>' : ''}</div>
+    <div style="font-size:12px;color:var(--text-sub);margin-bottom:8px">同组占优指标会高亮对比 · 综合总分 = 四维（趋势/量价/动量/基本面）基础分与截面阿尔法分（Alpha A=全池前20%，B=前45%，C=前75%，D=后25%）融合${mixedScoreBasis ? '；<span style="color:var(--watch-c);font-weight:650">提示：评分依据不同，请先看各分项，总分不排高低</span>' : ''}</div>
     ${list.length > 2 ? '<div class="pk-scroll-hint" aria-hidden="true">← 左右滑动查看全部对比标的 →</div>' : ''}
     <div class="v2-table-wrap">
       <table class="v2-table pk-table" data-pk-cols="${list.length}">
@@ -1993,11 +2045,10 @@ function openPkCompareModal() {
             const d = r.dimensions || {};
             return `<td style="font-size:12px">趋势 <b>${d.trend ?? '—'}</b> · 量价 <b>${d.volume ?? '—'}</b><br>动量 <b>${d.momentum ?? '—'}</b> · 基本面 <b>${d.fundamental ?? '—'}</b></td>`;
           })}
-          ${rowBuilder('同业阿尔法排名', r => {
+          ${rowBuilder('截面阿尔法分级', r => {
             if (!r.alpha_grade) return '<td style="font-size:12px;color:var(--text-sub)">—</td>';
-            const topPct = r.sector_percentile != null ? `同业前 ${Math.max(1, Math.round(100 - Number(r.sector_percentile)))}%` : '';
             const aScore = r.alpha_score != null ? `（${fmtNum(r.alpha_score, 1)}分）` : '';
-            return `<td style="font-size:12px"><span class="alpha-pill alpha-${escapeHtml(String(r.alpha_grade).toLowerCase())}">Alpha ${escapeHtml(r.alpha_grade)}${topPct ? ' · ' + topPct : ''}</span>${escapeHtml(aScore)}</td>`;
+            return `<td style="font-size:12px"><span class="alpha-pill alpha-${escapeHtml(String(r.alpha_grade).toLowerCase())}">Alpha ${escapeHtml(r.alpha_grade)}${formatAlphaRankTail(r)}</span>${escapeHtml(aScore)}</td>`;
           })}
           ${rowBuilder('现价 / 今日涨跌', r => `<td><b class="${signClass(r.pct_change)}">${fmtNum(r.price, priceDigitsForCode(r.code))}</b> <span class="${signClass(r.pct_change)}">(${fmtPct(r.pct_change)})</span></td>`)}
           ${rowBuilder('5日 / 60日动量', r => `<td><span class="${signClass(r.chg_5d)}">${fmtPct(r.chg_5d, 1)}</span>${tagBest(maxChg5 !== null && Number(r.chg_5d) === maxChg5, '短强')} / <span class="${signClass(r.chg_60d)}">${fmtPct(r.chg_60d, 1)}</span>${tagBest(maxChg60 !== null && Number(r.chg_60d) === maxChg60, '中强')}</td>`)}
@@ -2403,6 +2454,15 @@ function initHoverPrefetch() {
     else clearHover();
   }, {passive: true});
   document.addEventListener('click', clearHover, {passive: true});
+  document.addEventListener('click', ev => {
+    const tipBtn = ev.target && typeof ev.target.closest === 'function'
+      ? (ev.target.closest('[data-alpha-tip]') || ev.target.closest('.alpha-pill')?.querySelector?.('[data-alpha-tip]'))
+      : null;
+    if (tipBtn && tipBtn.dataset && tipBtn.dataset.alphaTip) {
+      ev.preventDefault();
+      showToast(tipBtn.dataset.alphaTip);
+    }
+  });
   window.addEventListener('hashchange', clearHover);
 }
 
@@ -3773,9 +3833,10 @@ async function loadWatchData(params) {
   const targetCode = paramCode
     || currentCode
     || (bootHit && bootHit.data.watchlist.length ? bootHit.data.watchlist[0].code : 'sh.688256');
+  const reqPool = resolveWatchRefPool(params, targetCode);
   const reqDate = (params.get('date') || '').trim().slice(0, 10) || '';
   const archiveTask = reqDate ? fetchDeepLinkClosingArchive(reqDate, mode, targetCode) : Promise.resolve(null);
-  const stockHit = readCache(stockCacheKey(targetCode, period, mode));
+  const stockHit = readCache(stockCacheKey(targetCode, period, mode, reqPool));
   if (bootHit && stockHit) {
     const deepLinkArchive = await archiveTask;
     return {
@@ -3788,16 +3849,17 @@ async function loadWatchData(params) {
   }
   if (bootHit && !stockHit) {
     const [stockWs, deepLinkArchive] = await Promise.all([
-      fetchStockWorkspace(targetCode, period, mode),
+      fetchStockWorkspace(targetCode, period, mode, reqPool),
       archiveTask,
     ]);
     return {boot: bootHit.data, stockWs, deepLinkArchive, bootStale: !bootHit.fresh, stockStale: false};
   }
   const [{boot, stockWs}, deepLinkArchive] = await Promise.all([
-    fetchWatchNetwork(targetCode, period, mode, true, true),
+    fetchWatchNetwork(targetCode, period, mode, true, !reqPool),
     archiveTask,
   ]);
-  return {boot, stockWs, deepLinkArchive, bootStale: false, stockStale: false};
+  const finalStockWs = reqPool ? await fetchStockWorkspace(targetCode, period, mode, reqPool) : stockWs;
+  return {boot, stockWs: finalStockWs, deepLinkArchive, bootStale: false, stockStale: false};
 }
 
 function fmtUsd(val) {
@@ -4309,7 +4371,7 @@ function mountWatchDom(screen, seq, boot, initialStockWs, routeCtx = null, deepL
                 <span class="board-tag">${escapeHtml(detail.board)}</span>
                 ${detail.industry && detail.industry !== '—' ? `<span class="board-tag" title="${escapeHtml(detail.industry)}">${escapeHtml(industryShort)}</span>` : ''}
                 <span class="pill ${score.rating_tone}" title="基于近 160 日 K 线、量价与基本面综合评估">${score.total_score}分 · ${escapeHtml(score.rating_label)}</span>
-                ${score.alpha_grade ? `<span class="alpha-pill alpha-${escapeHtml(String(score.alpha_grade).toLowerCase())}">Alpha ${escapeHtml(score.alpha_grade)}${score.sector_percentile != null ? ` · 同业前 ${Math.max(1, Math.round(100 - Number(score.sector_percentile)))}%` : ''}</span>` : ''}
+                ${score.alpha_grade ? `<span class="alpha-pill alpha-${escapeHtml(String(score.alpha_grade).toLowerCase())}">Alpha ${escapeHtml(score.alpha_grade)}${formatAlphaRankTail(score)}</span>` : ''}
               </h1>
               <div class="quote-hero">
                 <strong class="quote-price ${signClass(detail.pct_change)}">${fmtNum(detail.price, pDigits)}</strong>
@@ -5701,10 +5763,10 @@ function mountScreenerDom(screen, seq, data) {
           <a href="#watch?code=${encodeURIComponent(r.code)}" style="font-weight:750;text-decoration:none;color:var(--text)">${escapeHtml(r.name)}</a>
           ${r.bar_scored
             ? '<span class="board-tag" title="已结合复权均线、MACD 与 RSI 重算">K线深评</span>'
-            : '<span class="board-tag subtle" title="盘口快评仅按实时盘口与财报初筛；点进个股页将结合 160 日 K 线精算深评，分数可能变化">盘口快评</span>'}
+            : '<span class="board-tag subtle" title="盘口快评仅按实时盘口与财报评估；点进个股页将结合 160 日 K 线重算深评，分数可能变化">盘口快评</span>'}
           ${r.setup_tag ? `<span class="gs-setup-tag" data-setup-tag="${escapeHtml(r.setup_tag)}">${escapeHtml(r.setup_tag)}</span>` : ''}
-          ${(r.alpha_grade || r.sector_percentile != null)
-            ? `<span class="alpha-pill alpha-${escapeHtml(String(r.alpha_grade || 'b').toLowerCase())}">${r.alpha_grade ? `Alpha ${escapeHtml(r.alpha_grade)}` : ''}${r.alpha_grade && r.sector_percentile != null ? ' · ' : ''}${r.sector_percentile != null ? `同业前 ${Math.max(1, Math.round(100 - Number(r.sector_percentile)))}%` : ''}</span>`
+          ${(r.alpha_grade || r.alpha_percentile != null)
+            ? `<span class="alpha-pill alpha-${escapeHtml(String(r.alpha_grade || 'b').toLowerCase())}">${r.alpha_grade ? `Alpha ${escapeHtml(r.alpha_grade)}` : ''}${formatAlphaRankTail(r)}</span>`
             : ''}
           <div style="font-size:11.5px;color:var(--text-sub)" title="${escapeHtml(r.industry)}">${escapeHtml(r.code)} · ${escapeHtml(formatIndustryDisplay(r.industry))}</div>
           ${riskBadges}
@@ -7456,12 +7518,15 @@ function renderTradeModeBarHtml(activeTab, rightHtml, activeBotCount = null) {
     ['quant','🤖 自动量化舱',activeBotCount ? `${activeBotCount} 个运行中 · 每套策略独立记账` : '回测规则，用独立模拟资金跟跑'],
     ['personal','📒 实盘交割记账','核对真实凭证，不合并模拟盈亏']
   ];
+  const tailLink = activeTab === 'personal'
+    ? '<a class="v2-btn sm" href="#periodic?source=personal">实盘周月复盘 →</a>'
+    : '<a class="v2-btn sm" href="#trade?tab=analytics">模拟盘归因</a>';
   return `<div class="book-switch">
     <div class="trade-subnav" role="group" aria-label="选择账本">
       ${books.map(([id,name,note])=>`<button type="button" aria-pressed="${id === activeTab}" data-trade-tab="${escapeHtml(id)}">
         <b>${escapeHtml(name)}</b><small>${escapeHtml(note)}</small></button>`).join('')}
     </div>
-    <div class="gs-tools">${rightHtml} <a class="v2-btn sm" href="#trade?tab=analytics">模拟盘归因</a></div>
+    <div class="gs-tools">${rightHtml} ${tailLink}</div>
   </div>`;
 }
 
@@ -8508,9 +8573,9 @@ function renderBotSignals(bot) {
     <div class="bot-signals">${bot.signals.map(s => `
       <article data-signal-id="${s.id}" data-signal-status="${escapeHtml(s.status)}">
         <span class="pill ${s.status === 'filled' ? 'bull' : s.status === 'pending' ? 'watch' : 'neutral'}">${statuses[s.status]}</span>
-        <b>${s.side === 'buy' ? '买入' : '卖出'} ${escapeHtml(s.name)} · ${escapeHtml(s.code)}</b>
+        <b>${s.side === 'buy' ? '买入' : (Number(s.weight) > 0 ? '减仓至' : '卖出')} ${escapeHtml(s.name)} · ${escapeHtml(s.code)}</b>
         <div>信号日 ${escapeHtml(s.signal_date)} → ${s.target_date === null ? '交易日待核验' : `目标日 ${escapeHtml(s.target_date)}`}</div>
-        <div>生成 ${escapeHtml(s.available_at)} · ${s.rank_num === null ? '' : `排名 ${s.rank_num} · `}权重 ${fmtNum(s.weight * 100)}%</div>
+        <div>生成 ${escapeHtml(s.available_at)} · ${s.rank_num === null ? '' : `排名 ${s.rank_num} · `}${s.side === 'sell' && Number(s.weight) > 0 ? `目标权重 ${fmtNum(s.weight * 100)}%` : `权重 ${fmtNum(s.weight * 100)}%`}</div>
         <div>${escapeHtml(s.decision)}${s.order_id === null ? '' : ` · 模拟单 #${s.order_id}`}</div>
         ${s.budget_fen === null ? '' : `<span>预算 ${fmtMoney(s.budget_fen / 100)}</span>`}
         ${s.processed_at === null ? '' : `<span> 处理 ${escapeHtml(s.processed_at)}</span>`}
@@ -12087,7 +12152,8 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
     const targetCode = paramCode
       || currentCode
       || (bootHit.data.watchlist.length ? bootHit.data.watchlist[0].code : 'sh.688256');
-    const stockHit = readCache(stockCacheKey(targetCode, periodSnap, modeSnap));
+    const reqPoolFast = resolveWatchRefPool(params, targetCode);
+    const stockHit = readCache(stockCacheKey(targetCode, periodSnap, modeSnap, reqPoolFast));
     if (!stockHit) return false;
 
     mountWatchDom(screen, seq, bootHit.data, stockHit.data, routeCtx, null);
@@ -12096,7 +12162,13 @@ function tryPaintRouteFromCache(route, params, screen, seq, routeCtx = null) {
     if (!bootHit.fresh || !stockHit.fresh) {
       const codeSnap = stockHit.data.detail.code;
       const prevSig = watchRenderSignature(bootHit.data, stockHit.data, currentUser, routeCtx, null);
-      fetchWatchNetwork(codeSnap, periodSnap, modeSnap, !bootHit.fresh, !stockHit.fresh)
+      const refreshTask = reqPoolFast
+        ? Promise.all([
+            !bootHit.fresh ? fetchWatchNetwork(codeSnap, periodSnap, modeSnap, true, false).then(r => r.boot) : Promise.resolve(bootHit.data),
+            !stockHit.fresh ? fetchStockWorkspace(codeSnap, periodSnap, modeSnap, reqPoolFast) : Promise.resolve(stockHit.data),
+          ]).then(([boot, stockWs]) => ({boot, stockWs}))
+        : fetchWatchNetwork(codeSnap, periodSnap, modeSnap, !bootHit.fresh, !stockHit.fresh);
+      refreshTask
         .then(({boot, stockWs}) => {
           if (
             canBackgroundRefreshDom(screen, seq, refreshEpoch)

@@ -3097,7 +3097,7 @@ test('Stage-3 UX 收口：#brief 就地预填计划弹窗、#watch V3 徽标与�
   assert.doesNotMatch(liveSrc, /不消耗 AI 次数/);
 });
 
-test('Round-5 UX 终审回归：零配额暴露、AI 静默降级、条件单空仓防错、归档恢复与手机布局', () => {
+test('Round-5 UX 终审回归：零配额暴露、AI 静默降级、条件单空仓防错、归档恢复与手机布局', async () => {
   const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
   const guideSrc = readFileSync(join(__dirname, 'guide.js'), 'utf8');
   const cssSrc = readFileSync(join(__dirname, 'live.css'), 'utf8');
@@ -3179,4 +3179,95 @@ test('Round-5 UX 终审回归：零配额暴露、AI 静默降级、条件单空
   assert.match(personalSrc, /id="pr-retry-rounded"/);
   assert.match(briefSrc, /alerts\.coverage_note/);
   assert.match(periodicSrc, /data-discipline-summary/);
+});
+
+test('审计 02/10/11/12 前端闭环回归：未核验禁报平安、行情异常重试、Alpha 全池分位与多表选择器', async () => {
+  const liveSrc = readFileSync(join(__dirname, 'live.js'), 'utf8');
+  const briefSrc = readFileSync(join(__dirname, 'today_brief.js'), 'utf8');
+  const personalSrc = readFileSync(join(__dirname, 'personal.js'), 'utf8');
+
+  // 7. 审计闭环回归 (02/10/11/12)：简报未核验完禁报平安+重试按钮、行情不可用不归咎筛选、Alpha 全池vs同行不冒充、多工作表选择器
+  assert.match(briefSrc, /data-brief-retry="1"/);
+  assert.doesNotMatch(briefSrc, /放宽条件查看/);
+  assert.match(briefSrc, /Alpha A=全池前20%，B=前45%，C=前75%，D=后25%/);
+  assert.match(liveSrc, /Alpha A=全池前20%，B=前45%，C=前75%，D=后25%/);
+  assert.match(personalSrc, /data-pr-sheet=/);
+
+  const degradedBriefHtml = runInNewContext(
+    briefSrc + '\n;({TodayBrief})',
+    {
+      URLSearchParams,
+      Intl,
+      navGeneration: 1,
+      redirectingToAuth: false,
+      currentMode: 'swing',
+      currentUser: {id: 19},
+      localStorage: {getItem: () => null, setItem: () => {}},
+      escapeHtml: s => String(s ?? ''),
+      api: async () => ({
+        trade_date: '2026-12-28',
+        mode_label: '短线波段(5-10日)',
+        traffic_light: {code: 'yellow', label: '震荡均衡', temperature: 50, pos_cap_pct: 50, summary: '均衡', indices: [], leading_sectors: []},
+        risk_alerts: {
+          status: 'warn',
+          pending_count: 0,
+          holding_risk_count: 0,
+          personal_holdings_total: 1,
+          personal_holdings_checked: 0,
+          personal_holdings_unchecked: 1,
+          checkup_incomplete: true,
+          coverage_scope: 'partial_books',
+          coverage_note: '实盘记账应查 1 只：实时已核验 0 只，未获取行情 1 只',
+          top_items: [],
+        },
+        opportunities: [],
+        opportunities_status: 'unavailable',
+        opportunities_note: '沪深 300 实时行情暂不可用（offline）',
+        featured_strategies: [],
+        core_satellite: [],
+      }),
+    },
+  );
+  const degScreen = {innerHTML: '', querySelector: () => null, querySelectorAll: () => []};
+  await degradedBriefHtml.TodayBrief.open(degScreen, 1);
+  assert.doesNotMatch(degScreen.innerHTML, /持仓与计划暂无警报/);
+  assert.match(degScreen.innerHTML, /部分实盘持仓尚未完成最新核验/);
+  assert.match(degScreen.innerHTML, /重试体检/);
+  assert.match(degScreen.innerHTML, /今日精选候选暂未加载成功/);
+  assert.doesNotMatch(degScreen.innerHTML, /放宽条件/);
+
+  // 同业有效样本不足 3 只（sector_ranked=false）时只展示全池前百分比，绝不冒充“同业前”
+  const sparsePeerScreen = {innerHTML: '', querySelector: () => null, querySelectorAll: () => []};
+  const sparseMod = runInNewContext(
+    briefSrc + '\n;({TodayBrief})',
+    {
+      URLSearchParams,
+      Intl,
+      navGeneration: 1,
+      redirectingToAuth: false,
+      currentMode: 'trend',
+      currentUser: {id: 20},
+      localStorage: {getItem: () => null, setItem: () => {}},
+      escapeHtml: s => String(s ?? ''),
+      api: async () => ({
+        trade_date: '2026-12-28',
+        mode_label: '中线趋势(20-60日)',
+        traffic_light: {code: 'green', label: '偏暖', temperature: 65, pos_cap_pct: 75, summary: '偏强', indices: [], leading_sectors: []},
+        risk_alerts: {status: 'clear', pending_count: 0, holding_risk_count: 0, top_items: []},
+        opportunities: [{
+          code: 'sh.602015', name: '独立样本', industry: '稀有行业',
+          price: 30, pct_change: 1.0, total_score: 82, rating_label: '强势关注', rating_tone: 'bull',
+          alpha_grade: 'A', alpha_percentile: 87.5, sector_percentile: 87.5, sector_peer_count: 1, sector_ranked: false,
+          stop_loss_price: 27.5, support_price: 29, resistance_price: 34, stop_source: 'kline_atr',
+        }],
+        opportunities_status: 'ok',
+        featured_strategies: [],
+        core_satellite: [],
+      }),
+    },
+  );
+  await sparseMod.TodayBrief.open(sparsePeerScreen, 1);
+  const visibleOppCard = sparsePeerScreen.innerHTML.replace(/\s(?:title|data-alpha-tip)="[^"]*"/g, '');
+  assert.match(visibleOppCard, /全池前 13%/);
+  assert.doesNotMatch(visibleOppCard, /同业前/);
 });

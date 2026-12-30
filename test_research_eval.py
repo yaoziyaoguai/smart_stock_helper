@@ -383,9 +383,20 @@ class ResearchEvalTests(unittest.TestCase):
         self.assertAlmostEqual(h5["mean_ic"], 1.0, places=6)
         self.assertAlmostEqual(h5["hit_rate"], 1.0, places=6)
         self.assertTrue(all(pt["n_stocks"] == 8 for pt in h5["series"]))
-        # step=5, h=20 时存在 4 倍重叠，non_overlap_periods 必须严格小于 periods
+        # step=5, h=20 时存在 4 倍重叠，non_overlap_periods 必须严格小于 periods，且同时输出 non_overlap_mean_ic
         self.assertLess(h20["non_overlap_periods"], h20["periods"])
         self.assertGreaterEqual(h20["non_overlap_periods"], 3)
+        self.assertAlmostEqual(h20["non_overlap_mean_ic"], 1.0, places=6)
+        self.assertAlmostEqual(h20["non_overlap_hit_rate"], 1.0, places=6)
+
+        # 验证重叠抽样 (step=10) 与非重叠抽样 (step=20) 在时变因子下分别如实计量 mean_ic 与 non_overlap_mean_ic
+        def alternating_factor(_p, t_idx):
+            sign = 1.0 if ((t_idx // 10) % 2 == 0) else -1.0
+            return {code: sign * float(idx + 1) for idx, code in enumerate(normal_codes)}
+
+        alt_ov = research_eval.factor_ic_decay_eval(panel, alternating_factor, horizons=(20,), step=10)["horizons"][20]
+        self.assertAlmostEqual(alt_ov["non_overlap_mean_ic"], 1.0, places=5)
+        self.assertLess(alt_ov["mean_ic"], 0.25)
 
         # 验证 end_date 截断严格无前视：篡改 end_date 之后全部价格不影响区间内 IC
         cut_idx = 50

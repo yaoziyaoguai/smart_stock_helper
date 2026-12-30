@@ -7806,6 +7806,94 @@ class GuanshiV21CapabilitiesTests(unittest.TestCase):
             self.assertEqual(fb_chart["bars"][-1]["date"], "2026-11-25")
             self.assertAlmostEqual(fb_chart["bars"][-1]["close"], 25.20, places=2)
 
+    def test_audit_02_09_11_brief_honest_checkup_opportunities_status_and_unconfirmed_calendar_eod(self):
+        """回归验证 02/09/11：
+        - 02: 实盘持仓取价失败、账本异常或仅命中无时间过期报价时，绝不显示 status=clear 或伪造当前时间 verified；
+        - 11: 选股池行情抛 MarketDataError 时返回 opportunities_status=unavailable，与正常空结果 empty 严格区分；
+        - 09: 跨年未确认交易日历 (True, False) 时不归档也不把当日记为完成，记录 scheduler_health 原因，日历确认后幂等补齐。
+        """
+        from contextlib import closing
+        import scheduler_health
+        import today_brief
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_p = Path(tmp) / "audit_02_09_11.sqlite3"
+            guanshi.initialize(db_p)
+            feed = FakeMarketFeed(datetime(2026, 12, 10, 14, 30, tzinfo=SHANGHAI), "2026-12-10")
+            with closing(guanshi.connect(db_p)) as db:
+                workbench_v2.ensure_v2_schema(db, feed=feed)
+                aid = live_http.dispatch(db, "POST", "/api/v2/personal/accounts", {}, {"alias": "实盘核验"}, user=None, feed=feed)["account"]["id"]
+                stmt = (
+                    "日期,时间,方向,证券代码,委托编号,成交编号,股数,成交价,成交额,费用合计,净发生额\n"
+                    "2026-12-08,10:00:00,买入,600519,O1,T1,100,1800.00,180000.00,45.00,-180045.00\n"
+                )
+                pv = live_http.dispatch(db, "POST", "/api/v2/personal/preview", {}, {"account_id": aid, "kind": "statement", "raw_text": stmt}, user=None, feed=feed)
+                live_http.dispatch(db, "POST", "/api/v2/personal/confirm", {}, {"account_id": aid, "kind": "statement", "raw_text": stmt, "preview_token": pv["preview_token"]}, user=None, feed=feed)
+
+                # 1) 正常新鲜报价：checked=1, quality=verified
+                ok_alerts = today_brief._build_risk_alerts(db, now_iso="2026-12-10 14:30:00", feed=feed)
+                self.assertEqual(ok_alerts["status"], "warn")
+                self.assertEqual(ok_alerts["personal_holdings_checked"], 1)
+                self.assertEqual(ok_alerts["coverage_scope"], "all_books")
+                self.assertEqual(ok_alerts["top_items"][0]["quality"], "verified")
+                self.assertEqual(ok_alerts["top_items"][0]["observed_at"], "2026-12-10 14:30")
+
+                # 2) batch_quotes 抛 MarketDataError：checked=0, unchecked=1, status=warn（绝不能报 clear！）
+                with unittest.mock.patch.object(feed, "batch_quotes", side_effect=market_feed.MarketDataError("offline")):
+                    off_alerts = today_brief._build_risk_alerts(db, now_iso="2026-12-10 14:30:00", feed=feed)
+                self.assertEqual(off_alerts["status"], "warn")
+                self.assertEqual(off_alerts["personal_holdings_checked"], 0)
+                self.assertEqual(off_alerts["personal_holdings_unchecked"], 1)
+                self.assertTrue(off_alerts["checkup_incomplete"])
+                self.assertEqual(off_alerts["coverage_scope"], "partial_books")
+                self.assertIn("offline", off_alerts["coverage_note"])
+
+                # 3) 仅命中旧日期且缺 quote_at 的 stale_quote：observed_at 显示未知时间且 quality=stale
+                with unittest.mock.patch.object(
+                    feed, "batch_quotes",
+                    return_value={"sh.600519": {"price": 1410.0, "pct_change": -7.0, "trade_date": "2026-12-04", "stale_quote": True}},
+                ):
+                    st_alerts = today_brief._build_risk_alerts(db, now_iso="2026-12-10 14:30:00", feed=feed)
+                self.assertEqual(st_alerts["status"], "warn")
+                self.assertEqual(st_alerts["personal_holdings_checked"], 0)
+                self.assertEqual(st_alerts["personal_holdings_stale"], 1)
+                self.assertEqual(st_alerts["top_items"][0]["quality"], "stale")
+                self.assertEqual(st_alerts["top_items"][0]["observed_at"], "2026-12-04 时间未知")
+
+                # 4) 11: pool_snapshot 抛 MarketDataError -> opportunities_status == 'unavailable'（而编程异常不静默吞掉）
+                with unittest.mock.patch.object(feed, "pool_snapshot", side_effect=market_feed.MarketDataError("upstream-502")):
+                    tb_unavail = today_brief.build_today_brief(db, mode="swing", capital=500_000, feed=feed)
+                self.assertEqual(tb_unavail["opportunities"], [])
+                self.assertEqual(tb_unavail["opportunities_status"], "unavailable")
+                self.assertIn("upstream-502", tb_unavail["opportunities_note"])
+
+                with unittest.mock.patch.object(feed, "pool_snapshot", return_value=[]):
+                    tb_empty = today_brief.build_today_brief(db, mode="swing", capital=500_000, feed=feed)
+                self.assertEqual(tb_empty["opportunities"], [])
+                self.assertEqual(tb_empty["opportunities_status"], "empty")
+
+            # 5) 09: 2027-01-05 未同步次年节假日日历时 _is_exchange_trading_day -> (True, False)，返回 calendar_unconfirmed=1
+            ny_feed = FakeMarketFeed(datetime(2027, 1, 5, 15, 35, tzinfo=SHANGHAI), "2027-01-05")
+            with closing(guanshi.connect(db_p)) as db:
+                self.assertEqual(workbench_v2._is_exchange_trading_day(db, "2027-01-05", feed=ny_feed), (True, False))
+            st_unconf = workbench_v2.run_scheduled_patrol_all_users(db_p, feed=ny_feed, snapshot_eod=True)
+            self.assertEqual(st_unconf["calendar_unconfirmed"], 1)
+            self.assertEqual(st_unconf["candidate_succeeded"], 0)
+            with closing(guanshi.connect(db_p)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_candidate_runs").fetchone()[0], 0)
+                h_row = scheduler_health.read(db)["jobs"]["freeze"]
+                self.assertIsNotNone(h_row)
+                self.assertIn("日历待确认", str(h_row["reason"]))
+
+            # 日历确认为开市日后同日重试：成功冻结 swing + trend 共 2 行，再次重跑严格幂等
+            with unittest.mock.patch.object(workbench_v2, "_is_exchange_trading_day", return_value=(True, True)):
+                st_conf1 = workbench_v2.run_scheduled_patrol_all_users(db_p, feed=ny_feed, snapshot_eod=True)
+                st_conf2 = workbench_v2.run_scheduled_patrol_all_users(db_p, feed=ny_feed, snapshot_eod=True)
+            self.assertEqual((st_conf1["calendar_unconfirmed"], st_conf1["candidate_succeeded"]), (0, 2))
+            self.assertEqual((st_conf2["calendar_unconfirmed"], st_conf2["candidate_succeeded"]), (0, 2))
+            with closing(guanshi.connect(db_p)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM v2_candidate_runs").fetchone()[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

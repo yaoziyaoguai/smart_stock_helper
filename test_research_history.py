@@ -2222,3 +2222,64 @@ class BaoStockGuardTests(unittest.TestCase):
                     with self.assertRaisesRegex(source.DataUnavailable, "全市场日线尚未就绪"):
                         h.extend_research(unsettled_db, MON)
                 self.assertEqual(v.basic_calls, [])
+
+    def test_enrichment_progress_never_faked_on_catchup_and_discovers_late_filings(self):
+        """08: 日线连续短追平不得虚增行业/财报 through_date；只有真实查询提交后才推进，失败时完整回滚。"""
+        with tempfile.TemporaryDirectory() as tmp_d:
+            p = Path(tmp_d) / "catchup_pit.sqlite3"
+            with closing(sqlite3.connect(p)) as con:
+                h._setup(con)
+                code = "sh.600519"
+                con.execute("INSERT INTO span VALUES('2026-10-01', '2026-10-30', '2026-10-01')")
+                con.execute("INSERT INTO build_state(id, status, revision) VALUES(1, 'ready', 'rev-0')")
+                con.execute("INSERT INTO securities(code, name, ipo_date, out_date, security_type, status) VALUES(?, '贵州茅台', '2001-08-27', '', '1', '1')", (code,))
+                for d_cal in ("2026-10-20", "2026-10-29", "2026-10-30", "2026-11-10"):
+                    con.execute("INSERT INTO calendar(date) VALUES(?)", (d_cal,))
+                for c_etf, nm_etf in h.CORE_ETF_NAMES.items():
+                    con.execute("INSERT INTO securities(code, name, ipo_date, out_date, security_type, status) VALUES(?, ?, '', '', '5', '1')", (c_etf, nm_etf))
+                    con.execute("INSERT INTO symbols(code, done) VALUES(?, 1)", (c_etf,))
+                    con.execute("INSERT INTO bars(date, code, open, high, low, close, previous_close, adjusted_close, back_adjust_factor, amount, volume, turnover, tradable, is_st) VALUES('2026-10-20', ?, 4, 4, 4, 4, 4, 4, 1, 1000, 100, 1, 1, 0)", (c_etf,))
+                con.execute("INSERT INTO symbols(code, done) VALUES(?, 1)", (code,))
+                con.execute("INSERT INTO bars(date, code, open, high, low, close, previous_close, adjusted_close, back_adjust_factor, amount, volume, turnover, tradable, is_st) VALUES('2026-10-30', ?, 1500, 1510, 1490, 1505, 1500, 1505, 1, 100000, 100, 0.5, 1, 0)", (code,))
+                for sc in ("industry", "financials", h.EASTMONEY_FINANCIAL_SCOPE):
+                    con.execute("INSERT INTO enrichment_state VALUES(?, ?, '2026-10-20', '2026-10-20T20:00:00')", (code, sc))
+                con.execute("INSERT INTO financials(code, stat_date, pub_date, roe_ytd_pct) VALUES(?, '2026-06-30', '2026-08-26', 15.2)", (code,))
+                con.execute("INSERT INTO industries VALUES(?, '2026-01-05', '白酒', '证监会', 'BaoStock')", (code,))
+                con.commit()
+
+            # 连续两次短追平：_advance_existing_enrichment_through 不得虚增 through_date
+            for old_d, new_d in (("2026-10-20", "2026-10-30"), ("2026-10-30", "2026-11-10")):
+                self.assertEqual(h._staging_enrichment_gaps(p, new_d), (1, 1, 1))
+                h._advance_existing_enrichment_through(p, old_d, new_d)
+                self.assertEqual(h._staging_enrichment_gaps(p, new_d), (1, 1, 1))
+
+            # 上游采集抛异常时：事务回滚，through_date 保持在 2026-10-20
+            with patch.object(source, "_session") as mock_sess:
+                mock_sess.return_value.__enter__.side_effect = source.DataUnavailable("timeout")
+                with self.assertRaises(source.DataUnavailable):
+                    h.enrich_research(p, etfs=False, industries=True, financials=True, financial_source="baostock")
+            self.assertEqual(h._staging_enrichment_gaps(p, "2026-10-30"), (1, 1, 1))
+
+            # 真实执行增量查询后：10-29 新披露三季报与行业变更均被发现入库，且水位推进至 2026-10-30
+            fake_q3 = [{
+                col: (
+                    code if col == "code" else
+                    "2026-09-30" if col == "stat_date" else
+                    "2026-10-29" if col == "pub_date" else
+                    22.6 if col == "roe_ytd_pct" else None
+                )
+                for col in h.FINANCIAL_COLUMNS
+            }]
+            with patch.object(source, "_session") as mock_sess, \
+                 patch.object(h, "_collect_industry_transitions", return_value=[(code, "2026-10-29", "食品饮料", "申万", "stub")]), \
+                 patch.object(source, "fetch_quarter_financials", side_effect=lambda _api, _c, y, q: list(fake_q3) if (y, q) == (2026, 3) else []):
+                mock_sess.return_value.__enter__.return_value = object()
+                mock_sess.return_value.__exit__.return_value = False
+                h.enrich_research(p, etfs=False, industries=True, financials=True, financial_source="baostock")
+
+            self.assertEqual(h._staging_enrichment_gaps(p, "2026-10-30"), (1, 0, 0))
+            with closing(sqlite3.connect(p)) as con:
+                max_pub = con.execute("SELECT MAX(pub_date) FROM financials WHERE code=?", (code,)).fetchone()[0]
+                latest_ind = con.execute("SELECT industry FROM industries WHERE code=? ORDER BY effective_date DESC LIMIT 1", (code,)).fetchone()[0]
+            self.assertEqual(max_pub, "2026-10-29")
+            self.assertEqual(latest_ind, "食品饮料")

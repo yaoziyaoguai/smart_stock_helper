@@ -1884,6 +1884,57 @@ def _apply_industry_exposure_cap(
     return [(items[i][0], weights[i], clipped[i]) for i in range(len(items))]
 
 
+def _compute_drawdown_basket_targets(
+    *,
+    panel,
+    t: int,
+    strategy_id: str,
+    kept_codes: list[str],
+    picks: list[dict],
+    ranked_hints: dict[str, float] | None,
+    max_pos: int,
+    single_cap: float,
+    industry_cap: float,
+    exposure_scale: float,
+    industry_of,
+) -> tuple[dict[str, tuple[float, bool]], dict[str, tuple[float, bool]]]:
+    """计算组合回撤半仓刹车时续持仓位与新入场仓位的统一目标权重（按满席配额×exposure_scale，连续触发严格幂等）。"""
+    basket_codes = [*kept_codes, *(it["code"] for it in picks)]
+    if not basket_codes or max_pos <= 0:
+        return {}, {}
+
+    def _hint(code: str) -> float:
+        if ranked_hints and code in ranked_hints:
+            return float(ranked_hints[code])
+        if strategy_id == "adaptive_alpha":
+            s_obj = panel.series.get(code)
+            vol20 = _series_vol(s_obj, t, 20) if s_obj is not None else None
+            return 1.0 / max(float(vol20) if vol20 is not None else 0.02, 0.012)
+        return 1.0
+
+    h_sum = math.fsum(_hint(c) for c in basket_codes) or 1.0
+    basket_budget = (len(basket_codes) / max_pos) * exposure_scale
+    pre_pairs = [
+        (c, min(single_cap, (_hint(c) / h_sum) * basket_budget))
+        for c in basket_codes
+    ]
+    capped = _apply_industry_exposure_cap(
+        pre_pairs,
+        industry_cap=industry_cap,
+        kept_weights_by_industry={},
+        industry_of=industry_of,
+    )
+    kept_set = set(kept_codes)
+    kept_targets: dict[str, tuple[float, bool]] = {}
+    pick_targets: dict[str, tuple[float, bool]] = {}
+    for code, w, clipped in capped:
+        if code in kept_set:
+            kept_targets[code] = (w, clipped)
+        else:
+            pick_targets[code] = (w, clipped)
+    return kept_targets, pick_targets
+
+
 _FIN_PUB_KEYS = ("fin_pub_date", "financial_pub_date", "pub_date", "report_pub_date")
 _FIN_STAT_KEYS = ("fin_stat_date", "financial_stat_date", "stat_date", "report_date")
 _FIN_REPORT_MAX_AGE_DAYS = 240
@@ -2371,7 +2422,9 @@ def _load_stitched_research_live_stock_panel(
             except market_feed.MarketDataError:
                 return code, None
 
-        _, bench_bars = _fetch_chart(BENCHMARK_CODE)
+        _, live_bench_bars = _fetch_chart(BENCHMARK_CODE)
+        bench_bars = live_bench_bars
+        bench_from_live_chart = bool(live_bench_bars and len(live_bench_bars) >= 2)
         if not bench_bars:
             s_bench = res_panel.series.get(BENCHMARK_CODE)
             if s_bench is not None:
@@ -2399,6 +2452,9 @@ def _load_stitched_research_live_stock_panel(
                         else ""
                     )
                     b_append = bool(b_q_day and b_q_day > res_panel.dates[b_last_i])
+                    if b_append and not workbench_v2._are_adjacent_trading_days(db, res_panel.dates[b_last_i], b_q_day):
+                        b_append = False
+                        b_q_day = ""
                     b_pc = _clean_finite(bench_meta.get("prev_close")) if (b_append and isinstance(bench_meta, dict)) else None
                     b_k = (b_pc / b_adj_end) if (b_append and b_pc is not None and b_pc > 0.0) else (b_raw_end / b_adj_end)
                     stitched_bench: list[dict] = []
@@ -2445,6 +2501,14 @@ def _load_stitched_research_live_stock_panel(
         if not bench_bars:
             raise market_feed.MarketDataError(f"基准 {BENCHMARK_CODE} 历史日K未齐备，暂停排名和回测")
         live_end_day = str(bench_bars[-1]["date"])
+        bench_prev_day = (
+            str(bench_bars[-2]["date"])
+            if (
+                bench_from_live_chart
+                and 0 < (date.fromisoformat(live_end_day) - date.fromisoformat(str(bench_bars[-2]["date"]))).days <= 15
+            )
+            else None
+        )
         fetched_day = _now_iso(feed)[:10]
 
         charts: dict[str, tuple[str, list[dict], dict]] = {
@@ -2478,6 +2542,12 @@ def _load_stitched_research_live_stock_panel(
                 continue
 
             need_append_live = live_end_day > res_panel.dates[last_i]
+            if need_append_live and not (
+                (bench_prev_day is not None and res_panel.dates[last_i] == bench_prev_day)
+                or workbench_v2._are_adjacent_trading_days(db, res_panel.dates[last_i], live_end_day)
+            ):
+                need_http_codes.append(code)
+                continue
             vol_meta = _clean_finite(meta.get("volume_lots"))
             is_suspended_live = (
                 meta.get("tradable") is False
@@ -4238,7 +4308,7 @@ def run_portfolio_backtest(
                     continue
                 sell_qty = _round_buy_qty(code, trim_fen * 10, round(s.open[t] * 1000))
                 available = pos["qty"] if pos["exact_ledger"] else round(pos["adj_units"] * adj_sell_p / raw_sell_p)
-                if not 0 < sell_qty < available:
+                if not 0 < sell_qty <= available:
                     continue
                 sell_amount = (round(raw_sell_p * sell_qty * 100) / 100 if pos["exact_ledger"]
                                else round(sell_qty * raw_sell_p, 2))
@@ -4246,14 +4316,19 @@ def run_portfolio_backtest(
                 cost_part = workbench_v2._prorate_cents(round(pos["cost_basis"] * 100), sell_qty, available) / 100
                 pnl = sell_amount - fee - cost_part
                 cash += sell_amount - fee
-                pos["cost_basis"] -= cost_part
-                if pos["exact_ledger"]:
+                if sell_qty >= available:
+                    if pos["exact_ledger"]:
+                        cash = round(cash, 2)
+                        pnl = round(pnl, 2)
+                    del positions[code]
+                elif pos["exact_ledger"]:
                     cash = round(cash, 2)
                     pnl = round(pnl, 2)
+                    pos["cost_basis"] = round(pos["cost_basis"] - cost_part, 2)
                     pos["qty"] -= sell_qty
-                    pos["cost_basis"] = round(pos["cost_basis"], 2)
                     pos["avg_raw_cost"] = pos["cost_basis"] / pos["qty"]
                 else:
+                    pos["cost_basis"] -= cost_part
                     pos["adj_units"] *= 1.0 - sell_qty / available
                     pos["avg_adj_cost"] = pos["cost_basis"] / pos["adj_units"]
                     pos["qty"] = max(1, int(round((pos["adj_units"] * adj_sell_p) / raw_sell_p)))
@@ -4549,17 +4624,82 @@ def run_portfolio_backtest(
             regime, regime_note, latest_ranked = score_at(t, excluded_codes=last_day_excl)
             break
 
-        # 3c. 仅在调仓日（或 RSRS 翻多立即回补 / ETF 风控离场同步换仓 / 反转突破存在空余仓位时）执行全市场截面打分
+        # 3c. 组合回撤保护观察与调仓调度（回撤超阈值时即使非定期调仓日或已满仓，也会按统一半仓目标削减续持仓位，连续触发严格幂等）
+        dd_stop_pct = float(clean_params.get("max_drawdown_stop_pct", 0.0) or 0.0)
+        cur_dd_pct = (
+            ((peak_eq - equity) / peak_eq * 100.0)
+            if (strategy_id != "etf_rotation" and dd_stop_pct > 0.0 and peak_eq > 0.0 and equity < peak_eq)
+            else 0.0
+        )
+        dd_braked = dd_stop_pct > 0.0 and cur_dd_pct >= dd_stop_pct
+
         is_daily_entry = strategy_id in ("turtle_breakout", "short_reversal")
         etf_exit_rebal = strategy_id == "etf_rotation" and etf_protective_exit
         active_count = len([c for c in positions if c not in pending_sells])
         if is_daily_entry:
-            if active_count >= max_pos:
-                continue
-        elif not regime_reentry and not etf_exit_rebal and (t - last_rebal_t) < rebal_days:
+            do_rebal = active_count < max_pos
+        else:
+            do_rebal = bool(regime_reentry or etf_exit_rebal or (t - last_rebal_t) >= rebal_days)
+
+        if not do_rebal and not dd_braked:
             continue
-        if regime_reentry or etf_exit_rebal or (t - last_rebal_t) >= rebal_days:
+        if do_rebal and not is_daily_entry:
             last_rebal_t = t
+
+        def _queue_kept_drawdown_trims(
+            kept_list: list[str],
+            kept_targets: dict[str, tuple[float, bool]],
+        ) -> None:
+            nonlocal ind_cap_hits
+            if not dd_braked or equity <= 0.0:
+                return
+            eq_fen_close = round(equity * 100)
+            for kc in kept_list:
+                if kc in pending_sells or kc not in kept_targets:
+                    continue
+                pos_k = positions[kc]
+                s_k = panel.series[kc]
+                ref_raw = s_k.close[t]
+                if ref_raw is None or ref_raw <= 0.0:
+                    continue
+                cur_val_fen = round(position_units(pos_k) * pos_k["last_mark"] * 100)
+                tgt_w, clipped_k = kept_targets[kc]
+                trim_gap_fen = cur_val_fen - int(eq_fen_close * Decimal(str(tgt_w)))
+                if trim_gap_fen * 100 <= eq_fen_close * 8:
+                    continue
+                if _round_buy_qty(kc, trim_gap_fen * 10, round(float(ref_raw) * 1000)) <= 0:
+                    continue
+                if clipped_k:
+                    ind_cap_hits += 1
+                trim_reason = f"组合回撤达 {cur_dd_pct:.1f}% 半仓刹车减仓"
+                if clipped_k:
+                    trim_reason += " · 行业限额控仓"
+                pending_trims[kc] = (tgt_w, trim_reason)
+
+        if not do_rebal:
+            if regime != "risk_off":
+                kept_only = [c for c, _ in ordered_positions if c not in pending_sells]
+                if kept_only:
+                    base_scale = (
+                        _regime_exposure_scale(panel, t, strategy_id, clean_params)
+                        if strategy_id == "adaptive_alpha"
+                        else 1.0
+                    )
+                    kept_targets, _ = _compute_drawdown_basket_targets(
+                        panel=panel,
+                        t=t,
+                        strategy_id=strategy_id,
+                        kept_codes=kept_only,
+                        picks=[],
+                        ranked_hints=None,
+                        max_pos=max_pos,
+                        single_cap=single_cap,
+                        industry_cap=industry_cap,
+                        exposure_scale=base_scale * 0.5,
+                        industry_of=lambda c: _series_industry_at(panel.series.get(c), t),
+                    )
+                    _queue_kept_drawdown_trims(kept_only, kept_targets)
+            continue
 
         etf_excl = set(pending_sells.keys()) if (strategy_id == "etf_rotation" and pending_sells) else frozenset()
         regime, regime_note, ranked = score_at(t, excluded_codes=etf_excl, count_fin=True)
@@ -4584,10 +4724,36 @@ def run_portfolio_backtest(
                     continue
                 queue_buy(code, weight, item["reason"], None)
         elif strategy_id in ("turtle_breakout", "short_reversal"):
-            kept_codes = [c for c in positions if c not in pending_sells]
+            kept_codes = [c for c, _ in ordered_positions if c not in pending_sells]
             open_slots = max(0, max_pos - len(kept_codes))
-            if open_slots > 0:
-                picks = [it for it in ranked if it["code"] not in positions][:open_slots]
+            picks = [it for it in ranked if it["code"] not in positions][:open_slots] if open_slots > 0 else []
+            if dd_braked:
+                hint_map = {it["code"]: float(it.get("weight_hint", 1.0)) for it in ranked}
+                kept_targets, pick_targets = _compute_drawdown_basket_targets(
+                    panel=panel,
+                    t=t,
+                    strategy_id=strategy_id,
+                    kept_codes=kept_codes,
+                    picks=picks,
+                    ranked_hints=hint_map,
+                    max_pos=max_pos,
+                    single_cap=single_cap,
+                    industry_cap=industry_cap,
+                    exposure_scale=0.5,
+                    industry_of=lambda c: _series_industry_at(panel.series.get(c), t),
+                )
+                _queue_kept_drawdown_trims(kept_codes, kept_targets)
+                for item in picks:
+                    weight, was_clipped = pick_targets.get(item["code"], (0.0, False))
+                    if was_clipped:
+                        ind_cap_hits += 1
+                    if weight <= 1e-9:
+                        continue
+                    why = f"{item['reason']} · 组合回撤半仓刹车"
+                    if was_clipped:
+                        why += " · 行业限额控仓"
+                    queue_buy(item["code"], weight, why, item.get("atr"))
+            elif open_slots > 0:
                 w_sum = sum(float(it.get("weight_hint", 1.0)) for it in picks) or 1.0
                 kept_ind_w: dict[str, float] = {}
                 if industry_cap < 0.9999 and equity > 0.0:
@@ -4621,26 +4787,53 @@ def run_portfolio_backtest(
                 rk = rank_pos.get(code)
                 if rk is None or rk > rank_buffer:
                     pending_sells[code] = f"排名跌出前 {rank_buffer} 名轮出"
-            kept_codes = [c for c in positions if c not in pending_sells]
+            kept_codes = [c for c, _ in ordered_positions if c not in pending_sells]
             open_slots = max(0, max_pos - len(kept_codes))
-            if open_slots > 0:
+            if dd_braked and regime != "risk_off":
+                available = [it for it in ranked if it["code"] not in positions] if open_slots > 0 else []
+                if _study and available:
+                    available = _study.entries(available, t, equity, max_pos, single_cap)
+                picks = available[:open_slots]
+                base_scale = (
+                    _regime_exposure_scale(panel, t, strategy_id, clean_params)
+                    if strategy_id == "adaptive_alpha"
+                    else 1.0
+                )
+                hint_map = {it["code"]: float(it.get("weight_hint", 1.0)) for it in ranked}
+                kept_targets, pick_targets = _compute_drawdown_basket_targets(
+                    panel=panel,
+                    t=t,
+                    strategy_id=strategy_id,
+                    kept_codes=kept_codes,
+                    picks=picks,
+                    ranked_hints=hint_map,
+                    max_pos=max_pos,
+                    single_cap=single_cap,
+                    industry_cap=industry_cap,
+                    exposure_scale=base_scale * 0.5,
+                    industry_of=lambda c: _series_industry_at(panel.series.get(c), t),
+                )
+                _queue_kept_drawdown_trims(kept_codes, kept_targets)
+                for item in picks:
+                    weight, was_clipped = pick_targets.get(item["code"], (0.0, False))
+                    if was_clipped:
+                        ind_cap_hits += 1
+                    if weight <= 1e-9:
+                        continue
+                    why_base = f"排名第 {rank_pos[item['code']]} · {item['reason']} · 组合回撤半仓刹车"
+                    queue_buy(item["code"], weight, f"{why_base} · 行业限额控仓" if was_clipped else why_base, item.get("atr"))
+            elif open_slots > 0:
                 # 先按原名次处理续持和退出，递补只允许影响收盘后的新仓队列。
                 available = [it for it in ranked if it["code"] not in positions]
                 if _study:
                     available = _study.entries(available, t, equity, max_pos, single_cap)
                 picks = available[:open_slots]
                 weight_sum = sum(it["weight_hint"] for it in picks) or 1.0
-                # adaptive_alpha 按波动率倒数配权，并乘以大盘三级控仓系数；开启账户回撤熔断时超阈值自动降半仓保护本金。
                 exposure_scale = (
                     _regime_exposure_scale(panel, t, strategy_id, clean_params)
                     if strategy_id == "adaptive_alpha"
                     else 1.0
                 )
-                dd_stop_pct = float(clean_params.get("max_drawdown_stop_pct", 0.0) or 0.0)
-                dd_braked = False
-                if dd_stop_pct > 0.0 and peak_eq > 0.0 and ((peak_eq - equity) / peak_eq * 100.0) >= dd_stop_pct:
-                    exposure_scale *= 0.5
-                    dd_braked = True
                 kept_ind_w = {}
                 if industry_cap < 0.9999 and equity > 0.0:
                     for kc in kept_codes:
@@ -4664,8 +4857,6 @@ def run_portfolio_backtest(
                     if weight <= 1e-9:
                         continue
                     why_base = f"排名第 {rank_pos[item['code']]} · {item['reason']}"
-                    if dd_braked:
-                        why_base += " · 组合回撤半仓刹车"
                     queue_buy(item["code"], weight, f"{why_base} · 行业限额控仓" if was_clipped else why_base, item.get("atr"))
 
     # 计算综合绩效指标
@@ -4694,7 +4885,7 @@ def run_portfolio_backtest(
     avg_eq = (init_cash + equity) / 2.0
     annual_turnover = ((total_traded_notional / 2.0) / max(avg_eq, 1.0) / years * 100.0)
 
-    # 格式化最新一期候选信号（便于前端一键跟单或预览）
+    # 格式化最新一期候选信号（便于前端一键跟单或预览，与回测/自动舱同步叠加组合回撤半仓刹车）
     top_n = int(clean_params["max_positions"])
     last_idx = eff_n_days - 1
     current_signals = []
@@ -4705,10 +4896,28 @@ def run_portfolio_backtest(
         if strategy_id == "adaptive_alpha"
         else 1.0
     )
+    dd_stop_end = float(clean_params.get("max_drawdown_stop_pct", 0.0) or 0.0)
+    last_dd_pct = (
+        ((peak_eq - equity) / peak_eq * 100.0)
+        if (strategy_id != "etf_rotation" and dd_stop_end > 0.0 and peak_eq > 0.0 and equity < peak_eq)
+        else 0.0
+    )
+    last_dd_braked = dd_stop_end > 0.0 and last_dd_pct >= dd_stop_end
+    if last_dd_braked:
+        last_scale *= 0.5
+        if not last_day_blocked and "半仓刹车" not in regime_note:
+            regime_note = f"{regime_note} · 组合回撤 {last_dd_pct:.1f}% 半仓刹车"
+    sig_slot_scale = (
+        1.0
+        if strategy_id == "etf_rotation"
+        else ((len(latest_picks) / max(top_n, 1)) if last_dd_braked else 1.0)
+    )
     pre_sig_weights = []
     for it in latest_picks:
         cap_f = 1.0 if (strategy_id == "etf_rotation" and it["code"] == SAFE_HAVEN_ETF) else single_cap
-        pre_sig_weights.append((it["code"], min(cap_f, (float(it.get("weight_hint", 1.0)) / w_sum) * last_scale)))
+        pre_sig_weights.append(
+            (it["code"], min(cap_f, (float(it.get("weight_hint", 1.0)) / w_sum) * sig_slot_scale * last_scale))
+        )
     capped_sigs = _apply_industry_exposure_cap(
         pre_sig_weights,
         industry_cap=industry_cap if strategy_id != "etf_rotation" else 1.0,
@@ -4718,7 +4927,11 @@ def run_portfolio_backtest(
     for it, (_, final_w, was_clipped) in zip(latest_picks, capped_sigs):
         s = panel.series.get(it["code"])
         px = float(s.close[last_idx]) if (s is not None and 0 <= last_idx < len(s.close) and s.close[last_idx] is not None) else 0.0
-        sig_reason = f"{it['reason']} · 行业限额控仓" if was_clipped else it["reason"]
+        sig_reason = it["reason"]
+        if last_dd_braked:
+            sig_reason += " · 组合回撤半仓刹车"
+        if was_clipped:
+            sig_reason += " · 行业限额控仓"
         current_signals.append(
             {
                 "code": it["code"],
@@ -6921,38 +7134,93 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
                 sells[code] = '定期调仓：不再属于保留区间'
 
     signals = [(c, positions[c]['name'], 'sell', 0, why, False) for c, why in sells.items()]
-    if rebal_due and (regime != 'risk_off' or strategy_id == 'etf_rotation'):
-        slots = max(0, max_pos - (len(positions) - len(sells)))
-        etf = strategy_id == 'etf_rotation'
+    etf = strategy_id == 'etf_rotation'
+    dd_stop_pct = float(params.get('max_drawdown_stop_pct', 0.0) or 0.0)
+    cur_peak = max(float(bot['peak_equity']), equity)
+    cur_dd_pct = (
+        ((cur_peak - equity) / cur_peak * 100.0)
+        if (not etf and dd_stop_pct > 0.0 and cur_peak > 0.0 and equity < cur_peak)
+        else 0.0
+    )
+    dd_braked = dd_stop_pct > 0.0 and cur_dd_pct >= dd_stop_pct
+    if dd_braked and "半仓刹车" not in note:
+        note = f"{note} · 组合回撤 {cur_dd_pct:.1f}% 半仓刹车"
+        db.execute(
+            'UPDATE v2_quant_nav SET regime_note=? WHERE bot_id=? AND day=?',
+            (note[:160], bot['id'], day),
+        )
+
+    def _live_industry_of(c: str) -> str | None:
+        panel_ind = _series_industry_at(panel.series.get(c), t_latest)
+        quote = quotes.get(c)
+        if not isinstance(quote, dict):
+            return panel_ind
+        row = dict(quote)
+        row.setdefault("fetched_at", stamp)
+        q_ind, eff = _industry_at(row, day, snapshot=True)
+        series = panel.series.get(c)
+        current = series.ind_eff_date[t_latest] if series and series.ind_eff_date else None
+        return q_ind if eff and (not current or eff > current) else panel_ind
+
+    industry_cap = 1.0 if etf else float(params.get('industry_cap_pct', 100.0)) / 100.0
+    single_cap = float(params['single_cap_pct']) / 100.0
+    kept_codes = [c for c in positions if c not in sells]
+    slots = max(0, max_pos - len(kept_codes))
+
+    if dd_braked and regime != 'risk_off' and (kept_codes or rebal_due):
+        candidates = [it for it in ranked if it['code'] not in positions][:slots] if (rebal_due and slots > 0) else []
+        base_scale = (
+            _regime_exposure_scale(panel, t_latest, strategy_id, params)
+            if strategy_id == 'adaptive_alpha'
+            else 1.0
+        )
+        hint_map = {it['code']: float(it.get('weight_hint', 1.0)) for it in ranked}
+        kept_targets, pick_targets = _compute_drawdown_basket_targets(
+            panel=panel,
+            t=t_latest,
+            strategy_id=strategy_id,
+            kept_codes=kept_codes,
+            picks=candidates,
+            ranked_hints=hint_map,
+            max_pos=max_pos,
+            single_cap=single_cap,
+            industry_cap=industry_cap,
+            exposure_scale=base_scale * 0.5,
+            industry_of=_live_industry_of,
+        )
+        if equity > 0.0:
+            eq_fen_live = round(equity * 100)
+            for kc in kept_codes:
+                if kc not in kept_targets:
+                    continue
+                ref_px = _verified_close_quote(kc, quotes.get(kc), panel, day, stamp) or quotes[kc]['price']
+                cur_val_fen = round(positions[kc]['quantity'] * ref_px * 100)
+                tgt_w, was_clipped = kept_targets[kc]
+                trim_gap_fen = cur_val_fen - int(eq_fen_live * Decimal(str(tgt_w)))
+                if trim_gap_fen * 100 <= eq_fen_live * 8:
+                    continue
+                if _round_buy_qty(kc, trim_gap_fen * 10, round(float(ref_px) * 1000)) <= 0:
+                    continue
+                trim_why = f"组合回撤达 {cur_dd_pct:.1f}% 半仓刹车减仓"
+                if was_clipped:
+                    trim_why += " · 行业限额控仓"
+                signals.append((kc, positions[kc]['name'], 'sell', tgt_w, trim_why, was_clipped))
+        if rebal_due:
+            for item in candidates:
+                weight, was_clipped = pick_targets.get(item['code'], (0.0, False))
+                why = f"{item['reason']} · 组合回撤半仓刹车"
+                if was_clipped:
+                    why += " · 行业限额控仓"
+                signals.append((item['code'], item['name'], 'buy', weight, why, was_clipped))
+    elif rebal_due and (regime != 'risk_off' or etf):
         candidates = [it for it in ranked if it['code'] not in positions] if etf else [it for it in ranked if it['code'] not in positions][:slots]
         weights = ranked if etf else candidates
         total = sum(it['weight_hint'] for it in weights)
-        # adaptive_alpha 与回测同口径：波动率倒数配权后乘以大盘三级控仓系数；开启账户回撤熔断时超阈值自动降半仓。
         exposure_scale = (
             _regime_exposure_scale(panel, t_latest, strategy_id, params)
             if strategy_id == 'adaptive_alpha'
             else 1.0
         )
-        dd_stop_pct = float(params.get('max_drawdown_stop_pct', 0.0) or 0.0)
-        cur_peak = max(float(bot['peak_equity']), equity)
-        dd_braked = False
-        if not etf and dd_stop_pct > 0.0 and cur_peak > 0.0 and ((cur_peak - equity) / cur_peak * 100.0) >= dd_stop_pct:
-            exposure_scale *= 0.5
-            dd_braked = True
-        industry_cap = 1.0 if etf else float(params.get('industry_cap_pct', 100.0)) / 100.0
-
-        def _live_industry_of(c: str) -> str | None:
-            panel_ind = _series_industry_at(panel.series.get(c), t_latest)
-            quote = quotes.get(c)
-            if not isinstance(quote, dict):
-                return panel_ind
-            row = dict(quote)
-            row.setdefault("fetched_at", stamp)
-            q_ind, eff = _industry_at(row, day, snapshot=True)
-            series = panel.series.get(c)
-            current = series.ind_eff_date[t_latest] if series and series.ind_eff_date else None
-            return q_ind if eff and (not current or eff > current) else panel_ind
-
         kept_ind_w: dict[str, float] = {}
         if industry_cap < 0.9999 and equity > 0.0:
             for kc, kpos in positions.items():
@@ -6967,7 +7235,7 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
         for item in weights:
             code = item['code']
             weight = (item['weight_hint'] / total) * (1.0 if etf else slots / max_pos) * exposure_scale
-            side, why = 'buy', (f"{item['reason']} · 组合回撤半仓刹车" if dd_braked else item['reason'])
+            side, why = 'buy', item['reason']
             if etf and code == SAFE_HAVEN_ETF and code in positions:
                 direction = _safe_haven_rebal_dir(equity, weight, positions[code]['quantity'] * quotes[code]['price'])
                 if direction == 0:
@@ -6977,7 +7245,7 @@ def _freeze_next_signals(db, bot, positions, cycle, stamp: str, target: str | No
             elif etf and item not in candidates:
                 continue
             if code != SAFE_HAVEN_ETF:
-                weight = min(weight, params['single_cap_pct'] / 100)
+                weight = min(weight, single_cap)
             pending_entries.append((code, item['name'], side, weight, why))
 
         buy_entries = [(idx, e[0], e[3]) for idx, e in enumerate(pending_entries) if e[2] == 'buy']
@@ -8767,13 +9035,28 @@ def run_scheduled_sync_all_users(db_target, *, feed: market_feed.MarketFeed | No
     feed = market_feed.default_feed() if feed is None else feed
     synced = 0
     failed = 0
+    calendar_unconfirmed = 0
 
     def _sync_schema_isolated(conn, label: str) -> None:
-        nonlocal synced, failed
+        nonlocal synced, failed, calendar_unconfirmed
         if not db_backend.has_table(conn, "v2_quant_bots", current_schema_only=True):
             return
         workbench_v2.ensure_v2_schema(conn, feed=feed)
         rows = conn.execute("SELECT id FROM v2_quant_bots WHERE status='active' AND execution_version='open-v2' AND archived_at IS NULL ORDER BY id ASC").fetchall()
+        now_stamp = _now_iso(feed)
+        _is_open_d, is_cal_conf = workbench_v2._is_exchange_trading_day(conn, now_stamp[:10], feed=feed)
+        if not is_cal_conf:
+            calendar_unconfirmed += 1
+            if rows:
+                scheduler_health.record(
+                    conn,
+                    'strategy',
+                    now_stamp,
+                    len(rows),
+                    0,
+                    f'{now_stamp[:10]} 交易所日历待确认，暂缓策略同步',
+                )
+            return
         synced_before = synced
         for r in rows:
             bid = int(r["id"])
@@ -8821,4 +9104,7 @@ def run_scheduled_sync_all_users(db_target, *, feed: market_feed.MarketFeed | No
                     print(f"[quant_bg] 切换用户 Schema 失败 schema={sch}: {exc}", file=sys.stderr, flush=True)
         else:
             _sync_schema_isolated(db, "sqlite")
-    return {"synced": synced, "failed": failed}
+    out = {"synced": synced, "failed": failed}
+    if calendar_unconfirmed:
+        out["calendar_unconfirmed"] = calendar_unconfirmed
+    return out

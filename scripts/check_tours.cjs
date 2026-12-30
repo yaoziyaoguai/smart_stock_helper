@@ -254,13 +254,20 @@ async function run(browser) {
         await p.setViewportSize({width,height:viewport.height});
         await settle();
         const ops = await find('.gs-candidate td:nth-child(11)>div').first().evaluate(row=>{
+          const tr = row.closest('.gs-candidate');
+          const nameCell = tr.querySelector('td:nth-child(2)');
+          const priceCell = tr.querySelector('td:nth-child(3)');
+          const pill = nameCell.querySelector('.alpha-pill');
+          const nameRect = nameCell.getBoundingClientRect();
+          const priceRect = priceCell.getBoundingClientRect();
+          const pillFits = !pill || (pill.getBoundingClientRect().right <= nameRect.right + 1 && nameRect.right <= priceRect.left + 1);
           const rect = row.getBoundingClientRect();
           const btns = Array.from(row.children,el=>el.getBoundingClientRect());
           const same = btns.length===3 && btns.every(b=>Math.abs(b.width-btns[0].width)<1);
-          return {width:innerWidth, same, blank: Math.round(rect.right-btns.at(-1).right),
+          return {width:innerWidth, same, pillFits, blank: Math.round(rect.right-btns.at(-1).right),
             overflow: document.documentElement.scrollWidth-innerWidth};
         });
-        assert.deepEqual(ops,{width,same:true,blank:0,overflow:0});
+        assert.deepEqual(ops,{width,same:true,pillFits:true,blank:0,overflow:0});
         await snap('screener-row-'+width);
       }
     }

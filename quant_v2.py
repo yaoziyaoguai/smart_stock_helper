@@ -2389,10 +2389,28 @@ def score_cross_section_alpha(
     })
 
     result: dict[str, dict] = {}
+    sec_valid_counts = {
+        bk: sum(1 for c_b in bcodes if _finite_or(alpha_scores.get(c_b)) is not None)
+        for bk, bcodes in buckets.items()
+    }
+    ind_valid_counts: dict[str, int] = {}
+    for c_i in codes:
+        ind_i = ind_by_code.get(c_i)
+        if ind_i is not None and _finite_or(alpha_scores.get(c_i)) is not None:
+            ind_valid_counts[ind_i] = ind_valid_counts.get(ind_i, 0) + 1
     for c in codes:
         a_val = alpha_scores[c]
         a_pct = alpha_pct_map.get(c, 50.0)
-        s_pct = sec_pct_map.get(c, a_pct)
+        bkey_c = bucket_of.get(c, "ALL")
+        if bkey_c == "ALL":
+            ind_c = ind_by_code.get(c)
+            peer_cnt = 0 if ind_c is None else int(ind_valid_counts.get(ind_c, 0))
+            sec_ranked = False
+            s_pct = a_pct
+        else:
+            peer_cnt = int(sec_valid_counts.get(bkey_c, 0))
+            sec_ranked = peer_cnt >= 3
+            s_pct = sec_pct_map.get(c, a_pct) if sec_ranked else a_pct
         c_bars = bars_by_code.get(c) if bars_by_code is not None else None
         bars_used = bool(c_bars and len(c_bars) >= 21)
         if st_by_code[c]:
@@ -2419,6 +2437,8 @@ def score_cross_section_alpha(
             "alpha_score": round(a_val, 1),
             "alpha_percentile": round(a_pct, 1),
             "sector_percentile": round(s_pct, 1),
+            "sector_peer_count": peer_cnt,
+            "sector_ranked": sec_ranked,
             "alpha_grade": grade,
             "alpha_factors": factors_by_code[c],
             "alpha_bars_used": bars_used,
@@ -2510,6 +2530,8 @@ def score_pool_batch(
         row["alpha_score"] = alpha["alpha_score"]
         row["alpha_percentile"] = alpha["alpha_percentile"]
         row["sector_percentile"] = alpha["sector_percentile"]
+        row["sector_peer_count"] = alpha.get("sector_peer_count", 0)
+        row["sector_ranked"] = bool(alpha.get("sector_ranked", False))
         row["alpha_grade"] = alpha["alpha_grade"]
         row["alpha_bars_used"] = bool(alpha.get("alpha_bars_used", False))
         row["_alpha_ctx_id"] = alpha.get("_alpha_ctx_id")
@@ -2615,12 +2637,20 @@ def blend_bar_score_with_alpha(
     out["alpha_score"] = round(eff_alpha, 1)
     a_pct_out = pool_alpha_row.get("alpha_percentile")
     s_pct_out = pool_alpha_row.get("sector_percentile")
+    s_peer_cnt = int(pool_alpha_row.get("sector_peer_count") or 0)
+    s_ranked = bool(pool_alpha_row.get("sector_ranked", False))
     a_grade_out = pool_alpha_row.get("alpha_grade")
     if ctx is not None and len(ctx["pool"]["alpha"]) >= 5:
         bkey = ctx["bucket_of"].get(code_k, "ALL")
         a_pct_val = _empirical_pct_rank(ctx["pool"]["alpha"], eff_alpha)
         sec_a_arr = ctx["sec_alpha"].get(bkey, ())
-        s_pct_val = _empirical_pct_rank(sec_a_arr, eff_alpha, a_pct_val) if len(sec_a_arr) >= 3 else a_pct_val
+        if bkey == "ALL":
+            s_peer_cnt = int(pool_alpha_row.get("sector_peer_count") or 0)
+            s_ranked = False
+        else:
+            s_peer_cnt = len(sec_a_arr)
+            s_ranked = s_peer_cnt >= 3
+        s_pct_val = _empirical_pct_rank(sec_a_arr, eff_alpha, a_pct_val) if s_ranked else a_pct_val
         a_pct_out = round(a_pct_val, 1)
         s_pct_out = round(s_pct_val, 1)
         if is_st:
@@ -2635,6 +2665,8 @@ def blend_bar_score_with_alpha(
             a_grade_out = "D"
     out["alpha_percentile"] = a_pct_out
     out["sector_percentile"] = s_pct_out
+    out["sector_peer_count"] = s_peer_cnt
+    out["sector_ranked"] = s_ranked
     out["alpha_grade"] = a_grade_out
     out["alpha_blended"] = True
     # 同步刷新 verdict 文本，确保本地诊断正文与评分卡分数/评级完全一致（避免残留融合前旧分）。

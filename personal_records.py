@@ -148,8 +148,8 @@ def _hash(*parts):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _token(account, operation, digest):
-    value = _hash(account["id"], account["owner"], account["revision"], operation, digest)
+def _token(account, operation, digest, parser_version=""):
+    value = _hash(account["id"], account["owner"], account["revision"], operation, digest, parser_version)
     return hmac.new(_PREVIEW_KEY, value.encode(), hashlib.sha256).hexdigest()
 
 
@@ -770,6 +770,11 @@ def _preview(db, account, body, now):
 
     kind, text, raw_b64 = body.get("kind"), body.get("raw_text"), body.get("raw_base64")
     allow_rounded = body.get("allow_rounded_avg") is True
+    sheet_name = body.get("sheet_name")
+    if sheet_name is not None:
+        if not isinstance(sheet_name, str) or len(sheet_name) > 128:
+            raise ValueError("工作表名称无效")
+        sheet_name = sheet_name.strip() or None
     if kind == "statement" and isinstance(raw_b64, str) and raw_b64.strip():
         if len(raw_b64) > 360_000:
             raise ValueError("表格文件超过 256 KB 上限，请拆分后导入")
@@ -779,7 +784,11 @@ def _preview(db, account, body, now):
             raise ValueError("二进制交割单文件编码无效") from exc
         if not raw_bytes or len(raw_bytes) > 262_144:
             raise ValueError("请提供有效的交割单表格文件，最大 256 KB")
-        parsed = personal_statements.parse(raw_bytes, allow_rounded_avg=allow_rounded)
+        parsed = personal_statements.parse(
+            raw_bytes,
+            allow_rounded_avg=allow_rounded,
+            sheet_name=sheet_name,
+        )
     else:
         if (
             kind not in ("statement", "snapshot")
@@ -893,11 +902,15 @@ def _preview(db, account, body, now):
         balance_fen=fen,
         repeated=repeated,
         unmatched=sum(r["kind"] == "trade" and r["classification"] != "duplicate" for r in items),
-        preview_token=None if errors or not items else _token(account, kind, digest),
+        preview_token=None if errors or not items else _token(account, kind, digest, parsed["version"]),
         code_names=resolve_local_stock_names(db, {r.get("code") for r in items}),
     )
     if parsed.get("ignored"):
         out_preview["ignored"] = list(parsed["ignored"])
+    if parsed.get("sheets"):
+        out_preview["sheets"] = list(parsed["sheets"])
+    if parsed.get("selected_sheet"):
+        out_preview["selected_sheet"] = parsed["selected_sheet"]
     return out_preview
 
 

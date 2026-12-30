@@ -172,8 +172,12 @@ html:has(#quick-dialog[open]) {overflow:hidden;}
   }
   .gs-candidates tbody td {min-width:0;padding:0;display:block;border:0;overflow-wrap:anywhere;white-space:normal;}
   .gs-candidate td:first-child,.gs-candidate td .mini-dims {display:none;}
-  .gs-candidate td:nth-child(2) {grid-area:name;}
+  .gs-candidate td:nth-child(2) {grid-area:name;overflow:hidden;}
   .gs-candidate td:nth-child(2) a {font-size:15px;display:inline-block;}
+  .gs-candidate td:nth-child(2) .alpha-pill {
+    display:inline-flex;flex-wrap:wrap;white-space:normal;max-width:100%;
+    margin-left:0;margin-top:4px;border-radius:8px;line-height:1.35;padding:2px 7px;
+  }
   .gs-candidate td:nth-child(3) {grid-area:price;text-align:right;}
   .gs-candidate td:nth-child(3) strong {font-size:16px;}
   .gs-candidate td:nth-child(4) {grid-area:momentum;}
@@ -830,6 +834,7 @@ html[data-theme="dark"] .watch-sizing-bar .ws-result.warn {color:#f5cd6d;}
 
 .alpha-pill {
   display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;
+  max-width:100%;box-sizing:border-box;
   font-size:11px;font-weight:700;line-height:1.6;white-space:nowrap;vertical-align:middle;
   margin-left:4px;background:var(--surface-2);color:var(--text-sub);border:1px solid var(--border);
 }

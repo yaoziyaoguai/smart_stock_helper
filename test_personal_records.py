@@ -504,6 +504,107 @@ class PersonalCases:
         self.assertEqual(s2["realized_pnl_fen"], 20000)
         self.assertEqual(s2["gaps"], [])
 
+    def test_multi_fee_roundtrip_old_version_token_rejection_and_xlsx_sheet_selection(self):
+        import base64
+        from datetime import date
+        import io
+        import zipfile
+        import personal_records as pr
+
+        # 1) 经手费+证管费分项预览 -> 确认落库到分精确一致，交换列序后识别为同一凭证重复不重记
+        hdr = "日期,时间,方向,市场,证券代码,委托编号,成交编号,股数,成交价,成交额,佣金,过户费,印花税,"
+        s_ab = hdr + "经手费,证管费\n2026-12-07,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.06,0.02\n"
+        s_ba = hdr + "证管费,经手费\n2026-12-07,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.02,0.06\n"
+        pv = self.post("preview", kind="statement", raw_text=s_ab)
+        self.assertEqual(pv["errors"], [])
+        self.assertEqual(pv["parser_version"], "cn-statement-v2")
+        self.assertEqual((pv["items"][0]["fee_fen"], pv["items"][0]["net_cash_fen"]), (509, -100509))
+
+        # 跨解析版本（旧 cn-statement-v1）签发的旧预览令牌必须被拒绝，且无任何部分写入
+        with self.connect() as db:
+            acc = pr._account(db, pr.action_center.workspace(db, None), self.account_id)
+        legacy_tok = pr._token(acc, "statement", pv["digest"], "cn-statement-v1")
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            self.post("confirm", kind="statement", raw_text=s_ab, preview_token=legacy_tok)
+        self.assertEqual(self.book()["entries"], [])
+
+        res_ok = self.post("confirm", kind="statement", raw_text=s_ab, preview_token=pv["preview_token"])
+        self.assertEqual(res_ok["imported"], 1)
+        saved_entry = self.book()["entries"][0]
+        self.assertEqual((saved_entry["fee_fen"], saved_entry["net_cash_fen"]), (509, -100509))
+        self.assertEqual(saved_entry["fees"], dict(commission=500, transfer=1, stamp=0, other=8))
+        # 交换列序后再次确认判定为 duplicate，不多记一分钱
+        pv_dup = self.post("preview", kind="statement", raw_text=s_ba)
+        self.assertEqual(pv_dup["items"][0]["classification"], "duplicate")
+        self.assertEqual(self.post("confirm", kind="statement", raw_text=s_ba, preview_token=pv_dup["preview_token"])["imported"], 0)
+        self.assertEqual(len(self.book()["entries"]), 1)
+
+        # 2) 多工作表 + Excel 数字日期序号 .xlsx：未选表时阻断确认且 0 写入，选定目标表后精确记入
+        ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        pns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        serial = (date(2026, 12, 8) - date(1899, 12, 30)).days
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("[Content_Types].xml", "<Types/>")
+            z.writestr(
+                "xl/workbook.xml",
+                f'<workbook xmlns="{ns}" xmlns:r="{rns}"><sheets>'
+                '<sheet name="汇总说明" sheetId="1" r:id="rId1"/>'
+                '<sheet name="12月成交" sheetId="2" r:id="rId2"/>'
+                "</sheets></workbook>",
+            )
+            z.writestr(
+                "xl/_rels/workbook.xml.rels",
+                f'<Relationships xmlns="{pns}">'
+                f'<Relationship Id="rStyle" Type="{rns}/styles" Target="styles.xml"/>'
+                f'<Relationship Id="rId1" Type="{rns}/worksheet" Target="worksheets/sheet1.xml"/>'
+                f'<Relationship Id="rId2" Type="{rns}/worksheet" Target="worksheets/sheet2.xml"/>'
+                "</Relationships>",
+            )
+            z.writestr(
+                "xl/styles.xml",
+                f'<styleSheet xmlns="{ns}"><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/></cellXfs></styleSheet>',
+            )
+            z.writestr(
+                "xl/worksheets/sheet1.xml",
+                f'<worksheet xmlns="{ns}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>月度汇总表</t></is></c></row></sheetData></worksheet>',
+            )
+            hdr_xml = "".join(
+                f'<c r="{chr(65 + c)}1" t="inlineStr"><is><t>{col}</t></is></c>'
+                for c, col in enumerate(["日期", "时间", "方向", "证券代码", "委托编号", "成交编号", "股数", "成交价", "成交额", "费用合计", "净发生额"])
+            )
+            z.writestr(
+                "xl/worksheets/sheet2.xml",
+                f'<worksheet xmlns="{ns}"><sheetData><row r="1">{hdr_xml}</row>'
+                f'<row r="2"><c r="A2" s="1" t="n"><v>{serial}</v></c>'
+                '<c r="B2" t="inlineStr"><is><t>10:05:00</t></is></c>'
+                '<c r="C2" t="inlineStr"><is><t>卖出</t></is></c>'
+                '<c r="D2" t="inlineStr"><is><t>000001</t></is></c>'
+                '<c r="E2" t="inlineStr"><is><t>O9</t></is></c>'
+                '<c r="F2" t="inlineStr"><is><t>T9</t></is></c>'
+                '<c r="G2"><v>100</v></c><c r="H2"><v>10.50</v></c><c r="I2"><v>1050.00</v></c>'
+                '<c r="J2"><v>5.53</v></c><c r="K2"><v>1044.47</v></c></row>'
+                "</sheetData></worksheet>",
+            )
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        pv_multi = self.post("preview", kind="statement", raw_base64=b64)
+        self.assertIsNone(pv_multi["preview_token"])
+        self.assertTrue(pv_multi["errors"])
+        self.assertEqual([s["name"] for s in pv_multi["sheets"]], ["汇总说明", "12月成交"])
+        with self.assertRaisesRegex(ValueError, "未修正的错误"):
+            self.post("confirm", kind="statement", raw_base64=b64, preview_token="invalid")
+        self.assertEqual(len(self.book()["entries"]), 1)
+
+        pv_sheet = self.post("preview", kind="statement", raw_base64=b64, sheet_name="12月成交")
+        self.assertEqual(pv_sheet["errors"], [])
+        self.assertEqual(pv_sheet["selected_sheet"], "12月成交")
+        self.assertEqual(
+            self.post("confirm", kind="statement", raw_base64=b64, sheet_name="12月成交", preview_token=pv_sheet["preview_token"])["imported"],
+            1,
+        )
+        self.assertEqual(self.book()["summary"]["realized_pnl_fen"], 3938)
+
 
 class SQLitePersonal(PersonalCases, unittest.TestCase):
     def setup_target(self):

@@ -475,8 +475,9 @@ def _dispatch_v2(db, method, path, query, body, *, model=None, user=None, feed=N
         period = query.get("period", "day")
         mode = query.get("mode", "swing")
         inc_bt = query.get("backtest") == "1"
+        pool = (query.get("pool") or "").strip() or None
         return workbench_v2.inspect_stock_workspace(
-            db, code, period=period, mode=mode, include_backtest=inc_bt, user=user, feed=feed, allow_partial=True
+            db, code, period=period, mode=mode, pool=pool, include_backtest=inc_bt, user=user, feed=feed, allow_partial=True
         )
     if path == "/api/v2/stock/events" and method == "GET":
         code = market_feed.normalize_symbol(string_field(query, "code"))
@@ -1646,7 +1647,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                             last_open_auto_try_m = now_m
                             try:
                                 o_stats = quant_auto.run_scheduled_sync_all_users(path)
-                                if o_stats["failed"] == 0:
+                                if o_stats["failed"] == 0 and not o_stats.get("calendar_unconfirmed"):
                                     last_open_auto_day = day_str
                             except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
                                 log.exception("09:32 自动量化模拟盘开盘撮合同步异常，将在早盘窗口内重试")
@@ -1654,7 +1655,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                             last_eod_try_m = now_m
                             try:
                                 p_stats = workbench_v2.run_scheduled_patrol_all_users(path, snapshot_eod=True)
-                                if p_stats["failed"] == 0:
+                                if p_stats["failed"] == 0 and not p_stats.get("calendar_unconfirmed"):
                                     last_eod_day = day_str
                             except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
                                 log.exception("15:05 模拟账户收盘巡检与日终净值固化异常，将在下个周期重试")
@@ -1662,7 +1663,7 @@ def serve(path, port, model=None, *, host="127.0.0.1", public_origin=None, sched
                             last_auto_try_m = now_m
                             try:
                                 stats = quant_auto.run_scheduled_sync_all_users(path)
-                                if stats["failed"] == 0:
+                                if stats["failed"] == 0 and not stats.get("calendar_unconfirmed"):
                                     last_auto_day = day_str
                             except (*db_backend.OperationalError, market_feed.MarketDataError, ValueError, RuntimeError):
                                 log.exception("15:10 自动量化模拟盘同步异常，将在下个周期重试")

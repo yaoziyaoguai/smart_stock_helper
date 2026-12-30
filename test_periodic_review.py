@@ -409,3 +409,25 @@ class PeriodicReview(unittest.TestCase):
             ],
             7000,
         )
+        self.assertEqual(changed["receipt_summary"]["period_realized_pnl_fen"], 7000)
+
+    def test_unplanned_real_round_trip_surfaces_receipt_summary_without_inventing_plan_attribution(self):
+        w.ensure_v2_schema(self.db, feed=self.feed)
+        aid = records.dispatch(
+            self.db, "POST", "accounts", {"alias": "招商实盘"}, w._now_iso(self.feed), None
+        )["account"]["id"]
+        raw = (
+            HEADER
+            + "\n2026-12-07,10:00:00,买入,000001,B1,1000,11.50,11500.00,5.91,-11505.91"
+            + "\n2026-12-08,14:30:00,卖出,000001,S1,1000,12.10,12100.00,12.00,12088.00"
+        )
+        _import(self.db, self.feed, aid, raw)
+        rev = self.view(self.db, aid)
+        self.assertEqual(rev["attributions"][0]["status"], "unknown")
+        self.assertIsNone(rev["attributions"][0]["actual_pnl_fen"])
+        rs = rev["receipt_summary"]
+        self.assertEqual(
+            (rs["trade_count"], rs["buy_count"], rs["sell_count"], rs["closed_count"]),
+            (2, 1, 1, 1),
+        )
+        self.assertEqual((rs["period_realized_pnl_fen"], rs["period_fee_fen"], rs["account_realized_pnl_fen"]), (58209, 1791, 58209))

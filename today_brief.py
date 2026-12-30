@@ -147,19 +147,31 @@ def _inspect_personal_holdings_readonly(
     owner: str,
     now_iso: str,
     feed: market_feed.MarketFeed | None,
-) -> tuple[int, list[dict]]:
-    """严格只读扫描个人实盘账本（#personal）当前持仓的破止损、深回撤、当日急跌与已缓存事件风险，无需每日手工补 checkpoint，不写数据库、不触发外发。"""
+) -> dict:
+    """严格只读扫描个人实盘账本（#personal）当前持仓的破止损、深回撤、当日急跌与已缓存事件风险，如实区分已核验、过期参考与取数失败，不写数据库、不触发外发。"""
     import db_backend
     import personal_records
 
+    result = {
+        "total_codes": 0,
+        "verified_codes": 0,
+        "stale_codes": 0,
+        "unchecked_codes": 0,
+        "unchecked_list": [],
+        "stale_list": [],
+        "book_error": None,
+        "quote_error": None,
+        "alerts": [],
+    }
     if not db_backend.has_table(db, "personal_accounts"):
-        return 0, []
+        return result
     try:
         accounts, _ = personal_records._books(db, owner, now_iso)
-    except (*db_backend.OperationalError, ValueError, KeyError):
-        return 0, []
+    except (*db_backend.OperationalError, ValueError) as exc:
+        result["book_error"] = str(exc) or "实盘账本读取异常"
+        return result
     if not accounts:
-        return 0, []
+        return result
 
     agg_qty: dict[str, int] = {}
     agg_cost_fen: dict[str, int] = {}
@@ -180,9 +192,10 @@ def _inspect_personal_holdings_readonly(
                 has_full_cost[code] = False
 
     if not agg_qty:
-        return 0, []
+        return result
 
     codes = sorted(agg_qty)
+    result["total_codes"] = len(codes)
     plan_stops: dict[str, float] = {}
     if db_backend.has_table(db, "v2_trade_plans"):
         placeholders = ",".join("?" for _ in codes)
@@ -199,11 +212,21 @@ def _inspect_personal_holdings_readonly(
                 plan_stops[c_p] = float(sl_p)
 
     quotes: dict[str, dict] = {}
-    if feed is not None:
+    if feed is None:
+        result["quote_error"] = "缺少行情数据源"
+    else:
         try:
             quotes = feed.batch_quotes(codes)
-        except (market_feed.MarketDataError, ValueError):
+        except market_feed.MarketDataError as exc:
             quotes = {}
+            result["quote_error"] = str(exc) or "实时行情暂不可用"
+
+    now_day = now_iso[:10]
+    now_hms = now_iso[11:19] if len(now_iso) >= 19 else "00:00:00"
+    expect_today_quote = (
+        now_hms >= "09:30:00"
+        and workbench_v2._is_exchange_trading_day(db, now_day) == (True, True)
+    )
 
     funda_cache = getattr(feed, "_funda_cache", None) if feed is not None else None
     personal_alerts: list[dict] = []
@@ -211,11 +234,53 @@ def _inspect_personal_holdings_readonly(
         q = quotes.get(code) if isinstance(quotes, dict) else None
         px = quant_v2._finite_or(q.get("price")) if isinstance(q, dict) else None
         pct = quant_v2._finite_or(q.get("pct_change")) if isinstance(q, dict) else None
-        q_at = str(q.get("quote_at") or now_iso[:16]) if isinstance(q, dict) else now_iso[:16]
+        raw_q_at = str(q.get("quote_at") or "").strip() if isinstance(q, dict) else ""
+        raw_td = str(q.get("trade_date") or "").strip() if isinstance(q, dict) else ""
         name = str(q.get("name") or "").strip() if isinstance(q, dict) else ""
         disp = f"{name}({code})" if name and name != code else code
 
-        if px is not None and px > 0:
+        is_bad_quote = (
+            not isinstance(q, dict)
+            or bool(q.get("corrupt_quote"))
+            or bool(q.get("out_of_order"))
+            or px is None
+            or px <= 0
+        )
+        if is_bad_quote:
+            result["unchecked_codes"] += 1
+            result["unchecked_list"].append(code)
+            q_quality = "missing"
+            q_at = "时间未知"
+        else:
+            is_stale = (
+                bool(q.get("stale_quote"))
+                or (expect_today_quote and bool(raw_td) and raw_td < now_day)
+            )
+            if raw_q_at:
+                q_at = raw_q_at[:16]
+            elif raw_td:
+                q_at = f"{raw_td} 时间未知"
+            else:
+                q_at = "时间未知"
+            if is_stale:
+                q_quality = "stale"
+                result["stale_codes"] += 1
+                result["stale_list"].append(code)
+            elif not raw_q_at:
+                q_quality = "unverified"
+                result["stale_codes"] += 1
+                result["stale_list"].append(code)
+            else:
+                q_quality = "verified"
+                result["verified_codes"] += 1
+
+        stale_suffix = ""
+        if q_quality == "stale":
+            stale_suffix = f"（基于 {raw_td or '历史'} 旧行情参考，待刷新核验）"
+        elif q_quality == "unverified":
+            stale_suffix = "（行情缺少精确时间戳，待刷新核验）"
+
+        if not is_bad_quote and px is not None and px > 0:
             stop_px = plan_stops.get(code)
             qty = agg_qty[code]
             avg_cost = (
@@ -229,10 +294,10 @@ def _inspect_personal_holdings_readonly(
                     "target_href": "#personal",
                     "kind": "personal_holding_risk",
                     "code": disp,
-                    "reason": f"实盘持仓现价 {px:.2f} 元已触及/跌破计划止损位 {stop_px:.2f} 元，请核对止损纪律",
+                    "reason": f"实盘持仓现价 {px:.2f} 元已触及/跌破计划止损位 {stop_px:.2f} 元，请核对止损纪律{stale_suffix}",
                     "observed_at": q_at,
                     "priority": 0,
-                    "quality": "verified",
+                    "quality": q_quality,
                 })
             elif avg_cost is not None and avg_cost > 0 and px <= avg_cost * 0.92:
                 dd_pct = (1.0 - px / avg_cost) * 100.0
@@ -241,10 +306,10 @@ def _inspect_personal_holdings_readonly(
                     "target_href": "#personal",
                     "kind": "personal_holding_risk",
                     "code": disp,
-                    "reason": f"实盘持仓较记账成本（{avg_cost:.2f} 元）回撤 {dd_pct:.1f}%，请核对仓位与防守位",
+                    "reason": f"实盘持仓较记账成本（{avg_cost:.2f} 元）回撤 {dd_pct:.1f}%，请核对仓位与防守位{stale_suffix}",
                     "observed_at": q_at,
                     "priority": 0,
-                    "quality": "verified",
+                    "quality": q_quality,
                 })
             elif pct is not None and pct <= -5.0:
                 personal_alerts.append({
@@ -252,28 +317,33 @@ def _inspect_personal_holdings_readonly(
                     "target_href": f"#watch?code={code}",
                     "kind": "personal_holding_risk",
                     "code": disp,
-                    "reason": f"实盘持仓当日下跌 {pct:.2f}%，建议查看支撑位与公告异动",
+                    "reason": f"实盘持仓当日下跌 {pct:.2f}%，建议查看支撑位与公告异动{stale_suffix}",
                     "observed_at": q_at,
                     "priority": 1,
-                    "quality": "verified",
+                    "quality": q_quality,
                 })
 
         if funda_cache is not None and hasattr(funda_cache, "inspect"):
             st_ev, ev_obj = funda_cache.inspect(f"events:{code}")
             if st_ev in ("fresh", "stale") and isinstance(ev_obj, dict) and ev_obj.get("risk_flags"):
                 flags_txt = "、".join(str(x) for x in ev_obj["risk_flags"][:2])
+                ev_time = str(ev_obj.get("fetched_at") or ev_obj.get("as_of") or "").strip()
+                ev_obs = ev_time[:16] if ev_time else "时间未知"
+                ev_qual = "verified" if (st_ev == "fresh" and bool(ev_time)) else ("stale" if st_ev == "stale" else "unverified")
+                ev_note = "（历史缓存事件参考，建议打开个股页刷新核验）" if ev_qual != "verified" else ""
                 personal_alerts.append({
                     "id": "",
                     "target_href": f"#watch?code={code}",
                     "kind": "personal_holding_risk",
                     "code": disp,
-                    "reason": f"实盘持仓事件排雷提醒：{flags_txt}",
-                    "observed_at": now_iso[:16],
+                    "reason": f"实盘持仓事件排雷提醒：{flags_txt}{ev_note}",
+                    "observed_at": ev_obs,
                     "priority": 0,
-                    "quality": "verified",
+                    "quality": ev_qual,
                 })
 
-    return len(codes), personal_alerts
+    result["alerts"] = personal_alerts
+    return result
 
 
 def _build_risk_alerts(db, *, now_iso: str, user=None, feed: market_feed.MarketFeed | None = None) -> dict:
@@ -281,17 +351,26 @@ def _build_risk_alerts(db, *, now_iso: str, user=None, feed: market_feed.MarketF
     ac = action_center.read(db, {}, now_iso, owner)
     items = ac.get("items") or []
     pending_items = [it for it in items if _is_pending_action(it)]
-    personal_count, personal_alerts = _inspect_personal_holdings_readonly(
+    pcheck = _inspect_personal_holdings_readonly(
         db, owner=owner, now_iso=now_iso, feed=feed
     )
+    personal_total = int(pcheck["total_codes"])
+    personal_checked = int(pcheck["verified_codes"])
+    personal_stale = int(pcheck["stale_codes"])
+    personal_unchecked = int(pcheck["unchecked_codes"])
+    personal_alerts = list(pcheck["alerts"])
+    book_error = pcheck["book_error"]
+    quote_error = pcheck["quote_error"]
+
     holding_risk_count = (
         sum(1 for it in pending_items if it.get("kind") in ("holding_risk", "risk"))
         + len(personal_alerts)
     )
     jobs = (ac.get("health") or {}).get("jobs") or {}
     has_job_issue = any(isinstance(j, dict) and j.get("status") in ("failed", "partial") for j in jobs.values())
+    checkup_incomplete = bool(book_error or personal_unchecked > 0 or personal_stale > 0)
     total_pending = len(pending_items) + len(personal_alerts)
-    status = "warn" if (total_pending or has_job_issue) else "clear"
+    status = "warn" if (total_pending or has_job_issue or checkup_incomplete) else "clear"
     merged_top = list(personal_alerts) + [
         {
             "id": it.get("id"),
@@ -299,15 +378,29 @@ def _build_risk_alerts(db, *, now_iso: str, user=None, feed: market_feed.MarketF
             "kind": it.get("kind"),
             "code": it.get("code"),
             "reason": it.get("reason"),
-            "observed_at": it.get("observed_at"),
+            "observed_at": it.get("observed_at") or "时间未知",
             "priority": it.get("priority"),
-            "quality": it.get("quality"),
+            "quality": it.get("quality") or "unverified",
         }
         for it in pending_items
     ]
-    if personal_count > 0:
-        coverage_scope = "all_books"
-        coverage_note = f"已同步体检 {personal_count} 只实盘记账持仓、模拟盘持仓与待执行计划。"
+    if book_error:
+        coverage_scope = "degraded"
+        coverage_note = f"实盘记账账本读取失败（{book_error}），尚未完成实盘持仓核验，请重试或前往实盘记账检查。"
+    elif personal_total > 0:
+        if not checkup_incomplete:
+            coverage_scope = "all_books"
+            coverage_note = f"已同步核验 {personal_checked}/{personal_total} 只实盘记账持仓、模拟盘持仓与待执行计划（行情与已缓存事件）。"
+        else:
+            coverage_scope = "partial_books"
+            parts = [f"实盘记账应查 {personal_total} 只：实时已核验 {personal_checked} 只"]
+            if personal_stale > 0:
+                parts.append(f"旧行情/缺时间戳参考 {personal_stale} 只")
+            if personal_unchecked > 0:
+                miss_preview = "、".join(pcheck["unchecked_list"][:3])
+                parts.append(f"未获取行情 {personal_unchecked} 只（{miss_preview}）")
+            why = f"；原因：{quote_error}" if quote_error else ""
+            coverage_note = "，".join(parts) + f"{why}。未核验完前不判定为安全，请点击重试刷新。"
     else:
         coverage_scope = "sim_and_watch_only"
         coverage_note = "当前体检范围：模拟盘持仓、自选与计划（尚未登记实盘持仓，导入交割单或快照后自动纳入）。"
@@ -315,7 +408,14 @@ def _build_risk_alerts(db, *, now_iso: str, user=None, feed: market_feed.MarketF
         "status": status,
         "pending_count": total_pending,
         "holding_risk_count": holding_risk_count,
-        "personal_holdings_checked": personal_count,
+        "personal_holdings_total": personal_total,
+        "personal_holdings_checked": personal_checked,
+        "personal_holdings_stale": personal_stale,
+        "personal_holdings_unchecked": personal_unchecked,
+        "unchecked_codes": pcheck["unchecked_list"],
+        "checkup_incomplete": checkup_incomplete,
+        "quote_error": quote_error,
+        "book_error": book_error,
         "coverage_scope": coverage_scope,
         "coverage_note": coverage_note,
         "has_health_issue": has_job_issue,
@@ -435,16 +535,27 @@ def _enrich_opportunity_with_bars(
         "stop_source": stop_info["stop_source"],
         "score_basis": score_basis,
     }
-    if row.get("alpha_grade") is not None:
-        item["alpha_grade"] = row.get("alpha_grade")
-    if row.get("sector_percentile") is not None:
-        item["sector_percentile"] = row.get("sector_percentile")
-    if row.get("alpha_score") is not None:
-        item["alpha_score"] = row.get("alpha_score")
+    src_alpha = scored if (scored is not None and scored.get("alpha_blended")) else row
+    if src_alpha.get("alpha_grade") is not None:
+        item["alpha_grade"] = src_alpha.get("alpha_grade")
+    if src_alpha.get("alpha_percentile") is not None:
+        item["alpha_percentile"] = src_alpha.get("alpha_percentile")
+    if src_alpha.get("sector_percentile") is not None:
+        item["sector_percentile"] = src_alpha.get("sector_percentile")
+    if src_alpha.get("sector_peer_count") is not None:
+        item["sector_peer_count"] = src_alpha.get("sector_peer_count")
+    if src_alpha.get("sector_ranked") is not None:
+        item["sector_ranked"] = bool(src_alpha.get("sector_ranked"))
+    if src_alpha.get("alpha_score") is not None:
+        item["alpha_score"] = src_alpha.get("alpha_score")
+    if eff_alpha_row.get("alpha_pool_label"):
+        item["alpha_pool_label"] = eff_alpha_row.get("alpha_pool_label")
     return item
 
 
-def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list[dict]:
+def _build_opportunities_with_status(
+    db, *, mode: str, feed: market_feed.MarketFeed
+) -> tuple[list[dict], str, str]:
     try:
         screen = workbench_v2.screen_pool(
             db,
@@ -454,8 +565,8 @@ def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list
             exclude_st=True,
             feed=feed,
         )
-    except (market_feed.MarketDataError, ValueError, KeyError):
-        return []
+    except market_feed.MarketDataError as exc:
+        return [], "unavailable", f"沪深 300 实时行情暂不可用（{exc}），暂未生成精选候选。"
 
     rows = screen.get("rows") if isinstance(screen, dict) else []
     valid_candidates: list[tuple[dict, float, str]] = []
@@ -477,14 +588,18 @@ def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list
             break
 
     if not valid_candidates:
-        return []
+        return [], "empty", "当前沪深 300 池暂无符合条件的精选候选。"
 
     # 并发复用日 K 与原始报价缓存，使今日简报前排机会与个股详情页、K线深评保持 100% 同一评分与止损口径。
     cand_codes = [c for _, _, c in valid_candidates]
+    opp_status = "ok"
+    opp_note = ""
     try:
         raw_quotes = feed.batch_quotes(cand_codes)
-    except (market_feed.MarketDataError, ValueError, KeyError):
+    except market_feed.MarketDataError as exc:
         raw_quotes = {}
+        opp_status = "partial"
+        opp_note = f"部分实时盘口暂缺（{exc}），已按可用快照与日 K 线生成候选。"
     chart_bars, chart_futs = workbench_v2._submit_day_charts(
         cand_codes,
         feed=feed,
@@ -500,7 +615,14 @@ def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list
             bars_by_code.get(code),
             price=price,
             mode=mode,
-            alpha_row=workbench_v2._lookup_cached_pool_alpha(feed, code, mode, db=db),
+            alpha_row=workbench_v2._lookup_cached_pool_alpha(
+                feed,
+                code,
+                mode,
+                db=db,
+                preferred_pool="hs300",
+                expected_trade_date=str(row.get("trade_date") or "") or None,
+            ),
         )
         for row, price, code in valid_candidates
     ]
@@ -511,7 +633,12 @@ def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list
             str(x.get("code") or ""),
         )
     )
-    return opps[:4]
+    return opps[:4], opp_status, opp_note
+
+
+def _build_opportunities(db, *, mode: str, feed: market_feed.MarketFeed) -> list[dict]:
+    opps, _, _ = _build_opportunities_with_status(db, mode=mode, feed=feed)
+    return opps
 
 
 def _build_quant_highlights(db, *, capital: float, feed: market_feed.MarketFeed) -> tuple[list[dict], list[dict]]:
@@ -561,7 +688,7 @@ def build_today_brief(
 
     traffic_light = _build_traffic_light(feed)
     risk_alerts = _build_risk_alerts(db, now_iso=now_iso, user=user, feed=feed)
-    opportunities = _build_opportunities(db, mode=norm_mode, feed=feed)
+    opportunities, opp_status, opp_note = _build_opportunities_with_status(db, mode=norm_mode, feed=feed)
     featured_strategies, core_satellite = _build_quant_highlights(db, capital=cap, feed=feed)
 
     return {
@@ -573,6 +700,8 @@ def build_today_brief(
         "traffic_light": traffic_light,
         "risk_alerts": risk_alerts,
         "opportunities": opportunities,
+        "opportunities_status": opp_status,
+        "opportunities_note": opp_note,
         "featured_strategies": featured_strategies,
         "core_satellite": core_satellite,
     }

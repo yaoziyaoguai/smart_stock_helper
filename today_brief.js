@@ -289,9 +289,42 @@ const TodayBrief = (() => {
     };
   }
 
-  function renderOpportunityCards(opps, cfg, posCapPct) {
+  function formatBriefAlphaHtml(item) {
+    if (!item || !item.alpha_grade) return '';
+    const grade = String(item.alpha_grade);
+    const poolLbl = item.alpha_pool_label ? `${item.alpha_pool_label}全池` : '全池';
+    const hasPoolPct = item.alpha_percentile !== null && item.alpha_percentile !== undefined && Number.isFinite(Number(item.alpha_percentile));
+    const poolTop = hasPoolPct ? Math.max(1, Math.round(100 - Number(item.alpha_percentile))) : null;
+    const hasSec = item.sector_ranked === true && item.sector_percentile !== null && item.sector_percentile !== undefined && Number.isFinite(Number(item.sector_percentile));
+    const secTop = hasSec ? Math.max(1, Math.round(100 - Number(item.sector_percentile))) : null;
+    const tailParts = [];
+    if (item.is_st) {
+      tailParts.push('ST风险降级');
+    } else {
+      if (poolTop !== null) tailParts.push(`${poolLbl}前 ${poolTop}%`);
+      if (secTop !== null) tailParts.push(`同业前 ${secTop}%`);
+    }
+    const tailTxt = tailParts.length ? ` · ${esc(tailParts.join(' · '))}` : '';
+    const peerNote = hasSec
+      ? `所属行业有效同行 ${item.sector_peer_count || '≥3'} 只，并列展示同业前百分比`
+      : '所属行业有效同行不足 3 只或缺少行业分类，不展示同业排名';
+    const tip = `截面阿尔法分级（按${poolLbl}综合盈利质量、估值、拥挤度与隔夜动量分位）：Alpha A=全池前20%，B=前45%，C=前75%，D=后25%（ST股固定D）；${peerNote}。`;
+    return `<span class="alpha-pill alpha-${esc(grade.toLowerCase())}" title="${esc(tip)}" data-alpha-tip="${esc(tip)}">Alpha ${esc(grade)}${tailTxt}<button type="button" class="alpha-tip-btn" data-alpha-tip="${esc(tip)}" title="${esc(tip)}" aria-label="查看Alpha分级说明" style="background:none;border:0;padding:0 0 0 4px;margin:0;color:inherit;font:inherit;cursor:pointer;opacity:.82">ⓘ</button></span>`;
+  }
+
+  function renderOpportunityCards(opps, cfg, posCapPct, oppStatus = 'ok', oppNote = '') {
     if (!Array.isArray(opps) || !opps.length) {
-      return '<div class="brief-empty">当前沪深 300 池暂无符合条件的精选候选，可前往 <a href="#screener">选股雷达</a> 放宽条件查看。</div>';
+      if (oppStatus === 'unavailable') {
+        return `<div class="brief-empty warn" role="status">
+          <strong>⚠ 今日精选候选暂未加载成功</strong>
+          <p style="margin:4px 0 8px">${esc(oppNote || '沪深 300 实时行情暂不可用，暂未生成精选候选。')}</p>
+          <div class="brief-inline-links">
+            <button type="button" class="v2-btn sm primary" data-brief-retry="1">重试加载简报</button>
+            <a class="v2-btn sm" href="#screener">按原条件打开选股雷达</a>
+          </div>
+        </div>`;
+      }
+      return '<div class="brief-empty">当前沪深 300 池暂无符合条件的精选候选，可前往 <a href="#screener">选股雷达</a> 切换范围或条件查看。</div>';
     }
     return opps.map(item => {
       const sized = sizePosition({
@@ -302,9 +335,7 @@ const TodayBrief = (() => {
         price: item.price,
         stopLoss: item.stop_loss_price,
       });
-      const alphaHtml = item.alpha_grade
-        ? `<span class="alpha-pill alpha-${esc(String(item.alpha_grade).toLowerCase())}" title="把股票放回所属行业里比盈利、估值与量价质量：Alpha A=同业前20%优选，B=前50%，C/D=相对偏弱">Alpha ${esc(item.alpha_grade)}${item.sector_percentile != null ? ` · 同业前 ${Math.max(1, Math.round(100 - Number(item.sector_percentile)))}%` : ''}</span>`
-        : '';
+      const alphaHtml = formatBriefAlphaHtml(item);
       const basisTag = item.score_basis === 'kline_deep'
         ? '<span class="board-tag" title="已结合近 160 日 K 线趋势、真实波幅止损与同业阿尔法综合评分，与个股详情页口径一致">K线深评</span>'
         : '<span class="board-tag subtle" title="基于当前实时盘口与基本面快照快速评分">盘口快评</span>';
@@ -361,6 +392,13 @@ const TodayBrief = (() => {
       `<span class="brief-sec-chip">${esc(typeof formatIndustryDisplay === 'function' ? formatIndustryDisplay(sec.name) : sec.name)} <b class="${signCls(sec.pct_change)}">${fmtPctLocal(sec.pct_change, 1)}</b></span>`
     )).join('');
 
+    const oppStatus = String(data.opportunities_status || 'ok');
+    const oppNote = String(data.opportunities_note || '');
+    const checkupIncomplete = Boolean(alerts.checkup_incomplete || alerts.book_error || Number(alerts.personal_holdings_unchecked || 0) > 0 || Number(alerts.personal_holdings_stale || 0) > 0);
+    const alertHeadBadge = alerts.status === 'clear'
+      ? '一键报平安'
+      : (alerts.pending_count > 0 ? `待处理 ${alerts.pending_count}` : (checkupIncomplete ? '体检待补齐' : '巡检待核对'));
+
     const alertsBody = alerts.status === 'clear'
       ? `<div class="brief-alert-clear">
           <strong>✅ 持仓与计划暂无警报</strong>
@@ -374,15 +412,23 @@ const TodayBrief = (() => {
         </div>`
       : `<div class="brief-alert-warn">
           <div class="brief-alert-summary">
-            <span class="pill bear">待处理 ${esc(alerts.pending_count)} 项${alerts.holding_risk_count ? ` · 含持仓风险 ${esc(alerts.holding_risk_count)} 项` : ''}</span>
-            <a class="v2-btn sm primary" href="${alerts.top_items && alerts.top_items[0] && alerts.top_items[0].target_href ? esc(alerts.top_items[0].target_href) : '#actions'}">前往处理 →</a>
+            <span class="pill ${alerts.pending_count > 0 ? 'bear' : 'watch'}">${alerts.pending_count > 0
+              ? `待处理 ${esc(alerts.pending_count)} 项${alerts.holding_risk_count ? ` · 含持仓风险 ${esc(alerts.holding_risk_count)} 项` : ''}${checkupIncomplete ? ' · 部分持仓待刷新' : ''}`
+              : (checkupIncomplete ? '部分实盘持仓尚未完成最新核验' : '巡检任务待核对')}</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${(checkupIncomplete || alerts.has_health_issue) ? '<button type="button" class="v2-btn sm" data-brief-retry="1">重试体检</button>' : ''}
+              <a class="v2-btn sm primary" href="${alerts.top_items && alerts.top_items[0] && alerts.top_items[0].target_href ? esc(alerts.top_items[0].target_href) : (alerts.book_error ? '#personal' : '#actions')}">前往处理 →</a>
+            </div>
           </div>
           ${(alerts.top_items || []).length
             ? `<ul class="brief-alert-list">${alerts.top_items.map(it => {
                 const href = it.target_href || ('#actions?id=' + encodeURIComponent(it.id || ''));
-                return `<li><a href="${esc(href)}"><b>${esc(it.code || '提醒')}</b> <span>${esc(it.reason || '')}</span> <small>${esc(it.observed_at || '')}</small></a></li>`;
+                const qTag = it.quality === 'stale'
+                  ? ' <span class="pill watch" style="font-size:11px;padding:1px 6px">旧行情参考</span>'
+                  : (it.quality === 'unverified' ? ' <span class="pill neutral" style="font-size:11px;padding:1px 6px">时间待核</span>' : '');
+                return `<li><a href="${esc(href)}"><b>${esc(it.code || '提醒')}</b>${qTag} <span>${esc(it.reason || '')}</span> <small>${esc(it.observed_at || '时间未知')}</small></a></li>`;
               }).join('')}</ul>`
-            : '<p>部分巡检任务存在异常，请进入今日待办核对检查状态。</p>'}
+            : `<p>${checkupIncomplete ? '当前暂无已确认警报，但部分持仓行情暂未取到或仅命中旧缓存，核验完成前不判定为安全。' : '部分巡检任务存在异常，请进入今日待办核对检查状态。'}</p>`}
           ${alerts.coverage_note ? `<p style="font-size:12px;color:var(--text-sub);margin-top:4px">${esc(alerts.coverage_note)}</p>` : ''}
         </div>`;
 
@@ -454,7 +500,7 @@ const TodayBrief = (() => {
         <section class="v2-card brief-card" id="brief-alerts" aria-label="持仓与计划警报">
           <div class="brief-card-head">
             <h2>2. 持仓与计划警报</h2>
-            <span class="pill ${alerts.status === 'clear' ? 'bull' : 'bear'}">${alerts.status === 'clear' ? '一键报平安' : `待处理 ${alerts.pending_count}`}</span>
+            <span class="pill ${alerts.status === 'clear' ? 'bull' : (alerts.pending_count > 0 ? 'bear' : 'watch')}">${esc(alertHeadBadge)}</span>
           </div>
           ${alertsBody}
         </section>
@@ -479,8 +525,9 @@ const TodayBrief = (() => {
               ${riskBtns}
             </div>
           </div>
+          ${oppStatus === 'partial' && oppNote ? `<p class="status-notice-banner" role="status" style="margin:0 0 10px;font-size:12px">${esc(oppNote)}</p>` : ''}
           <div class="brief-opp-grid" id="brief-opp-grid">
-            ${renderOpportunityCards(opps, cfg, posCapPct)}
+            ${renderOpportunityCards(opps, cfg, posCapPct, oppStatus, oppNote)}
           </div>
           ${stratItemsHtml ? `<div class="brief-strat-box"><h3>主力策略与双舱直达</h3><div class="brief-strat-list">${stratItemsHtml}</div></div>` : ''}
         </section>
@@ -506,7 +553,7 @@ const TodayBrief = (() => {
 
     const repaintSizing = nextCfg => {
       const grid = screen.querySelector('#brief-opp-grid');
-      if (grid) grid.innerHTML = renderOpportunityCards(data.opportunities || [], nextCfg, posCapPct);
+      if (grid) grid.innerHTML = renderOpportunityCards(data.opportunities || [], nextCfg, posCapPct, data.opportunities_status || 'ok', data.opportunities_note || '');
       for (const b of screen.querySelectorAll('[data-brief-cap]')) {
         const active = Math.abs(Number(b.dataset.briefCap) - nextCfg.capital) < 1;
         b.classList.toggle('primary', active);
@@ -520,6 +567,31 @@ const TodayBrief = (() => {
       const inp = screen.querySelector('#brief-cap-input');
       if (inp && document.activeElement !== inp) inp.value = String(Math.round(nextCfg.capital / 10000));
     };
+
+    const briefPage = screen.querySelector('#brief-page');
+    if (briefPage) {
+      briefPage.addEventListener('click', ev => {
+        const tipTrigger = ev.target.closest('[data-alpha-tip]');
+        if (tipTrigger && tipTrigger.dataset.alphaTip) {
+          ev.preventDefault();
+          if (typeof showToast === 'function') showToast(tipTrigger.dataset.alphaTip);
+          return;
+        }
+        const retryBtn = ev.target.closest('[data-brief-retry]');
+        if (!retryBtn || retryBtn.disabled) return;
+        retryBtn.disabled = true;
+        retryBtn.textContent = '正在刷新…';
+        open(screen, seq).catch(err => {
+          if (typeof showToast === 'function' && typeof displayError === 'function') {
+            showToast(displayError(err));
+          }
+          if (retryBtn.isConnected) {
+            retryBtn.disabled = false;
+            retryBtn.textContent = '重试';
+          }
+        });
+      });
+    }
 
     const gridEl = screen.querySelector('#brief-opp-grid');
     if (gridEl) {

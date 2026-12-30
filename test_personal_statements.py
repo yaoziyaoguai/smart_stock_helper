@@ -277,3 +277,161 @@ class StatementParsing(unittest.TestCase):
         self.assertEqual(repo_res["errors"], [])
         self.assertEqual(len(repo_res["rows"]), 1)
         self.assertEqual(len(repo_res.get("ignored", [])), 1)
+
+    def test_multi_fee_column_order_invariance_and_ambiguous_summary_rejection(self):
+        # 01-A: 经手费与证管费并列且无费用合计/净发生额时，任意列序均相加为 509 分 / -100509 分
+        base_hdr = "日期,时间,方向,市场,证券代码,委托编号,成交编号,股数,成交价,成交额,佣金,过户费,印花税,"
+        stmt_ab = base_hdr + "经手费,证管费\n2026-12-09,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.06,0.02\n"
+        stmt_ba = base_hdr + "证管费,经手费\n2026-12-09,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.02,0.06\n"
+        res_ab = statements.parse(stmt_ab)
+        res_ba = statements.parse(stmt_ba)
+        self.assertEqual(res_ab["errors"], [])
+        self.assertEqual(res_ba["errors"], [])
+        self.assertEqual(res_ab["rows"][0]["fee_fen"], 509)
+        self.assertEqual(res_ab["rows"][0]["net_cash_fen"], -100509)
+        self.assertEqual(res_ab["rows"][0]["fees"], dict(commission=500, transfer=1, stamp=0, other=8))
+        self.assertEqual(res_ab["digest"], res_ba["digest"])
+        self.assertEqual(res_ab["rows"][0]["fingerprint"], res_ba["rows"][0]["fingerprint"])
+
+        # 01-B: 仅含单项经手费（有值、零值、空值）与卖单、合并均价兼容
+        only_hand = base_hdr + "经手费\n2026-12-09,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.06\n"
+        self.assertEqual(statements.parse(only_hand)["rows"][0]["fee_fen"], 507)
+        zero_hand = base_hdr + "经手费\n2026-12-09,10:10:00,卖出,深A,000001,A,T2,100,10,1000,5,0.01,0.50,0\n"
+        r_zero = statements.parse(zero_hand)
+        self.assertEqual((r_zero["rows"][0]["fee_fen"], r_zero["rows"][0]["net_cash_fen"]), (551, 99449))
+        blank_hand = base_hdr + "经手费\n2026-12-09,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,\n"
+        r_blank = statements.parse(blank_hand)
+        self.assertEqual(r_blank["errors"], [])
+        self.assertIsNone(r_blank["rows"][0]["fee_fen"])
+        self.assertIsNone(r_blank["rows"][0]["net_cash_fen"])
+
+        # 01-C: 规费/其他费用与经手费/证管费并存：有总费/净额证明包含或独立时精确核对，无总费/净额无法判明包含关系时拦截
+        inc_ok = (
+            base_hdr
+            + "规费,经手费,证管费,费用合计\n2026-12-09,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.08,0.06,0.02,5.09\n"
+        )
+        r_inc = statements.parse(inc_ok)
+        self.assertEqual(r_inc["errors"], [])
+        self.assertEqual((r_inc["rows"][0]["fee_fen"], r_inc["rows"][0]["net_cash_fen"]), (509, -100509))
+
+        add_ok = (
+            base_hdr
+            + "其他费用,经手费,证管费,净发生额\n2026-12-09,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.10,0.06,0.02,-1005.19\n"
+        )
+        r_add = statements.parse(add_ok)
+        self.assertEqual(r_add["errors"], [])
+        self.assertEqual((r_add["rows"][0]["fee_fen"], r_add["rows"][0]["net_cash_fen"]), (519, -100519))
+
+        conflict_tot = (
+            base_hdr
+            + "其他费用,经手费,证管费,费用合计\n2026-12-09,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.10,0.06,0.02,5.15\n"
+        )
+        self.assertTrue(statements.parse(conflict_tot)["errors"])
+
+        ambig_no_tot = (
+            base_hdr
+            + "其他费用,经手费,证管费\n2026-12-09,10:10:00,买入,深A,000001,A,T1,100,10,1000,5,0.01,0,0.08,0.06,0.02\n"
+        )
+        r_ambig = statements.parse(ambig_no_tot)
+        self.assertTrue(r_ambig["errors"])
+        self.assertIn("无法判定包含关系", r_ambig["errors"][0]["reason"])
+
+    def test_xlsx_multisheet_blocking_sheet_selection_1900_1904_dates_and_zero_pad(self):
+        from datetime import date
+        import io
+        import zipfile
+
+        def build_xlsx(sheet_defs, *, date1904=False):
+            out = io.BytesIO()
+            ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            pns = "http://schemas.openxmlformats.org/package/2006/relationships"
+            n_sh = len(sheet_defs)
+            with zipfile.ZipFile(out, "w") as z:
+                z.writestr(
+                    "[Content_Types].xml",
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+                )
+                pr = '<workbookPr date1904="1"/>' if date1904 else ""
+                sh_tags = "".join(
+                    f'<sheet name="{nm}" sheetId="{idx}"{f" state=\"{st}\"" if st else ""} r:id="rId{idx}"/>'
+                    for idx, (nm, st, _xml) in enumerate(sheet_defs, 1)
+                )
+                z.writestr("xl/workbook.xml", f'<workbook xmlns="{ns}" xmlns:r="{rns}">{pr}<sheets>{sh_tags}</sheets></workbook>')
+                rel_tags = '<Relationship Id="rStyle" Type="' + rns + '/styles" Target="styles.xml"/>' + "".join(
+                    f'<Relationship Id="rId{idx}" Type="{rns}/worksheet" Target="worksheets/sheet{idx}.xml"/>'
+                    for idx in range(1, n_sh + 1)
+                )
+                z.writestr("xl/_rels/workbook.xml.rels", f'<Relationships xmlns="{pns}">{rel_tags}</Relationships>')
+                z.writestr(
+                    "xl/styles.xml",
+                    f'<styleSheet xmlns="{ns}">'
+                    '<numFmts count="1"><numFmt numFmtId="165" formatCode="000000"/></numFmts>'
+                    '<cellXfs count="4">'
+                    '<xf numFmtId="0"/>'
+                    '<xf numFmtId="14" applyNumberFormat="1"/>'
+                    '<xf numFmtId="21" applyNumberFormat="1"/>'
+                    '<xf numFmtId="165" applyNumberFormat="1"/>'
+                    "</cellXfs></styleSheet>",
+                )
+                for idx, (_nm, _st, body_xml) in enumerate(sheet_defs, 1):
+                    z.writestr(f"xl/worksheets/sheet{idx}.xml", f'<worksheet xmlns="{ns}"><sheetData>{body_xml}</sheetData></worksheet>')
+            return out.getvalue()
+
+        hdr_cells = "".join(
+            f'<c r="{chr(65 + c)}1" t="inlineStr"><is><t>{col}</t></is></c>'
+            for c, col in enumerate(["日期", "时间", "方向", "证券代码", "委托编号", "成交编号", "股数", "成交价", "成交额", "费用合计", "净发生额"])
+        )
+        serial_1900 = (date(2026, 12, 9) - date(1899, 12, 30)).days  # 46365
+        time_frac = "0.4166666666666667"  # 10:00:00
+        row_num_1900 = (
+            f'<row r="1">{hdr_cells}</row>'
+            f'<row r="2"><c r="A2" s="1" t="n"><v>{serial_1900}</v></c>'
+            f'<c r="B2" s="2" t="n"><v>{time_frac}</v></c>'
+            '<c r="C2" t="inlineStr"><is><t>买入</t></is></c>'
+            '<c r="D2" s="3" t="n"><v>1</v></c>'
+            '<c r="E2" t="inlineStr"><is><t>O1</t></is></c>'
+            '<c r="F2" t="inlineStr"><is><t>T1</t></is></c>'
+            '<c r="G2"><v>100</v></c><c r="H2"><v>10.00</v></c><c r="I2"><v>1000.00</v></c>'
+            '<c r="J2"><v>5.00</v></c><c r="K2"><v>-1005.00</v></c></row>'
+        )
+        row_txt = (
+            f'<row r="1">{hdr_cells}</row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>2026-12-09</t></is></c>'
+            '<c r="B2" t="inlineStr"><is><t>10:00:00</t></is></c>'
+            '<c r="C2" t="inlineStr"><is><t>买入</t></is></c>'
+            '<c r="D2" t="inlineStr"><is><t>000001</t></is></c>'
+            '<c r="E2" t="inlineStr"><is><t>O1</t></is></c>'
+            '<c r="F2" t="inlineStr"><is><t>T1</t></is></c>'
+            '<c r="G2"><v>100</v></c><c r="H2"><v>10.00</v></c><c r="I2"><v>1000.00</v></c>'
+            '<c r="J2"><v>5.00</v></c><c r="K2"><v>-1005.00</v></c></row>'
+        )
+        parsed_num = statements.parse(build_xlsx([("成交1", "", row_num_1900)]))
+        parsed_txt = statements.parse(build_xlsx([("成交1", "", row_txt)]))
+        self.assertEqual(parsed_num["errors"], [])
+        self.assertEqual(parsed_num["rows"][0]["business_at"], "2026-12-09 10:00:00")
+        self.assertEqual(parsed_num["rows"][0]["code"], "sz.000001")
+        self.assertEqual(parsed_num["digest"], parsed_txt["digest"])
+
+        # 1904 日期基准工作簿解析结果与文本完全一致
+        serial_1904 = (date(2026, 12, 9) - date(1904, 1, 1)).days
+        row_num_1904 = row_num_1900.replace(f">{serial_1900}<", f">{serial_1904}<")
+        parsed_1904 = statements.parse(build_xlsx([("成交1", "", row_num_1904)], date1904=True))
+        self.assertEqual(parsed_1904["errors"], [])
+        self.assertEqual(parsed_1904["digest"], parsed_txt["digest"])
+
+        # 多工作表（含可见双表、说明+明细、隐藏表）默认拒绝静默仅导第一张，显式指定 sheet_name 可精确导入目标表
+        row_day2 = row_txt.replace("2026-12-09", "2026-12-10").replace("O1", "O2").replace("T1", "T2")
+        multi_bytes = build_xlsx([("说明", "", '<row r="1"><c r="A1" t="inlineStr"><is><t>导出说明</t></is></c></row>'), ("成交明细", "", row_day2), ("隐藏备份", "hidden", row_txt)])
+        blocked = statements.parse(multi_bytes)
+        self.assertEqual(blocked["rows"], [])
+        self.assertTrue(blocked["errors"])
+        self.assertIn("检测到多张非空工作表", blocked["errors"][0]["reason"])
+        self.assertEqual([s["name"] for s in blocked["sheets"]], ["说明", "成交明细", "隐藏备份"])
+        self.assertTrue(blocked["sheets"][2]["hidden"])
+
+        picked = statements.parse(multi_bytes, sheet_name="成交明细")
+        self.assertEqual(picked["errors"], [])
+        self.assertEqual(picked["selected_sheet"], "成交明细")
+        self.assertEqual(len(picked["rows"]), 1)
+        self.assertEqual(picked["rows"][0]["business_at"], "2026-12-10 10:00:00")

@@ -428,6 +428,25 @@ def report(db, params, now, user, feed):
     elif not valid:
         highlights.append("缺少完整对照样本，不作表现判断。")
     idle = None  # 旧流水末时点的余额不代表收盘可用资金。
+    current_trades = [r for r in current if r["kind"] == "trade"]
+    current_trade_keys = {r["entry_key"] for r in current_trades}
+    closed_in_period = [c for c in book["summary"].get("closed", ()) if c.get("entry_key") in current_trade_keys]
+    has_trade_problem = any(r.get("problem") or r.get("fee_fen") is None or r.get("amount_fen") is None for r in current_trades)
+    period_fee_fen = None if has_trade_problem else sum(int(r["fee_fen"]) for r in current_trades)
+    period_realized_fen = (
+        None
+        if (has_trade_problem or book["summary"].get("realized_pnl_fen") is None)
+        else (sum(int(c["realized_pnl_fen"]) for c in closed_in_period) if closed_in_period else None)
+    )
+    receipt_summary = dict(
+        trade_count=len(current_trades),
+        buy_count=sum(1 for r in current_trades if r.get("side") == "buy"),
+        sell_count=sum(1 for r in current_trades if r.get("side") == "sell"),
+        closed_count=len(closed_in_period),
+        period_realized_pnl_fen=period_realized_fen,
+        period_fee_fen=period_fee_fen,
+        account_realized_pnl_fen=book["summary"].get("realized_pnl_fen"),
+    )
     return dict(
         period=period,
         start=start,
@@ -453,6 +472,7 @@ def report(db, params, now, user, feed):
         capital_events=[r for r in current if r["kind"] not in ("trade", "snapshot")],
         unpaired=[r for r in current if r["kind"] == "trade" and r["remaining_qty"]],
         code_names=dict(book.get("code_names") or {}),
+        receipt_summary=receipt_summary,
     )
 
 
@@ -511,7 +531,7 @@ def answer(db, params, now, user, feed):
             text.append("样本不足，不判断策略优劣。")
     else:
         text.append(
-            f"主动跳过 {counts['skipped']}，有效触及后无选择 {counts['missed']}，未核验 {counts['unverified']}。"
+            f"主动放弃未做 {counts['skipped']} 项，到价提醒后未记录处理 {counts['missed']} 项，待补凭证核验 {counts['unverified']} 项。"
         )
         for item in result["attributions"]:
             if item["status"] == "verified":

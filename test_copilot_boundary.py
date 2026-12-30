@@ -130,3 +130,77 @@ class CopilotBoundary(unittest.TestCase):
         self.assertEqual(answer['created_plans'], [])
         self.assertEqual(db.execute('SELECT COUNT(*) FROM v2_trade_plans').fetchone()[0], 0)
         print('模拟助手：3 轮工具、1 次汇总；未核验标识保留，出站无私有字段')
+
+    def test_chinese_and_arabic_personal_lots_buy_price_and_history_never_leak_while_public_queries_pass(self):
+        with closing(guanshi.connect(self.path)) as db:
+            dirty_history = [
+                {'role': 'user', 'content': '昨天我在1523买了两百股茅台，补仓价1498.5'},
+                {'role': 'assistant', 'content': '记录：买价是1523，数量为200股，总计五手'},
+            ]
+            # 1) 混合个人数量（阿拉伯数字 / 中文数字 / 手）与买价 + 公开走势/估值提问：出站必须 0 私人数字与原文
+            for q_mix, forbidden in (
+                ('我有600519共300股，买价1588.20，走势怎么样？', ('300股', '1588', '我有', '1523', '200股', '两百', '1498', '五手')),
+                ('我持有600519两百股，买入价1501，帮我看看走势', ('两百', '1501', '我持有', '1523', '200股', '1498', '五手')),
+                ('我刚加仓五手，均价 1512.8，600519 财报与估值怎么看？', ('五手', '1512', '加仓', '1523', '200股', '两百')),
+                ('600519 的估值呢？', ('1523', '200股', '两百', '1498', '五手')),
+            ):
+                rec = Recorder()
+                self.chat(db, rec, q_mix, dirty_history)
+                self.assertTrue(rec.requests)
+                prompt_and_hist = json.dumps([rec.requests[0][1].splitlines()[0], rec.requests[0][3]], ensure_ascii=False)
+                self.assertNotIn('300', prompt_and_hist)
+                outbound = json.dumps([rec.requests, rec.outputs], ensure_ascii=False)
+                for tok in forbidden:
+                    self.assertNotIn(tok, outbound, f'{tok} leaked in {q_mix}')
+
+            # 2) 纯个人买卖/盈亏问题（不含公开行情研究意图）：直接本地处理，0 次模型出站调用
+            rec_local = Recorder()
+            ans_local = self.chat(db, rec_local, '我持有600519两百股，买入价1500，现在亏多少', dirty_history)
+            self.assertEqual(rec_local.requests, [])
+            self.assertEqual(ans_local['source'], 'quant_rule')
+
+            # 3) 普通公开投研提问（券商板块、200 股最低手续费）不被误拦
+            for pub_q in ('券商板块近期走势怎么样？', '200 股最低手续费怎么算？'):
+                rec_pub = Recorder()
+                self.chat(db, rec_pub, pub_q, [])
+                self.assertTrue(rec_pub.requests)
+                self.assertIn(pub_q, rec_pub.requests[0][1])
+
+            # 4) 盲测回归：看盘停在另一只股票（sh.688256）时，本地副驾正确切换到提问点名的代码/简称、算清口述持仓成本盈亏并保留混合术语百科，且一般分仓/T+1 提问不误落入空模拟组合
+            with patch.object(w, '_active_llm_adapter', return_value=None):
+                mix_ans = w.chat_stock_ai(
+                    db,
+                    dict(code='sh.688256', question='我有600519共300股，买价1588.20，帮我看看走势和最大回撤是什么意思？'),
+                    feed=self.feed,
+                )
+                self.assertEqual(mix_ans['facts']['code'], 'sh.688256')
+                self.assertIn('本地核验** · sh.600519', mix_ans['answer'])
+                self.assertIn('贵州茅台（sh.600519）', mix_ans['answer'])
+                self.assertIn('300 股', mix_ans['answer'])
+                self.assertIn('1588.20 元', mix_ans['answer'])
+                self.assertIn('最大回撤', mix_ans['answer'])
+                self.assertNotIn('寒武纪', mix_ans['answer'])
+
+                t1_alloc = w.chat_stock_ai(
+                    db,
+                    dict(code='sh.688256', question='明天能卖吗？单只股票一般买几成仓位比较稳妥？'),
+                    feed=self.feed,
+                )
+                self.assertIn('T+1', t1_alloc['answer'])
+                self.assertIn('10%–20%', t1_alloc['answer'])
+                self.assertNotIn('本地模拟组合', t1_alloc['answer'])
+
+            rec_alias = Recorder()
+            with patch.object(w, '_active_llm_adapter', return_value=rec_alias):
+                alias_ans = w.chat_stock_ai(
+                    db,
+                    dict(code='sh.688256', question='我买了200股茅台成本1550，现在风险大吗？'),
+                    feed=self.feed,
+                )
+            self.assertEqual(rec_alias.requests, [])
+            self.assertEqual(alias_ans['facts']['code'], 'sh.688256')
+            self.assertIn('本地核验** · sh.600519', alias_ans['answer'])
+            self.assertIn('贵州茅台（sh.600519）', alias_ans['answer'])
+            self.assertIn('200 股', alias_ans['answer'])
+            self.assertIn('1550.00 元', alias_ans['answer'])
+            self.assertNotIn('本地模拟组合', alias_ans['answer'])
